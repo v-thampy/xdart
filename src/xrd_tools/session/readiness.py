@@ -1375,7 +1375,7 @@ def bind_native_int_source_energy(scan, calibration, *, metadata_wavelength_A=No
 
 def native_int_reduction_plan(
     configuration: FrozenRunConfiguration, *, companion_modes_2d: bool = False,
-    energy_selection: Mapping[str, Any] | None = None,
+    energy_selection: Mapping[str, Any] | None = None, gi_binding: Any = None,
 ):
     """Translate one frozen Controls configuration into its mask-free plan.
 
@@ -1400,4 +1400,15 @@ def native_int_reduction_plan(
     if energy_selection is not None:
         from dataclasses import replace
         plan = replace(plan, extra={**plan.extra, 'energy_selection': dict(energy_selection)})
+    effective = configuration.effective_gi_corrections
+    if effective is not None:
+        # GI-CORRECTIONS-1222 (V2-5): a reducing caller binds the target's spec once, from the target's admitted
+        # acquisition energy, or reuses the target's saved binding (*gi_binding*) on Append; a caller that only
+        # names or displays outputs passes neither and keeps the authored spec.
+        from dataclasses import replace
+        from xrd_tools.corrections.grazing import bind_gi_corrections_for_target
+        if energy_selection is not None or gi_binding is not None:
+            energy = None if energy_selection is None else energy_selection.get('energy_eV')
+            effective = bind_gi_corrections_for_target(effective, energy, saved=gi_binding)
+        plan = replace(plan, gi_corrections=effective)
     return plan

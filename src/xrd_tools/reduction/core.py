@@ -635,6 +635,9 @@ class ReductionPlan:
                 raise TypeError("ReductionPlan.gi_corrections must be a GICorrections or None")
             if not self.gi_corrections.active:
                 self.gi_corrections = None
+            elif self.gi is None:
+                # never a silent no-op: Standard geometry has no GI correction science
+                raise ValueError("GI corrections need grazing-incidence geometry (ReductionPlan.gi)")
         if self.threshold_min is not None or self.threshold_max is not None:
             self.mask_saturation = False
         for name in ("flat", "dark"):
@@ -5868,6 +5871,7 @@ class _ReductionIntegratorProvider:
         # An energy scan reduces each frame at its own wavelength on a private integrator;
         # a frame its energies do not list takes the representative (base) wavelength.
         self._frame_wavelengths = _energy_scan_wavelengths(plan)
+        self._admitted_energies, self._base_energy_eV = _admitted_energies_eV(plan)
         self._base_wavelength = None
         if self._frame_wavelengths is not None:
             base = getattr(ai, "wavelength", None) or getattr(scan.poni, "wavelength", None)
@@ -6212,16 +6216,24 @@ class _ReductionIntegratorProvider:
         """This thread's frame finished every GI integration: its integrator may go back to the store."""
         self._local.fi_done = True
 
-    def gi_terms(self, spec: Any, fi: Any, incident_angle: float, gi: Any, shape: tuple[int, ...]) -> Any:
+    def admitted_energy_eV(self, label: int) -> float | None:
+        """A frame's admitted acquisition energy in eV, or None without an energy selection (see
+        ``_frame_admitted_energy_eV``)."""
+        if self._admitted_energies is not None:
+            return self._admitted_energies.get(int(label), self._base_energy_eV)
+        return self._base_energy_eV
+
+    def gi_terms(self, spec: Any, fi: Any, incident_angle: float, gi: Any, shape: tuple[int, ...], *,
+                 energy_eV: float | None = None) -> Any:
         """This thread's GI correction terms for a frame (GI-CORRECTIONS-1222): an LRU of one, keyed by the frame's
         exact geometry identity, pose, wavelength, spec and shape; independent of the warm-integrator key, so an
         integrator without one still reuses. An unprovable geometry identity rebuilds every frame."""
-        key = _gi_terms_key(spec, fi, incident_angle, gi, shape)
+        key = _gi_terms_key(spec, fi, incident_angle, gi, shape, energy_eV)
         held = getattr(self._local, "gi_terms", None)
         if key is not None and held is not None and held[0] == key:
             return held[1]
         self._local.gi_terms = None  # the old entry goes before the build: one entry plus the build at peak
-        terms = _build_gi_terms(spec, fi, incident_angle, gi, shape, role=self._fiber_role)
+        terms = _build_gi_terms(spec, fi, incident_angle, gi, shape, role=self._fiber_role, energy_eV=energy_eV)
         if key is not None:
             self._local.gi_terms = (key, terms, {})
         return terms
@@ -6787,7 +6799,8 @@ def _reduce_frame(
         # GI-CORRECTIONS-1222: the frame's correction terms, once per frame geometry (None: no correction science)
         gi_spec = plan.gi_corrections
         gi_terms = (None if gi_spec is None
-                    else _frame_gi_terms(integrators, gi_spec, fi, incident_angle, plan.gi, image.shape))
+                    else _frame_gi_terms(integrators, gi_spec, fi, incident_angle, plan.gi, image.shape,
+                                         energy_eV=_frame_admitted_energy_eV(integrators, plan, frame.index)))
         gi_applied: dict[str, dict] = {}
         mask_1d, flat_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(gi_terms, gi_spec, mask, plan.flat, integrators)
         r1d = (
@@ -7421,12 +7434,13 @@ def _coerce_gi_2d_mode(mode: GI2DMode | str) -> GI2DMode:
         raise ValueError(f"unknown GI 2D mode {mode!r}; expected one of {allowed}") from exc
 
 
-def _gi_terms_key(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: tuple[int, ...]) -> tuple | None:
+def _gi_terms_key(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: tuple[int, ...],
+                  energy_eV: float | None = None) -> tuple | None:
     """The exact identity of a frame's GI correction terms, or None when the geometry identity cannot be proven
     (a spline-distorted detector, or one whose configuration or geometry cannot be read)."""
     import json  # noqa: PLC0415
     detector = getattr(fi, "detector", None)
-    if detector is None or getattr(detector, "splineFile", None) or getattr(detector, "_splineFile", None):
+    if detector is None or getattr(detector, "splinefile", None):
         return None
     try:
         config = json.dumps(detector.get_config(), sort_keys=True, default=str)
@@ -7436,27 +7450,52 @@ def _gi_terms_key(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: 
         return None
     return (geometry, config, getattr(fi, "parallax", None) is not None, float(incident_angle),
             float(gi.tilt_angle), int(gi.sample_orientation), str(gi.gi_exit_angle_convention), spec.digest(),
-            tuple(int(n) for n in shape[:2]))
+            tuple(int(n) for n in shape[:2]), None if energy_eV is None else float(energy_eV))
 
 
 def _build_gi_terms(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: tuple[int, ...], *,
-                    role: str = "fiber") -> Any:
+                    role: str = "fiber", energy_eV: float | None = None) -> Any:
     """Build a frame's GI correction terms on its fiber integrator, under the cold-geometry lock (pyFAI compiles
     unit formulas when the pose changes)."""
     from xrd_tools.corrections.grazing import gi_frame_terms  # noqa: PLC0415
     with _PYFAI_COLD_GEOMETRY_LOCK:
         return gi_frame_terms(spec, fi, theta_deg=float(incident_angle), tilt_deg=float(gi.tilt_angle),
                               sample_orientation=int(gi.sample_orientation), shape=tuple(shape[:2]),
-                              exit_angle_convention=gi.gi_exit_angle_convention, role=role)
+                              exit_angle_convention=gi.gi_exit_angle_convention, role=role, energy_eV=energy_eV)
 
 
 def _frame_gi_terms(integrators: Any, spec: Any, fi: Any, incident_angle: float, gi: GIMode,
-                    shape: tuple[int, ...]) -> Any:
+                    shape: tuple[int, ...], *, energy_eV: float | None = None) -> Any:
     """The frame's terms through its provider's cache, or built directly for a provider without one."""
     cached = getattr(integrators, "gi_terms", None)
     if callable(cached):
-        return cached(spec, fi, incident_angle, gi, shape)
-    return _build_gi_terms(spec, fi, incident_angle, gi, shape)
+        return cached(spec, fi, incident_angle, gi, shape, energy_eV=energy_eV)
+    return _build_gi_terms(spec, fi, incident_angle, gi, shape, energy_eV=energy_eV)
+
+
+def _admitted_energies_eV(plan: Any) -> tuple[dict[int, float] | None, float | None]:
+    """The plan's admitted acquisition energies in eV (V2-5): each listed frame's own (an energy scan) and the
+    representative, or (None, None) when the plan carries no energy selection (a headless plan: the frame's
+    wavelength then gives its energy)."""
+    selection = (getattr(plan, "extra", None) or {}).get("energy_selection")
+    if not isinstance(selection, Mapping):
+        return None, None
+    base = selection.get("energy_eV")
+    base = None if base is None else float(base)
+    if "frame_energies_eV" not in selection:
+        return None, base
+    return ({int(label): float(energy) for label, energy in
+             zip(selection["frame_labels"], selection["frame_energies_eV"], strict=True)}, base)
+
+
+def _frame_admitted_energy_eV(integrators: Any, plan: Any, label: int) -> float | None:
+    """A frame's admitted energy in eV, on the same selection as its mapping wavelength (a frame an energy scan
+    does not list takes the representative, as its wavelength does)."""
+    admitted = getattr(integrators, "admitted_energy_eV", None)
+    if callable(admitted):
+        return admitted(label)
+    energies, base = _admitted_energies_eV(plan)
+    return base if energies is None else energies.get(int(label), base)
 
 
 def _frame_gi_composed_flat(integrators: Any, terms: Any, user_flat: np.ndarray | None):

@@ -487,7 +487,7 @@ def _decode_versioned(document: dict[str, Any]) -> RunIntent:
         raise RunIntentProfileError("profile version is unsupported")
     data = _mapping(document["intent"], path="intent")
     intent_keys = set(data)
-    optional = {"poni_v3_override", "flat_file", "flat_min_fraction", "dark_file"}
+    optional = {"poni_v3_override", "flat_file", "flat_min_fraction", "dark_file", "gi_corrections"}
     if not set(_INTENT_KEYS) <= intent_keys <= set(_INTENT_KEYS) | optional:
         missing = sorted(_INTENT_KEYS - intent_keys)
         extra = sorted(intent_keys - _INTENT_KEYS - optional)
@@ -529,6 +529,17 @@ def _decode_versioned(document: dict[str, Any]) -> RunIntent:
             raise RunIntentProfileError(
                 f"intent.poni_v3_override is invalid: {error}"
             ) from error
+    gi_corrections = None
+    if "gi_corrections" in data:
+        from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
+        try:
+            gi_corrections = GICorrections.from_dict(
+                _mapping(data["gi_corrections"], path="intent.gi_corrections")
+            )
+        except (TypeError, ValueError) as error:
+            raise RunIntentProfileError(
+                f"intent.gi_corrections is invalid: {error}"
+            ) from error
     try:
         background = FrameBackgroundPlan.from_mapping(
             _mapping(data["background"], path="intent.background")
@@ -563,6 +574,7 @@ def _decode_versioned(document: dict[str, Any]) -> RunIntent:
         flat_min_fraction=_flat_cutoff(data.get("flat_min_fraction", DEFAULT_MIN_FLAT_FRACTION)),
         dark_file=_text(data.get("dark_file", ""), path="intent.dark_file"),
         poni_v3_override=override,
+        gi_corrections=gi_corrections,
         background=background,
         project_root=_text(data["project_root"], path="intent.project_root"),
         save_path=_text(data["save_path"], path="intent.save_path"),
@@ -648,6 +660,9 @@ def dump_run_intent_profile(intent: RunIntent) -> str:
             document["intent"]["poni_v3_override"] = (
                 frozen.poni_v3_override.as_dict()
             )
+        if frozen.gi_corrections is not None:
+            # the authored spec, inactive values included (they are restored, never Run science)
+            document["intent"]["gi_corrections"] = frozen.gi_corrections.to_dict()
         return json.dumps(
             document,
             ensure_ascii=False,

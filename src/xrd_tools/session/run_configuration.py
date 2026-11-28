@@ -906,6 +906,14 @@ def heavy_residency_choice(
     return str(value), value
 
 
+def _require_gi_corrections(value: Any) -> None:
+    if value is None:
+        return
+    from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415 - light, lazily for import purity
+    if type(value) is not GICorrections:
+        raise TypeError("gi_corrections must be GICorrections or None")
+
+
 @dataclass(frozen=True, slots=True)
 class FrozenRunConfiguration:
     """One generation-stamped, deeply immutable processing-run configuration."""
@@ -928,6 +936,9 @@ class FrozenRunConfiguration:
     #: Dark-current image subtracted before integration ("" = none).
     dark_file: str = ""
     poni_v3_override: PoniV3OverrideIntent | None = None
+    #: The authored GI correction spec (GI-CORRECTIONS-1222), kept even when inactive; only its effective value
+    #: (active, under grazing incidence) is Run science.
+    gi_corrections: Any = None
     background: Any = field(default_factory=_default_background)
     project_root: str = ""
     save_path: str = ""
@@ -968,6 +979,7 @@ class FrozenRunConfiguration:
             raise TypeError(
                 "poni_v3_override must be PoniV3OverrideIntent or None"
             )
+        _require_gi_corrections(self.gi_corrections)
         object.__setattr__(self, "generation", generation)
         object.__setattr__(self, "max_cores", max_cores)
         # Folder-dialog and typed paths may retain a trailing separator.
@@ -1063,7 +1075,20 @@ class FrozenRunConfiguration:
                 "poni_v3_override",
                 _freeze_value(self.poni_v3_override.as_dict()),
             ),)
+        effective = self.effective_gi_corrections
+        if effective is not None:
+            # The authored policy, never a target's bound reference energy (V2-5): targets share this identity.
+            value += (("gi_corrections", _freeze_value(effective.to_dict())),)
         return value
+
+    @property
+    def effective_gi_corrections(self) -> Any:
+        """The Run's GI correction science: the authored spec when it is active under grazing incidence, else None
+        (an inactive or Standard-geometry spec is no science and joins no identity, provenance or record)."""
+        spec = self.gi_corrections
+        if spec is None or not spec.active or not bool(self.gi.enabled):
+            return None
+        return spec
 
     @property
     def identity(self) -> tuple[int, str]:
@@ -1189,6 +1214,8 @@ class FrozenRunConfiguration:
                 values["background_dark"] = background_dark_rule(self.background)
         if self.poni_v3_override is not None:
             values["poni_v3_override"] = self.poni_v3_override.as_dict()
+        if self.effective_gi_corrections is not None:
+            values["gi_corrections"] = self.effective_gi_corrections.to_dict()
         return values
 
     def native_int_snapshot(self) -> dict[str, Any]:
@@ -1245,6 +1272,9 @@ class RunIntent:
     #: Dark-current image subtracted before integration ("" = none).
     dark_file: str = ""
     poni_v3_override: PoniV3OverrideIntent | None = None
+    #: The authored GI correction spec (GI-CORRECTIONS-1222), kept even when inactive; only its effective value
+    #: (active, under grazing incidence) is Run science.
+    gi_corrections: Any = None
     background: Any = field(default_factory=_default_background)
     project_root: str = ""
     save_path: str = ""
@@ -1274,6 +1304,7 @@ class RunIntent:
             raise TypeError(
                 "poni_v3_override must be PoniV3OverrideIntent or None"
             )
+        _require_gi_corrections(self.gi_corrections)
         if self.source_spec is not None and not isinstance(
             self.source_spec,
             (SourceSpec, DirectorySourceSpec),
@@ -1341,6 +1372,7 @@ class RunIntent:
             flat_min_fraction=_flat_min_fraction(self.flat_min_fraction),
             dark_file=str(self.dark_file or ""),
             poni_v3_override=self.poni_v3_override,
+            gi_corrections=self.gi_corrections,
             # "Already dark-corrected" matters only with a dark; without one it is
             # not recorded, so it cannot set two runs apart.
             background=(self.background if self.dark_file or not self.background.dark_corrected
@@ -1439,6 +1471,7 @@ class RunIntent:
             flat_min_fraction=self.flat_min_fraction,
             dark_file=self.dark_file,
             poni_v3_override=self.poni_v3_override,
+            gi_corrections=self.gi_corrections,
             background=self.background,
             project_root=self.project_root,
             save_path=self.save_path,
@@ -1472,6 +1505,7 @@ class RunIntent:
             flat_min_fraction=value.flat_min_fraction,
             dark_file=value.dark_file,
             poni_v3_override=value.poni_v3_override,
+            gi_corrections=value.gi_corrections,
             background=value.background,
             project_root=value.project_root,
             save_path=value.save_path,

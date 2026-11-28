@@ -701,6 +701,9 @@ def _science_projection(
            if "background_dark" in values else {}),
         **({"point_images": values["point_images"]}
            if "point_images" in values else {}),
+        # The effective GI correction spec, with its authored energy policy (never a target's bound energy).
+        **({"gi_corrections": values["gi_corrections"]}
+           if "gi_corrections" in values else {}),
     }
 
 

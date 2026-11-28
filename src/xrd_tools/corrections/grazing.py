@@ -864,6 +864,28 @@ class GICorrections:
         """Whether any correction or the specular check is on (an inactive spec is no correction science)."""
         return self.optical or self.refraction or self.specular_check or self.footprint.model != "off"
 
+    @property
+    def needs_reference_energy(self) -> bool:
+        """Whether typed optics take the acquisition energy as their reference and none is bound yet."""
+        return any(material is not None and material.kind == "typed" and material.energy_policy == "acquisition"
+                   and material.reference_energy_eV is None for material in (self.film, self.substrate))
+
+    def unbound(self) -> "GICorrections":
+        """The authored spec of a bound one: every acquisition-default reference energy cleared (``bound``'s
+        inverse; a literal reference energy is authored and stays)."""
+        from dataclasses import replace  # noqa: PLC0415
+
+        def clear(material):
+            if material is None or material.kind != "typed" or material.energy_policy != "acquisition":
+                return material
+            return replace(material, reference_energy_eV=None)
+        film, substrate = clear(self.film), clear(self.substrate)
+        if film is self.film and substrate is self.substrate:
+            return self
+        return GICorrections(film=film, film_thickness_m=self.film_thickness_m, substrate=substrate,
+                             footprint=self.footprint, fresnel=self.fresnel, absorption=self.absorption,
+                             refraction=self.refraction, specular_check=self.specular_check)
+
     def bound(self, energy_eV: float) -> "GICorrections":
         """The spec with any acquisition-default reference energy bound once, at ``energy_eV``."""
         film = None if self.film is None else self.film.bind_reference_energy(energy_eV)
@@ -911,6 +933,29 @@ class GICorrections:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def bind_gi_corrections_for_target(authored: GICorrections, energy_eV: float | None, *,
+                                   saved: GICorrections | None = None) -> GICorrections:
+    """A target's effective spec (V2-5): bound once, when the target is created, from its admitted acquisition
+    energy; on an equal-policy Append, the target's own saved binding, cross-checked against the authored spec.
+
+    A saved binding is reused as it is (its reference energy holds for the target's new frames); one that is not this
+    authored spec bound refuses. Typed optics at the acquisition energy refuse without an admitted energy.
+    """
+    if type(authored) is not GICorrections:
+        raise TypeError("authored must be GICorrections")
+    if saved is not None:
+        if type(saved) is not GICorrections or saved.needs_reference_energy or saved.unbound() != authored:
+            raise _optics_error("this output's saved GI corrections differ from the Run's: choose Overwrite, or "
+                                "restore the settings it was reduced with")
+        return saved
+    if not authored.needs_reference_energy:
+        return authored
+    if energy_eV is None:
+        raise _optics_error("typed delta and beta at the acquisition energy need the Run's X-ray energy, which is "
+                            "unknown here: type their reference energy instead")
+    return authored.bound(energy_eV)
+
+
 @dataclass(frozen=True)
 class GIFrameTerms:
     """One frame's correction terms: scalars for the record, the horizon mask and the optical factor map."""
@@ -953,6 +998,7 @@ def gi_frame_terms(
     shape: tuple[int, int],
     exit_angle_convention: str = GI_EXIT_ANGLE_CONVENTION,
     role: str = "fiber",
+    energy_eV: float | None = None,
 ) -> GIFrameTerms:
     """Build one frame's terms on its fiber integrator ``fi`` (already at the frame's wavelength).
 
@@ -974,7 +1020,11 @@ def gi_frame_terms(
         raise ValueError("GI corrections need the current exit-angle convention; a result on the legacy exit-angle "
                          "convention cannot take Fresnel, absorption or refraction")
     wavelength = float(fi.wavelength)
-    energy = 1.239841984e-6 / wavelength
+    # the frame's admitted energy (eV) when the Run gives it: its optics and the 1 eV typed-optics boundary use that
+    # value, never a wavelength round trip (V2-5); a headless frame without one takes its wavelength's energy
+    energy = 1.239841984e-6 / wavelength if energy_eV is None else float(energy_eV)
+    if not (np.isfinite(energy) and energy > 0.0):
+        raise _optics_error("the frame's X-ray energy must be finite and positive")
     film = None if spec.film is None else optical_constants(spec.film, energy)
     substrate = None if spec.substrate is None else optical_constants(spec.substrate, energy)
     footprint = spec.footprint.factor(incidence)

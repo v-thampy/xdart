@@ -194,6 +194,8 @@ class AverageScanRecipe:
                 object.__setattr__(self, name, item)
             return
         _reject(canonical or type(reduction) is not ReductionPlan or reduction.mask is not None or reduction.flat is not None or reduction.dark is not None, 'Average recipe requires one exact mask-, flat- and dark-free ReductionPlan', TypeError)
+        # GI-CORRECTIONS-1222 stage 2b-1: the corrected Average (I7) arrives in stage 2b-3; until then it refuses, never averaging uncorrected
+        _reject(reduction.gi_corrections is not None, 'Average Scan cannot yet apply GI corrections; turn them off in Advanced to average, or reduce the frames with Run', ValueError)
         _reject(type(entry) is not str or not entry or '/' in entry or (entry in {'.', '..'}), 'Average entry must be one nonempty component')
         mode = str(output_mode).strip().casefold()
         _reject(mode not in {'append', 'overwrite'}, 'Average output mode is invalid')

@@ -193,6 +193,19 @@ class TestGiGridWeight:
         assert w is not None and np.all(np.isfinite(w) | np.isnan(w)) and np.isfinite(w).any()
         assert np.all(w[np.isfinite(w)] > 0)
 
+    def test_a_below_horizon_weight_leaves_both_grid_sums(self):
+        """GI-CORRECTIONS-1222: a NaN (below-horizon) weight drops its pixel from Σraw AND Σnorm on the real
+        gridder, so its voxel is the mean of the pixels above the horizon, never NaN or biased."""
+        pytest.importorskip("xrayutilities")
+        from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+        from xrd_tools.rsm.gridding import _feed_pair, _new_gridder, _pair_intensity
+        q = np.array([0.5, 0.5, 0.5])
+        with xu_runtime_session() as runtime:
+            raw = _new_gridder((4, 4, 4), (0.0, 1.0, 0.0, 1.0, 0.0, 1.0), runtime_session=runtime)
+            norm = _new_gridder((4, 4, 4), (0.0, 1.0, 0.0, 1.0, 0.0, 1.0), runtime_session=runtime)
+            _feed_pair(raw, norm, q, q, q, np.array([10.0, 999.0, 20.0]), np.array([1.0, np.nan, 3.0]))
+            assert np.nanmax(_pair_intensity(raw, norm)) == pytest.approx(30.0 / 4.0)
+
     def test_gi_requires_exact_mapping_wavelength(self):
         pytest.importorskip("xrayutilities")
         pytest.importorskip("pyFAI")

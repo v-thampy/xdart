@@ -115,7 +115,8 @@ def _feed_pair(grid_raw, grid_norm, qx, qy, qz, img, weight) -> None:
     ``raw = true·C`` is applied by passing ``norm = C`` (recovers ``true``), the
     SAME accumulator and convention as :func:`stitch_q_grid`.
 
-    Bad pixels — non-finite q, non-finite image, or ``weight <= 0`` — are set
+    Bad pixels — non-finite q, non-finite image, or a non-finite (a GI pixel at or below the horizon) or
+    nonpositive weight — are set
     to NaN in BOTH channels so xrayutilities drops them from each sum (the same
     good-mask :func:`stitch_q_grid` uses): a NaN q COORD would otherwise be
     clamped onto an edge bin, and a masked pixel's finite norm would pollute the

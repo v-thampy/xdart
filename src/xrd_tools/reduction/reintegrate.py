@@ -2049,7 +2049,7 @@ def _calibration(shared, incidence=None):
     )
     return calibration, ai, fi
 def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, Any] | None = None, *, geometry=None, energy_selection=None):
-    outer = dict(run); signed = outer.pop("scientific_signature", None); _reject(type(signed) is not dict, "persisted scientific signature is missing"); signed = dict(signed); assets = signed.pop("accepted_scientific_assets", None); _reject(signed != outer, "persisted duplicated scientific signature differs"); expected = {"schema_version", "generation", "fingerprint", "source", "processing_mode", "output_mode", "live_mode", "batch_mode", "max_cores", "gi", "threshold", "poni_file", "poni_values", "mask_file", "project_root", "save_path", "bai_1d_args", "bai_2d_args", "run_options"}; optional = ({"background"} if "background" in outer else set()) | ({"poni_v3_override"} if "poni_v3_override" in outer else set()) | {key for key in ("flat_file", "flat_min_fraction", "dark_file", "background_dark", "point_images") if key in outer}; _reject(set(outer) != expected | optional, "persisted run configuration has a noncanonical keyset")
+    outer = dict(run); signed = outer.pop("scientific_signature", None); _reject(type(signed) is not dict, "persisted scientific signature is missing"); signed = dict(signed); assets = signed.pop("accepted_scientific_assets", None); _reject(signed != outer, "persisted duplicated scientific signature differs"); expected = {"schema_version", "generation", "fingerprint", "source", "processing_mode", "output_mode", "live_mode", "batch_mode", "max_cores", "gi", "threshold", "poni_file", "poni_values", "mask_file", "project_root", "save_path", "bai_1d_args", "bai_2d_args", "run_options"}; optional = ({"background"} if "background" in outer else set()) | ({"poni_v3_override"} if "poni_v3_override" in outer else set()) | ({"gi_corrections"} if "gi_corrections" in outer else set()) | {key for key in ("flat_file", "flat_min_fraction", "dark_file", "background_dark", "point_images") if key in outer}; _reject(set(outer) != expected | optional, "persisted run configuration has a noncanonical keyset")
     background = outer.get("background", {"version": 1, "mode": "None"}); both = type(background) is dict and background.get("mode") != "None" and "dark_file" in outer
     _reject("background_dark" in outer and (not both or outer["background_dark"] not in ("subtracted", "as_is") or (outer["background_dark"] == "as_is") != (background.get("dark_corrected") is True)), "persisted Background dark rule is malformed")
     # Earlier test builds combined the two without recording how, and not all the same way.
@@ -2062,6 +2062,12 @@ def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, An
         try: override = __import__("xrd_tools.session.run_configuration", fromlist=["PoniV3OverrideIntent"]).PoniV3OverrideIntent.from_mapping(outer["poni_v3_override"])
         except (TypeError, ValueError) as error: raise ValueError("persisted PONI v3 override is malformed") from error
         _reject(type(assets) is not dict or type(assets.get("poni_values")) is not dict or assets["poni_values"].get("parallax") is not override.parallax or assets["poni_values"].get("detector_config", {}).get("sensor") != {"material": override.material, "thickness": override.thickness_m}, "persisted PONI v3 override differs from effective calibration")
+    if "gi_corrections" in outer:
+        from xrd_tools.corrections.grazing import GICorrections
+        try: GICorrections.from_dict(outer["gi_corrections"])
+        except (TypeError, ValueError) as error: raise ValueError("persisted GI corrections are malformed") from error
+        # GI-CORRECTIONS-1222 stage 2b-1: the corrected replay arrives with its label-indexed record (stage 2b-2).
+        raise ValueError("Reintegrate cannot yet replay an output reduced with GI corrections; run it again instead")
     persisted_gi = outer.get("gi")
     from xrd_tools.session.run_configuration import FrozenGIConfiguration
     try: decoded_gi = FrozenGIConfiguration.from_dict(persisted_gi)
