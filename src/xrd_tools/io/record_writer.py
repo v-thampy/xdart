@@ -25,6 +25,7 @@ import numpy as np
 from xrd_tools.core.frame_view import DEFAULT_MODE_KEY
 from xrd_tools.core.frame_view import two_d_kind_from_units
 from xrd_tools.core.provenance import write_provenance
+from xrd_tools.io.gi_record import GI_RECORD_GROUP
 from xrd_tools.io.nexus import (
     _axis_kind_1d,
     _axis_kind_from_group_1d,
@@ -171,8 +172,18 @@ class RecordWrite:
     #: The primary 1-D profile's angular support (COVERAGE-SUPPORT-20261013): an ``AngularSupportProfile`` saved
     #: with the row (available or with its reason), or None to save none (Average, older callers).
     angular_support: Any | None = None
+    #: GI-CORRECTIONS-1222: the frame's GI correction facts and this record's outputs' applied states
+    #: (``xrd_tools.io.gi_record.GIRecordWrite``), or None for a Run without GI correction science.
+    gi_corrections: Any | None = None
 
     def __post_init__(self) -> None:
+        if self.gi_corrections is not None:
+            from xrd_tools.io.gi_record import GIRecordWrite
+            if type(self.gi_corrections) is not GIRecordWrite:
+                raise TypeError("RecordWrite.gi_corrections must be a GIRecordWrite or None")
+            if (self.gi_corrections.applied_1d is None) != (self.result_1d is None) or (
+                    self.gi_corrections.applied_2d is None) != (self.result_2d is None):
+                raise ValueError("RecordWrite.gi_corrections must give an applied state for exactly its outputs")
         object.__setattr__(
             self, "mode_1d", canonical_gi_mode_key(self.mode_1d, "1d"),
         )
@@ -4566,7 +4577,7 @@ class NexusRecordWriter:
                 return {
                     name: {} for name in (
                         "integrated_1d", "integrated_2d", "scan_data",
-                        "per_frame_geometry",
+                        "per_frame_geometry", GI_RECORD_GROUP,
                     )
                 }
             if self._replacement_configuration is None and entry.get("frames/frame_0001/finite_counts", getlink=True) is not None: self.write_batch = self._write_batch_preserving_average_counts
@@ -4608,7 +4619,7 @@ class NexusRecordWriter:
                     name: self._load_cursor_from(entry, name, local_hard=True)
                     for name in (
                         "integrated_1d", "integrated_2d", "scan_data",
-                        "per_frame_geometry",
+                        "per_frame_geometry", GI_RECORD_GROUP,
                     )
                 }
             else:
@@ -4626,6 +4637,7 @@ class NexusRecordWriter:
                         entry,
                         "per_frame_geometry",
                     ),
+                    GI_RECORD_GROUP: self._load_cursor_from(entry, GI_RECORD_GROUP),
                 }
             for name in ("integrated_1d", "integrated_2d"):
                 if self._replacement_configuration is not None:
@@ -4771,7 +4783,7 @@ class NexusRecordWriter:
                 else:
                     for name in (
                         "integrated_1d", "integrated_2d", "scan_data",
-                        "per_frame_geometry",
+                        "per_frame_geometry", GI_RECORD_GROUP,
                     ):
                         self._row_cursors[name] = self._load_cursor(name)
                 # the output's recorded coverage choice, read before a Reintegrate successor resets its rows
@@ -5285,6 +5297,7 @@ class NexusRecordWriter:
             label = int(record.label)
             self._verify_cursor("scan_data", label)
             self._verify_cursor("per_frame_geometry", label)
+            self._verify_cursor(GI_RECORD_GROUP, label)
         entry = self._entry_group()
         for top, groups in (
             ("integrated_1d", groups_1d), ("integrated_2d", groups_2d),
@@ -5457,6 +5470,73 @@ class NexusRecordWriter:
         self._angular_support_table.write(group, entries, intensity_rows={
             int(record.label): np.asarray(record.result_1d.intensity, dtype=np.float32) for record in records})
 
+    def _gi_output_group_name(self, dimension: str, mode: str) -> str:
+        primary = self._primary_mode_1d if dimension == "1d" else self._primary_mode_2d
+        top = f"integrated_{dimension}"
+        return top if mode == primary else f"{top}/{mode_subgroup_name(mode)}"
+
+    def _gi_outputs(self, records: Iterable[RecordWrite]) -> dict[str, str | None]:
+        """Each output group this batch writes and the one applied state its rows carry (None: no GI science)."""
+        states: dict[str, str | None] = {}
+        for record in records:
+            gi = record.gi_corrections
+            for dimension, result, mode, applied in (
+                    ("1d", record.result_1d, record.mode_1d, None if gi is None else gi.applied_1d),
+                    ("2d", record.result_2d, record.mode_2d, None if gi is None else gi.applied_2d)):
+                if result is None:
+                    continue
+                name = self._gi_output_group_name(dimension, canonical_gi_mode_key(mode, dimension))
+                if name in states and states[name] != applied:
+                    raise WriterStateError(f"{name} rows in one batch carry different GI correction states")
+                states[name] = applied
+        return states
+
+    def _gi_output_rows(self, records: tuple[RecordWrite, ...]) -> dict[str, int]:
+        """How many rows each output group this batch writes held before it (0: the batch creates it)."""
+        return {name: len(self._row_cursors.get(name) or {}) for name in self._gi_outputs(records)}
+
+    def _write_gi_corrections(self, records: tuple[RecordWrite, ...], prior_rows: Mapping[str, int]) -> None:
+        """GI-CORRECTIONS-1222: inside this batch's transaction, stamp each new output group's applied GI state (or
+        check an existing group's), and add the frame facts rows of the records that write frame records.
+
+        One output group never holds rows of two states: a group created without the state takes none later, and a
+        group with it accepts only rows that carry the same. Replacement records write no frame record, so a
+        Reintegrate never touches the common facts; it recreates its dimension's groups, with their new state.
+        """
+        from xrd_tools.io.gi_record import GI_APPLIED_ATTR, write_gi_record_rows
+        entry = self._entry_group()
+        for name, applied in self._gi_outputs(records).items():
+            group = local_hard_group_path(entry, name, role=name)
+            if group is None:
+                raise WriterStateError(f"{name} is absent after its rows were written")
+            stored = group.attrs.get(GI_APPLIED_ATTR)
+            stored = stored.decode("utf-8") if isinstance(stored, bytes) else stored
+            if stored is None and applied is not None and prior_rows.get(name, 0) == 0:
+                group.attrs[GI_APPLIED_ATTR] = applied
+            elif stored != applied:
+                raise WriterStateError(
+                    f"{name} holds rows of another GI correction state; choose Overwrite to reduce it again")
+        facts = [record for record in records if record.write_frame_record and record.gi_corrections is not None]
+        if not facts:
+            return
+        by_label: dict[int, RecordWrite] = {}
+        for record in facts:
+            held = by_label.setdefault(int(record.label), record)
+            if held.gi_corrections.row != record.gi_corrections.row:
+                raise WriterStateError("one frame's records carry different GI correction facts")
+        labels = tuple(sorted(by_label))
+        header = by_label[labels[0]].gi_corrections.header
+        if any(by_label[label].gi_corrections.header != header for label in labels):
+            raise WriterStateError("one batch's records carry different GI correction settings")
+        rows = tuple(by_label[label].gi_corrections.row for label in labels)
+        for label in labels:
+            self._verify_cursor(GI_RECORD_GROUP, label)
+        write_gi_record_rows(entry, header, labels, rows, known_rows=self._row_cursors[GI_RECORD_GROUP],
+                             compression=self.compression)
+        for label, row in zip(labels, rows):
+            self._dirty_indexed[(GI_RECORD_GROUP, label)] = _ExpectedIndexedRow(
+                GI_RECORD_GROUP, label, tuple((name, row[name]) for name in sorted(row)))
+
     def _write_batch_preserving_average_counts(self, records: Iterable[RecordWrite]) -> None:
         self._require_active(); batch = tuple(records)
         if any(int(record.label) == 1 and record.write_frame_record for record in batch): raise WriterStateError("AVERAGE_FINITE_COUNTS_REPLACEMENT_REQUIRES_AVERAGE_FINALIZATION")
@@ -5494,6 +5574,7 @@ class NexusRecordWriter:
             if mode != self._primary_mode_2d:
                 extra_2d.setdefault(mode, []).append(record)
         validation_complete = False
+        gi_prior_rows = self._gi_output_rows(batch)
         try:
             with self._boundary():
                 prepared_stack = self._prepare_prepared_stack_append(batch)
@@ -5579,6 +5660,7 @@ class NexusRecordWriter:
                     )
                 if primary_1d:
                     self._write_angular_support(primary_1d)
+                self._write_gi_corrections(batch, gi_prior_rows)
                 if prepared_stack is None and (one_d or two_d):
                     self._capture_prepared_stack_authority(batch)
                 if primary_1d:

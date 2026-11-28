@@ -2833,7 +2833,7 @@ def _freeze_integrated_stack_write(
     }
 
 
-_NP_DTYPES = {"float32": np.float32, "int64": np.int64}
+_NP_DTYPES = {"float32": np.float32, "float64": np.float64, "int64": np.int64}
 
 
 def _create_group_from_schema(

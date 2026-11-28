@@ -542,7 +542,7 @@ class DatasetSpec:
     """
 
     name: str
-    dtype: str                       # "float32" | "int64"
+    dtype: str                       # "float32" | "float64" | "int64"
     role: str                        # "signal" | "axis" | "row_label" | "error"
     row_aligned: bool
     required: bool = True
@@ -599,6 +599,21 @@ _GEOMETRY_DATASETS: "Mapping[str, DatasetSpec]" = MappingProxyType({
                                   row_aligned=True, required=False,
                                   compressed=True, chunk_style="labels",
                                   units_from="deg"),
+})
+
+
+#: GI-CORRECTIONS-1222: ``entry/reduction/gi_corrections``, one row per frame a Run with GI correction science
+#: reduced (``xrd_tools.io.gi_record`` writes and reads it; its header lives in group attributes).
+_GI_CORRECTION_DATASETS = MappingProxyType({
+    "frame_index": DatasetSpec("frame_index", "int64", "row_label", row_aligned=True, chunk_style="labels"),
+    **{name: DatasetSpec(name, dtype, "signal", row_aligned=True, compressed=True, chunk_style="labels",
+                         units_from=units)
+       for name, dtype, units in (
+           ("theta", "float64", "deg"), ("tilt", "float64", "deg"), ("incidence", "float64", "deg"),
+           ("energy", "float64", "eV"), ("film_delta", "float64", "1"), ("film_beta", "float64", "1"),
+           ("film_critical_angle", "float64", "deg"), ("substrate_delta", "float64", "1"),
+           ("substrate_beta", "float64", "1"), ("substrate_critical_angle", "float64", "deg"),
+           ("depth_1e", "float64", "m"), ("footprint", "float64", "1"), ("below_horizon", "int64", "pixels"))},
 })
 
 
@@ -675,6 +690,13 @@ class ProcessedScanSchema:
                 "diffractometer",
                 nx_attrs=MappingProxyType({"NX_class": "NXcollection"}),
             ),
+            # GI-CORRECTIONS-1222: the per-frame GI correction facts, nested under the reduction process group.
+            "reduction/gi_corrections": GroupSchema(
+                "reduction/gi_corrections",
+                row_aligned=frozenset(_GI_CORRECTION_DATASETS),
+                datasets=_GI_CORRECTION_DATASETS,
+                nx_attrs=MappingProxyType({"NX_class": "NXcollection"}),
+            ),
             # The gridded RSM volume (one 3D H-K-L grid; not a per-frame stack):
             # h/k/l axes + the 3D intensity + a provenance_json blob. Scan-level,
             # capability-gated; written by write_rsm, read by read_rsm.
@@ -721,6 +743,16 @@ CAPABILITIES = MappingProxyType({
     "per_frame_geometry": CapabilityAttr(
         "per_frame_geometry", "", "group",
         "derived diffractometer rotations + incident angle per frame"),
+    "gi_corrections": CapabilityAttr(
+        "gi_corrections", "reduction", "group",
+        "GI correction facts per frame (theta, physical incidence, energy, film/substrate optics, 1/e depth, "
+        "footprint, below-horizon pixels) and the Run's bound correction spec"),
+    "gi_applied_1d": CapabilityAttr(
+        "gi_corrections_applied", "integrated_1d", "attr",
+        "the primary 1D output's applied GI correction state"),
+    "gi_applied_2d": CapabilityAttr(
+        "gi_corrections_applied", "integrated_2d", "attr",
+        "the primary 2D output's applied GI correction state"),
     "sigma_1d": CapabilityAttr(
         "sigma", "integrated_1d", "dataset", "1D error estimates"),
     "sigma_2d": CapabilityAttr(

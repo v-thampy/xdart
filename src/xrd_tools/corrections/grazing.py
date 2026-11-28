@@ -1078,7 +1078,8 @@ class GIFrameTerms:
             "incidence_deg": float(np.degrees(self.incidence_rad)), "energy_eV": self.energy_eV,
             "film": optics(self.film), "substrate": optics(self.substrate),
             "footprint_factor": self.footprint_factor, "depth_1e_m": self.depth_1e_m,
-            "below_horizon_pixels": self.below_horizon_pixels,
+            # None: the exit angles were not evaluated (no optical factor and no refraction)
+            "below_horizon_pixels": None if self.horizon is None else self.below_horizon_pixels,
         }
 
 
@@ -1102,6 +1103,12 @@ def gi_frame_terms(
     """
     from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
 
+    # GI-CORRECTIONS-1222: Int applies refraction (stage 4) and the specular check (stage 5) only when they land;
+    # until then it refuses either rather than reducing as if it were off
+    if spec.refraction:
+        raise _optics_error("Int cannot apply the refraction correction yet; turn Refraction off in Advanced")
+    if spec.specular_check:
+        raise _optics_error("Int cannot run the specular check yet; turn the specular check off in Advanced")
     theta = float(np.radians(float(theta_deg)))
     tilt = float(np.radians(float(tilt_deg)))
     if not (np.isfinite(theta) and np.isfinite(tilt)):

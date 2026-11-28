@@ -1706,6 +1706,8 @@ class NexusSink:
     _session_facade: Any | None = field(default=None, init=False, repr=False)
     _primary_mode_1d: str = field(default=DEFAULT_MODE_KEY, init=False, repr=False)
     _primary_mode_2d: str = field(default=DEFAULT_MODE_KEY, init=False, repr=False)
+    #: GI-CORRECTIONS-1222: the Run's GI record header (``gi_record_header``), or None without GI correction science
+    _gi_record_header: Any | None = field(default=None, init=False, repr=False)
     _extension_owner: Any | None = field(default=None, init=False, repr=False)
     _pending_append_decision: Any | None = field(default=None, init=False, repr=False)
     #: the Run's bound “Record angular coverage” choice, applied to every writer this sink opens
@@ -2352,6 +2354,11 @@ class NexusSink:
         self._pending_record_writes.clear()
         self._settled_buffered_drop_labels.clear()
         self._primary_mode_1d, self._primary_mode_2d = _plan_mode_keys(plan)
+        # GI-CORRECTIONS-1222: the Run's record header, once (None without GI correction science)
+        self._gi_record_header = None
+        if getattr(plan, "gi_corrections", None) is not None and plan.gi is not None:
+            from xrd_tools.io.gi_record import gi_record_header
+            self._gi_record_header = gi_record_header(plan.gi_corrections, plan.gi)
         finite_candidate = self._finite_candidate
         append_decision = (
             None if finite_candidate is not None else self._prepare_transaction()
@@ -2977,7 +2984,29 @@ class NexusSink:
             # the Run's support describes the primary 1-D result only; companions and dropped rows carry none
             angular_support=(getattr(reduction, "angular_support_1d", None)
                              if result_1d is not None and result_1d is reduction.result_1d else None),
+            gi_corrections=self._gi_record_write(reduction, result_1d, result_2d, mode_2d),
         )
+
+    def _gi_record_write(self, reduction: FrameReduction, result_1d, result_2d, mode_2d: str):
+        """The frame's GI record facts and this record's outputs' applied states (GI-CORRECTIONS-1222), or None."""
+        header = self._gi_record_header
+        facts = getattr(reduction, "gi_corrections", None)
+        if header is None and facts is None:
+            return None
+        if header is None or facts is None:
+            raise ValueError("a frame's GI correction facts must match the Run's GI correction settings")
+        from xrd_tools.io.gi_record import GIRecordWrite, applied_state_text, gi_record_row
+        outputs, spec = facts["outputs"], self._plan.gi_corrections
+        key_2d = "2d" if str(mode_2d) == str(self._primary_mode_2d) else f"2d:{mode_2d}"
+
+        def applied(result, key):
+            if result is None:
+                return None
+            if key not in outputs:
+                raise ValueError(f"the frame's GI facts lack the applied state of its {key} output")
+            return applied_state_text(outputs[key], spec)
+        return GIRecordWrite(header=header, row=gi_record_row(facts),
+                             applied_1d=applied(result_1d, "1d"), applied_2d=applied(result_2d, key_2d))
 
     def replace(self, frame: Frame, reduction: FrameReduction):
         return self._write_or_replace(frame, reduction, replace_existing=True)
