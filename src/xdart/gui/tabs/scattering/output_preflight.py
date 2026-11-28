@@ -963,7 +963,7 @@ def _already_processed(
         return None
     from xrd_tools.io.append import committed_append_coverage
     from .adapters.dynamic_output import _mode_tokens
-    return committed_append_coverage(
+    coverage = committed_append_coverage(
         target,
         entry="entry",
         source_base=frozen.project_root or "",
@@ -975,6 +975,19 @@ def _already_processed(
         # or its output changed, and never the output its own epoch writes (live_group_coverage).
         remember=True,
     )
+    if coverage is not None and frozen.effective_gi_corrections is not None:
+        # GI-CORRECTIONS-1222 (V2-5): a covered result needs the target's own verified binding of the Run's spec;
+        # without one (missing, malformed or another spec) the full way decides, and refuses what it cannot bind
+        from xrd_tools.corrections.grazing import bind_gi_corrections_for_target
+        from xrd_tools.io.gi_record import saved_gi_binding
+        try:
+            saved = saved_gi_binding(target)
+            if saved is None:
+                return None
+            bind_gi_corrections_for_target(frozen.effective_gi_corrections, None, saved=saved)
+        except (OSError, ValueError):
+            return None
+    return coverage
 
 
 def _committed_prefix(

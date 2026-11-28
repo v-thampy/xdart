@@ -108,6 +108,22 @@ from .dynamic_output import DynamicOutputAdapter, HeavyResidencyFact
 logger = logging.getLogger(__name__)
 
 
+def _target_gi_binding(configuration, output, item, decision):
+    """GI-CORRECTIONS-1222 (V2-5): the target's GI correction binding this Run reuses, or None to bind it from the
+    target's admitted energy. A Live session continuing on its own output keeps its own; an Append writing into an
+    existing output reuses the one that output saved (verified, and cross-checked against the Run's spec by the
+    plan); Overwrite, a rebuilt output and a new one bind afresh."""
+    if configuration.effective_gi_corrections is None or item is None:
+        return None
+    if output is not None and output.owns_target(item.target) and output.session is not None:
+        return output.session.plan.gi_corrections
+    if (configuration.output_mode == "Append" and decision is not None
+            and decision.disposition is OutputDisposition.WRITE and Path(item.target).exists()):
+        from xrd_tools.io.gi_record import saved_gi_binding
+        return saved_gi_binding(item.target)
+    return None
+
+
 def _run_summary(configuration) -> str:
     """A Run's banner line: processing, output mode, Live, cores, its source and where it writes."""
     try:
@@ -2289,7 +2305,8 @@ class StandardRunExecutor:
                 raise ValueError(f"the configured {name} was not admitted")
         plan = replace(
             native_int_reduction_plan(configuration, companion_modes_2d=True,
-                energy_selection=run.scan.extra['energy_selection']),
+                energy_selection=run.scan.extra['energy_selection'],
+                gi_binding=_target_gi_binding(configuration, run.output, item, decision)),
             mask=None if assets is None else assets.mask,
             flat=None if assets is None else assets.flat,
             dark=None if assets is None else assets.dark,

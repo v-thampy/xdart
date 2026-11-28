@@ -5531,8 +5531,7 @@ class NexusRecordWriter:
         rows = tuple(by_label[label].gi_corrections.row for label in labels)
         for label in labels:
             self._verify_cursor(GI_RECORD_GROUP, label)
-        write_gi_record_rows(entry, header, labels, rows, known_rows=self._row_cursors[GI_RECORD_GROUP],
-                             compression=self.compression)
+        write_gi_record_rows(entry, header, labels, rows, known_rows=self._row_cursors[GI_RECORD_GROUP])
         for label, row in zip(labels, rows):
             self._dirty_indexed[(GI_RECORD_GROUP, label)] = _ExpectedIndexedRow(
                 GI_RECORD_GROUP, label, tuple((name, row[name]) for name in sorted(row)))

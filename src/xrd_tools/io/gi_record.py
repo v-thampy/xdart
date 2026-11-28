@@ -172,14 +172,8 @@ def read_applied_state(group: Any) -> dict[str, Any] | None:
     return value
 
 
-def _comp_kwargs(compression: str | None) -> dict[str, Any]:
-    from xrd_tools.io.nexus import _comp_kwargs as kwargs  # noqa: PLC0415
-    return kwargs(compression)
-
-
 def write_gi_record_rows(entry: Any, header: Mapping[str, Any], labels: tuple[int, ...],
-                         rows: tuple[Mapping[str, float | int], ...], *, known_rows: dict[int, int],
-                         compression: str | None = None) -> None:
+                         rows: tuple[Mapping[str, float | int], ...], *, known_rows: dict[int, int]) -> None:
     """Create the record with its header and first rows, or add and replace rows in it (the same header only)."""
     from xrd_tools.io.nexus import MONOTONIC_ATTR, _upsert_indexed_group  # noqa: PLC0415
     from xrd_tools.io.schema import SCHEMA, local_hard_group_path  # noqa: PLC0415
@@ -197,10 +191,10 @@ def write_gi_record_rows(entry: Any, header: Mapping[str, Any], labels: tuple[in
         group.attrs["version"] = np.int64(header["version"])
         fis = np.asarray(labels, dtype=np.int64)
         group.attrs[MONOTONIC_ATTR] = bool(len(fis) < 2 or np.all(np.diff(fis) > 0))
-        ck = _comp_kwargs(compression)
+        # per-frame scalars stay uncompressed: any HDF5 reader opens them without a filter plugin
         group.create_dataset("frame_index", data=fis, maxshape=(None,), chunks=(64,))
         for name, _dtype, units in GI_RECORD_COLUMNS:
-            dataset = group.create_dataset(name, data=values[name], maxshape=(None,), chunks=(64,), **ck)
+            dataset = group.create_dataset(name, data=values[name], maxshape=(None,), chunks=(64,))
             dataset.attrs["units"] = units
         known_rows.clear()
         known_rows.update({int(label): row for row, label in enumerate(labels)})
@@ -285,6 +279,27 @@ def read_gi_record(entry: Any) -> GIRecord | None:
     return GIRecord(header=header, spec=spec, labels=labels, columns=columns)
 
 
+def saved_gi_binding(target: Any, *, entry: str = "entry") -> Any:
+    """The bound spec ``target``'s verified GI correction record names, or None when it has none (V2-5: an equal-policy
+    Append reuses its target's binding). Refuses a malformed record, and an output whose results carry an applied GI
+    state without the record that binds it (``GIRecordError``): nothing may be published against an unverified
+    binding."""
+    import h5py  # noqa: PLC0415
+    from xrd_tools.io.schema import local_hard_group_path  # noqa: PLC0415
+    with h5py.File(target, "r") as handle:
+        group = handle.get(entry)
+        record = None if group is None else read_gi_record(group)
+        if record is None and group is not None:
+            for name in ("integrated_1d", "integrated_2d"):
+                output = local_hard_group_path(group, name, role=name)
+                nested = () if output is None else tuple(
+                    child for child in output.values() if isinstance(child, h5py.Group))
+                if any(GI_APPLIED_ATTR in node.attrs for node in (() if output is None else (output, *nested))):
+                    raise GIRecordError("this output's GI correction record is missing although its results were "
+                                        "corrected; choose Overwrite to reduce it again")
+    return None if record is None else record.spec
+
+
 __all__ = [
     "GI_APPLIED_ATTR",
     "GI_RECORD_COLUMNS",
@@ -297,5 +312,6 @@ __all__ = [
     "gi_record_row",
     "read_applied_state",
     "read_gi_record",
+    "saved_gi_binding",
     "write_gi_record_rows",
 ]

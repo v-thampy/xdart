@@ -1,0 +1,170 @@
+"""GI-CORRECTIONS-1222 stage 2b-2b: GI corrections through the real Int Run (StandardRunExecutor), per target.
+
+Frozen oracle rows (DESIGN.md v2.1, section 10), their record halves: O6 (the acquisition-default typed reference
+energy binds once per target from its admitted energy and persists: two directory targets, the same authored default,
+different energies, distinct bindings) and L1 (Append: an equal spec appends new rows only and keeps the saved prefix
+and its binding; all-saved coverage is renewed for both targets; a changed spec or energy policy refuses even when
+every frame is saved).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import fabio
+import h5py
+import numpy as np
+import pytest
+
+from tests.xdart.scattering.test_p1b_output_graph import _TERMINAL, _run_to_terminal
+from xrd_tools.session.run_configuration import GIIntent, RunIntent
+from xrd_tools.sources.selection import DirectorySourceSpec
+
+SHAPE = (195, 487)
+CXRO_SI = (4.88892465e-06, 7.37899413e-08)
+CXRO_HFO2 = (1.51052745e-05, 1.90960441e-06)
+
+
+def _poni(tmp_path: Path) -> Path:
+    path = tmp_path / "cal.poni"
+    path.write_text("poni_version: 2\nDetector: Pilatus100k\nDetector_config: {}\nDistance: 0.15\nPoni1: 0.012\n"
+                    "Poni2: 0.04\nRot1: 0.0\nRot2: 0.0\nRot3: 0.0\nWavelength: 1.0e-10\n")
+    return path
+
+
+def _frame(raw: Path, stem: str, k: int, *, theta: float, energy_kev: float) -> None:
+    (raw / f"{stem}_{k:04d}.txt").write_text(
+        # the txt sidecar's Motors section is one line of comma-separated pairs
+        f"# Counters\nI0 = {1000 + k}\n# Motors\nth = {theta}, energy = {energy_kev}\n"
+        "User: energy, time: Mon Jan 15 10:30:00 2024  # Temp\n")
+    rng = np.random.default_rng(k + 31 * len(stem))
+    target = raw / f"{stem}_{k:04d}.tif"
+    partial = target.with_suffix(".part")
+    fabio.tifimage.TifImage(data=(rng.poisson(60, SHAPE) + 5).astype(np.uint16)).write(str(partial))
+    partial.replace(target)
+
+
+def _spec(*, policy="acquisition", delta=CXRO_HFO2[0]):
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    from xrd_tools.corrections.optics import OpticalMaterial
+    reference = None if policy == "acquisition" else 10000.0
+    return GICorrections(
+        film=OpticalMaterial(delta=delta, beta=CXRO_HFO2[1], reference_energy_eV=reference, energy_policy=policy),
+        film_thickness_m=20e-9,
+        substrate=OpticalMaterial(delta=CXRO_SI[0], beta=CXRO_SI[1], reference_energy_eV=reference,
+                                  energy_policy=policy),
+        footprint=Footprint("unbounded"), fresnel=True, absorption=True)
+
+
+def _intent(tmp_path: Path, raw: Path, spec, *, mode: str) -> RunIntent:
+    return RunIntent(
+        source_spec=DirectorySourceSpec(raw, suffixes=(".tif",), metadata_format="txt"),
+        poni_file=str(_poni(tmp_path)), project_root=str(raw), save_path=str(tmp_path / "processed"),
+        output_mode=mode, processing_mode="Int 1D", live_mode=False, max_cores=1,
+        # |q| on a fixed range: its axis is the requested one. A GI 1-D axis the GI freeze computes (q_oop) is
+        # re-frozen by an Append's own frames and cannot join the saved stack (pre-existing, corrections or not)
+        bai_1d_args={"npt": 40, "method": "numpy", "unit": "q_A^-1", "radial_range": (0.5, 3.0)},
+        bai_2d_args={"npt_rad": 30, "npt_azim": 24, "method": "numpy"},
+        gi=GIIntent(enabled=True, incidence_motor="th", mode_1d="q_total", mode_2d="qip_qoop"),
+        gi_corrections=spec)
+
+
+def _run(tmp_path: Path, raw: Path, spec, *, mode: str, request: int):
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, spec, mode=mode), request_value=request)
+    executor.close(identity)
+    terminal = [event for event in events if event.kind in _TERMINAL][-1]
+    return terminal, events
+
+
+def _record(tmp_path: Path, stem: str):
+    from xrd_tools.io.gi_record import read_gi_record
+    outputs = sorted((tmp_path / "processed").rglob(f"{stem}*.nexus"))
+    assert len(outputs) == 1, outputs
+    with h5py.File(outputs[0], "r") as handle:
+        entry = handle["entry"]
+        labels = tuple(int(v) for v in entry["integrated_1d/frame_index"][()])
+        return read_gi_record(entry), labels, outputs[0]
+
+
+def test_o6_two_targets_bind_the_default_to_their_own_energies(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+        _frame(raw, "scanB", k, theta=theta, energy_kev=11.0)
+    terminal, events = _run(tmp_path, raw, _spec(), mode="Overwrite", request=1)
+    assert terminal.kind.name == "FINISHED", [getattr(event, "detail", None) for event in events][-6:]
+    a, labels_a, _ = _record(tmp_path, "scanA")
+    b, labels_b, _ = _record(tmp_path, "scanB")
+    assert a.labels == labels_a and b.labels == labels_b
+    assert a.spec.film.reference_energy_eV == pytest.approx(10000.0)
+    assert b.spec.film.reference_energy_eV == pytest.approx(11000.0)
+    assert a.spec.unbound() == b.spec.unbound() == _spec()
+
+
+def _two_targets(tmp_path: Path) -> Path:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+        _frame(raw, "scanB", k, theta=theta, energy_kev=11.0)
+    return raw
+
+
+def _said(events) -> str:
+    return " ".join(str(getattr(event, "detail", "") or "") + " " + " ".join(getattr(event, "warnings", ()) or ())
+                    for event in events)
+
+
+def test_l1_an_equal_spec_rewrites_nothing_and_appends_only_new_rows(tmp_path):
+    raw = _two_targets(tmp_path)
+    terminal, _events = _run(tmp_path, raw, _spec(), mode="Overwrite", request=11)
+    assert terminal.kind.name == "FINISHED"
+    first_a, _labels, path_a = _record(tmp_path, "scanA")
+    first_b, _labels, path_b = _record(tmp_path, "scanB")
+    saved_a, saved_b = path_a.read_bytes(), path_b.read_bytes()
+    # every frame saved: nothing is rewritten (a GI directory Run admits the full way: its descriptors are eager)
+    terminal, events = _run(tmp_path, raw, _spec(), mode="Append", request=12)
+    assert terminal.kind.name == "FINISHED", _said(events)
+    assert path_a.read_bytes() == saved_a and path_b.read_bytes() == saved_b
+    # a new frame: appended alone, under the target's saved binding; the saved prefix keeps its labels and values
+    _frame(raw, "scanA", 2, theta=0.25, energy_kev=10.0)
+    terminal, events = _run(tmp_path, raw, _spec(), mode="Append", request=13)
+    assert terminal.kind.name == "FINISHED", _said(events)
+    grown, labels, _path = _record(tmp_path, "scanA")
+    new = tuple(label for label in labels if label not in first_a.labels)
+    assert grown.labels == labels and len(new) == 1 and labels[:2] == first_a.labels
+    assert grown.spec == first_a.spec and grown.spec.film.reference_energy_eV == pytest.approx(10000.0)
+    assert [grown.row(label) for label in first_a.labels] == [first_a.row(label) for label in first_a.labels]
+    assert grown.row(new[0])["theta"] == 0.25
+    assert path_b.read_bytes() == saved_b and _record(tmp_path, "scanB")[0].spec == first_b.spec
+
+
+def test_l1_a_changed_spec_or_energy_policy_refuses_even_when_all_saved(tmp_path):
+    raw = _two_targets(tmp_path)
+    terminal, _events = _run(tmp_path, raw, _spec(), mode="Overwrite", request=21)
+    assert terminal.kind.name == "FINISHED"
+    paths = [_record(tmp_path, stem)[2] for stem in ("scanA", "scanB")]
+    saved = [path.read_bytes() for path in paths]
+    for request, changed in ((22, _spec(delta=1.6e-5)), (23, _spec(policy="literal"))):
+        _terminal, events = _run(tmp_path, raw, changed, mode="Append", request=request)
+        assert "different integration settings" in _said(events), _said(events)
+        assert [path.read_bytes() for path in paths] == saved
+
+
+def test_l1_a_corrected_output_without_its_record_refuses_to_append(tmp_path):
+    """No row is published against a binding the target cannot vouch for: results that carry an applied GI state
+    without the record that binds it refuse, naming the fix; the other target appends as usual."""
+    from xrd_tools.io.gi_record import GI_RECORD_GROUP
+    raw = _two_targets(tmp_path)
+    assert _run(tmp_path, raw, _spec(), mode="Overwrite", request=31)[0].kind.name == "FINISHED"
+    path_a = _record(tmp_path, "scanA")[2]
+    with h5py.File(path_a, "r+") as handle:
+        del handle["entry"][GI_RECORD_GROUP]
+    damaged = path_a.read_bytes()
+    _frame(raw, "scanA", 2, theta=0.25, energy_kev=10.0)
+    _frame(raw, "scanB", 2, theta=0.25, energy_kev=11.0)
+    _terminal, events = _run(tmp_path, raw, _spec(), mode="Append", request=32)
+    assert "GI correction record is missing" in _said(events), _said(events)
+    assert path_a.read_bytes() == damaged
+    grown, labels, _path = _record(tmp_path, "scanB")
+    assert len(labels) == 3 and grown.labels == labels

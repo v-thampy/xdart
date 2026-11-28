@@ -606,7 +606,8 @@ _GEOMETRY_DATASETS: "Mapping[str, DatasetSpec]" = MappingProxyType({
 #: reduced (``xrd_tools.io.gi_record`` writes and reads it; its header lives in group attributes).
 _GI_CORRECTION_DATASETS = MappingProxyType({
     "frame_index": DatasetSpec("frame_index", "int64", "row_label", row_aligned=True, chunk_style="labels"),
-    **{name: DatasetSpec(name, dtype, "signal", row_aligned=True, compressed=True, chunk_style="labels",
+    # per-frame scalars: uncompressed, so any HDF5 reader opens them without a filter plugin
+    **{name: DatasetSpec(name, dtype, "signal", row_aligned=True, compressed=False, chunk_style="labels",
                          units_from=units)
        for name, dtype, units in (
            ("theta", "float64", "deg"), ("tilt", "float64", "deg"), ("incidence", "float64", "deg"),
