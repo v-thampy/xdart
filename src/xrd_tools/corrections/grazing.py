@@ -21,6 +21,7 @@ Si @ 10 keV → δ=4.887e-6, β=7.591e-8, αc=0.17913°, absorption_length=129.9
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Any, Mapping
 
 import numpy as np
@@ -221,35 +222,51 @@ class GICorrectionStack:
             "mu_per_A": 1.0 / absL_A,
         }
 
+    # -- the shared model (GI-CORRECTIONS-1222: one model for Int, Stitch and RSM) --
+    def to_spec(self) -> "GICorrections":
+        """This historical stack as the shared spec: a predefined crystal (no density), a formula with a density,
+        the thickness, and its decoded flags (the footprint becomes the unbounded model)."""
+        from xrd_tools.corrections.optics import OpticalMaterial  # noqa: PLC0415
+        if not self.material:
+            raise ValueError("GICorrectionStack.material is required for GI corrections")
+        film = (OpticalMaterial(formula=self.material, density_g_cm3=float(self.density_kg_m3) / 1000.0)
+                if self.density_kg_m3 is not None else OpticalMaterial(crystal=self.material))
+        thickness = None if self.film_thickness_A is None else float(self.film_thickness_A) * 1.0e-10
+        return GICorrections(film=film, film_thickness_m=thickness,
+                             footprint=Footprint("unbounded" if self.footprint else "off"),
+                             fresnel=bool(self.fresnel), absorption=bool(self.absorption),
+                             refraction=bool(self.refraction))
+
+    def optical_constants_at(self, energy_eV: float):
+        """The film's optical constants at ``energy_eV`` through the shared optics owner."""
+        from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
+        return optical_constants(self.to_spec().film, float(energy_eV))
+
     # -- INTENSITY factors → the Σnorm denominator ------------------------
     def gi_normalization(self, *, incident_angle_deg: float,
                          alpha_f_rad: np.ndarray) -> np.ndarray:
-        """Per-pixel GI intensity normalization (footprint·Fresnel·absorption).
+        """Per-pixel GI intensity normalization: the shared model's footprint × G.
 
-        Multiply this into the base (solid-angle·polarization) normalization;
-        the accumulator forms ``I = Σ raw / Σ norm``.  Refraction is NOT here.
+        ``incident_angle_deg`` and ``alpha_f_rad`` are physical angles to the sample surface. Multiply this into
+        the base (solid-angle·polarization) normalization; the accumulator forms ``I = Σ raw / Σ norm``. With an
+        optical factor, pixels at or below the horizon (exit angle <= 0) are NaN: left out, never floored (the
+        Stitch and RSM accumulators drop non-finite weights). Refraction is NOT here.
         """
-        oc = self.optical_constants()
-        # floor αi (like αf): a zero/sub-horizon incidence must not make 1/sin αi
-        # diverge or sin αi flip sign (silent intensity corruption).
-        ai = float(_floor_alpha(np.radians(float(incident_angle_deg))))
-        af = _floor_alpha(alpha_f_rad)
-        norm = np.ones(np.shape(af), dtype=float)
-        if self.footprint:
-            # over-illumination boosts measured raw by 1/sin αi, so the boost
-            # 1/sin αi enters the Σnorm denominator (per-frame scalar) and
-            # corrected = raw·sin αi (the Σraw/Σnorm convention).
-            norm = norm / np.sin(ai)
-        if self.fresnel:
-            v = (fresnel_transmission_sq(ai, oc["ac_rad"], oc["beta"])
-                 * fresnel_transmission_sq(af, oc["ac_rad"], oc["beta"]))
-            norm = norm * v                              # measured enhanced near αc
-        if self.absorption:
-            if self.film_thickness_A is not None:
-                norm = norm * film_absorption(ai, af, oc["mu_per_A"],
-                                              self.film_thickness_A)
-            else:
-                norm = norm / absorption_path(ai, af)    # path-length boost (form A)
+        if self.energy_eV is None:
+            raise ValueError("GICorrectionStack.energy_eV is required")
+        spec = self.to_spec()
+        incidence = float(np.radians(float(incident_angle_deg)))
+        af = np.asarray(alpha_f_rad, dtype=float)
+        norm = np.full(np.shape(af), spec.footprint.factor(incidence) if spec.footprint.model != "off" else 1.0)
+        if spec.optical:
+            film = self.optical_constants_at(self.energy_eV)
+            eligible = (af > 0.0) & (af < np.pi / 2.0)
+            factor = np.full(np.shape(af), np.nan)
+            if np.any(eligible):
+                factor[eligible] = film_field_factor(incidence, af[eligible], film=film,
+                                                     thickness_m=spec.film_thickness_m,
+                                                     fresnel=spec.fresnel, absorption=spec.absorption)
+            norm = norm * factor
         return norm
 
     # -- POSITION correction → the q-map ----------------------------------
@@ -708,7 +725,327 @@ def _mixed_critical_integral(leg_i: dict, leg_f: dict, crit_i: bool, crit_f: boo
     return float(scale * float(amplitude) * acc.real)
 
 
+# ---------------------------------------------------------------------------
+# GI-CORRECTIONS-1222 stage 2: the shared correction spec and a frame's terms
+# ---------------------------------------------------------------------------
+#
+# One immutable spec, GICorrections, holds the film (and optional substrate) optics, the footprint model and the
+# factor toggles. A frame's terms are built once per frame geometry: the physical incidence from the pose, the
+# footprint factor f (a per-frame scalar that multiplies the producer normalization), the optical factor G per
+# pixel (it multiplies the flat inside the normalization denominator) and the geometric horizon mask (pixels at or
+# below the sample surface, left out whenever G is applied). Refraction (stage 4) changes coordinates only.
+
+GI_CORRECTIONS_SCHEMA = "xdart.gi-corrections"
+GI_CORRECTIONS_VERSION = 1
+#: The field model of every optical factor written by this version.
+GI_FIELD_MODEL = "xdart_gi_film_field_v1"
+FOOTPRINT_MODELS = ("off", "unbounded")
+BEAM_PROFILES = ("top_hat", "gaussian")
+#: The depth criterion the record and the guide state with every depth value.
+GI_DEPTH_CRITERION = ("1/e intensity depth of the transmitted beam along the surface normal, single interface, "
+                      "film material; near and below the critical angle a model-dependent estimate")
+#: Pixels at or below the sample surface carry no transmission into the film and are left out (never floored).
+GI_HORIZON_POLICY = "exit angle <= 0 excluded wherever an optical factor applies"
+
+
+class _BuildCounter:
+    """How many frame-terms builds each provider role made (a diagnostic the cache tests read)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def add(self, role: str) -> None:
+        with self._lock:
+            self._counts[role] = self._counts.get(role, 0) + 1
+
+    def count(self, role: str = "fiber") -> int:
+        with self._lock:
+            return self._counts.get(role, 0)
+
+    @property
+    def value(self) -> int:
+        return self.count("fiber")
+
+
+GI_TERMS_BUILDS = _BuildCounter()
+
+
+@dataclass(frozen=True)
+class Footprint:
+    """The footprint model: off, or the unbounded-sample 1/sin(physical incidence) (finite arrives with C2b)."""
+
+    model: str = "off"
+    beam_height_m: float | None = None
+    sample_length_m: float | None = None
+    profile: str = "top_hat"
+
+    def __post_init__(self) -> None:
+        if self.model not in FOOTPRINT_MODELS:
+            raise _optics_error(f"unknown footprint model {self.model!r}")
+        if self.profile not in BEAM_PROFILES:
+            raise _optics_error(f"unknown beam profile {self.profile!r}")
+        if self.model != "finite" and (self.beam_height_m is not None or self.sample_length_m is not None):
+            raise _optics_error("beam height and sample length belong to the finite footprint")
+
+    def factor(self, incidence_rad: float) -> float:
+        """The per-frame footprint factor at the physical incidence (dimensionless)."""
+        if self.model == "off":
+            return 1.0
+        alpha = float(_admitted_angles(incidence_rad, "physical incidence"))
+        return float(1.0 / np.sin(alpha))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"model": self.model, "beam_height_m": self.beam_height_m, "sample_length_m": self.sample_length_m,
+                "profile": self.profile}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Footprint":
+        if not isinstance(data, Mapping) or set(data) != {"model", "beam_height_m", "sample_length_m", "profile"}:
+            raise _optics_error("a footprint record has an unsupported keyset")
+        return cls(model=data["model"], beam_height_m=data["beam_height_m"], sample_length_m=data["sample_length_m"],
+                   profile=data["profile"])
+
+
+def _flag(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise _optics_error(f"{name} must be true or false")
+    return value
+
+
+@dataclass(frozen=True)
+class GICorrections:
+    """The grazing-incidence correction spec of one Run (Int, Stitch or RSM): immutable, versioned, explicit.
+
+    Every factor is off by default. Fresnel, absorption and refraction need the film's optics; a substrate needs a
+    film thickness, and with a substrate Fresnel and absorption are one linked calculation.
+    """
+
+    film: Any = None
+    film_thickness_m: float | None = None
+    substrate: Any = None
+    footprint: Footprint = Footprint()
+    fresnel: bool = False
+    absorption: bool = False
+    refraction: bool = False
+    specular_check: bool = False
+
+    def __post_init__(self) -> None:
+        from xrd_tools.corrections.optics import OpticalMaterial  # noqa: PLC0415
+        for name in ("fresnel", "absorption", "refraction", "specular_check"):
+            _flag(getattr(self, name), name)
+        if not isinstance(self.footprint, Footprint):
+            raise _optics_error("the footprint must be a Footprint")
+        for name in ("film", "substrate"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, OpticalMaterial):
+                raise _optics_error(f"the {name} must be an OpticalMaterial")
+        object.__setattr__(self, "film_thickness_m", _thickness(self.film_thickness_m))
+        if self.substrate is not None and self.film_thickness_m is None:
+            raise _optics_error("a substrate needs a film thickness")
+        if (self.substrate is not None or self.film_thickness_m is not None) and self.film is None:
+            raise _optics_error("a thickness or substrate needs the film's optics")
+        if (self.fresnel or self.absorption or self.refraction) and self.film is None:
+            raise _optics_error("Fresnel transmission, absorption and refraction need the film's optics")
+        if self.substrate is not None and self.fresnel != self.absorption:
+            raise _optics_error("with a substrate, Fresnel transmission and absorption are one linked calculation")
+
+    @property
+    def optical(self) -> bool:
+        """Whether an optical intensity factor (Fresnel or absorption) applies."""
+        return self.fresnel or self.absorption
+
+    @property
+    def needs_exit_angles(self) -> bool:
+        return self.optical or self.refraction
+
+    @property
+    def active(self) -> bool:
+        """Whether any correction or the specular check is on (an inactive spec is no correction science)."""
+        return self.optical or self.refraction or self.specular_check or self.footprint.model != "off"
+
+    def bound(self, energy_eV: float) -> "GICorrections":
+        """The spec with any acquisition-default reference energy bound once, at ``energy_eV``."""
+        film = None if self.film is None else self.film.bind_reference_energy(energy_eV)
+        substrate = None if self.substrate is None else self.substrate.bind_reference_energy(energy_eV)
+        if film is self.film and substrate is self.substrate:
+            return self
+        return GICorrections(film=film, film_thickness_m=self.film_thickness_m, substrate=substrate,
+                             footprint=self.footprint, fresnel=self.fresnel, absorption=self.absorption,
+                             refraction=self.refraction, specular_check=self.specular_check)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": GI_CORRECTIONS_SCHEMA, "version": GI_CORRECTIONS_VERSION,
+            "film": None if self.film is None else self.film.to_dict(),
+            "film_thickness_m": self.film_thickness_m,
+            "substrate": None if self.substrate is None else self.substrate.to_dict(),
+            "footprint": self.footprint.to_dict(),
+            "fresnel": self.fresnel, "absorption": self.absorption, "refraction": self.refraction,
+            "specular_check": self.specular_check,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "GICorrections":
+        from xrd_tools.corrections.optics import OpticalMaterial  # noqa: PLC0415
+        keys = {"schema", "version", "film", "film_thickness_m", "substrate", "footprint", "fresnel", "absorption",
+                "refraction", "specular_check"}
+        if not isinstance(data, Mapping) or set(data) != keys:
+            raise _optics_error("a GI correction record has an unsupported keyset")
+        if data["schema"] != GI_CORRECTIONS_SCHEMA or data["version"] != GI_CORRECTIONS_VERSION:
+            raise _optics_error("a GI correction record has an unsupported schema or version")
+        return cls(
+            film=None if data["film"] is None else OpticalMaterial.from_dict(data["film"]),
+            film_thickness_m=data["film_thickness_m"],
+            substrate=None if data["substrate"] is None else OpticalMaterial.from_dict(data["substrate"]),
+            footprint=Footprint.from_dict(data["footprint"]),
+            fresnel=data["fresnel"], absorption=data["absorption"], refraction=data["refraction"],
+            specular_check=data["specular_check"],
+        )
+
+    def digest(self) -> str:
+        """A stable identity of the spec (canonical JSON, SHA-256 hex)."""
+        import hashlib  # noqa: PLC0415
+        import json  # noqa: PLC0415
+        text = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class GIFrameTerms:
+    """One frame's correction terms: scalars for the record, the horizon mask and the optical factor map."""
+
+    theta_deg: float
+    tilt_deg: float
+    incidence_rad: float
+    energy_eV: float
+    film: Any
+    substrate: Any
+    footprint_factor: float
+    horizon: np.ndarray | None
+    optical: np.ndarray | None
+    depth_1e_m: float | None
+    below_horizon_pixels: int
+
+    def record(self) -> dict[str, Any]:
+        """The frame's correction facts for the saved record (per-output applied state is added by the caller)."""
+        def optics(constants):
+            if constants is None:
+                return None
+            return {"delta": constants.delta, "beta": constants.beta,
+                    "critical_angle_deg": float(np.degrees(constants.alpha_c_rad)), "origin": constants.origin}
+        return {
+            "theta_deg": self.theta_deg, "tilt_deg": self.tilt_deg,
+            "incidence_deg": float(np.degrees(self.incidence_rad)), "energy_eV": self.energy_eV,
+            "film": optics(self.film), "substrate": optics(self.substrate),
+            "footprint_factor": self.footprint_factor, "depth_1e_m": self.depth_1e_m,
+            "below_horizon_pixels": self.below_horizon_pixels,
+        }
+
+
+def gi_frame_terms(
+    spec: GICorrections,
+    fi: Any,
+    *,
+    theta_deg: float,
+    tilt_deg: float,
+    sample_orientation: int,
+    shape: tuple[int, int],
+    exit_angle_convention: str = GI_EXIT_ANGLE_CONVENTION,
+    role: str = "fiber",
+) -> GIFrameTerms:
+    """Build one frame's terms on its fiber integrator ``fi`` (already at the frame's wavelength).
+
+    The fiber is reset to the frame's exact pose before its q_oop is read; the optical factor is computed only on
+    pixels above the horizon. Refuses, before any integration: an unphysical incidence with an active factor, the
+    legacy exit-angle convention with an optical factor or refraction, and optics that do not hold at the energy.
+    """
+    from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
+
+    theta = float(np.radians(float(theta_deg)))
+    tilt = float(np.radians(float(tilt_deg)))
+    if not (np.isfinite(theta) and np.isfinite(tilt)):
+        raise _optics_error("the GI incidence and tilt must be finite")
+    incidence = physical_incidence(theta, tilt)
+    if (spec.needs_exit_angles or spec.footprint.model != "off") and not (0.0 < incidence < np.pi / 2.0):
+        raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie strictly between 0 and "
+                            "90 degrees for a GI correction")
+    if spec.needs_exit_angles and validate_gi_exit_angle_convention(exit_angle_convention) != GI_EXIT_ANGLE_CONVENTION:
+        raise ValueError("GI corrections need the current exit-angle convention; a result on the legacy exit-angle "
+                         "convention cannot take Fresnel, absorption or refraction")
+    wavelength = float(fi.wavelength)
+    energy = 1.239841984e-6 / wavelength
+    film = None if spec.film is None else optical_constants(spec.film, energy)
+    substrate = None if spec.substrate is None else optical_constants(spec.substrate, energy)
+    footprint = spec.footprint.factor(incidence)
+    horizon = optical = None
+    below = 0
+    if spec.needs_exit_angles:
+        import pyFAI.units as U  # noqa: PLC0415
+        orientation = int(sample_orientation)
+        unit = U.get_unit_fiber("qoop_A^-1", incident_angle=theta, tilt_angle=tilt, sample_orientation=orientation)
+        fi.reset_integrator(theta, tilt, orientation)
+        q_oop = np.asarray(fi.array_from_unit(tuple(shape), "center", unit), dtype=np.float64)
+        exit_angle = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt, wavelength_m=wavelength)
+        horizon = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2.0)
+        below = int(np.count_nonzero(horizon))
+        if spec.optical:
+            optical = np.ones(tuple(shape), dtype=np.float32)
+            eligible = ~horizon
+            if np.any(eligible):
+                optical[eligible] = film_field_factor(
+                    incidence, exit_angle[eligible], film=film, thickness_m=spec.film_thickness_m,
+                    substrate=substrate, fresnel=spec.fresnel, absorption=spec.absorption)
+        horizon.setflags(write=False)
+        if optical is not None:
+            optical.setflags(write=False)
+    depth = None
+    if film is not None and 0.0 < incidence < np.pi / 2.0:
+        depth = float(penetration_depth_1e(incidence, film))
+    GI_TERMS_BUILDS.add(role)
+    return GIFrameTerms(theta_deg=float(theta_deg), tilt_deg=float(tilt_deg), incidence_rad=incidence,
+                        energy_eV=energy, film=film, substrate=substrate, footprint_factor=footprint,
+                        horizon=horizon, optical=optical, depth_1e_m=depth, below_horizon_pixels=below)
+
+
+def corrected_weight_faults(user_flat: np.ndarray | None, composed: np.ndarray) -> np.ndarray:
+    """Pixels whose composed weight is nonpositive or not finite although the user flat there is valid."""
+    composed = np.asarray(composed)
+    bad = ~np.isfinite(composed) | (composed <= 0.0)
+    if user_flat is not None:
+        bad &= np.isfinite(np.asarray(user_flat))  # an invalid admitted flat value is already excluded
+    return bad
+
+
+def compose_corrected_flat(user_flat: np.ndarray | None, optical: np.ndarray, eligible: np.ndarray) -> np.ndarray:
+    """The transient flat a corrected dispatch passes to pyFAI: the user flat times G (or G alone).
+
+    Pixels already excluded (``eligible`` False, or an invalid admitted flat value) are ignored; a nonpositive or
+    nonfinite composed weight on an otherwise eligible pixel refuses. The user flat is never modified.
+    """
+    optical = np.asarray(optical)
+    composed = (np.asarray(optical, dtype=np.float32) if user_flat is None
+                else np.asarray(user_flat, dtype=np.float64) * optical)
+    if np.any(corrected_weight_faults(user_flat, composed) & np.asarray(eligible, dtype=bool)):
+        raise ValueError("a GI correction weight is nonpositive or not finite on an admitted pixel")
+    return composed
+
+
 __all__ = [
+    "BEAM_PROFILES",
+    "FOOTPRINT_MODELS",
+    "Footprint",
+    "GICorrections",
+    "GIFrameTerms",
+    "GI_CORRECTIONS_SCHEMA",
+    "GI_CORRECTIONS_VERSION",
+    "GI_DEPTH_CRITERION",
+    "GI_FIELD_MODEL",
+    "GI_HORIZON_POLICY",
+    "GI_TERMS_BUILDS",
+    "compose_corrected_flat",
+    "corrected_weight_faults",
+    "gi_frame_terms",
     "GICorrectionStack",
     "GISettings",
     "GI_EXIT_ANGLE_CONVENTION",

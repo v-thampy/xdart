@@ -1,0 +1,314 @@
+"""GI-CORRECTIONS-1222 stage 2a: Int's grazing-incidence intensity stack through the real reduction.
+
+Frozen oracle rows I1-I5, I10-I12, I15 (DESIGN.md v2.1, section 10), the intensity half (refraction rows are stage 4).
+Every row drives ``run_reduction`` with real pyFAI on a Pilatus 100k geometry. The independent reference is the same
+reduction with corrections off and the factors composed by hand from the stage-1 kernels: the user flat times G,
+the horizon in the mask, the normalization times the footprint. Explicit ranges keep both runs on the same bins.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from xrd_tools.core.containers import PONI
+from xrd_tools.integrate.calibration import poni_to_integrator
+from xrd_tools.reduction import Frame, GIMode, Integration1DPlan, Integration2DPlan, ReductionPlan, Scan, run_reduction
+
+SHAPE = (195, 487)
+WAVELENGTH = 1.0e-10
+ENERGY_EV = 1.239841984e-6 / WAVELENGTH
+CXRO_SI = (4.88892465e-06, 7.37899413e-08)
+CXRO_HFO2 = (1.51052745e-05, 1.90960441e-06)
+MODES_1D = ("q_total", "q_ip", "q_oop", "exit_angle", "chi_gi")
+MODES_2D = ("qip_qoop", "q_chi", "exit_angles")
+RANGES_1D = {"q_total": (0.2, 3.0), "q_ip": (-3.0, 3.0), "q_oop": (0.0, 3.0), "exit_angle": (-1.0, 12.0),
+             "chi_gi": (-80.0, 80.0)}
+
+
+def _image(index: int) -> np.ndarray:
+    yy, xx = np.mgrid[:SHAPE[0], :SHAPE[1]]
+    rng = np.random.default_rng(11 + index)
+    return (50 + 40 * np.sin(xx / 9.0 + index) + 30 * np.cos(yy / 7.0) + rng.poisson(5, SHAPE)).astype(float)
+
+
+def _scan(angles=(0.2,), images=None, metadata=None) -> Scan:
+    poni = PONI(dist=0.15, poni1=0.012, poni2=0.04, wavelength=WAVELENGTH, detector="Pilatus100k")
+    frames = []
+    for index, angle in enumerate(angles):
+        meta = {"th": angle}
+        if metadata is not None:
+            meta.update(metadata[index])
+        image = _image(index) if images is None else images[index]
+        frames.append(Frame(index, image=np.array(image, dtype=float), metadata=meta))
+    return Scan("gi", frames, poni=poni, integrator=poni_to_integrator(poni))
+
+
+def _typed(delta, beta):
+    from xrd_tools.corrections.optics import OpticalMaterial
+    return OpticalMaterial(delta=delta, beta=beta, reference_energy_eV=ENERGY_EV)
+
+
+def _spec(**kw):
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    defaults = dict(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9, substrate=_typed(*CXRO_SI),
+                    footprint=Footprint("off"), fresnel=True, absorption=True)
+    defaults.update(kw)
+    return GICorrections(**defaults)
+
+
+def _plan(mode_1d="q_oop", mode_2d="qip_qoop", *, tilt=0.0, orientation=1, gi_corrections=None, **kw):
+    p1 = Integration1DPlan(npt=40, unit={"q_total": "q_A^-1"}.get(mode_1d, "q_A^-1"),
+                           radial_range=RANGES_1D.get(mode_1d))
+    if mode_1d == "chi_gi":
+        p1 = Integration1DPlan(npt=40, unit="chigi_deg", radial_range=(0.5, 3.0), azimuth_range=(-80.0, 80.0))
+    p2 = Integration2DPlan(npt_rad=30, npt_azim=24, unit="qip_A^-1" if mode_2d == "qip_qoop" else "q_A^-1",
+                           radial_range=(-3.0, 3.0) if mode_2d == "qip_qoop" else (0.2, 3.0),
+                           azimuth_range=(0.0, 3.0) if mode_2d == "qip_qoop" else (-80.0, 80.0))
+    if mode_2d == "exit_angles":
+        p2 = Integration2DPlan(npt_rad=30, npt_azim=24, unit="q_A^-1", radial_range=(-10.0, 10.0),
+                               azimuth_range=(-1.0, 12.0))
+    plan = ReductionPlan(integration_1d=p1, integration_2d=p2,
+                         gi=GIMode(incidence_motor="th", mode_1d=mode_1d, mode_2d=mode_2d, method="no",
+                                   tilt_angle=tilt, sample_orientation=orientation), **kw)
+    if gi_corrections is not None:
+        plan = replace(plan, gi_corrections=gi_corrections)
+    return plan
+
+
+def _fiber(scan, theta_deg, tilt_deg=0.0, orientation=1):
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    return _fiber_from_integrator(scan.integrator, incident_angle=theta_deg, tilt_angle=tilt_deg,
+                                  sample_orientation=orientation)
+
+
+def _hand_terms(scan, theta_deg, spec, tilt_deg=0.0, orientation=1):
+    """G, the horizon and f for one frame, composed from the stage-1 kernels, outside the reduction."""
+    import pyFAI.units as U
+    from xrd_tools.corrections.grazing import film_field_factor, physical_exit_from_qoop, physical_incidence
+    from xrd_tools.corrections.optics import optical_constants
+    fi = _fiber(scan, theta_deg, tilt_deg, orientation)
+    theta, tilt = np.radians(theta_deg), np.radians(tilt_deg)
+    unit = U.get_unit_fiber("qoop_A^-1", incident_angle=theta, tilt_angle=tilt, sample_orientation=orientation)
+    fi.reset_integrator(theta, tilt, orientation)
+    q_oop = np.asarray(fi.array_from_unit(SHAPE, "center", unit), dtype=float)
+    exit_angle = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt, wavelength_m=fi.wavelength)
+    horizon = exit_angle <= 0.0
+    ai = physical_incidence(theta, tilt)
+    g = np.ones(SHAPE)
+    if spec.fresnel or spec.absorption:
+        film = optical_constants(spec.film, ENERGY_EV)
+        sub = None if spec.substrate is None else optical_constants(spec.substrate, ENERGY_EV)
+        g[~horizon] = film_field_factor(ai, exit_angle[~horizon], film=film, thickness_m=spec.film_thickness_m,
+                                        substrate=sub, fresnel=spec.fresnel, absorption=spec.absorption)
+    f = 1.0 / np.sin(ai) if spec.footprint.model == "unbounded" else 1.0
+    return g, horizon, f
+
+
+def _reduced(plan, scan):
+    result = run_reduction(plan, scan, executor=1)
+    assert not result.failed, result.error
+    return result.frames
+
+
+def _arrays(reduction):
+    out = {"1d": np.asarray(reduction.result_1d.intensity), "2d": np.asarray(reduction.result_2d.intensity)}
+    out["1d_axis"] = np.asarray(reduction.result_1d.radial)
+    out["2d_axes"] = (np.asarray(reduction.result_2d.radial), np.asarray(reduction.result_2d.azimuthal))
+    return out
+
+
+def _assert_same(a, b, rtol):
+    for key in ("1d", "2d"):
+        x, y = a[key], b[key]
+        assert np.array_equal(np.isnan(x), np.isnan(y)), key
+        np.testing.assert_allclose(x[~np.isnan(x)], y[~np.isnan(y)], rtol=rtol, atol=0, err_msg=key)
+    np.testing.assert_array_equal(a["1d_axis"], b["1d_axis"])
+    np.testing.assert_array_equal(a["2d_axes"][0], b["2d_axes"][0])
+    np.testing.assert_array_equal(a["2d_axes"][1], b["2d_axes"][1])
+
+
+# ---------------------------------------------------------------------------- I1: off is no correction science
+# The baseline-export half of I1 (P: the parent's normalized record tree equals the candidate's with corrections off)
+# runs at the record level in stage 2b; here an inactive spec must be exactly no spec.
+
+@pytest.mark.parametrize("mode_1d, mode_2d", [("q_oop", "qip_qoop"), ("q_ip", "q_chi"), ("exit_angle", "exit_angles"),
+                                              ("chi_gi", "qip_qoop"), ("q_total", "q_chi")])
+def test_i1_an_inactive_spec_is_exactly_no_correction(mode_1d, mode_2d):
+    from xrd_tools.corrections.grazing import GICorrections
+    inactive = GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9)  # optics given, every factor off
+    plan = _plan(mode_1d, mode_2d, gi_corrections=inactive)
+    assert plan.gi_corrections is None
+    plain = _reduced(_plan(mode_1d, mode_2d), _scan((0.15, 0.22)))
+    off = _reduced(plan, _scan((0.15, 0.22)))
+    for index in (0, 1):
+        assert off[index].gi_corrections is None
+        _assert_same(_arrays(off[index]), _arrays(plain[index]), rtol=0)
+
+
+# ---------------------------------------------------------------------------- I2: the footprint alone
+
+@pytest.mark.parametrize("mode_1d, mode_2d", [("q_oop", "qip_qoop"), ("q_ip", "q_chi"), ("exit_angle", "exit_angles"),
+                                              ("chi_gi", "qip_qoop"), ("q_total", "q_chi")])
+@pytest.mark.parametrize("monitor", [False, True])
+def test_i2_unbounded_footprint_scales_each_frame_by_sin_alpha_i(mode_1d, mode_2d, monitor):
+    from xrd_tools.corrections.grazing import Footprint, GICorrections, physical_incidence
+    angles = (0.12, 0.2, 0.31)
+    meta = [{"i0": 1000.0 + 50 * i} for i in range(3)] if monitor else None
+    scan = _scan(angles, metadata=meta)
+    kwargs = {}
+    plan_off = _plan(mode_1d, mode_2d)
+    if monitor:
+        plan_off = replace(plan_off, integration_1d=replace(plan_off.integration_1d, monitor_key="i0"),
+                           integration_2d=replace(plan_off.integration_2d, monitor_key="i0"))
+    spec = GICorrections(footprint=Footprint("unbounded"))
+    off = _reduced(plan_off, scan)
+    on = _reduced(replace(plan_off, gi_corrections=spec), _scan(angles, metadata=meta))
+    for index, angle in enumerate(angles):
+        expected = _arrays(off[index])
+        scale = np.sin(physical_incidence(np.radians(angle), 0.0))
+        expected["1d"] = expected["1d"] * scale
+        expected["2d"] = expected["2d"] * scale
+        _assert_same(_arrays(on[index]), expected, rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------- I3, I5: G once, per pixel, in Σnorm
+
+@pytest.mark.parametrize("mode_1d, mode_2d", [("q_oop", "qip_qoop"), ("q_ip", "q_chi"), ("exit_angle", "exit_angles"),
+                                              ("chi_gi", "qip_qoop"), ("q_total", "q_chi")])
+@pytest.mark.parametrize("user_flat", [False, True])
+def test_i3_optical_factor_composes_once_into_the_normalization(mode_1d, mode_2d, user_flat):
+    from xrd_tools.corrections.grazing import Footprint
+    theta = 0.24
+    spec = _spec(footprint=Footprint("unbounded"))
+    yy, xx = np.mgrid[:SHAPE[0], :SHAPE[1]]
+    flat = (0.8 + 0.4 * np.sin(xx / 13.0) * np.cos(yy / 17.0)) if user_flat else None
+    plan = _plan(mode_1d, mode_2d, flat=flat)
+    scan = _scan((theta,))
+    corrected = _reduced(replace(plan, gi_corrections=spec), scan)
+    g, horizon, f = _hand_terms(scan, theta, spec)
+    composed = g if flat is None else flat * g
+    reference_plan = replace(plan, flat=composed, mask=horizon)
+    reference_scan = _scan((theta,))
+    reference_scan.frames[0].normalization_factor = f
+    reference = _reduced(reference_plan, reference_scan)
+    # G is a float32 map (the memory budget); pyFAI works in float32, so the composed flat agrees to ~1e-7
+    _assert_same(_arrays(corrected[0]), _arrays(reference[0]), rtol=1e-6)
+    if flat is not None:  # the persisted user flat is the user's, unchanged
+        np.testing.assert_array_equal(plan.flat, 0.8 + 0.4 * np.sin(xx / 13.0) * np.cos(yy / 17.0))
+
+
+def test_i5_normalization_precedence_dark_background_and_flat_cutoff():
+    from xrd_tools.corrections.grazing import Footprint
+    theta = 0.24
+    spec = _spec(footprint=Footprint("unbounded"))
+    yy, xx = np.mgrid[:SHAPE[0], :SHAPE[1]]
+    flat = 0.8 + 0.4 * np.sin(xx / 13.0)
+    flat[5:9, 10:20] = np.nan  # flat-cutoff pixels are NaN in an admitted flat
+    dark = np.full(SHAPE, 3.0)
+    p1 = Integration1DPlan(npt=40, radial_range=None, azimuth_range=(0.0, 3.0), extra={"normalization_factor": 7.0})
+    plan = replace(_plan("q_oop", "qip_qoop", flat=flat, dark=dark), integration_1d=p1)
+    scan = _scan((theta,), metadata=[{"i0": 900.0}])
+    plan = replace(plan, integration_2d=replace(plan.integration_2d, monitor_key="i0"))
+    corrected = _reduced(replace(plan, gi_corrections=spec), scan)
+    g, horizon, f = _hand_terms(scan, theta, spec)
+    p1_ref = replace(p1, extra={"normalization_factor": 7.0 * f})
+    reference_plan = replace(plan, integration_1d=p1_ref, flat=flat * g, mask=horizon)
+    reference_scan = _scan((theta,), metadata=[{"i0": 900.0 * f}])
+    reference = _reduced(reference_plan, reference_scan)
+    _assert_same(_arrays(corrected[0]), _arrays(reference[0]), rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------- I4: which pixels each factor admits
+
+def test_i4_the_horizon_is_excluded_only_with_an_optical_factor():
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    theta = 0.24
+    scan = _scan((theta,))
+    _g, horizon, _f = _hand_terms(scan, theta, _spec())
+    assert horizon.any() and (~horizon).any()
+    noisy = _image(0)
+    noisy[horizon] = 1.0e9  # anything below the horizon
+    for spec, excluded in ((_spec(), True), (GICorrections(footprint=Footprint("unbounded")), False)):
+        clean_run = _arrays(_reduced(_plan("q_oop", "q_chi", gi_corrections=spec), _scan((theta,)))[0])
+        noisy_run = _arrays(_reduced(_plan("q_oop", "q_chi", gi_corrections=spec), _scan((theta,), images=[noisy]))[0])
+        same = all(np.array_equal(clean_run[k], noisy_run[k], equal_nan=True) for k in ("1d", "2d"))
+        assert same is excluded, spec
+
+
+# ---------------------------------------------------------------------------- I10: refusals
+
+def test_i10_refusals():
+    from xrd_tools.corrections.grazing import LEGACY_GI_EXIT_ANGLE_CONVENTION, compose_corrected_flat
+    legacy = _plan("q_oop", "qip_qoop", gi_corrections=_spec())
+    legacy = replace(legacy, gi=replace(legacy.gi, gi_exit_angle_convention=LEGACY_GI_EXIT_ANGLE_CONVENTION))
+    with pytest.raises(ValueError, match="exit-angle"):
+        run_reduction(legacy, _scan(), executor=1)
+    with pytest.raises(ValueError, match="incidence"):
+        run_reduction(_plan("q_oop", "qip_qoop", gi_corrections=_spec()), _scan((0.0,)), executor=1)
+    eligible = np.ones((3, 3), dtype=bool)
+    with pytest.raises(ValueError, match="weight"):
+        compose_corrected_flat(None, np.array([[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]), eligible)
+    eligible[1, 1] = False  # an excluded pixel's weight does not matter
+    composed = compose_corrected_flat(None, np.array([[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]]), eligible)
+    assert composed.shape == (3, 3)
+
+
+# ---------------------------------------------------------------------------- I11: the headless adapter
+
+def test_i11_legacy_stack_uses_the_shared_model():
+    pytest.importorskip("xrayutilities")
+    from xrd_tools.corrections.grazing import GICorrectionStack, film_field_factor, physical_exit_from_qoop
+    from xrd_tools.corrections.optics import optical_constants
+    legacy = GICorrectionStack.from_dict({"material": "Si", "energy_eV": 10000.0})  # predefined crystal, no density
+    assert legacy.footprint and legacy.fresnel and legacy.absorption and legacy.refraction
+    spec = legacy.to_spec()
+    assert spec.film.kind == "crystal" and spec.footprint.model == "unbounded" and spec.fresnel and spec.absorption
+    angles = np.radians(np.array([0.05, 0.3, 1.0, 5.0]))
+    norm = legacy.gi_normalization(incident_angle_deg=0.25, alpha_f_rad=angles)
+    film = legacy.optical_constants_at(10000.0)
+    expected = (film_field_factor(np.radians(0.25), angles, film=film, fresnel=True, absorption=True)
+                / np.sin(np.radians(0.25)))
+    np.testing.assert_allclose(norm, expected, rtol=1e-12)
+    below = legacy.gi_normalization(incident_angle_deg=0.25, alpha_f_rad=np.array([-0.001, 0.0]))
+    assert np.all(np.isnan(below))  # below the horizon: left out, never floored
+    # high-angle shape: new over old (form A, path 1/P) is constant within 3 delta / sin^2(min angle)
+    ai, af = np.radians(5.0), np.radians(np.array([5.0, 10.0, 20.0, 40.0]))
+    old = 1.0 / (1.0 / np.sin(ai) + 1.0 / np.sin(af))
+    new = film_field_factor(ai, af, film=film, fresnel=False, absorption=True)
+    ratio = new / old
+    assert np.ptp(ratio) / ratio.mean() < 3.0 * film.delta / np.sin(ai) ** 2
+
+
+# ---------------------------------------------------------------------------- I12: the terms cache
+
+def test_i12_terms_build_once_per_signature_per_worker():
+    from xrd_tools.corrections import grazing
+    before = grazing.GI_TERMS_BUILDS.value
+    _reduced(_plan("q_oop", "qip_qoop", gi_corrections=_spec()), _scan((0.2, 0.2, 0.2, 0.2)))
+    assert grazing.GI_TERMS_BUILDS.value - before == 1
+    before = grazing.GI_TERMS_BUILDS.value
+    _reduced(_plan("q_oop", "qip_qoop", gi_corrections=_spec()), _scan((0.2, 0.3, 0.2)))
+    assert grazing.GI_TERMS_BUILDS.value - before == 3  # A -> B -> A replaces twice (LRU of one)
+    before = grazing.GI_TERMS_BUILDS.value
+    other = _spec(film=_typed(1.0e-5, 1.0e-6))
+    _reduced(_plan("q_oop", "qip_qoop", gi_corrections=other), _scan((0.2, 0.2)))
+    assert grazing.GI_TERMS_BUILDS.value - before == 1
+
+
+# ---------------------------------------------------------------------------- I15: recovery of a known film signal
+
+def test_i15_known_film_scattering_is_recovered():
+    theta = 0.24
+    scan = _scan((theta,))
+    spec = _spec()
+    g, horizon, _f = _hand_terms(scan, theta, spec)
+    fi = _fiber(scan, theta)
+    solid = np.asarray(fi.solidAngleArray(shape=SHAPE), dtype=float)
+    measured = 1000.0 * g * solid  # a uniform film signal of 1000, weighted by the field and the solid angle
+    corrected = _reduced(_plan("q_oop", "qip_qoop", gi_corrections=spec), _scan((theta,), images=[measured]))[0]
+    for values in (np.asarray(corrected.result_1d.intensity), np.asarray(corrected.result_2d.intensity)):
+        finite = values[np.isfinite(values)]
+        assert finite.size > 0
+        np.testing.assert_allclose(finite, 1000.0, rtol=1e-6)

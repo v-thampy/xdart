@@ -619,12 +619,22 @@ class ReductionPlan:
     #: Dark current pyFAI subtracts before integration; unusable pixels are NaN
     #: (see ``prepare_dark``), which pyFAI masks.
     dark: np.ndarray | None = field(default=None, repr=False, compare=False)
+    #: GI-CORRECTIONS-1222: the grazing-incidence correction spec (``GICorrections``), or None. An inactive spec
+    #: is normalized to None, so it is exactly no correction science. Beside flat/dark, not in GIMode: the warm
+    #: integrator key and GIMode's fields stay unchanged.
+    gi_corrections: Any = None
 
     def __post_init__(self) -> None:
         if self.integration_1d is None and self.integration_2d is None:
             raise ValueError(
                 "ReductionPlan must include integration_1d or integration_2d."
             )
+        if self.gi_corrections is not None:
+            from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
+            if not isinstance(self.gi_corrections, GICorrections):
+                raise TypeError("ReductionPlan.gi_corrections must be a GICorrections or None")
+            if not self.gi_corrections.active:
+                self.gi_corrections = None
         if self.threshold_min is not None or self.threshold_max is not None:
             self.mask_saturation = False
         for name in ("flat", "dark"):
@@ -685,6 +695,9 @@ class FrameReduction:
     #: The Run's angular support of ``result_1d`` (COVERAGE-SUPPORT-20261013): an
     #: ``AngularSupportProfile`` (available or with its reason), or None when the Run captures none.
     angular_support_1d: Any = field(default=None, repr=False, compare=False)
+    #: GI-CORRECTIONS-1222: the frame's correction facts (``GIFrameTerms.record()`` plus each output's applied
+    #: state), or None when the Run applies no GI correction.
+    gi_corrections: Any = field(default=None, repr=False, compare=False)
 
 
 def _plan_mode_keys(plan: ReductionPlan | None) -> tuple[str, str]:
@@ -6199,6 +6212,37 @@ class _ReductionIntegratorProvider:
         """This thread's frame finished every GI integration: its integrator may go back to the store."""
         self._local.fi_done = True
 
+    def gi_terms(self, spec: Any, fi: Any, incident_angle: float, gi: Any, shape: tuple[int, ...]) -> Any:
+        """This thread's GI correction terms for a frame (GI-CORRECTIONS-1222): an LRU of one, keyed by the frame's
+        exact geometry identity, pose, wavelength, spec and shape; independent of the warm-integrator key, so an
+        integrator without one still reuses. An unprovable geometry identity rebuilds every frame."""
+        key = _gi_terms_key(spec, fi, incident_angle, gi, shape)
+        held = getattr(self._local, "gi_terms", None)
+        if key is not None and held is not None and held[0] == key:
+            return held[1]
+        self._local.gi_terms = None  # the old entry goes before the build: one entry plus the build at peak
+        terms = _build_gi_terms(spec, fi, incident_angle, gi, shape, role=self._fiber_role)
+        if key is not None:
+            self._local.gi_terms = (key, terms, {})
+        return terms
+
+    def gi_composed_flat(self, terms: Any, user_flat: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+        """The transient corrected flat (user flat x G, or G) and its weight faults, cached with the held terms."""
+        from xrd_tools.corrections.grazing import corrected_weight_faults  # noqa: PLC0415
+        held = getattr(self._local, "gi_terms", None)
+        cache = held[2] if held is not None and held[1] is terms else None
+        token = None if user_flat is None else id(user_flat)
+        if cache is not None and token in cache and cache[token][0] is user_flat:
+            return cache[token][1], cache[token][2]
+        # pyFAI's compiled kernels refuse a read-only buffer: G alone is passed as a writeable copy
+        composed = (np.array(terms.optical, dtype=np.float32, copy=True) if user_flat is None
+                    else np.asarray(user_flat, dtype=np.float64) * terms.optical)
+        faults = corrected_weight_faults(user_flat, composed)
+        if cache is not None:
+            cache.clear()
+            cache[token] = (user_flat, composed, faults)
+        return composed, faults
+
     def fiber(
         self,
         incident_angle: float | None = None,
@@ -6722,6 +6766,7 @@ def _reduce_frame(
     )
     frame_mask = _combined_mask(None, frame.mask, image.shape, frame_masks)
     extra_results_2d: dict[str, IntegrationResult2D] | None = None
+    gi_record: dict[str, Any] | None = None  # GI-CORRECTIONS-1222: the frame's correction facts
     support_capture = getattr(integrators, "support", None)
     angular_support_1d = None
 
@@ -6739,36 +6784,45 @@ def _reduce_frame(
         at_energy = getattr(integrators, "at_frame_energy", None)
         if at_energy is not None:
             at_energy(fi, frame, image.shape, warm=False)
+        # GI-CORRECTIONS-1222: the frame's correction terms, once per frame geometry (None: no correction science)
+        gi_spec = plan.gi_corrections
+        gi_terms = (None if gi_spec is None
+                    else _frame_gi_terms(integrators, gi_spec, fi, incident_angle, plan.gi, image.shape))
+        gi_applied: dict[str, dict] = {}
+        mask_1d, flat_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(gi_terms, gi_spec, mask, plan.flat, integrators)
         r1d = (
             _run_gi_1d(
                 image,
                 fi,
                 p1_frame,
                 plan.gi,
-                mask=mask,
+                mask=mask_1d,
                 incident_angle=incident_angle,
                 normalization_factor=_normalization_for(
                     frame, plan.integration_1d, warned_monitor_keys, strict=strict),
-                flat=plan.flat,
+                flat=flat_1d,
                 dark=plan.dark,
+                footprint_factor=footprint_1d,
             )
             if plan.integration_1d is not None else None
         )
         if support_capture is not None and r1d is not None:
             angular_support_1d = _gi_frame_support(
-                support_capture, fi, mask, plan, p1_frame, incident_angle, r1d, grouped, cancel_token)
+                support_capture, fi, mask_1d, plan, p1_frame, incident_angle, r1d, grouped, cancel_token)
+        mask_2d, flat_2d, footprint_2d, gi_applied["2d"] = _gi_dispatch(gi_terms, gi_spec, mask, plan.flat, integrators)
         r2d = (
             _run_gi_2d(
                 image,
                 fi,
                 p2_frame,
                 plan.gi,
-                mask=mask,
+                mask=mask_2d,
                 incident_angle=incident_angle,
                 normalization_factor=_normalization_for(
                     frame, plan.integration_2d, warned_monitor_keys, strict=strict),
-                flat=plan.flat,
+                flat=flat_2d,
                 dark=plan.dark,
+                footprint_factor=footprint_2d,
             )
             if plan.integration_2d is not None else None
         )
@@ -6776,18 +6830,25 @@ def _reduce_frame(
             single = _companion_plan(plan, companion)
             if extra_results_2d is None:
                 extra_results_2d = {}
+            mask_c, flat_c, footprint_c, gi_applied[f"2d:{companion}"] = _gi_dispatch(
+                gi_terms, gi_spec, mask, plan.flat, integrators)
             extra_results_2d[companion] = _run_gi_2d(
                 image,
                 fi,
                 single.integration_2d,
                 single.gi,
-                mask=mask,
+                mask=mask_c,
                 incident_angle=incident_angle,
                 normalization_factor=_normalization_for(
                     frame, single.integration_2d, warned_monitor_keys, strict=strict),
-                flat=plan.flat,
+                flat=flat_c,
                 dark=plan.dark,
+                footprint_factor=footprint_c,
             )
+        if gi_terms is not None:
+            produced = {"1d": r1d is not None, "2d": r2d is not None}
+            gi_record = {**gi_terms.record(), "outputs": {
+                key: value for key, value in gi_applied.items() if produced.get(key, True)}}
         done = getattr(integrators, "fiber_done", None)
         if done is not None:
             done()  # every GI integration of this frame succeeded: its integrator may go back to the store
@@ -6972,6 +7033,7 @@ def _reduce_frame(
         metadata=dict(frame.metadata),
         corrected_image=corrected_image,
         angular_support_1d=angular_support_1d,
+        gi_corrections=gi_record,
     )
     if include_worker_thumbnail_prep:
         # Every execution backend must carry native threshold membership to
@@ -7359,6 +7421,77 @@ def _coerce_gi_2d_mode(mode: GI2DMode | str) -> GI2DMode:
         raise ValueError(f"unknown GI 2D mode {mode!r}; expected one of {allowed}") from exc
 
 
+def _gi_terms_key(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: tuple[int, ...]) -> tuple | None:
+    """The exact identity of a frame's GI correction terms, or None when the geometry identity cannot be proven
+    (a spline-distorted detector, or one whose configuration or geometry cannot be read)."""
+    import json  # noqa: PLC0415
+    detector = getattr(fi, "detector", None)
+    if detector is None or getattr(detector, "splineFile", None) or getattr(detector, "_splineFile", None):
+        return None
+    try:
+        config = json.dumps(detector.get_config(), sort_keys=True, default=str)
+        geometry = tuple(float(getattr(fi, name)) for name in
+                         ("dist", "poni1", "poni2", "rot1", "rot2", "rot3", "wavelength"))
+    except Exception:  # noqa: BLE001 - an unreadable identity simply disables reuse
+        return None
+    return (geometry, config, getattr(fi, "parallax", None) is not None, float(incident_angle),
+            float(gi.tilt_angle), int(gi.sample_orientation), str(gi.gi_exit_angle_convention), spec.digest(),
+            tuple(int(n) for n in shape[:2]))
+
+
+def _build_gi_terms(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: tuple[int, ...], *,
+                    role: str = "fiber") -> Any:
+    """Build a frame's GI correction terms on its fiber integrator, under the cold-geometry lock (pyFAI compiles
+    unit formulas when the pose changes)."""
+    from xrd_tools.corrections.grazing import gi_frame_terms  # noqa: PLC0415
+    with _PYFAI_COLD_GEOMETRY_LOCK:
+        return gi_frame_terms(spec, fi, theta_deg=float(incident_angle), tilt_deg=float(gi.tilt_angle),
+                              sample_orientation=int(gi.sample_orientation), shape=tuple(shape[:2]),
+                              exit_angle_convention=gi.gi_exit_angle_convention, role=role)
+
+
+def _frame_gi_terms(integrators: Any, spec: Any, fi: Any, incident_angle: float, gi: GIMode,
+                    shape: tuple[int, ...]) -> Any:
+    """The frame's terms through its provider's cache, or built directly for a provider without one."""
+    cached = getattr(integrators, "gi_terms", None)
+    if callable(cached):
+        return cached(spec, fi, incident_angle, gi, shape)
+    return _build_gi_terms(spec, fi, incident_angle, gi, shape)
+
+
+def _frame_gi_composed_flat(integrators: Any, terms: Any, user_flat: np.ndarray | None):
+    composed = getattr(integrators, "gi_composed_flat", None)
+    if callable(composed):
+        return composed(terms, user_flat)
+    from xrd_tools.corrections.grazing import corrected_weight_faults  # noqa: PLC0415
+    flat = (np.array(terms.optical, dtype=np.float32, copy=True) if user_flat is None
+            else np.asarray(user_flat, dtype=np.float64) * terms.optical)
+    return flat, corrected_weight_faults(user_flat, flat)
+
+
+def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, user_flat: np.ndarray | None,
+                 integrators: Any, *, refracted: bool = False) -> tuple[np.ndarray | None, np.ndarray | None, float, dict]:
+    """One GI output's (mask, flat, footprint factor, applied state) under the Run's corrections.
+
+    With an optical factor the horizon joins this output's mask and G joins a transient flat (the user flat x G);
+    with refraction alone only a refracted output takes the horizon. The footprint scales the producer's
+    normalization. The user flat, its cutoff mask and the monitor are never modified.
+    """
+    if terms is None:
+        return base_mask, user_flat, 1.0, {}
+    mask, flat = base_mask, user_flat
+    horizon = spec.optical or (spec.refraction and refracted)
+    if horizon and terms.horizon is not None:
+        mask = terms.horizon if base_mask is None else (base_mask | terms.horizon)
+    if spec.optical:
+        flat, faults = _frame_gi_composed_flat(integrators, terms, user_flat)
+        if np.any(faults & ~mask):
+            raise ValueError("a GI correction weight is nonpositive or not finite on an admitted pixel")
+    applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
+               "refraction": bool(spec.refraction and refracted), "horizon_excluded": bool(horizon)}
+    return mask, flat, float(terms.footprint_factor), applied
+
+
 def _resolve_gi_incident_angle(frame: Frame | None, gi: GIMode) -> float:
     if gi.incident_angle is not None:
         return float(gi.incident_angle)
@@ -7400,6 +7533,16 @@ def _gi_plan_extra(
     return extra
 
 
+def _gi_footprint_normalized(extra: dict[str, Any], footprint_factor: float) -> dict[str, Any]:
+    """``extra`` with the effective producer normalization (explicit extra, then the monitor, then unity) times
+    the GI footprint factor (GI-CORRECTIONS-1222); unchanged when there is no footprint correction."""
+    if footprint_factor == 1.0:
+        return extra
+    effective = extra.get("normalization_factor")
+    extra["normalization_factor"] = (1.0 if effective is None else float(effective)) * float(footprint_factor)
+    return extra
+
+
 def _run_gi_1d(
     image: np.ndarray,
     fi: Any,
@@ -7411,8 +7554,9 @@ def _run_gi_1d(
     normalization_factor: float | None,
     flat: np.ndarray | None = None,
     dark: np.ndarray | None = None,
+    footprint_factor: float = 1.0,
 ) -> IntegrationResult1D:
-    extra = _gi_plan_extra(plan, normalization_factor)
+    extra = _gi_footprint_normalized(_gi_plan_extra(plan, normalization_factor), footprint_factor)
     for name, value in (("flat", flat), ("dark", dark)):
         if value is not None:
             extra[name] = value
@@ -7487,8 +7631,9 @@ def _run_gi_2d(
     normalization_factor: float | None,
     flat: np.ndarray | None = None,
     dark: np.ndarray | None = None,
+    footprint_factor: float = 1.0,
 ) -> IntegrationResult2D:
-    extra = _gi_plan_extra(plan, normalization_factor)
+    extra = _gi_footprint_normalized(_gi_plan_extra(plan, normalization_factor), footprint_factor)
     for name, value in (("flat", flat), ("dark", dark)):
         if value is not None:
             extra[name] = value

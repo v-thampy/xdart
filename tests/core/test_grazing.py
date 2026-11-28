@@ -160,16 +160,19 @@ class TestGICorrectionStack:
         assert np.all(np.isfinite(n)) and np.all(n > 0)
 
     def test_floors_nonpositive_incidence(self):
-        """αi ≤ 0 must not yield ±inf / sign-flipped intensity (1/sin diverges at
-        0); both αi and αf are floored at 0.01°."""
+        """GI-CORRECTIONS-1222 (his "One model for all"): a nonpositive incidence refuses instead of being floored,
+        and an exit at or below the horizon is left out (NaN), never floored; the legacy absorption_path primitive
+        keeps its floor for its own callers."""
         pytest.importorskip("xrayutilities")
         from xrd_tools.corrections.grazing import absorption_path
+        from xrd_tools.corrections.optics import OpticalInputError
         gi = _stack()
         af = np.radians(np.array([0.1, 0.5, 1.0]))
         for ai_deg in (0.0, -0.3):
-            n = gi.gi_normalization(incident_angle_deg=ai_deg, alpha_f_rad=af)
-            assert np.all(np.isfinite(n)) and np.all(n > 0)
-        # absorption_path is finite + positive for a zero/negative incidence too
+            with pytest.raises(OpticalInputError, match="incidence"):
+                gi.gi_normalization(incident_angle_deg=ai_deg, alpha_f_rad=af)
+        n = gi.gi_normalization(incident_angle_deg=0.3, alpha_f_rad=np.radians(np.array([-0.2, 0.0, 0.5])))
+        assert np.all(np.isnan(n[:2])) and np.isfinite(n[2]) and n[2] > 0
         p = absorption_path(np.radians(0.0), np.radians(np.array([0.0, 0.5])))
         assert np.all(np.isfinite(p)) and np.all(p > 0)
 

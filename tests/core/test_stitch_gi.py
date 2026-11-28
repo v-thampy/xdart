@@ -168,7 +168,11 @@ class TestGIProvider:
         frame = next(pyfai_gi_q_frames(
             [_ring(0)], [_ai()], gi=gi, incident_angles_deg=[0.3],
         ))
-        assert all(np.all(np.isfinite(value)) for value in frame)
+        q, chi, signal, weight = frame
+        assert all(np.all(np.isfinite(value)) for value in (q, chi, signal))
+        # GI-CORRECTIONS-1222: pixels at or below the horizon are left out (NaN weight), never floored
+        assert np.all(np.isfinite(weight) | np.isnan(weight)) and np.all(weight[np.isfinite(weight)] > 0)
+        assert np.isfinite(weight).any()
         assert "qoop_A^-1" in requested
     def test_gi_all_off_equals_plain_provider(self):
         """A GICorrectionStack with every factor off (incl. refraction) must yield a

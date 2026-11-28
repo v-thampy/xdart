@@ -76,10 +76,20 @@ class OpticalMaterial:
     beta: float | None = None
     reference_energy_eV: float | None = None
     energy_policy: str = "literal"
+    #: A predefined xrayutilities crystal by name, for historical GICorrectionStack records only (the adapter);
+    #: new specs take a formula with a density, or typed delta and beta.
+    crystal: str | None = None
 
     def __post_init__(self) -> None:
         formula_given = self.formula is not None or self.density_g_cm3 is not None
         typed_given = self.delta is not None or self.beta is not None
+        if self.crystal is not None:
+            if formula_given or typed_given or self.reference_energy_eV is not None or self.energy_policy != "literal":
+                raise OpticalInputError("a historical crystal name takes no formula, density or typed values")
+            if not isinstance(self.crystal, str) or not self.crystal.strip():
+                raise OpticalInputError("the crystal name must be a non-empty text")
+            object.__setattr__(self, "crystal", self.crystal.strip())
+            return
         if formula_given and typed_given:
             raise OpticalInputError("give either a formula with a density, or delta and beta, not both")
         if not formula_given and not typed_given:
@@ -105,7 +115,9 @@ class OpticalMaterial:
 
     @property
     def kind(self) -> str:
-        """``"formula"`` or ``"typed"``."""
+        """``"formula"``, ``"typed"``, or ``"crystal"`` (a historical record's predefined crystal)."""
+        if self.crystal is not None:
+            return "crystal"
         return "formula" if self.formula is not None else "typed"
 
     @property
@@ -122,20 +134,20 @@ class OpticalMaterial:
         return {
             "schema": _SCHEMA, "version": _VERSION, "formula": self.formula, "density_g_cm3": self.density_g_cm3,
             "delta": self.delta, "beta": self.beta, "reference_energy_eV": self.reference_energy_eV,
-            "energy_policy": self.energy_policy,
+            "energy_policy": self.energy_policy, "crystal": self.crystal,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "OpticalMaterial":
         keys = {"schema", "version", "formula", "density_g_cm3", "delta", "beta", "reference_energy_eV",
-                "energy_policy"}
+                "energy_policy", "crystal"}
         if not isinstance(data, Mapping) or set(data) != keys:
             raise OpticalInputError("an optical-material record has an unsupported keyset")
         if data["schema"] != _SCHEMA or data["version"] != _VERSION:
             raise OpticalInputError("an optical-material record has an unsupported schema or version")
         return cls(formula=data["formula"], density_g_cm3=data["density_g_cm3"], delta=data["delta"],
                    beta=data["beta"], reference_energy_eV=data["reference_energy_eV"],
-                   energy_policy=data["energy_policy"])
+                   energy_policy=data["energy_policy"], crystal=data["crystal"])
 
 
 @dataclass(frozen=True)
@@ -196,9 +208,22 @@ def _formula_constants(formula: str, density_kg_m3: float, energy_eV: float) -> 
     return delta, beta, origin
 
 
+@lru_cache(maxsize=64)
+def _crystal_constants(name: str, energy_eV: float) -> tuple[float, float, str]:
+    xu = _xrayutilities()
+    material = getattr(xu.materials, name, None)
+    if material is None or not hasattr(material, "delta"):
+        raise OpticalInputError(f"{name!r} is not a predefined xrayutilities material; give a formula and density")
+    delta, beta = float(material.delta(energy_eV)), float(material.ibeta(energy_eV))
+    return delta, beta, f"xrayutilities {xu.__version__} (Kissel RTAB tables): predefined {name}, {energy_eV:g} eV"
+
+
 def optical_constants(material: OpticalMaterial, energy_eV: float) -> OpticalConstants:
     """Resolve ``material`` at ``energy_eV`` (a frame's admitted energy, in eV)."""
     energy = _finite_positive(energy_eV, "the energy (eV)")
+    if material.kind == "crystal":
+        delta, beta, origin = _crystal_constants(material.crystal, energy)
+        return OpticalConstants(delta=delta, beta=beta, energy_eV=energy, origin=origin)
     if material.kind == "formula":
         delta, beta, origin = _formula_constants(material.formula, material.density_kg_m3, energy)
         return OpticalConstants(delta=delta, beta=beta, energy_eV=energy, origin=origin)

@@ -189,7 +189,9 @@ class TestGiGridWeight:
             _header(), None, gi=GISettings(corrections=off, incident_angle_deg=0.3),
             wavelength_m=_wavelength_m(),
         )
-        assert w is not None and np.all(np.isfinite(w))
+        # GI-CORRECTIONS-1222: pixels at or below the horizon are left out (NaN; the gridder drops them)
+        assert w is not None and np.all(np.isfinite(w) | np.isnan(w)) and np.isfinite(w).any()
+        assert np.all(w[np.isfinite(w)] > 0)
 
     def test_gi_requires_exact_mapping_wavelength(self):
         pytest.importorskip("xrayutilities")
