@@ -605,6 +605,104 @@ def _leg_terms(leg: dict[str, np.ndarray], t: float) -> tuple[np.ndarray, list[t
     return amplitude, terms
 
 
+#: Below |lambda t| = 0.5 the product form (e^x - 1) / lambda loses digits; there the anchored expm1 form decides.
+_PRODUCT_FORM_MIN_KT = 0.5
+#: Beyond e^300 a separate exponential factor could under- or overflow (a thick film): the anchored form decides.
+_PRODUCT_FORM_MAX_EXP = 300.0
+
+
+def _phi_real(x: np.ndarray) -> np.ndarray:
+    """expm1(x) / x for real x, with its limit 1 at x = 0."""
+    small = np.abs(x) < 1.0e-8
+    safe = np.where(small, 1.0, x)
+    return np.where(small, 1.0 + x / 2.0, np.expm1(safe) / safe)
+
+
+def _real_exp_integral(mu: np.ndarray, lam: np.ndarray, t: float) -> np.ndarray:
+    """The integral over [0, t] of exp(mu + lam z) for real mu and lam, anchored as ``_exp_integral``."""
+    growing = lam > 0.0
+    x = np.where(growing, -lam, lam) * t
+    shift = np.where(growing, lam * t, 0.0)
+    return np.exp(mu + shift) * t * _phi_real(x)
+
+
+class _ExpTerm:
+    """One term c exp(mu + lam z) of a leg's |E(z)|^2, with exp(mu) and exp(lam t) evaluated once."""
+
+    __slots__ = ("c", "mu", "lam", "e_mu", "e_lam", "bounded")
+
+    @classmethod
+    def of(cls, c, mu, lam, t: float) -> "_ExpTerm":
+        term = cls()
+        term.c, term.mu, term.lam = c, mu, lam
+        with np.errstate(over="ignore", under="ignore"):
+            term.e_mu, term.e_lam = np.exp(mu), np.exp(lam * t)
+        term.bounded = ((np.abs(np.real(mu)) <= _PRODUCT_FORM_MAX_EXP)
+                        & (np.abs(np.real(lam)) * t <= _PRODUCT_FORM_MAX_EXP))
+        return term
+
+    def conj(self) -> "_ExpTerm":
+        term = _ExpTerm()
+        term.c, term.mu, term.lam = np.conj(self.c), np.conj(self.mu), np.conj(self.lam)
+        term.e_mu, term.e_lam, term.bounded = np.conj(self.e_mu), np.conj(self.e_lam), self.bounded
+        return term
+
+
+def _pair_integral(a: _ExpTerm, b: _ExpTerm, t: float) -> np.ndarray:
+    """c_a c_b times the integral over [0, t] of exp(mu_a + mu_b + (lam_a + lam_b) z).
+
+    The product form exp(mu_a) exp(mu_b) (exp(lam_a t) exp(lam_b t) - 1) / lam needs no transcendental per pair;
+    where |lam t| is small or a separate factor is unbounded, the anchored expm1 form gives the value instead.
+    """
+    lam = a.lam + b.lam
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        value = a.e_mu * b.e_mu * (a.e_lam * b.e_lam - 1.0) / lam
+    unsafe = (np.abs(lam) * t < _PRODUCT_FORM_MIN_KT) | ~(a.bounded & b.bounded)
+    if np.any(unsafe):
+        shape = np.broadcast(value, unsafe).shape
+        value = np.array(np.broadcast_to(value, shape), dtype=np.complex128)
+        where = np.nonzero(np.broadcast_to(unsafe, shape))
+        value[where] = _exp_integral(np.broadcast_to(a.mu + b.mu, shape)[where],
+                                     np.broadcast_to(lam, shape)[where], t)
+    return a.c * b.c * value
+
+
+def _leg_parts(leg: dict[str, np.ndarray], t: float):
+    """A regular leg's |E(z)|^2 = A [e^{-2bz} + |r|^2 e^{-4bt+2bz} + 2 Re(r e^{-2bt+2iat} e^{-2iaz})]: A, its two
+    real terms and its complex term (the conjugate is implied), each as (c, mu, lam)."""
+    q0, q1, q2, kappa = leg["q0"], leg["q1"], leg["q2"], leg["kappa"]
+    r01 = (q0 - q1) / (q0 + q1)
+    t01 = 2.0 * q0 / (q0 + q1)
+    r12 = (q1 - q2) / (q1 + q2)
+    amplitude = np.abs(t01 / (1.0 + r01 * r12 * np.exp(2j * kappa * t))) ** 2
+    a, b = kappa.real, kappa.imag
+    real = ((np.ones_like(b), np.zeros_like(b), -2.0 * b), (np.abs(r12) ** 2, -4.0 * b * t, 2.0 * b))
+    return amplitude, real, (r12, -2.0 * b * t + 2j * a * t, -2j * a)
+
+
+def _regular_field_sum(leg_i: dict[str, np.ndarray], leg_f: dict[str, np.ndarray], t: float) -> np.ndarray:
+    """The integral over the film of |E_i(z)|^2 |E_f(z)|^2 for regular legs (metres), exact.
+
+    The 4 x 4 term products pair into conjugates: 4 real integrals and 6 complex ones, twice their real part. A
+    per-frame incidence leg is one value, broadcast against the exit pixels.
+    """
+    amp_i, real_i, cplx_i = _leg_parts(leg_i, t)
+    amp_f, real_f, cplx_f = _leg_parts(leg_f, t)
+    total = 0.0
+    for c_i, mu_i, lam_i in real_i:
+        for c_f, mu_f, lam_f in real_f:
+            total = total + c_i * c_f * _real_exp_integral(mu_i + mu_f, lam_i + lam_f, t)
+    terms_i = [_ExpTerm.of(c + 0j, mu + 0j, lam + 0j, t) for c, mu, lam in real_i]
+    terms_f = [_ExpTerm.of(c + 0j, mu + 0j, lam + 0j, t) for c, mu, lam in real_f]
+    wave_i, wave_f = _ExpTerm.of(*cplx_i, t), _ExpTerm.of(*cplx_f, t)
+    acc = _pair_integral(wave_i, wave_f, t) + _pair_integral(wave_i, wave_f.conj(), t)
+    for term in terms_i:
+        acc = acc + _pair_integral(term, wave_f, t)
+    for term in terms_f:
+        acc = acc + _pair_integral(wave_i, term, t)
+    return amp_i * amp_f * (total + 2.0 * acc.real)
+
+
 def _critical_polynomial(leg: dict[str, np.ndarray], t: float) -> tuple[float, np.ndarray]:
     """|E(z)|^2 of a lossless critical leg as |C|^2 * (p0 + p1 z + p2 z^2)."""
     q0, q2, k0 = complex(leg["q0"]), complex(leg["q2"]), leg["k0"]
@@ -655,9 +753,10 @@ def film_field_factor(
     (which needs a thickness) the two are one linked calculation of the integral over the film of
     |E(z; ai)|^2 |E(z; af)|^2. A semi-infinite film with zero total damping diverges and refuses.
     """
-    ai = _admitted_angles(alpha_i_rad, "incidence")
+    incidence = _admitted_angles(alpha_i_rad, "incidence")
     af = _admitted_angles(alpha_f_rad, "exit angle")
-    ai, af = np.broadcast_arrays(ai, af)
+    one_incidence = incidence.ndim == 0  # a frame's call: one incidence for every exit pixel
+    ai, af = np.broadcast_arrays(incidence, af)
     scalar = ai.ndim == 0
     ai, af = np.atleast_1d(ai), np.atleast_1d(af)
     t = _thickness(thickness_m)
@@ -684,26 +783,21 @@ def film_field_factor(
             else:
                 factor = factor * (1.0e9 * t * np.real(_phi(-damping * t)))
         return float(factor[0]) if scalar else factor
-    legs_i = _leg(ai, film, t, substrate)
+    legs_i = _leg(np.atleast_1d(incidence) if one_incidence else ai, film, t, substrate)
     legs_f = _leg(af, film, t, substrate)
     critical_i = np.abs(legs_i["kappa"]) * t < _CRITICAL_KT
     critical_f = np.abs(legs_f["kappa"]) * t < _CRITICAL_KT
     regular = ~(critical_i | critical_f)
     total = np.zeros(ai.shape, dtype=np.float64)
+
+    def at(legs, where):
+        return {k: (v[where] if isinstance(v, np.ndarray) else v) for k, v in legs.items()}
     if np.any(regular):
-        pick = {k: (v[regular] if isinstance(v, np.ndarray) else v) for k, v in legs_i.items()}
-        pick_f = {k: (v[regular] if isinstance(v, np.ndarray) else v) for k, v in legs_f.items()}
-        amp_i, terms_i = _leg_terms(pick, t)
-        amp_f, terms_f = _leg_terms(pick_f, t)
-        acc = np.zeros(amp_i.shape, dtype=np.complex128)
-        for c_i, mu_i, lam_i in terms_i:
-            for c_f, mu_f, lam_f in terms_f:
-                acc = acc + c_i * c_f * _exp_integral(mu_i + mu_f, lam_i + lam_f, t)
-        total[regular] = amp_i * amp_f * acc.real
+        total[regular] = _regular_field_sum(legs_i if one_incidence else at(legs_i, regular), at(legs_f, regular), t)
     for index in zip(*np.nonzero(~regular)):
-        leg_i = {k: (v[index] if isinstance(v, np.ndarray) else v) for k, v in legs_i.items()}
-        leg_f = {k: (v[index] if isinstance(v, np.ndarray) else v) for k, v in legs_f.items()}
-        total[index] = _mixed_critical_integral(leg_i, leg_f, bool(critical_i[index]), bool(critical_f[index]), t)
+        own = (0,) if one_incidence else index
+        total[index] = _mixed_critical_integral(at(legs_i, own), at(legs_f, index), bool(critical_i[own]),
+                                                bool(critical_f[index]), t)
     out = total * 1.0e9
     return float(out[0]) if scalar else out
 
