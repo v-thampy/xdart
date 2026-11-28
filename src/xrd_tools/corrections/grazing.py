@@ -373,6 +373,341 @@ class GISettings:
         )
 
 
+# ---------------------------------------------------------------------------
+# GI-CORRECTIONS-1222: the tilted pose, depth and the field in a film on a substrate
+# ---------------------------------------------------------------------------
+#
+# The fiber pose (theta, tilt) is pyFAI's: pitch theta, then roll tilt. In pyFAI's (beam, horizontal,
+# vertical) basis, after its transverse sample-orientation map, the sample normal is
+# n = (-sin theta cos t, -sin t, cos theta cos t). Every correction uses the PHYSICAL angles to that normal:
+# incidence asin(sin theta cos t) and exit asin(k_out . n) = asin(q_oop / k0 - sin theta cos t). At zero tilt
+# they equal the established exit-angle display axis (``physical_exit_angle_from_qoop``), which keeps its
+# convention (ledger GI-EXIT-ANGLE-TILT).
+#
+# A medium of index n = 1 - delta + i beta has q(alpha) = sqrt(sin^2 alpha - 2 delta + 2 i beta) on the passive
+# branch (Im q >= 0, Re q >= 0), so kz = k0 q. The film (thickness t) sits on an optional substrate; the field
+# in the film is anchored at the lower interface, E(z) = A [exp(i k z) + r12 exp(i k (2t - z))].
+
+#: Below this |k0 q1 t| a leg is taken at its lossless critical limit (the field is linear in depth there);
+#: the difference from the exact field is O((k0 q1 t)^2) < 1e-8.
+_CRITICAL_KT = 1.0e-4
+#: Above this |Im(k0 q1) t| the trigonometric field form would overflow; the exponential form is used.
+_THICK_IM_KT = 30.0
+
+
+def _optics_error(message: str) -> Exception:
+    from xrd_tools.corrections.optics import OpticalInputError  # noqa: PLC0415
+    return OpticalInputError(message)
+
+
+def _admitted_angles(alpha_rad: np.ndarray | float, name: str) -> np.ndarray:
+    alpha = np.asarray(alpha_rad, dtype=np.float64)
+    if alpha.size == 0 or not np.all(np.isfinite(alpha)) or np.any(alpha <= 0.0) or np.any(alpha >= np.pi / 2.0):
+        raise _optics_error(f"the {name} must lie strictly between 0 and 90 degrees")
+    return alpha
+
+
+def _thickness(thickness_m: Any) -> float | None:
+    if thickness_m is None:
+        return None
+    if isinstance(thickness_m, bool) or not isinstance(thickness_m, (int, float, np.floating, np.integer)):
+        raise _optics_error("the film thickness must be a positive finite length")
+    value = float(thickness_m)
+    if not np.isfinite(value) or value <= 0.0:
+        raise _optics_error("the film thickness must be a positive finite length")
+    return value
+
+
+def _same_energy(film: Any, substrate: Any) -> None:
+    if substrate is not None and not np.isclose(film.energy_eV, substrate.energy_eV, rtol=1e-12, atol=0.0):
+        raise _optics_error("the film and substrate optical constants must be at the same energy")
+
+
+def sample_normal(theta_rad: float, tilt_rad: float) -> np.ndarray:
+    """The sample normal of the fiber pose in pyFAI's (beam, horizontal, vertical) basis."""
+    theta, tilt = float(theta_rad), float(tilt_rad)
+    return np.array((-np.sin(theta) * np.cos(tilt), -np.sin(tilt), np.cos(theta) * np.cos(tilt)))
+
+
+def physical_incidence(theta_rad: float, tilt_rad: float) -> float:
+    """The physical incidence asin(sin theta cos tilt) of a fiber pose (theta and tilt in radians)."""
+    return float(np.arcsin(np.sin(float(theta_rad)) * np.cos(float(tilt_rad))))
+
+
+def physical_exit_from_qoop(
+    q_oop_per_A: np.ndarray | float,
+    *,
+    theta_rad: float,
+    tilt_rad: float,
+    wavelength_m: float,
+) -> np.ndarray:
+    """The physical exit angle asin(q_oop / k0 - sin theta cos tilt) for pyFAI's q_oop (inverse Angstrom).
+
+    ``wavelength_m`` is the frame integrator's (mapping) wavelength. Non-finite inputs and materially
+    impossible arcsine arguments refuse; only last-bit roundoff at +/-1 is clamped.
+    """
+    wavelength = float(wavelength_m)
+    if not np.isfinite(wavelength) or wavelength <= 0.0:
+        raise ValueError("GI exit-angle wavelength must be a positive finite value")
+    q_oop = np.asarray(q_oop_per_A, dtype=np.float64)
+    if not np.all(np.isfinite(q_oop)) or not np.isfinite(theta_rad) or not np.isfinite(tilt_rad):
+        raise ValueError("GI exit-angle q-oop, incidence and tilt must be finite")
+    k0_per_A = 2.0 * np.pi / (wavelength * 1.0e10)
+    argument = q_oop / k0_per_A - np.sin(float(theta_rad)) * np.cos(float(tilt_rad))
+    if np.any((argument < -1.0 - _ASIN_ROUNDOFF_ATOL) | (argument > 1.0 + _ASIN_ROUNDOFF_ATOL)):
+        raise ValueError("GI exit-angle asin argument is outside the physical domain")
+    return np.arcsin(np.clip(argument, -1.0, 1.0))
+
+
+def passive_q(alpha_rad: np.ndarray | float, delta: float, beta: float) -> np.ndarray:
+    """q = sqrt(sin^2 alpha - 2 delta + 2 i beta) on the passive branch (Im q >= 0, Re q >= 0)."""
+    s = np.sin(np.asarray(alpha_rad, dtype=np.float64))
+    q = np.sqrt((s * s - 2.0 * float(delta)) + 2j * float(beta))
+    flip = (q.imag < 0.0) | ((q.imag == 0.0) & (q.real < 0.0))
+    return np.where(flip, -q, q)
+
+
+def fresnel_transmission(alpha_rad: np.ndarray | float, constants: Any) -> np.ndarray:
+    """The air-to-film amplitude transmission 2 sin alpha / (sin alpha + q) (exact, not small-angle)."""
+    alpha = _admitted_angles(alpha_rad, "angle")
+    s = np.sin(alpha)
+    return 2.0 * s / (s + passive_q(alpha, constants.delta, constants.beta))
+
+
+def penetration_depth_1e(alpha_rad: np.ndarray | float, constants: Any) -> np.ndarray | float:
+    """The 1/e intensity depth of the transmitted beam along the normal, 1 / (2 k0 Im q), in metres.
+
+    Single interface, film material. A lossless propagating leg (Im q = 0) gives infinity: unbounded in this
+    model. Near and below the critical angle the value is a model-dependent estimate.
+    """
+    alpha = _admitted_angles(alpha_rad, "angle")
+    damping = 2.0 * constants.k0_per_m * passive_q(alpha, constants.delta, constants.beta).imag
+    with np.errstate(divide="ignore"):
+        depth = np.where(damping > 0.0, 1.0 / damping, np.inf)
+    return float(depth) if np.ndim(depth) == 0 else depth
+
+
+def scattering_depth(alpha_i_rad: np.ndarray | float, alpha_f_rad: np.ndarray | float, constants: Any):
+    """The 1/e depth of the scattered intensity, 1 / (2 k0 (Im q_i + Im q_f)), in metres (infinite if lossless)."""
+    ai = _admitted_angles(alpha_i_rad, "incidence")
+    af = _admitted_angles(alpha_f_rad, "exit angle")
+    damping = 2.0 * constants.k0_per_m * (passive_q(ai, constants.delta, constants.beta).imag
+                                          + passive_q(af, constants.delta, constants.beta).imag)
+    with np.errstate(divide="ignore"):
+        depth = np.where(damping > 0.0, 1.0 / damping, np.inf)
+    return float(depth) if np.ndim(depth) == 0 else depth
+
+
+def _leg(alpha: np.ndarray, film: Any, thickness: float, substrate: Any) -> dict[str, np.ndarray]:
+    k0 = film.k0_per_m
+    q0 = np.sin(alpha).astype(np.complex128)
+    q1 = passive_q(alpha, film.delta, film.beta)
+    q2 = passive_q(alpha, substrate.delta, substrate.beta)
+    return {"k0": k0, "q0": q0, "q1": q1, "q2": q2, "kappa": k0 * q1}
+
+
+def film_field(z_m: np.ndarray | float, alpha_rad: float, film: Any, thickness_m: float, substrate: Any) -> np.ndarray:
+    """The complex field E(z) in the film (unit incident amplitude), z in metres down from the surface.
+
+    Stable for every q1: the trigonometric form 2 q0 [cos(k w) + i k0 q2 S(w)] / [(q0 + q2) cos(k t) -
+    i k0 (q0 q2 + q1^2) S(t)], w = z - t, S(x) = sin(k x) / k, which is finite at lossless critical incidence
+    (it becomes 2 q0 [1 - i k0 q2 (t - z)] / [q0 + q2 - i k0 q0 q2 t]); the exponential form, anchored at the
+    lower interface, for thick absorbing films. ``substrate`` None means index-matched below the film.
+    """
+    t = _thickness(thickness_m)
+    alpha = _admitted_angles(alpha_rad, "angle")
+    if alpha.ndim != 0:
+        raise ValueError("film_field takes one angle")
+    _same_energy(film, substrate)
+    leg = _leg(alpha, film, t, substrate if substrate is not None else film)
+    z = np.asarray(z_m, dtype=np.float64)
+    q0, q1, q2, kappa, k0 = leg["q0"], leg["q1"], leg["q2"], leg["kappa"], leg["k0"]
+    if abs(kappa.imag) * t > _THICK_IM_KT:
+        r01 = (q0 - q1) / (q0 + q1)
+        t01 = 2.0 * q0 / (q0 + q1)
+        r12 = (q1 - q2) / (q1 + q2)
+        amplitude = t01 / (1.0 + r01 * r12 * np.exp(2j * kappa * t))
+        return amplitude * (np.exp(1j * kappa * z) + r12 * np.exp(1j * kappa * (2.0 * t - z)))
+    w = z - t
+
+    def s_of(x):  # sin(kappa x) / kappa, exact x at kappa = 0
+        return x * np.sinc(kappa * x / np.pi)
+
+    numerator = np.cos(kappa * w) + 1j * k0 * q2 * s_of(w)
+    denominator = (q0 + q2) * np.cos(kappa * t) - 1j * k0 * (q0 * q2 + q1 * q1) * s_of(t)
+    return 2.0 * q0 * numerator / denominator
+
+
+def film_reflectivity(alpha_rad: np.ndarray | float, film: Any, thickness_m: float, substrate: Any) -> np.ndarray:
+    """The specular reflectivity |R|^2 of the film on the substrate (R = E(0) - 1, stable at critical)."""
+    alpha = _admitted_angles(alpha_rad, "angle")
+    values = [abs(film_field(np.array([0.0]), float(a), film, thickness_m, substrate)[0] - 1.0) ** 2
+              for a in np.ravel(alpha)]
+    out = np.asarray(values, dtype=np.float64).reshape(alpha.shape)
+    return float(out) if out.ndim == 0 else out
+
+
+def _phi(x: np.ndarray) -> np.ndarray:
+    """expm1(x) / x with its limit 1 at x = 0 (complex-safe; for Re x <= 0 or moderate x)."""
+    x = np.asarray(x, dtype=np.complex128)
+    small = np.abs(x) < 1.0e-8
+    safe = np.where(small, 1.0, x)
+    return np.where(small, 1.0 + x / 2.0, np.expm1(safe) / safe)
+
+
+def _exp_integral(mu: np.ndarray, lam: np.ndarray, t: float) -> np.ndarray:
+    """The integral over [0, t] of exp(mu + lam z), anchored at its non-growing endpoint.
+
+    For Re lam <= 0 it is exp(mu) t phi(lam t); otherwise exp(mu + lam t) t phi(-lam t), so no branch ever
+    exponentiates a growing argument.
+    """
+    mu, lam = np.broadcast_arrays(np.asarray(mu, dtype=np.complex128), np.asarray(lam, dtype=np.complex128))
+    out = np.empty(mu.shape, dtype=np.complex128)
+    growing = lam.real > 0.0
+    keep = ~growing
+    out[keep] = np.exp(mu[keep]) * t * _phi(lam[keep] * t)
+    out[growing] = np.exp(mu[growing] + lam[growing] * t) * t * _phi(-lam[growing] * t)
+    return out
+
+
+def _leg_terms(leg: dict[str, np.ndarray], t: float) -> tuple[np.ndarray, list[tuple]]:
+    """|E(z)|^2 of a regular leg as |A|^2 * sum_k c_k exp(mu_k + lam_k z)."""
+    q0, q1, q2, kappa = leg["q0"], leg["q1"], leg["q2"], leg["kappa"]
+    r01 = (q0 - q1) / (q0 + q1)
+    t01 = 2.0 * q0 / (q0 + q1)
+    r12 = (q1 - q2) / (q1 + q2)
+    amplitude = np.abs(t01 / (1.0 + r01 * r12 * np.exp(2j * kappa * t))) ** 2
+    a, b = kappa.real, kappa.imag
+    ones = np.ones_like(r12)
+    terms = [
+        (ones, np.zeros_like(r12), -2.0 * b + 0j),
+        (np.abs(r12) ** 2 + 0j, -4.0 * b * t + 0j, 2.0 * b + 0j),
+        (r12, -2.0 * b * t + 2j * a * t, -2j * a),
+        (np.conj(r12), -2.0 * b * t - 2j * a * t, 2j * a),
+    ]
+    return amplitude, terms
+
+
+def _critical_polynomial(leg: dict[str, np.ndarray], t: float) -> tuple[float, np.ndarray]:
+    """|E(z)|^2 of a lossless critical leg as |C|^2 * (p0 + p1 z + p2 z^2)."""
+    q0, q2, k0 = complex(leg["q0"]), complex(leg["q2"]), leg["k0"]
+    gamma = k0 * q2
+    scale = abs(2.0 * q0 / (q0 + q2 - 1j * k0 * q0 * q2 * t)) ** 2
+    g_i, g2 = gamma.imag, abs(gamma) ** 2
+    # |1 - i gamma (t - z)|^2 = 1 + 2 g_i w + |gamma|^2 w^2, w = t - z
+    p0 = 1.0 + 2.0 * g_i * t + g2 * t * t
+    p1 = -2.0 * g_i - 2.0 * g2 * t
+    p2 = g2
+    return scale, np.array([p0, p1, p2])
+
+
+def _moment(n: int, mu: complex, lam: complex, t: float) -> complex:
+    """The integral over [0, t] of z^n exp(mu + lam z), stable for every lam (n <= 4)."""
+    from math import comb, factorial  # noqa: PLC0415
+
+    def decaying(power: int, rate: complex) -> complex:  # integral of z^power exp(rate z), Re rate <= 0
+        x = rate * t
+        if abs(x) <= 8.0:
+            return t ** (power + 1) * sum(x ** m / (factorial(m) * (power + m + 1)) for m in range(80))
+        value = np.expm1(x) / rate
+        for k in range(1, power + 1):
+            value = (t ** k * np.exp(x) - k * value) / rate
+        return value
+
+    if lam.real <= 0.0:
+        return np.exp(mu) * decaying(n, lam)
+    total = sum(comb(n, k) * t ** (n - k) * (-1) ** k * decaying(k, -lam) for k in range(n + 1))
+    return np.exp(mu + lam * t) * total
+
+
+def film_field_factor(
+    alpha_i_rad: np.ndarray | float,
+    alpha_f_rad: np.ndarray | float,
+    *,
+    film: Any,
+    thickness_m: float | None = None,
+    substrate: Any = None,
+    fresnel: bool = True,
+    absorption: bool = True,
+) -> np.ndarray | float:
+    """The optical factor G for physical incidence and exit angles (radians), per pixel.
+
+    Joint Fresnel/absorption and absorption-only factors are in nanometres (the depth-integrated field
+    intensity product); Fresnel-only is dimensionless. Without a substrate the factors separate: Fresnel
+    |T(ai)|^2 |T(af)|^2, absorption Lambda (thick) or Lambda (1 - exp(-t / Lambda)) (finite). With a substrate
+    (which needs a thickness) the two are one linked calculation of the integral over the film of
+    |E(z; ai)|^2 |E(z; af)|^2. A semi-infinite film with zero total damping diverges and refuses.
+    """
+    ai = _admitted_angles(alpha_i_rad, "incidence")
+    af = _admitted_angles(alpha_f_rad, "exit angle")
+    ai, af = np.broadcast_arrays(ai, af)
+    scalar = ai.ndim == 0
+    ai, af = np.atleast_1d(ai), np.atleast_1d(af)
+    t = _thickness(thickness_m)
+    if substrate is not None and t is None:
+        raise _optics_error("a substrate needs a film thickness")
+    if substrate is not None and not (fresnel and absorption):
+        raise _optics_error("with a substrate, Fresnel transmission and absorption are one linked calculation")
+    _same_energy(film, substrate)
+    if not (fresnel or absorption):
+        out = np.ones(ai.shape, dtype=np.float64)
+        return float(out[0]) if scalar else out
+    if substrate is None:
+        factor = np.ones(ai.shape, dtype=np.float64)
+        if fresnel:
+            factor = factor * (np.abs(fresnel_transmission(ai, film)) ** 2 * np.abs(fresnel_transmission(af, film)) ** 2)
+        if absorption:
+            damping = 2.0 * film.k0_per_m * (passive_q(ai, film.delta, film.beta).imag
+                                             + passive_q(af, film.delta, film.beta).imag)
+            if t is None:
+                if np.any(damping <= 0.0):
+                    raise _optics_error("a semi-infinite film without absorption makes the depth integral diverge; "
+                                        "give a thickness or a nonzero beta")
+                factor = factor * (1.0e9 / damping)
+            else:
+                factor = factor * (1.0e9 * t * np.real(_phi(-damping * t)))
+        return float(factor[0]) if scalar else factor
+    legs_i = _leg(ai, film, t, substrate)
+    legs_f = _leg(af, film, t, substrate)
+    critical_i = np.abs(legs_i["kappa"]) * t < _CRITICAL_KT
+    critical_f = np.abs(legs_f["kappa"]) * t < _CRITICAL_KT
+    regular = ~(critical_i | critical_f)
+    total = np.zeros(ai.shape, dtype=np.float64)
+    if np.any(regular):
+        pick = {k: (v[regular] if isinstance(v, np.ndarray) else v) for k, v in legs_i.items()}
+        pick_f = {k: (v[regular] if isinstance(v, np.ndarray) else v) for k, v in legs_f.items()}
+        amp_i, terms_i = _leg_terms(pick, t)
+        amp_f, terms_f = _leg_terms(pick_f, t)
+        acc = np.zeros(amp_i.shape, dtype=np.complex128)
+        for c_i, mu_i, lam_i in terms_i:
+            for c_f, mu_f, lam_f in terms_f:
+                acc = acc + c_i * c_f * _exp_integral(mu_i + mu_f, lam_i + lam_f, t)
+        total[regular] = amp_i * amp_f * acc.real
+    for index in zip(*np.nonzero(~regular)):
+        leg_i = {k: (v[index] if isinstance(v, np.ndarray) else v) for k, v in legs_i.items()}
+        leg_f = {k: (v[index] if isinstance(v, np.ndarray) else v) for k, v in legs_f.items()}
+        total[index] = _mixed_critical_integral(leg_i, leg_f, bool(critical_i[index]), bool(critical_f[index]), t)
+    out = total * 1.0e9
+    return float(out[0]) if scalar else out
+
+
+def _mixed_critical_integral(leg_i: dict, leg_f: dict, crit_i: bool, crit_f: bool, t: float) -> float:
+    if crit_i and crit_f:
+        s_i, p_i = _critical_polynomial(leg_i, t)
+        s_f, p_f = _critical_polynomial(leg_f, t)
+        product = np.convolve(p_i, p_f)
+        return float(s_i * s_f * sum(c * t ** (n + 1) / (n + 1) for n, c in enumerate(product)))
+    critical, regular = (leg_i, leg_f) if crit_i else (leg_f, leg_i)
+    scale, poly = _critical_polynomial(critical, t)
+    reg = {k: np.asarray(v) for k, v in regular.items()}
+    amplitude, terms = _leg_terms(reg, t)
+    acc = 0.0 + 0.0j
+    for c, mu, lam in terms:
+        for n, p in enumerate(poly):
+            acc += complex(c) * p * _moment(n, complex(mu), complex(lam), t)
+    return float(scale * float(amplitude) * acc.real)
+
+
 __all__ = [
     "GICorrectionStack",
     "GISettings",
@@ -380,9 +715,19 @@ __all__ = [
     "LEGACY_GI_EXIT_ANGLE_CONVENTION",
     "absorption_path",
     "film_absorption",
+    "film_field",
+    "film_field_factor",
+    "film_reflectivity",
     "footprint_weight",
+    "fresnel_transmission",
     "fresnel_transmission_sq",
+    "passive_q",
+    "penetration_depth_1e",
     "physical_exit_angle_from_qoop",
+    "physical_exit_from_qoop",
+    "physical_incidence",
     "refracted_angle",
+    "sample_normal",
+    "scattering_depth",
     "validate_gi_exit_angle_convention",
 ]

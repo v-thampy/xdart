@@ -27,8 +27,8 @@ import numpy as np
 
 from xrd_tools.help_topics import GUIDE_DIR
 
-__all__ = ["GUIDE_CSS", "FIGURES", "render_guide", "strain_fit", "strain_scatter", "template_fit",
-           "williamson_hall", "write_guides"]
+__all__ = ["GUIDE_CSS", "FIGURES", "gi_depth", "gi_field", "gi_pose", "render_guide", "strain_fit",
+           "strain_scatter", "template_fit", "williamson_hall", "write_guides"]
 
 #: the stylesheet every guide carries (one source, so the guides never drift apart): xdart's plot colours, light and
 #: dark, offline system fonts
@@ -708,8 +708,93 @@ def strain_scatter() -> StrainFigure:
     return _strain_figure(43, 4.0, draw)
 
 
+# ---- GI-CORRECTIONS-1222: the grazing-incidence corrections guide ------------------------------------------------
+#: CXRO's delta and beta at 10 keV (Si 2.33 g/cm3; HfO2 9.68 g/cm3), typed so the figures never need xrayutilities
+_GI_ENERGY_EV = 10000.0
+_GI_SI = (4.88892465e-06, 7.37899413e-08)
+_GI_HFO2 = (1.51052745e-05, 1.90960441e-06)
+
+
+def _gi_constants(delta: float, beta: float):
+    from xrd_tools.corrections.optics import OpticalMaterial, optical_constants
+    return optical_constants(OpticalMaterial(delta=delta, beta=beta, reference_energy_eV=_GI_ENERGY_EV), _GI_ENERGY_EV)
+
+
+@dataclass(frozen=True)
+class GIDepthFigure:
+    critical_deg: float
+    floor_nm: float
+    svg: str
+
+
+def gi_depth() -> GIDepthFigure:
+    """Silicon's 1/e intensity depth against incidence at 10 keV (log scale), with the straight-path depth sin αi/μ,
+    the critical angle and the evanescent floor λ/(4παc), all from xdart's correction owner."""
+    from xrd_tools.corrections.grazing import penetration_depth_1e
+    si = _gi_constants(*_GI_SI)
+    alphas = np.linspace(0.01, 0.8, 159)
+    depth = penetration_depth_1e(np.radians(alphas), si) * 1e9
+    straight = np.sin(np.radians(alphas)) / si.mu_per_m * 1e9
+    floor = si.wavelength_m / (4.0 * np.pi * si.alpha_c_rad) * 1e9
+    critical = float(np.degrees(si.alpha_c_rad))
+    svg = _Svg(680, 300, "The one over e intensity depth of silicon at 10 keV against the incidence angle on a log scale, "
+                         "with the straight-path depth, the critical angle and the evanescent floor")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 0.8), (0.0, 4.0), nx=8, ny=4, xlabel="incidence αi (°)",
+                   ylabel="1/e depth (nm, log)", ylabels=False)
+    for exponent in range(5):
+        svg.text(69, frame.Y(exponent) + 4, f"{10 ** exponent:g}", anchor="end")
+    keep = straight >= 1.0
+    svg.path(frame.d(alphas[keep], np.log10(straight[keep])), "bgc")
+    svg.path(frame.d(alphas, np.log10(depth)), "fit")
+    svg.line(frame.X(critical), frame.Y(0.0), frame.X(critical), frame.Y(4.0), "marker")
+    svg.text(frame.X(critical) + 6, frame.Y(3.6), f"αc = {critical:.3f}°", "lab")
+    svg.line(76, frame.Y(np.log10(floor)), 660, frame.Y(np.log10(floor)), "half")
+    svg.text(654, frame.Y(np.log10(floor)) - 6, f"λ/(4παc) = {floor:.2f} nm", "note", "end")
+    svg.text(frame.X(0.42), frame.Y(1.2), "below αc the wave is evanescent: a few nm", "note")
+    return GIDepthFigure(critical, floor, svg.render())
+
+
+def gi_field() -> str:
+    """|E(z)|² in 20 nm of HfO2 on Si at 10 keV for three incidences, from xdart's film-field owner."""
+    from xrd_tools.corrections.grazing import film_field
+    film, substrate = _gi_constants(*_GI_HFO2), _gi_constants(*_GI_SI)
+    thickness = 20e-9
+    z = np.linspace(0.0, thickness, 201)
+    svg = _Svg(680, 300, "The field intensity in a 20 nanometre hafnium oxide film on silicon at 10 keV against depth, "
+                         "for an incidence below both critical angles, between them, and above both")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 20.0), (0.0, 2.5), nx=4, ny=5, xlabel="depth z in the film (nm)",
+                   ylabel="|E(z)|² / incident")
+    for angle, cls, label_z in ((0.15, "c2", 3.0), (0.30, "c1", 9.0), (0.45, "c3", 15.0)):
+        intensity = np.abs(film_field(z, np.radians(angle), film, thickness, substrate)) ** 2
+        svg.path(frame.d(z * 1e9, intensity), cls)
+        index = int(round(label_z / 20.0 * 200))
+        svg.text(frame.X(label_z), frame.Y(float(intensity[index])) - 7, f"αi = {angle:.2f}°", "lab")
+    svg.line(frame.X(20.0), frame.Y(0.0), frame.X(20.0), frame.Y(2.5), "marker")
+    svg.text(frame.X(19.6), frame.Y(2.3), "Si substrate", "note", "end")
+    return svg.render()
+
+
+def gi_pose() -> str:
+    """The physical incidence asin(sin θ cos t) of a pose with θ = 1° against its tilt t (xdart's pose owner)."""
+    from xrd_tools.corrections.grazing import physical_incidence
+    tilts = np.linspace(0.0, 30.0, 121)
+    physical = np.array([np.degrees(physical_incidence(np.radians(1.0), np.radians(t))) for t in tilts])
+    svg = _Svg(680, 260, "The physical incidence of a sample pitched by one degree against its tilt, falling below the "
+                         "pitch as the tilt grows")
+    frame = _frame(svg, (76, 16, 584, 182), (0.0, 30.0), (0.85, 1.0), nx=6, ny=3, xlabel="tilt t (°)",
+                   ylabel="incidence (°)")
+    svg.line(76, frame.Y(1.0), 660, frame.Y(1.0), "half")
+    svg.text(654, frame.Y(1.0) + 16, "θ = 1° (the pose's pitch)", "note", "end")
+    svg.path(frame.d(tilts, physical), "fit")
+    seven = float(np.degrees(physical_incidence(np.radians(1.0), np.radians(7.0))))
+    svg.add("circle", {"cx": _f(frame.X(7.0)), "cy": _f(frame.Y(seven)), "r": "3.6", "class": "pt"})
+    svg.text(frame.X(7.0) + 8, frame.Y(seven) + 18, f"t = 7°: {seven:.5f}°", "lab")
+    return svg.render()
+
+
 #: each figure's builder, by the name its marker carries
 FIGURES = {
+    "gi-depth": lambda: gi_depth().svg, "gi-field": gi_field, "gi-pose": gi_pose,
     "measures": _measures, "williamson-hall": lambda: williamson_hall().svg, "anatomy": _anatomy,
     "profiles": _profiles, "template": lambda: template_fit().svg, "weights": _weights,
     "pattern": _pattern, "widths": _widths, "texture": _texture, "mixture": _mixture,

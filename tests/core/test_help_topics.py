@@ -16,6 +16,8 @@ IDS = (
     "strain.sin2psi",
     # NEXT-128-WINDOW-POLISH item 11 (2026-11-03): the fit windows' Source card, appended.
     "fit.source",
+    # GI-CORRECTIONS-1222 stage 1 (2026-11-28): the grazing-incidence optics and depth topics, appended.
+    "gi_corrections.optics", "gi_corrections.depth",
 )
 CODES = (
     "ROI_RAW_UNAVAILABLE", "ROI_RAW_SHAPE_INVALID", "ROI_PREVIEW_LIMIT_EXCEEDED",
@@ -49,6 +51,8 @@ def test_six_immutable_topics_cover_the_frozen_scientific_questions():
         ("uncertainties", "σ", "weights", "unweighted"),
         ("sin²ψ", "d0", "ψ*", "branch", "equibiaxial", "elastic", "apparent", "χ²"),
         ("Int's display", "NeXus", ".xye", "frame", "Batch", "stored", "display-only", "notebook"),
+        ("δ", "β", "formula", "density", "xrayutilities", "1 eV", "edge", "critical angle"),
+        ("1/e", "normal", "evanescent", "λ/(4παc)", "estimate", "substrate", "tilt"),
     )
     for topic, words in zip(TOPICS, concepts, strict=True):
         assert get_topic(topic.identifier) is topic

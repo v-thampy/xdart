@@ -999,6 +999,98 @@ xrd_tools/analysis/fit_sources.py — IntResultRows, int_frame_snapshot and
 xye_fit_snapshot.
 xrd_tools/notebooks/inputs.py — the int_1d notebook source.
 """),
+    HelpTopic("gi_corrections.optics", "Grazing incidence: the film's optics and critical angle", """Purpose
+Describe the film (and, optionally, its substrate) by its refractive index
+n = 1 − δ + iβ, which sets the critical angle, the depth the beam reaches and
+every grazing-incidence correction. The illustrated guide explains the physics.
+
+Required inputs
+Either a chemical formula with a density (δ and β then come from
+xrayutilities' tables at each frame's energy), or δ and β typed with the
+energy they hold at. A thickness is optional; a substrate needs one.
+
+Steps
+1. Enter the film's formula and density (g/cm³), or type δ and β.
+2. For typed values, keep the reference energy at the Run's energy (the
+   default) or type the energy the values hold at.
+3. Optionally give the film thickness, and the substrate's formula and
+   density or typed δ and β.
+4. Read the critical angle αc = √(2δ) and any near-edge notice before
+   turning on a correction.
+
+Units and conventions
+Density in g/cm³; energy in eV; δ and β dimensionless; αc in degrees. The
+linear absorption coefficient is μ = 4πβ/λ.
+
+Assumptions
+Flat, sharp interfaces; a homogeneous film. Tabulated values ignore edge fine
+structure, so within 100 eV of an absorption edge they are estimates.
+
+Expected observations
+αc of a few tenths of a degree at 10 keV (Si 0.18°, HfO2 0.31°), shrinking as
+the energy rises.
+
+Diagnostics
+A formula without xrayutilities refuses (install xdart[rsm], or type δ and β).
+Typed values refuse a frame more than 1 eV from their reference energy.
+
+Common mistakes and corrective actions
+Typing δ and β taken at another energy: they hold only within 1 eV of it.
+Trusting tabulated values on an absorption edge (HfO2 at 11.27 keV sits on
+hafnium's L1 edge): use measured δ and β there. Entering a crystal's name
+instead of its formula: xdart looks nothing up by name.
+
+Worked example
+Si, 2.33 g/cm³, at 10 keV (xrayutilities): δ ≈ 4.89 × 10⁻⁶ and β ≈ 7.6 × 10⁻⁸,
+so the critical angle is 0.179° and μ ≈ 77 cm⁻¹ (CXRO's tables give β 3 % lower).
+
+References
+xrd_tools/corrections/optics.py — OpticalMaterial, optical_constants and the
+near-edge check.
+xrd_tools/corrections/grazing.py — the field in a film on a substrate.
+"""),
+    HelpTopic("gi_corrections.depth", "Grazing incidence: how deep the beam reaches", """Purpose
+Estimate the depth a grazing-incidence measurement probes: the 1/e intensity
+depth of the transmitted beam, measured along the surface normal.
+
+Required inputs
+The film's optics (formula and density, or typed δ and β) and the incidence.
+With a tilted sample the physical incidence asin(sin θ · cos tilt) is used.
+
+Steps
+1. Give the film's optics.
+2. Read the depth at the incidence; for a scan over incidence or a tilted
+   sample, it is reported per frame.
+
+Units and conventions
+Depth in nm (recorded in m). Single interface, the film's own material.
+
+Assumptions
+A flat, sharp, semi-infinite surface. Near and below the critical angle the
+value is a model-dependent estimate. With a thickness, a depth at least as
+large as the film means the beam reaches the substrate; it does not certify
+the substrate's contribution.
+
+Expected observations
+Below αc the wave is evanescent: a floor λ/(4παc) of a few nm (Si at 10 keV:
+3.2 nm). A sharp rise at αc, and the straight-path depth sin αi/μ well above it.
+
+Diagnostics
+A lossless leg above αc has no 1/e depth in this model: it is reported as
+unbounded.
+
+Common mistakes and corrective actions
+Reading the depth of the recorded θ for a tilted sample: the physical
+incidence is smaller. Taking a depth larger than the film as the substrate's
+contribution: the depth is a 1/e comparison, not a signal model.
+
+Worked example
+Si at 10 keV with CXRO's δ and β: 3.8 nm at 0.1° (the floor is 3.2 nm), about
+34 nm at αc = 0.179°, and 0.56 µm at 0.3°, as the illustrated guide shows.
+
+References
+xrd_tools/corrections/grazing.py — penetration_depth_1e and scattering_depth.
+"""),
 )
 
 
@@ -1015,7 +1107,9 @@ _FIGURES = {
 #: that the Help window's Illustrated guide opens in the system browser, from any of the tool's topics (a section's
 #: "?" or F1; NEXT-128-WINDOW-POLISH retired the tool windows' top "?"). Its figures are drawn by
 #: xrd_tools.guide_figures from xdart's own models.
-_GUIDES = {"peak-fit": "peak-fit.html", "phase-analysis": "phase-analysis.html", "strain": "strain.html"}
+_GUIDES = {"peak-fit": "peak-fit.html", "phase-analysis": "phase-analysis.html", "strain": "strain.html",
+           # GI-CORRECTIONS-1222: the grazing-incidence corrections (optics, depth, intensity, footprint, refraction)
+           "gi_corrections": "gi_corrections.html"}
 #: The family of the topics the fit windows share (the Source card's "fit.source"): no one tool owns them, so they name
 #: no guide, and the Help window offers the guide of the tool window it was opened from (NEXT-129-SOURCE-GUIDE).
 SHARED_FAMILY = "fit"

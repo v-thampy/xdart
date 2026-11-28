@@ -19,10 +19,13 @@ GUIDES = {"peak-fit.html": ("peak-fit.model", "peak-fit.background", "peak-fit.p
           "phase-analysis.html": ("phase-analysis.phases", "phase-analysis.peak-shape", "phase-analysis.background",
                                   "phase-analysis.constraints", "phase-analysis.batch"),
           # NEXT-128-HELP-FOLLOWUPS (the maintainer's "Strain guide"): the Strain window (stage 2) mounts it too
-          "strain.html": ("strain.sin2psi",)}
+          "strain.html": ("strain.sin2psi",),
+          # GI-CORRECTIONS-1222 G1 (stage 1: optics, depth, the film field and the tilted pose)
+          "gi_corrections.html": ("gi_corrections.optics", "gi_corrections.depth")}
 FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles", "template", "weights"),
            "phase-analysis.html": ("pattern", "widths", "texture", "mixture"),
-           "strain.html": ("sin2psi", "scatter")}
+           "strain.html": ("sin2psi", "scatter"),
+           "gi_corrections.html": ("gi-depth", "gi-field", "gi-pose")}
 
 
 def _figures():
@@ -111,3 +114,17 @@ def test_g6_the_strain_figures_compute_with_the_strain_owner():
     assert abs(fit.psi_star_deg - np.degrees(np.arcsin(np.sqrt(2 * nu / (1 + nu))))) < 0.05  # sin2psi* = 2nu/(1+nu)
     scatter = figures.strain_scatter()
     assert scatter.reduced_chi_squared > 4 and "excess scatter" in scatter.notice
+
+
+def test_g6_the_gi_figures_compute_with_the_correction_owner():
+    """GI-CORRECTIONS-1222 G1: the guide's numbers come from xdart's grazing-incidence owner, not from the page."""
+    import numpy as np
+    from xrd_tools.corrections.grazing import penetration_depth_1e, physical_incidence
+    figures = _figures()
+    depth = figures.gi_depth()
+    si = figures._gi_constants(*figures._GI_SI)
+    assert abs(depth.critical_deg - np.degrees(np.sqrt(2.0 * si.delta))) < 1e-12
+    assert abs(depth.floor_nm - penetration_depth_1e(np.radians(1e-4), si) * 1e9) < 0.01  # the evanescent floor
+    text = (ROOT / "src" / "xrd_tools" / "assets" / "help" / "gi_corrections.html").read_text(encoding="utf-8")
+    assert f"{np.degrees(physical_incidence(np.radians(1.0), np.radians(7.0))):.5f}" in figures.gi_pose()
+    assert "0.99255" in text
