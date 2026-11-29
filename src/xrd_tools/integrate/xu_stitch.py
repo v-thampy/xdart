@@ -707,6 +707,19 @@ class XuPowderQFrameLease:
             np.negative(chi, out=chi)
         return np.degrees(chi, out=chi)
 
+    def scattered_rays(self, wavelength_A: float, beam) -> np.ndarray:
+        """Each pixel's elastic scattered direction k_in + q/k0 (..., 3) in the lab, from the q this lease holds at
+        ``wavelength_A`` (the XU mapping wavelength, as ``polarization``): a corrected GI Stitch's own lab rays."""
+        if self._released:
+            raise RuntimeError("XU q-frame lease is released")
+        k0 = 2.0 * np.pi / float(wavelength_A)
+        beam = np.asarray(beam, dtype=np.float64)
+        rays = np.empty(self._values[0].shape + (3,), dtype=np.float64)
+        for axis, component in enumerate(self._values):
+            np.divide(component, k0, out=rays[..., axis])
+            rays[..., axis] += beam[axis]
+        return rays
+
     def gi_coordinates(self, normal, axis) -> tuple[np.ndarray, np.ndarray]:
         """(q_ip, q_oop) for the sample normal ``normal`` in the lab and the q_ip sign ``axis``
         (see ``stitch_gi``)."""
@@ -837,6 +850,33 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
     return low, high
 
 
+#: The incident beam of psic's SURFACE frame, the one frame GI takes (``incident_beam`` [0, 1, 0]).
+_SURFACE_BEAM = (0.0, 1.0, 0.0)
+
+
+def _xu_corrected_weights(lease, normal, correction, weights, valid):
+    """A corrected XU GI frame's weights and valid pixels (GI-CORRECTIONS-1222 T2a, T2b): the producer weight times
+    f.G from the frame's own lab rays (its lease's elastic q) and its circles' surface normal, the horizon left out;
+    the signal keeps its monitor or foil divisor. A weight the factors made invalid on an eligible pixel refuses."""
+    from xrd_tools.corrections.grazing import gi_frame_terms_from_rays
+    spec, theta_deg, tilt_deg, energy_eV, wavelength_A = correction
+    bound = spec.bound(energy_eV) if spec.needs_reference_energy else spec
+    rays = lease.scattered_rays(wavelength_A, _SURFACE_BEAM) if bound.needs_exit_angles else None
+    terms = gi_frame_terms_from_rays(bound, rays, normal, _SURFACE_BEAM, theta_deg=theta_deg, tilt_deg=tilt_deg,
+                                     energy_eV=energy_eV, shape=valid.shape, role="xu_stitch")
+    del rays
+    factor = (float(terms.footprint_factor) if terms.optical is None
+              else terms.optical * np.float64(terms.footprint_factor))
+    corrected = np.multiply(weights, factor, dtype=np.float64)
+    if terms.horizon is not None:
+        valid = valid & ~terms.horizon
+    newly = valid & np.isfinite(weights) & (weights > 0) & ~(np.isfinite(corrected) & (corrected > 0))
+    if np.any(newly):
+        raise XuStitchScienceRefused("GI_CORRECTION_WEIGHT_INVALID",
+                                     "a GI correction weight is nonpositive or not finite on an admitted pixel")
+    return corrected, valid, terms
+
+
 def _xu_frame_arrays(
     source,
     label: int,
@@ -861,6 +901,7 @@ def _xu_frame_arrays(
     map_unit: str | None = None,
     chi_window: tuple[float, float] | None = None,
     point_images: bool = False,
+    gi_correction: tuple | None = None,
 ) -> tuple[dict, list]:
     """One frame's pixels and coordinates for its histograms (``_xu_frame_histograms``): every
     xrayutilities call of the frame, made on the thread its runtime session belongs to, whose lease is
@@ -947,6 +988,10 @@ def _xu_frame_arrays(
         if weights is not solid:
             owned_refs.append(weakref.ref(weights))
         factor = None
+        if gi_correction is not None:  # f.G into the producer weight, the horizon out (the frame's normal: the cuts')
+            weights, valid, _terms = _xu_corrected_weights(lease, gi_cuts[0], gi_correction, weights, valid)
+            _terms = None
+            owned_refs.extend((weakref.ref(weights), weakref.ref(valid)))
         if gi_cuts is not None:
             q_ip, q_oop = lease.gi_coordinates(gi_cuts[0], gi_cuts[1])
             owned_refs.extend((weakref.ref(q_ip), weakref.ref(q_oop)))
@@ -1711,6 +1756,7 @@ def run_xu_hist_stitch_1d(
             map_edges = (np.linspace(*map_bounds, map_grid[0] + 1, dtype=np.float64),
                          np.linspace(*chi_range, map_grid[1] + 1, dtype=np.float64))
         gi_cuts = [None] * len(frame_inputs)
+        gi_corrections = [None] * len(frame_inputs)
         gi_edges = {}
         gi_map_edges = ()
         if gi is not None:
@@ -1730,6 +1776,11 @@ def run_xu_hist_stitch_1d(
                 np.linspace(*gi_bins["q_ip"], map_grid[0] + 1, dtype=np.float64),
                 np.linspace(*gi_bins["q_oop"], map_grid[1] + 1, dtype=np.float64)),)
             gi_cuts = [(normal, axis, cuts, *gi_map_edges) for normal, axis in zip(normals, axes)]
+            if getattr(gi, "corrections", None) is not None:
+                # the optics at the calibrated acquisition energy (its own selection, never the projection's)
+                optics_energy = float(acquisition["energy_eV"] if metadata_energy_eV is None else metadata_energy_eV)
+                gi_corrections = [(gi.corrections, *gi.pyfai_angles(normal), optics_energy,
+                                   float(geometry.projection.runtime_xu_wavelength_A)) for normal in normals]
         if preview is not None and allocated is None:
             revalidate_xu_stitch_calibration(receipt)
             preview.observe(footprint, automatic)
@@ -1771,6 +1822,7 @@ def run_xu_hist_stitch_1d(
                 map_unit=map_unit,
                 chi_window=azimuth_range_1d,
                 point_images=point_images[index],
+                gi_correction=gi_corrections[index],
             )
 
         def compute(index, arrays, owned_refs):

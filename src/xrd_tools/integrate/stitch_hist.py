@@ -334,8 +334,11 @@ def pyfai_gi_q_frames(
     but applies a :class:`~xrd_tools.corrections.grazing.GICorrectionStack`.
 
     Per pixel: the GI intensity factors (footprint·Fresnel·absorption) multiply into
-    the ``Σnorm`` weight via ``gi.gi_normalization``; if ``gi.refraction`` the q-map
-    is rewritten by ``gi.refract_q`` (a position correction).  The per-pixel exit
+    the ``Σnorm`` weight once, as Int's terms of the stack's shared spec (``gi.to_spec()``) at the
+    frame's pose (GI-CORRECTIONS-1222 T2a, T2b: the physical incidence asin(sin θ cos t) and exit
+    angles of the pose projection, the optics at the stack's own ``energy_eV``; a newly invalid weight
+    on an eligible pixel refuses); ``gi.gi_normalization`` is not also applied. If ``gi.refraction``
+    the q-map is rewritten (a position correction).  The per-pixel exit
     angle αf is reconstructed by xdart from pyFAI's q-oop map and the exact
     frame-integrator wavelength.  pyFAI's version-specific exit-angle map is
     deliberately not consulted.  Per-frame αi (degrees) is
@@ -352,7 +355,8 @@ def pyfai_gi_q_frames(
     import pyFAI.units as U  # noqa: PLC0415
     from xrd_tools.corrections.grazing import (  # noqa: PLC0415
         GI_EXIT_ANGLE_CONVENTION,
-        physical_exit_angle_from_qoop,
+        corrected_weight_faults,
+        gi_frame_terms,
         validate_gi_exit_angle_convention,
     )
 
@@ -372,6 +376,9 @@ def pyfai_gi_q_frames(
 
     tilt_rad = float(np.radians(tilt_deg))
     so = int(sample_orientation)
+    spec = gi.to_spec()  # the stack's shared spec: the one set of factors this adapter applies
+    if spec.optical and gi.energy_eV is None:
+        raise ValueError("GICorrectionStack.energy_eV is required")
     count = 0
     for i, ai, img, mon in _iter_image_integrator_pairs(
         images, integrators, normalization, who="pyfai_gi_q_frames"
@@ -390,11 +397,10 @@ def pyfai_gi_q_frames(
         qoop_u = U.get_unit_fiber("qoop_A^-1", incident_angle=air,
                                   tilt_angle=tilt_rad, sample_orientation=so)
         q_oop = np.asarray(fi.array_from_unit(shape, "center", qoop_u), dtype=float)
-        af = physical_exit_angle_from_qoop(
-            q_oop,
-            incident_angle_rad=air,
-            wavelength_m=fi.wavelength,
-        )
+        # Int's terms at this frame's pose (its optics at the stack's own energy, never the projection wavelength's)
+        terms = gi_frame_terms(spec, fi, theta_deg=float(inc[i]), tilt_deg=float(tilt_deg), sample_orientation=so,
+                               shape=shape, energy_eV=None if gi.energy_eV is None else float(gi.energy_eV),
+                               role="stitch_hist")
         q = np.asarray(fi.qArray(shape=shape), dtype=float) / 10.0
         chi = np.degrees(np.asarray(fi.chiArray(shape=shape), dtype=float))
         # base normalization (solid angle/polarization) × the GI intensity weight
@@ -402,7 +408,18 @@ def pyfai_gi_q_frames(
             w = np.asarray(corrections.normalization(fi, shape), dtype=float)
         else:
             w = np.ones(shape, dtype=float)
-        w = w * gi.gi_normalization(incident_angle_deg=float(inc[i]), alpha_f_rad=af)
+        base = w
+        w = w * float(terms.footprint_factor)
+        if terms.optical is not None:
+            w = w * terms.optical
+        excluded = (np.zeros(shape, dtype=bool) if mask is None else np.asarray(mask, dtype=bool))
+        if terms.horizon is not None:
+            excluded = excluded | terms.horizon
+        # a weight the factors made invalid on a pixel still eligible refuses (an invalid base weight stays the
+        # accumulator's to drop, as before)
+        if np.any(corrected_weight_faults(None, w) & ~excluded & np.isfinite(base) & (base > 0)):
+            raise ValueError("a GI correction weight is nonpositive or not finite on an admitted pixel")
+        del base
         if mask is not None:
             w = np.where(np.asarray(mask, dtype=bool), 0.0, w)
         refraction = bool(getattr(gi, "refraction", False))
@@ -411,6 +428,8 @@ def pyfai_gi_q_frames(
             # accumulation nor the automatic range scout
             horizon = ~(np.asarray(q_oop, dtype=float) / (2.0 * np.pi / (float(fi.wavelength) * 1.0e10))
                         - np.sin(air) * np.cos(tilt_rad) > 0.0)
+            if terms.horizon is not None:
+                horizon |= terms.horizon
             if refraction:
                 film = gi.optical_constants_at(gi.energy_eV)
                 q, chi = refracted_stitch_q_chi(fi, shape, q_oop, q, chi, theta_rad=air, tilt_rad=tilt_rad,

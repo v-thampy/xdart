@@ -339,3 +339,129 @@ def test_t2b_native_corrected_frame_workers_merge_the_same_bytes_as_one():
         np.testing.assert_array_equal(getattr(two[0], name), getattr(one[0], name))
     for mine, theirs in zip(two[1][0][:3], one[1][0][:3]):
         np.testing.assert_array_equal(mine, theirs)
+
+
+# ---- T2a, T2b (the headless legacy histogram adapter and XU) --------------------------------------------------------
+
+def test_t2b_the_headless_histogram_applies_int_s_terms_at_the_pose_projection_never_gi_normalization(monkeypatch):
+    """F (T2a, T2b; the supported headless legacy Stitch adapter): each frame's weight is the base weight times Int's
+    f.G of the stack's shared spec at the frame's pose (physical incidence asin(sin theta cos t), tilt 0.6 degrees),
+    the optics at the stack's own energy; the horizon is left out; the monitor stays on the signal; and the legacy
+    ``gi_normalization`` is never applied as well."""
+    import numpy as np
+    from tests.core.test_stitch_gi import _ai, _ring
+    from xrd_tools.corrections.grazing import GICorrectionStack, gi_frame_terms
+    from xrd_tools.integrate.stitch_hist import _as_fiber, pyfai_gi_q_frames
+    stack = GICorrectionStack(material="Si", energy_eV=12398.4, footprint=True, fresnel=True, absorption=True)
+
+    def refused(*args, **kwargs):
+        raise AssertionError("gi_normalization applied")
+    monkeypatch.setattr(GICorrectionStack, "gi_normalization", refused)
+    integrators, images = [_ai(rot2=0.010), _ai(rot2=0.012)], [_ring(1), _ring(2)]
+    frames = list(pyfai_gi_q_frames(images, integrators, gi=stack, incident_angles_deg=[0.3, 0.5],
+                                    sample_orientation=1, tilt_deg=0.6, normalization=[1.0, 2.5]))
+    spec = stack.to_spec()
+    for (q, chi, signal, weight), ai, image, theta, monitor in zip(frames, integrators, images, (0.3, 0.5),
+                                                                   (1.0, 2.5)):
+        np.testing.assert_array_equal(signal, np.asarray(image, dtype=float) / monitor)
+        terms = gi_frame_terms(spec, _as_fiber(ai), theta_deg=theta, tilt_deg=0.6, sample_orientation=1,
+                               shape=image.shape, energy_eV=12398.4)
+        assert terms.incidence_rad == pytest.approx(
+            np.arcsin(np.sin(np.radians(theta)) * np.cos(np.radians(0.6))), rel=1e-14, abs=0)
+        assert 0 < np.count_nonzero(terms.horizon) < terms.horizon.size
+        expected = terms.footprint_factor * np.asarray(terms.optical, dtype=np.float64)
+        expected[terms.horizon] = np.nan
+        np.testing.assert_allclose(weight, expected, rtol=1e-12, atol=0, equal_nan=True)
+        assert np.array_equal(np.isnan(q), terms.horizon)
+
+
+def _xu_two_frames(tmp_path, transferred, spec, captured):
+    """A two-frame XU GI Stitch 1D (unequal monitors, incidences and a tilted chi), each frame's histogram arrays and
+    its lease's lab q captured."""
+    import numpy as np
+    from tests.core.test_xu_extended_arm import SHAPE, _receipt
+    from xrd_tools.integrate import xu_stitch
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    # low detector angles (beyond the export's validated poses, admitted explicitly) straddle the sample horizon
+    poses = {1: (1.0, 2.0, 0.3, 1.0), 2: (1.5, 2.5, 0.5, 2.5)}
+
+    class Source:
+        frame_indices = (1, 2)
+
+        def metadata_for(self, label):
+            delta, nu, eta, monitor = poses[label]
+            return {"del": delta, "nu": nu, "eta": eta, "chi": 90.6, "mon": monitor}
+
+        def load_frame(self, label):
+            return np.random.default_rng(label).uniform(20.0, 80.0, SHAPE).astype(np.float32)
+    histograms, magnitude = xu_stitch._xu_frame_histograms, xu_stitch.XuPowderQFrameLease.q_magnitude
+
+    def histogram(arrays, owned, **kwargs):
+        captured.setdefault("arrays", []).append({name: None if arrays[name] is None else np.array(arrays[name])
+                                                  for name in ("image", "q", "valid", "weights")})
+        return histograms(arrays, owned, **kwargs)
+
+    def lab_q(self):
+        captured.setdefault("q", []).append(tuple(np.array(value) for value in self._values))
+        return magnitude(self)
+    xu_stitch._xu_frame_histograms, xu_stitch.XuPowderQFrameLease.q_magnitude = histogram, lab_q
+    try:
+        gi = StitchGI(("q_oop",), incidence_motor="eta", tilt_motor="chi", corrections=spec, oop_range=(0.0, 1.5),
+                      ip_range=(-4.0, 4.0))
+        return xu_stitch.run_xu_hist_stitch_1d(_receipt(tmp_path, transferred[0]), Source(), frame_indices=(1, 2),
+                                               npt=48, radial_range=(0.1, 3.0), monitor_key="mon", gi=gi,
+                                               max_frame_bytes=8 * 1024 * 1024, allow_extrapolation=True), poses
+    finally:
+        xu_stitch._xu_frame_histograms, xu_stitch.XuPowderQFrameLease.q_magnitude = histograms, magnitude
+
+
+def test_t2a_t2b_xu_multiplies_its_weight_by_f_g_from_its_own_lab_rays(tmp_path):
+    """F (T2a, T2b; XU): each frame keeps its signal (the monitor divisor stays there) and its q, leaves the horizon out
+    of its valid pixels and multiplies its producer weight by f.G, equal at rtol 1e-12 to the oracle's from the
+    lease's own lab rays (elastic k_in + q/k0) and an independently built circle normal; the merged weight is the sum
+    of those weights over each bin."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import _record
+    from xrd_tools.corrections.grazing import film_field_factor
+    from xrd_tools.corrections.optics import optical_constants
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    plain_captured, corrected_captured = {}, {}
+    plain, _ = _xu_two_frames(tmp_path / "plain", transferred, None, plain_captured)
+    spec = _acquisition_spec()
+    corrected, poses = _xu_two_frames(tmp_path / "corrected", transferred, spec, corrected_captured)
+    acquisition_energy = float(transferred[0]["acquisition"]["energy_eV"])
+    bound = spec.bound(acquisition_energy)
+    film = optical_constants(bound.film, acquisition_energy)
+    substrate = optical_constants(bound.substrate, acquisition_energy)
+    wavelength_A = None
+    expected_weight_sum = np.zeros(48)
+    edges = np.linspace(0.1, 3.0, 49)
+    for frame, (before, after, q) in enumerate(zip(plain_captured["arrays"], corrected_captured["arrays"],
+                                                   corrected_captured["q"])):
+        _delta, _nu, eta, _monitor = poses[frame + 1]
+        np.testing.assert_array_equal(after["image"], before["image"])
+        np.testing.assert_array_equal(after["q"], before["q"])
+        normal = _circle_normal(0.0, eta, 90.6, 0.0)
+        magnitude = np.sqrt(q[0] ** 2 + q[1] ** 2 + q[2] ** 2)
+        if wavelength_A is None:  # the lease's elastic q at the XU mapping wavelength: |k_in + q/k0| = 1
+            ok = np.isfinite(magnitude) & (magnitude > 0)
+            k0 = float(np.median((magnitude[ok] ** 2) / (-2.0 * q[1][ok])))
+            wavelength_A = 2 * np.pi / k0
+        rays = np.stack((q[0] / k0, 1.0 + q[1] / k0, q[2] / k0), axis=-1)
+        k_out = rays / np.linalg.norm(rays, axis=-1, keepdims=True)
+        incidence = float(np.arcsin(-normal[1]))
+        exit_angle = np.arcsin(np.clip(k_out @ normal, -1.0, 1.0))
+        horizon = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2)
+        assert 0 < np.count_nonzero(horizon & before["valid"]) < np.count_nonzero(before["valid"])
+        np.testing.assert_array_equal(after["valid"], before["valid"] & ~horizon)
+        optical = np.ones(horizon.shape, dtype=np.float32)
+        optical[~horizon] = film_field_factor(incidence, exit_angle[~horizon], film=film,
+                                              thickness_m=bound.film_thickness_m, substrate=substrate,
+                                              fresnel=bound.fresnel, absorption=bound.absorption)
+        factor = bound.footprint.factor(incidence) * optical.astype(np.float64)
+        keep = after["valid"]
+        np.testing.assert_allclose(after["weights"][keep], before["weights"][keep] * factor[keep], rtol=1e-12, atol=0)
+        expected_weight_sum += np.histogram(after["q"][keep], edges, weights=after["weights"][keep])[0]
+    np.testing.assert_allclose(corrected.diagnostics.normalization, expected_weight_sum, rtol=1e-12, atol=0)
