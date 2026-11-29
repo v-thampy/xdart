@@ -269,4 +269,8 @@ def test_g1_the_gi_guide_and_topics_describe_current_int_scope():
     optics = get_topic("gi_corrections.optics").text
     depth = get_topic("gi_corrections.depth").text
     assert "Run profile" in optics
-    assert "depth_1e column of the corrected NeXus result" in depth
+    assert "GI depth 1/e (nm)" in depth and "Plot Metadata draws depth against θ" in depth
+    # the corrected Average (I7) and the metadata columns (I14) are shipped now
+    assert "Average Scan averages corrected frames only when they share one incidence" in text
+    assert "currently refuses" not in text
+    assert "Plot Metadata can draw the depth against θ" in text

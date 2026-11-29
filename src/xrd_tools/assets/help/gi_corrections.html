@@ -414,7 +414,12 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       Reintegrate replays supported constant-energy GI runs from raw data and checks each frame's pose and energy
       against the record. Notebook and marimo exports replay finite runs with the authored settings, binding each
       scan to its own energy. Int's 1-D XYE output contains the corrected numbers. Its output format has no
-      correction record. Average Scan currently refuses active GI correction settings.</p>
+      correction record. Average Scan averages corrected frames only when they share one incidence: it binds the
+      optics once at the Average's effective energy, reduces the mean once and records it as label 1.</p>
+    <p>A corrected result's Metadata window shows these facts beside each frame's own metadata, joined by frame
+      label: GI θ, incidence, energy and film αc, the depth 1/e in nm, the footprint and the pixels below the horizon,
+      with a fact that does not apply left blank. Plot Metadata can draw the depth against θ. The columns are for
+      reading only; they never enter a frame's metadata.</p>
   </section>
 
   <footer>Help topics: <span class="mono">gi_corrections.optics</span>, <span class="mono">gi_corrections.depth</span>.

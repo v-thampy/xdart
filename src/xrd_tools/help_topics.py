@@ -1015,8 +1015,8 @@ Steps
    acquisition-energy policy, which binds once per output.
 3. If the settings include a substrate, specify the film thickness and the
    substrate's optics in the profile.
-4. In a corrected NeXus result, check the recorded film_critical_angle and
-   the admitted frame energy with its optical constants.
+4. In a corrected result's Metadata window, read the GI film αc and GI
+   energy columns; the result's record keeps each frame's optical constants.
 
 Units and conventions
 Density in g/cm³, energy in eV, δ and β dimensionless. The small-angle
@@ -1060,8 +1060,9 @@ With a tilted sample the physical incidence asin(sin θ · cos tilt) is used.
 
 Steps
 1. Use a Run profile with the film optics and correction settings.
-2. Read the depth_1e column of the corrected NeXus result. Its frame_index
-   and incidence columns identify the frame and its physical incidence.
+2. Open the corrected result's Metadata window: the GI depth 1/e (nm)
+   column sits beside GI θ and GI incidence for each frame (the record's
+   depth_1e column), and Plot Metadata draws depth against θ.
 
 Units and conventions
 Depth in nm (recorded in m). Single interface, the film's own material.
