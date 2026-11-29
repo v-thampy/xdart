@@ -2666,12 +2666,12 @@ def _with_range_origins(selected, plan):
 
 
 def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, target_revision, *, cancel_token=None):
-    # the range origins are derived here from the grid the replay freezes or binds, never taken from a preparation
-    selected = {key: value for key, value in selected.items() if key != "gi_range_origins"}
     _event(cancel_token); gi = shared["gi"]
     # A GI energy scan's common grid comes from its Run's scouts; Reintegrate does not repeat them yet.
     _reject(gi["enabled"] and "frame_energies_eV" in (shared.get("energy_selection") or {}),
             "Reintegrate does not yet repeat a GI energy scan; run it again instead")
+    # Derive the range origins from the grid that replay freezes or binds.
+    selected = {key: value for key, value in selected.items() if key != "gi_range_origins"}
     if not gi["enabled"]: return selected, None
     # A Manual run's frames all sit at its recorded angle, with no motor readings (the bootstrap stays None, as the
     # recipe checks it against them): its automatic ranges are frozen as its Run froze them, over its first and last
