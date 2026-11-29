@@ -2870,6 +2870,8 @@ def _runtime_plan(plan: StitchOperationPlan, diffractometer, saturation=None) ->
         max_eager_bytes=None,
         streaming_multigeometry=True,
         stitch_gi=plan.gi,
+        # the optics take the frozen acquisition energy, never the (possibly fitted) projection wavelength's
+        optics_energy_eV=plan.metadata_energy_eV,
         # a native Stitch 2D is an Int 2D record: I(q) beside the map, each on its own axis
         stitch_profile=plan.native_records and plan.mode == "2d",
         **({} if not (plan.native_records and plan.mode == "2d") else dict(

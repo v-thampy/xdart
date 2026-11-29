@@ -777,3 +777,35 @@ def test_t5_xu_corrected_auto_bounds_span_the_admitted_pixels_of_every_frame(tmp
     np.testing.assert_allclose(edges(corrected), (admitted.min(), admitted.max()), rtol=1e-9, atol=0)
     np.testing.assert_allclose(edges(plain), (every.min(), every.max()), rtol=1e-9, atol=0)
     assert edges(plain)[0] < edges(corrected)[0] or edges(plain)[1] > edges(corrected)[1]
+
+
+def test_t1_native_optics_take_the_frozen_acquisition_energy_not_the_projection_wavelength(monkeypatch):
+    """F (T1's optics energy): a native operation's frozen acquisition energy reaches the corrected producer as its
+    optics energy (``StitchPlan.optics_energy_eV``, from ``metadata_energy_eV``), so typed optics bind there and not
+    at the projection wavelength's energy (which a fitted offset moves); without one, each frame's wavelength's."""
+    from xrd_tools.corrections import grazing
+    seen = []
+    original = grazing.gi_frame_terms_from_rays
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["energy_eV"])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(grazing, "gi_frame_terms_from_rays", spy)
+    _merged_sums(_acquisition_spec(), [1.0, 2.5])
+    wavelength_energy = 1.239841984e-6 / next(iter(_arm_series((1.0,), (0.5,)))).wavelength
+    assert seen and all(value == pytest.approx(wavelength_energy, rel=1e-12) for value in seen)
+    seen.clear()
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    import numpy as np
+    frames = ((1.0, 0.5, 0.3),)
+    series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+    gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                  corrections=_acquisition_spec(), oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+    normals = [gi.normal({"eta": 0.3, "chi": 90.6})]
+    image = np.random.default_rng(1).uniform(20, 80, tuple(next(iter(series)).detector.shape))
+    _streaming_multigeometry([image], 1, series.__iter__, mode="1d", npt_rad=24, npt_azim=1, unit="q_A^-1",
+                             method="full", radial_range=(0.2, 3.0), azimuth_range=None, mask=None, normalization=None,
+                             correct_solid_angle=True, error_model=None, polarization_factor=None, gi=gi,
+                             gi_angles=[gi.pyfai_angles(normals[0])], gi_normals=normals, optics_energy_eV=16990.0)
+    assert seen == [16990.0]

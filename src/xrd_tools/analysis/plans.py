@@ -207,6 +207,10 @@ class StitchPlan:
     foil_key: str | None = None
     exposure_key: str | None = None
     absorption_lengths: tuple[float, float, float, float] | None = None
+    #: GI-CORRECTIONS-1222: a corrected native GI Stitch's optics energy (eV), the operation's frozen acquisition
+    #: energy, kept apart from the projection wavelength (a fitted offset moves only the latter); None: each frame's
+    #: wavelength's. Runtime only, never in the provenance.
+    optics_energy_eV: float | None = field(default=None, repr=False, compare=False)
 
     def provenance(self) -> dict[str, Any]:
         """A JSON-safe record of this stitch for persistence (a Stitch record's
@@ -855,6 +859,7 @@ def run_stitch(
                     _iter_images(report=False), len(labels), integrator_series.__iter__, npt_1d=plan.npt_1d,
                     gi=plan.stitch_gi, gi_angles=gi_angles, gi_normals=gi_normals, workers=workers, progress=merged,
                     support=angular_support, check_cancelled=lambda: _stitch_cancelled(cancel_token),
+                    optics_energy_eV=plan.optics_energy_eV,
                     **(dict(unit_1d=plan.unit, radial_range_1d=plan.radial_range) if own_map else {}),
                     **_chi_window(plan, "azimuth_range_1d"),
                     **arguments)
@@ -881,6 +886,7 @@ def run_stitch(
                 mask=plan.mask, normalization=normalization,
                 frame_screen=frame_screen, preview=preview, gi=plan.stitch_gi, gi_angles=gi_angles,
                 gi_normals=gi_normals, workers=workers, check_cancelled=lambda: _stitch_cancelled(cancel_token),
+                optics_energy_eV=plan.optics_energy_eV,
                 progress=merged, support=angular_support, **_chi_window(plan, "azimuth_range"), **corrections,
             )
         else:
