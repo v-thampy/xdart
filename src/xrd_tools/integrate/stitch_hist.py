@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterable, Iterator
 import numpy as np
 
 from xrd_tools.core.containers import IntegrationResult1D, IntegrationResult2D
+from xrd_tools.corrections.grazing import UNORIENT_DETECTOR_XY as _UNORIENT  # the one owner
 
 logger = logging.getLogger(__name__)
 
@@ -247,11 +248,6 @@ def pyfai_q_frames(
         yield q, chi, signal, w
 
 
-#: The inverse of pyFAI's EXIF sample-orientation map of detector (x, y) (``gid._oriented_detector_xy``).
-_UNORIENT = {
-    1: lambda a, b: (a, b), 2: lambda a, b: (-a, b), 3: lambda a, b: (-a, -b), 4: lambda a, b: (a, -b),
-    5: lambda a, b: (-b, -a), 6: lambda a, b: (b, -a), 7: lambda a, b: (b, a), 8: lambda a, b: (-b, a),
-}
 
 #: How Stitch's refracted pixels are placed, as its provenance records it (GI-CORRECTIONS-1222, R1).
 STITCH_REFRACTION_CONVENTION = (

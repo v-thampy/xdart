@@ -114,8 +114,8 @@ def test_s2_an_invalid_core_is_vetoed_though_its_shoulder_would_pass():
 
 
 def test_s2_named_not_found_reasons_and_no_false_positive():
-    """F: a predicted projection off the detector, a window with no valid sample, a zero background median and a flat
-    background each give a named reason, never a spot."""
+    """F: a predicted projection off the detector, a window with no valid sample, a zero background median, a flat
+    background and a lone hot pixel near the predicted spot each give a named reason, never a spot."""
     ai = _integrator()
     flat = np.random.default_rng(5).poisson(20.0, tuple(ai.detector.shape)).astype(np.float64)
     assert _check(ai, flat, 1.2, 0.0, 1).reason == "below_threshold"  # no false positive on a flat background
@@ -125,6 +125,13 @@ def test_s2_named_not_found_reasons_and_no_false_positive():
     zeros = np.zeros(flat.shape)
     zeros[0, 0] = 1.0
     assert _check(ai, zeros, 1.2, 0.0, 1).reason == "zero_background"
+    hot = flat.copy()  # a lone hot pixel at the predicted spot lifts the smoothed peak over the threshold by itself
+    from xrd_tools.corrections.specular import _nearest_pixel, reflected_direction
+    row, col, _ = _nearest_pixel(_fiber(ai, 1.2, 0.0, 1), reflected_direction(1.2, 0.0, 1), flat.shape)
+    for offset in (0, 3, 9):
+        spiked = hot.copy()
+        spiked[row + offset, col] = 5000.0
+        assert _check(ai, spiked, 1.2, 0.0, 1).reason == "unsupported_centroid", offset
     for reason in ("off_detector", "empty_window", "zero_background", "below_threshold"):
         result = _check(ai, flat if reason != "zero_background" else zeros, 6.0 if reason == "off_detector" else 1.2,
                         0.0, 1, geometric_mask=everything if reason == "empty_window" else None)
@@ -191,3 +198,105 @@ def test_s4_the_record_holds_each_frame_s_check():
             row = record.row(label)
             assert row["specular_reason"] == expected
             assert (row["specular_offset"] == row["specular_offset"]) is check  # NaN unless found
+
+
+# ---- before event 3: the direct prediction against the whole-detector search ------------------------------------------
+
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_s1_the_plane_solution_picks_the_whole_search_s_pixel(orientation):
+    """F: on a flat detector the pixel nearest the reflected ray, solved by its intersection with the detector's plane,
+    is the one the whole-detector search finds, at tilts 0 and 7 degrees and incidences on, at the edge of and off
+    the detector, for every sample orientation; off the detector both say so."""
+    from xrd_tools.corrections.specular import _nearest_by_search, _nearest_on_plane, reflected_direction
+    ai = _integrator(poni1=0.0168)  # the beam at the detector's centre row: a spot up, down or sideways can land
+    shape = tuple(ai.detector.shape)
+    agreed = off = 0
+    for tilt in (0.0, 7.0):
+        for theta in (0.3, 0.8, 1.2, 2.0, 3.5, 6.0):
+            fi = _fiber(ai, theta, tilt, orientation)
+            target = reflected_direction(theta, tilt, orientation)
+            plane, search = _nearest_on_plane(fi, target, shape), _nearest_by_search(fi, target, shape)
+            assert plane is not False
+            if plane is None:  # the search's nearest centre is then far from the ray: more than a pixel step
+                off += 1
+                assert search[2] < math.cos(172e-6 / ai.dist), (theta, tilt)
+                continue
+            agreed += 1
+            assert plane[:2] == search[:2], (theta, tilt, plane, search)
+    assert agreed >= 2
+
+
+def test_s1_a_distorted_detector_is_searched_whole():
+    """F: a detector whose centres are not affine in the pixel indices (a curved one, here) is searched whole, and the
+    check still finds the spot."""
+    from xrd_tools.corrections import specular
+    ai = _integrator()
+    theta = 1.2
+    fi = _fiber(ai, theta, 0.0, 1)
+    original = fi.calc_pos_zyx
+
+    class Curved:
+        detector = fi.detector
+
+        def calc_pos_zyx(self, d0=None, d1=None, d2=None, corners=False):
+            z, y, x = original(d0=d0, d1=d1, d2=d2, corners=corners)
+            return np.asarray(z) + 1e-6 * (np.asarray(d2, dtype=float) / 100.0) ** 2, y, x
+    curved = Curved()
+    target = specular.reflected_direction(theta, 0.0, 1)
+    assert specular._nearest_on_plane(curved, target, tuple(ai.detector.shape)) is False
+    image = _spot_image(ai, _reflected(theta, 0.0, 1))
+    result = specular.specular_check(image, curved, theta_deg=theta, tilt_deg=0.0, sample_orientation=1)
+    assert result.reason == "found" and abs(result.offset_deg) < 0.01
+
+
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_s1_the_predicted_pixel_is_specular_in_pyfai_s_own_fiber_units(orientation):
+    """F (independent of the check's own normal table): at the pixel the check predicts, pyFAI's fiber units for that
+    sample orientation give q_ip within one pixel's step of 0 and q_oop within one pixel's step of 2 k0 sin(theta)
+    cos(t), the specular condition, at a 5 degree tilt, for every orientation."""
+    import pyFAI.units as U
+    from xrd_tools.corrections.specular import _nearest_pixel, reflected_direction
+    ai = _integrator(poni1=0.0168)
+    shape = tuple(ai.detector.shape)
+    theta, tilt = 0.6, 5.0
+    fi = _fiber(ai, theta, tilt, orientation)
+    found = _nearest_pixel(fi, reflected_direction(theta, tilt, orientation), shape)
+    assert found is not None
+    row, col, _ = found
+    pose = dict(incident_angle=math.radians(theta), tilt_angle=math.radians(tilt), sample_orientation=orientation)
+    fi.reset_integrator(pose["incident_angle"], pose["tilt_angle"], orientation)
+    arrays = {name: np.asarray(fi.array_from_unit(shape, "center", U.get_unit_fiber(name, **pose), scale=True),
+                               dtype=np.float64) for name in ("qip_A^-1", "qoop_A^-1")}
+    near = (slice(max(0, row - 1), row + 2), slice(max(0, col - 1), col + 2))
+
+    def step(values):
+        part = values[near]
+        return max(np.max(np.abs(np.diff(part, axis=0))), np.max(np.abs(np.diff(part, axis=1))))
+    k0 = 2.0 * math.pi / (ai.wavelength * 1e10)
+    specular_q = 2.0 * k0 * math.sin(math.radians(theta)) * math.cos(math.radians(tilt))
+    assert abs(arrays["qip_A^-1"][row, col]) <= step(arrays["qip_A^-1"]), arrays["qip_A^-1"][near]
+    assert abs(arrays["qoop_A^-1"][row, col] - specular_q) <= step(arrays["qoop_A^-1"]), arrays["qoop_A^-1"][near]
+
+
+def test_s3_a_checked_theta_scan_reduces_alike_on_four_workers():
+    """F: with the check on beside refraction, a twelve-pose scan on four workers gives the one-worker arrays and
+    specular results, frame by frame."""
+    from dataclasses import replace
+
+    from tests.core.test_gi_int_stack import CXRO_HFO2, _plan
+    from tests.core.test_gi_refraction import _refraction
+    from xrd_tools.reduction import run_reduction
+    angles = tuple(0.12 + 0.02 * k for k in range(12))
+    plan = _plan("q_total", "q_chi", gi_corrections=replace(_refraction(*CXRO_HFO2), specular_check=True))
+    results = {}
+    for workers in (1, 4):
+        result = run_reduction(plan, _stack_scan(angles), executor=workers)
+        assert not result.failed, result.error
+        results[workers] = result.frames
+    assert sorted(results[1]) == sorted(results[4]) == list(range(len(angles)))
+    for index in results[1]:
+        one, four = results[1][index], results[4][index]
+        np.testing.assert_array_equal(one.result_1d.intensity, four.result_1d.intensity)
+        np.testing.assert_array_equal(one.result_2d.intensity, four.result_2d.intensity)
+        assert one.gi_corrections["specular"] == four.gi_corrections["specular"], index
+

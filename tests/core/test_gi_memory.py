@@ -201,31 +201,39 @@ def test_a_refracted_integration_stays_within_the_funded_bytes(optical):
     assert held + extra <= spec.worker_memory_bytes(*shape)
 
 
-def test_the_specular_check_stays_within_its_funded_bytes():
-    """Stage 5: the specular check on a 1 Mpixel frame (its masks built as the reduction builds them) peaks within the
-    bytes a specular-only spec funds, which are not zero though it evaluates no exit angle."""
+def test_the_specular_check_stays_within_its_funded_bytes(monkeypatch):
+    """Stage 5: the reduction's specular check on a 1 Mpixel frame builds nothing detector-sized (its masks on the
+    window, the predicted pixel solved on the flat detector's plane) and, searching the detector whole as for a
+    distorted one, holds one block at a time: both peak within the bytes a specular-only spec funds, which are not
+    zero though it evaluates no exit angle."""
+    from types import SimpleNamespace
+
     from xrd_tools.core.containers import PONI
-    from xrd_tools.core.invalid import UINT32_CEILING, integer_saturation_ceiling, saturation_pixels
+    from xrd_tools.corrections import specular
     from xrd_tools.corrections.grazing import GICorrections
-    from xrd_tools.corrections.specular import specular_check
     from xrd_tools.integrate.calibration import poni_to_integrator
-    from xrd_tools.integrate.detector_mask import mask_with_detector
     from xrd_tools.integrate.gid import _fiber_from_integrator
+    from xrd_tools.reduction.core import _gi_specular
     ai = poni_to_integrator(PONI(dist=0.25, poni1=0.0, poni2=0.084, wavelength=1.0e-10, detector="Pilatus1M"))
     shape = tuple(ai.detector.shape)
     raw = np.random.default_rng(9).poisson(30, shape).astype(np.uint32)
     fi = _fiber_from_integrator(ai, incident_angle=0.5, tilt_angle=0.0, sample_orientation=1)
+    _ = fi.detector.mask  # pyFAI's cached detector mask belongs to the integrator, as for every integration
     spec = GICorrections(specular_check=True)
-    tracemalloc.start()
-    try:
-        invalid = (raw < 0) | (raw >= UINT32_CEILING)
-        saturated = saturation_pixels(raw, ceiling=integer_saturation_ceiling(raw))
-        specular_check(raw, fi, theta_deg=0.5, tilt_deg=0.0, sample_orientation=1,
-                       geometric_mask=mask_with_detector(fi, None), invalid_mask=invalid, saturated_mask=saturated)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert 0 < peak <= spec.worker_memory_bytes(*shape), (peak, spec.worker_memory_bytes(*shape))
+    plan = SimpleNamespace(saturation=None, gi=SimpleNamespace(tilt_angle=0.0, sample_orientation=1))
+    peaks = {}
+    for path in ("plane", "search"):
+        if path == "search":
+            monkeypatch.setattr(specular, "_nearest_on_plane", lambda *a, **k: False)
+        tracemalloc.start()
+        try:
+            _gi_specular(raw, fi, plan, None, 0.5)
+            peaks[path] = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peaks["plane"] < 1 << 20, peaks  # nothing detector-sized: under 1 MiB on 1 Mpixel
+    peak = max(peaks.values())
+    assert 0 < peak <= spec.worker_memory_bytes(*shape), (peaks, spec.worker_memory_bytes(*shape))
     # beside an optical or refracted spec's held terms (the check runs after the frame's integrations, while the
     # worker still holds them) its bytes add to theirs (a pin of the composition: at detector sizes the exit-angle
     # build binds either way)

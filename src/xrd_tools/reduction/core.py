@@ -8141,19 +8141,38 @@ def _gi_refraction(terms: Any, spec: Any, mode: Any) -> tuple[float, float] | No
 
 
 def _gi_specular(raw: np.ndarray, fi: Any, plan: ReductionPlan, mask: np.ndarray | None, incident_angle: float):
-    """A frame's specular check (DESIGN §3.6) on its accepted raw image: the geometric mask (detector gaps, plan and
-    frame masks) and, apart from the reduction's own value policy, the native saturation and invalid values."""
+    """A frame's specular check (DESIGN §3.6) on its accepted raw image: the geometric mask (the detector's own, the
+    plan and frame masks) and, apart from the reduction's own value policy, the native saturation and invalid values,
+    each taken on the search window only (nothing detector-sized is built)."""
     from xrd_tools.core.invalid import UINT32_CEILING, integer_saturation_ceiling, saturation_pixels  # noqa: PLC0415
     from xrd_tools.corrections.specular import specular_check  # noqa: PLC0415
-    from xrd_tools.integrate.detector_mask import mask_with_detector  # noqa: PLC0415
     native = np.asarray(raw)
-    invalid = (native < 0) | (native >= UINT32_CEILING)
-    saturated = saturation_pixels(native, ceiling=integer_saturation_ceiling(native))
-    if plan.saturation is not None:
-        saturated = saturated | (native >= plan.saturation)
+    shape = native.shape
+    ceiling = integer_saturation_ceiling(native)
+    try:
+        detector_mask = getattr(getattr(fi, "detector", None), "mask", None)  # pyFAI's cached calc_mask()
+    except Exception:  # noqa: BLE001 - as mask_with_detector: a detector without one masks nothing
+        detector_mask = None
+    parts = tuple(part for part in (detector_mask, mask) if part is not None and np.shape(part) == shape)
+
+    def geometric(rows, cols):
+        window = np.zeros((rows.stop - rows.start, cols.stop - cols.start), dtype=bool)
+        for part in parts:
+            window |= np.asarray(np.asarray(part)[rows, cols], dtype=bool)
+        return window
+
+    def invalid(rows, cols):
+        window = native[rows, cols]
+        return (window < 0) | (window >= UINT32_CEILING)
+
+    def saturated(rows, cols):
+        window = native[rows, cols]
+        found = saturation_pixels(window, ceiling=ceiling)
+        return found | (window >= plan.saturation) if plan.saturation is not None else found
+
     return specular_check(native, fi, theta_deg=float(incident_angle), tilt_deg=float(plan.gi.tilt_angle),
                           sample_orientation=int(plan.gi.sample_orientation),
-                          geometric_mask=mask_with_detector(fi, mask), invalid_mask=invalid, saturated_mask=saturated)
+                          geometric_mask=geometric, invalid_mask=invalid, saturated_mask=saturated)
 
 
 def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, user_flat: np.ndarray | None,

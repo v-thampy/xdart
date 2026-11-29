@@ -888,10 +888,18 @@ def _shown_new_frames(run: _StandardRun) -> int:
 
 
 def _specular_summary(run: Any) -> str:
-    """GI-CORRECTIONS-1222 C1a: the Run's specular check in one status line, from each output's record (advisory; an
-    unreadable record says so and never fails the Run)."""
+    """GI-CORRECTIONS-1222 C1a: the Run's specular check in one status line, from each output's record (on an Append
+    the record's earlier frames count too: a changed check never appends). Advisory: whatever cannot be read says so,
+    and nothing here fails the Run or its terminal event."""
     if not run.specular_check:  # captured at the start: cleanup drops the configuration before the end
         return ""
+    try:
+        return _specular_summary_text(run)
+    except Exception:  # noqa: BLE001 - a summary, not a gate
+        return "Specular check: the outputs' records could not be read for its summary."
+
+
+def _specular_summary_text(run: Any) -> str:
     import math  # noqa: PLC0415
 
     import h5py  # noqa: PLC0415

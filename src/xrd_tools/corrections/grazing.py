@@ -905,10 +905,17 @@ _BLOCK_BYTES_PER_PIXEL_SINGLE = 128
 # |q|' and chi_GI' where the measured full-chi path holds fewer arrays (8.0 B per pixel more at 9.4 Mpixel; q_oop and
 # the maps 0.0; probes/s4/refraction_memory.py), funded at 10; the shift's own arithmetic runs in 2^18-pixel blocks.
 _REFRACTION_BYTES_PER_PIXEL = 10
-# The specular check (C1a) holds the frame's geometric, invalid and saturated masks and the detector's own (4 B per
-# pixel) and one block of the nearest-ray search at a time (2^16 pixels, about 100 B each); its window is a few hundred
-# pixels. Measured peaks: 7.2 MB on 1.02 Mpixel, 11.6 MB on 2.48 Mpixel (tests/core/test_gi_memory.py).
-_SPECULAR_BYTES_PER_PIXEL = 4
+#: The inverse of pyFAI's EXIF sample-orientation map of detector (x, y) (``integrate.gid._oriented_detector_xy``): the
+#: sample normal's detector components from its unoriented (-sin t, cos theta cos t). The one owner, for the specular
+#: check and Stitch's refraction.
+UNORIENT_DETECTOR_XY = {
+    1: lambda a, b: (a, b), 2: lambda a, b: (-a, b), 3: lambda a, b: (-a, -b), 4: lambda a, b: (a, -b),
+    5: lambda a, b: (-b, -a), 6: lambda a, b: (b, -a), 7: lambda a, b: (b, a), 8: lambda a, b: (-b, a),
+}
+# The specular check (C1a) builds its masks on its search window only (a few hundred pixels) and, on a flat detector,
+# solves its predicted pixel directly; a detector it must search whole holds one block of that search at a time
+# (2^16 pixels, about 100 B each). Funded for the search (tests/core/test_gi_memory.py measures both paths).
+_SPECULAR_BYTES_PER_PIXEL = 0
 _SPECULAR_BLOCK_BYTES = (1 << 16) * 100
 
 

@@ -772,13 +772,23 @@ def _writer_source_snapshots(
     )
 
 
+def _integrator_geometry_key(integrator: Any) -> Any:
+    """An integrator's geometry as comparable text (pyFAI's own configuration: detector, distance, PONI, rotations,
+    wavelength), or a fresh sentinel that equals nothing when it cannot be read."""
+    import json  # noqa: PLC0415
+    try:
+        return json.dumps(integrator.get_config(), sort_keys=True, default=str)
+    except Exception:  # noqa: BLE001 - unknown geometry is never reused
+        return object()
+
+
 class DynamicOutputAdapter:
     def __init__(self, configuration, integrator_reuse: WarmIntegrators | None = None) -> None:
         self.configuration = configuration
         self._grid_notice = ""  # GI-APPEND-AXIS: what the current output's adopted grid clips
         # GI-CORRECTIONS-1222 L4: the current Live target's poses already checked against its started grid, with the
-        # target, plan and integrator they were checked under (one entry: another target, plan or integrator starts
-        # afresh, and no finished scan's integrator stays held)
+        # target, plan and integrator geometry they were checked under (one entry: another target, plan or geometry
+        # starts afresh; each poll rebuilds its scan and integrator, so the geometry is compared, never the object)
         self._live_extent_known: tuple[Any, Any, Any, dict[float, frozenset[str]]] | None = None
         self._graphs: dict[str, dict[str, Any]] = {}
         self._pending_preflights: list[Any] = []
@@ -1810,11 +1820,11 @@ class DynamicOutputAdapter:
             plan = graph["session"].reduction_plan  # the grid this session started on
             beyond = {}
             if plan is not None:
-                integrator = getattr(scan, "integrator", None)
+                geometry = _integrator_geometry_key(getattr(scan, "integrator", None))
                 cached = self._live_extent_known
                 if (cached is None or cached[0] != graph["target"] or cached[1] is not plan
-                        or cached[2] is not integrator):
-                    cached = self._live_extent_known = (graph["target"], plan, integrator, {})
+                        or cached[2] != geometry):
+                    cached = self._live_extent_known = (graph["target"], plan, geometry, {})
                 beyond = gi_extent_overreach(plan, scan, labels=write_labels, known=cached[3])
         except Exception as error:  # noqa: BLE001 - a report, not a gate
             return (f"{name}: whether the new frames reach beyond the grazing-incidence grid this Live session "

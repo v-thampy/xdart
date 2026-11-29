@@ -75,3 +75,44 @@ def test_l4_an_active_live_session_keeps_its_corrected_grid_and_says_what_it_cli
     notice = _notices(events)
     assert "frame 3 reach beyond the exit_angle grid this Live session started on" in notice, notice
     assert "Overwrite" in notice
+
+
+def test_l4_a_live_session_evaluates_a_repeated_pose_once(tmp_path, monkeypatch):
+    """F (before event 3): through the Live adapter, a later frame at a pose already checked is answered from the
+    session's memo (the overreach evaluates each pose once), and the notice still names only the frame beyond."""
+    from xdart.gui.tabs.scattering.adapters.run_executor import StandardRunExecutor
+    from tests.xdart.scattering.test_live_qualify_refusal_run import _stop, _terminal, _wait
+    from tests.xdart.scattering.test_p1b_output_graph import _start
+    from xrd_tools.reduction import core
+    calls = []
+    original = core.gi_admitted_extents
+
+    def counted(*args, **kwargs):
+        if kwargs.get("pixel_margin") is False:  # the overreach's evaluations (the freeze keeps its margin)
+            calls.append(tuple(round(float(pose), 6) for pose in kwargs["poses"]))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(core, "gi_admitted_extents", counted)
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    _frame(raw, "scanA", 0, theta=0.25, energy_kev=10.0)
+    intent = _intent(tmp_path, raw, _optical(), mode="Overwrite")
+    intent.gi = replace(intent.gi, mode_1d="exit_angle")
+    intent.bai_1d_args = {key: value for key, value in intent.bai_1d_args.items()
+                          if key not in {"radial_range", "azimuth_range"}}
+    intent.live_mode = True
+    executor = StandardRunExecutor(join_timeout=2.0)
+    identity = _start(executor, intent, request_value=143)
+    events = []
+    try:
+        _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 1 or _terminal(values))
+        for k, theta in ((1, 0.40), (2, 0.10), (3, 0.40)):
+            _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+            _wait(executor, events, lambda values, n=k + 1: len(_labels(tmp_path)[0]) == n or _terminal(values))
+    finally:
+        _stop(executor, identity, events)
+    assert len(_labels(tmp_path)[0]) == 4
+    assert sorted(calls) == [(0.1,), (0.4,)], calls  # the second 0.40 frame was not evaluated again
+    notice = _notices(events)
+    assert "frame 3 reach beyond the exit_angle grid this Live session started on" in notice, notice
+    assert "frame 4" not in notice and "frames 3, 4" not in notice, notice
