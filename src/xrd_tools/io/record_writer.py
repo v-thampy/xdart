@@ -5540,9 +5540,11 @@ class NexusRecordWriter:
                 GI_RECORD_GROUP, label, tuple((name, row[name]) for name in sorted(row)))
 
     def _verify_replayed_gi_facts(self, records: tuple[RecordWrite, ...]) -> None:
-        """Reintegrate preserves the common GI record: each replayed frame's facts (the same spec, pose and admitted
-        energy) must equal the row it saved, and its settings the record's header; anything else refuses."""
-        from xrd_tools.io.gi_record import GI_RECORD_COLUMNS, GIRecordError, read_gi_record
+        """Reintegrate preserves the common GI record: the replay's settings must equal the record's header, and each
+        replayed frame's inputs to its facts must be the ones the record saved: theta at the precision of the scan
+        column the replay reads it from (float32), tilt and the admitted energy exactly. The derived facts are
+        functions of those under the same spec and are not recompared; anything else refuses."""
+        from xrd_tools.io.gi_record import GIRecordError, read_gi_record
         replayed = [record for record in records if record.gi_corrections is not None]
         saved = getattr(self, "_replayed_gi_record", None)
         if saved is None:
@@ -5564,9 +5566,10 @@ class NexusRecordWriter:
             if label not in saved.labels:
                 raise WriterStateError(f"frame {label} has no row in the output's GI correction record")
             expected, observed = saved.row(label), record.gi_corrections.row
-            for name, dtype, _units in GI_RECORD_COLUMNS:
-                same = (observed[name] == expected[name] if dtype == "int64" else
-                        bool(np.isclose(observed[name], expected[name], rtol=1e-12, atol=0.0, equal_nan=True)))
+            for name, same in (
+                    ("theta", np.float32(observed["theta"]) == np.float32(expected["theta"])),
+                    ("tilt", observed["tilt"] == expected["tilt"]),
+                    ("energy", observed["energy"] == expected["energy"])):
                 if not same:
                     raise WriterStateError(
                         f"frame {label}'s replayed GI correction {name} differs from the output's record")

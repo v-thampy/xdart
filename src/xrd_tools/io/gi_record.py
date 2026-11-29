@@ -89,15 +89,29 @@ def _canonical(value: Any) -> str:
 
 
 def material_origin(material: Any) -> str:
-    """Where a material's optical constants come from, for the record (its value at each frame is in the columns)."""
+    """Where a material's optical constants come from, for the record (its value at each frame is in the columns).
+
+    A formula or crystal needs xrayutilities: without it this refuses with the named fix, before any frame. The
+    library's version is not part of this compared text (an upgrade must not refuse every Append): the record keeps it
+    in its own ``optics_library`` attribute.
+    """
     if material is None:
         return ""
     if material.kind == "typed":
         return f"typed delta and beta at {material.reference_energy_eV:g} eV"
-    import xrayutilities as xu  # noqa: PLC0415 - present whenever a formula or crystal could be resolved
+    from xrd_tools.corrections.optics import _xrayutilities  # noqa: PLC0415
+    _xrayutilities()
     what = (f"formula {material.formula}, {material.density_g_cm3:g} g/cm3" if material.kind == "formula"
             else f"predefined {material.crystal}")
-    return f"xrayutilities {xu.__version__} (Kissel RTAB tables): {what}, at each frame's energy"
+    return f"xrayutilities (Kissel RTAB tables): {what}, at each frame's energy"
+
+
+def optics_library(spec: Any) -> str:
+    """The optical-constants library and its version a formula or crystal used ("" for typed optics only)."""
+    if not any(material is not None and material.kind != "typed" for material in (spec.film, spec.substrate)):
+        return ""
+    from xrd_tools.corrections.optics import _xrayutilities  # noqa: PLC0415
+    return f"xrayutilities {_xrayutilities().__version__}"
 
 
 def gi_record_header(spec: Any, gi: Any) -> dict[str, Any]:
@@ -189,6 +203,9 @@ def write_gi_record_rows(entry: Any, header: Mapping[str, Any], labels: tuple[in
         for key in _HEADER_TEXT_KEYS:
             group.attrs[key] = str(header[key])
         group.attrs["version"] = np.int64(header["version"])
+        # provenance only, never compared: which library version computed a formula's constants
+        from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
+        group.attrs["optics_library"] = optics_library(GICorrections.from_dict(json.loads(str(header["spec"]))))
         fis = np.asarray(labels, dtype=np.int64)
         group.attrs[MONOTONIC_ATTR] = bool(len(fis) < 2 or np.all(np.diff(fis) > 0))
         # per-frame scalars stay uncompressed: any HDF5 reader opens them without a filter plugin

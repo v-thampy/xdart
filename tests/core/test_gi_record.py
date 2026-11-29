@@ -222,13 +222,17 @@ def test_the_facts_land_with_their_data_rows_when_a_run_is_cancelled(tmp_path):
     def progress(update):
         if getattr(update, "completed", 0) >= 1:
             token.cancel()
-    _write(path, _plan(_spec()), _scan(THETAS * 3), flush_every=1, cancel_token=token, progress_cb=progress)
+    submitted = _scan(THETAS * 3)
+    _write(path, _plan(_spec()), submitted, flush_every=1, cancel_token=token, progress_cb=progress)
     with h5py.File(path, "r") as handle:
         entry = handle["entry"]
         published = {int(v) for v in entry["integrated_1d/frame_index"][()]}
         published |= {int(v) for v in entry["integrated_2d/frame_index"][()]}
         record = read_gi_record(entry)
-    assert published and published <= set(record.labels)
+    # the cancel took effect (fewer frames published than submitted), and every published label has its facts row
+    assert token.cancelled
+    assert 0 < len(published) < len(submitted.frames)
+    assert published <= set(record.labels)
 
 
 # ---------------------------------------------------------------------------- not yet in Int: refused, never silent
@@ -237,3 +241,54 @@ def test_int_refuses_refraction_and_the_specular_check_until_their_stages():
     for spec, word in ((_spec(refraction=True), "refraction"), (_spec(specular_check=True), "specular")):
         with pytest.raises(ValueError, match=word):
             run_reduction(_plan(spec), _scan(THETAS[:1]), executor=1)
+
+
+# ---------------------------------------------------------------------------- I6's dropped-mode half (no refraction)
+
+@pytest.mark.parametrize("dropped", [1, 0])
+def test_a_dropped_output_keeps_its_frame_facts_and_its_group_state(tmp_path, dropped):
+    """A corrected frame whose outputs drop (every intensity NaN) keeps its facts row and has no data row; the output
+    group keeps its applied state, whether the dropped frame is in the middle or the first (the group is then created,
+    and stamped, by the next published frame)."""
+    from xrd_tools.io.gi_record import GI_APPLIED_ATTR, read_applied_state, read_gi_record
+    spec = _spec()
+    scan = _scan()
+    scan.frames[dropped].image = np.full(SHAPE, np.nan)
+    path = tmp_path / f"dropped-{dropped}.nexus"
+    from xrd_tools.core.strictness import StrictPolicy
+    # the GUI's per-frame policy: an unusable frame's outputs drop instead of aborting the Run
+    assert not _write(path, _plan(spec), scan, strict=StrictPolicy.graceful()).failed
+    with h5py.File(path, "r") as handle:
+        entry = handle["entry"]
+        record = read_gi_record(entry)
+        labels_1d = tuple(int(v) for v in entry["integrated_1d/frame_index"][()])
+        state = read_applied_state(entry["integrated_1d"])
+        assert GI_APPLIED_ATTR in entry["integrated_2d"].attrs
+    assert record.labels == (0, 1, 2)
+    assert labels_1d == tuple(label for label in (0, 1, 2) if label != dropped)
+    assert state["spec_digest"] == spec.digest() and state["fresnel"] == "applied"
+    assert record.row(dropped)["theta"] == THETAS[dropped]
+
+
+# ---------------------------------------------------------------------------- a formula spec, through the real sink
+
+def test_a_formula_spec_records_its_tables_and_refuses_without_xrayutilities(tmp_path, monkeypatch):
+    pytest.importorskip("xrayutilities")
+    import sys
+    from xrd_tools.corrections.optics import OpticalInputError, OpticalMaterial
+    from xrd_tools.io.gi_record import GI_RECORD_GROUP, read_gi_record
+    spec = _spec(film=OpticalMaterial(formula="HfO2", density_g_cm3=9.68),
+                 substrate=OpticalMaterial(formula="Si", density_g_cm3=2.33))
+    path = tmp_path / "formula.nexus"
+    assert not _write(path, _plan(spec)).failed
+    with h5py.File(path, "r") as handle:
+        entry = handle["entry"]
+        record = read_gi_record(entry)
+        library = entry[GI_RECORD_GROUP].attrs["optics_library"]
+    assert record.header["film_optics_origin"] == ("xrayutilities (Kissel RTAB tables): formula HfO2, 9.68 g/cm3, "
+                                                   "at each frame's energy")
+    assert str(library).startswith("xrayutilities ")  # provenance only: an upgrade never changes the compared header
+    assert all(np.isfinite(record.row(label)["film_delta"]) for label in record.labels)
+    monkeypatch.setitem(sys.modules, "xrayutilities", None)
+    with pytest.raises(OpticalInputError, match="needs xrayutilities"):
+        _write(tmp_path / "no-xu.nexus", _plan(spec))

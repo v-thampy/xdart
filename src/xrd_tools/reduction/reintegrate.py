@@ -2087,11 +2087,21 @@ def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, An
     if energy_selection is not None: projection["energy_selection"] = energy_selection
     if bound_gi is not None: projection["gi_corrections"] = bound_gi
     _reject(requested is not None and projection != _plain(requested), "requested shared science differs from acquisition"); return projection
+def _stored_as_float32(value, stored: float) -> bool:
+    """Whether an admitted motor value is the one a float32 scan column stores as ``stored``: the column rounds it
+    (0.15 is stored as 0.15000000596...), so the two agree at the column's precision, never exactly (a sidecar motor
+    series at angles float32 cannot hold refused every Reintegrate, maintainer 2026-11-28: "Fix it here (Rec.)")."""
+    import numpy as np
+    return (type(value) in (int, float) and math.isfinite(value) and math.isfinite(stored)
+            and float(np.float32(value)) == float(np.float32(stored)))
+def _saved_gi_record(entry):
+    """The output's verified GI correction record (GI-CORRECTIONS-1222), or None without one."""
+    from xrd_tools.io.gi_record import GIRecordError, read_gi_record
+    try: return read_gi_record(entry)
+    except GIRecordError as error: raise ValueError(f"this output's GI correction record is malformed: {error}") from error
 def _saved_gi_spec(entry):
     """The bound spec of the output's verified GI correction record (GI-CORRECTIONS-1222), or None without one."""
-    from xrd_tools.io.gi_record import GIRecordError, read_gi_record
-    try: record = read_gi_record(entry)
-    except GIRecordError as error: raise ValueError(f"this output's GI correction record is malformed: {error}") from error
+    record = _saved_gi_record(entry)
     return None if record is None else record.spec
 def _validate_science(selected, shared, dimension):
     from xrd_tools.reduction.background import FrameBackgroundPlan; _keys(selected, {"version", "dimension", "bai_args", "gi_mode"}, "selected_plan"); _keys(shared, {"version", "gi", "threshold", "poni_values", "accepted_scientific_assets", "geometry", "background"} | ({"background_dark"} if "background_dark" in shared else set()) | ({"energy_selection"} if "energy_selection" in shared else set()) | ({"point_images"} if "point_images" in shared else set()) | ({"gi_corrections"} if "gi_corrections" in shared else set()), "requested_shared_science"); _reject("background_dark" in shared and shared["background_dark"] not in ("subtracted", "as_is"), "Background dark rule is malformed")
@@ -2561,7 +2571,7 @@ def _inspect_artifact(target: Path, entry: str, dimension: str,
             except WriterStateError as error: raise ValueError("REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED") from error
             data = np.asarray(motor_node[()]); _reject(data.dtype != np.dtype(np.float32), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED"); rows = tuple(int(v) for v in raw_rows); _reject(len(data) != len(rows), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED"); selected_rows = _selected_inventory_rows(rows, source_labels, "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED"); values = {label: float(data[row]) for label, row in zip(source_labels, selected_rows) if math.isfinite(float(data[row]))}
         _reject(motor not in {None, "Manual"} and set(values) != set(source_labels), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED")
-        if motor not in {None, "Manual"} and first["source_execution"]["adapter_id"] == "tiff_series": execution = first["source_execution"]; admitted = execution["admitted_motor_values"]; ordinals = tuple(label - execution["first_label"] for label in source_labels); _reject(len(admitted) != len(execution["member_stamps"]) or any(not 0 <= ordinal < len(admitted) for ordinal in ordinals) or any(admitted[ordinal]["motor"] != motor or admitted[ordinal]["value"] != values[label] for label, ordinal in zip(source_labels, ordinals)), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED")
+        if motor not in {None, "Manual"} and first["source_execution"]["adapter_id"] == "tiff_series": execution = first["source_execution"]; admitted = execution["admitted_motor_values"]; ordinals = tuple(label - execution["first_label"] for label in source_labels); _reject(len(admitted) != len(execution["member_stamps"]) or any(not 0 <= ordinal < len(admitted) for ordinal in ordinals) or any(admitted[ordinal]["motor"] != motor or not _stored_as_float32(admitted[ordinal]["value"], values[label]) for label, ordinal in zip(source_labels, ordinals)), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED")
         mask_spec, mask = _persisted_mask(group, shape, read=read_mask)
         _target_hdf_fence(handle, target, snapshot, target_revision)
     fingerprint = run.get("fingerprint"); _reject(type(fingerprint) is not str or len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint), "processed acquisition identity is malformed"); return _ArtifactInspection(labels, shape, dtype, shared, selected, fingerprint, source_base, lineage, MappingProxyType(values), mask_spec, mask, raw, topology)
