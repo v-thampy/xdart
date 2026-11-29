@@ -209,6 +209,34 @@ def test_l4_a_same_grid_reintegrate_of_an_extent_frozen_map_keeps_its_grid_and_o
         np.testing.assert_allclose(rows_a, rows, rtol=1e-6, equal_nan=True, err_msg=name)
 
 
+def test_l4_reintegrate_freezes_a_new_auto_grid_when_the_q_unit_changes(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from xrd_tools.reduction import run_reintegrate_successor
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.25, 0.5)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+    intent = _intent(tmp_path, raw, _optical(), mode="Overwrite")
+    intent.processing_mode = "Int 2D"
+    intent.gi = replace(intent.gi, mode_2d="q_chi")
+    executor, identity, events = _run_to_terminal(intent, request_value=177)
+    executor.close(identity)
+    assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["FINISHED"], _said_all(events)
+    (output,) = (tmp_path / "processed").rglob("scanA*int2d*.nexus")
+    with h5py.File(output, "r") as handle:
+        radial = handle["entry/integrated_2d/axis_1"][()]
+    intent.bai_2d_args = {**intent.bai_2d_args, "unit": "q_nm^-1"}
+    result = run_reintegrate_successor(_reintegrate(output, raw, intent, "2d"))
+    assert result.disposition == "COMMITTED", result
+    with h5py.File(result.output_artifact, "r") as handle:
+        axis = handle["entry/integrated_2d/axis_1"]
+        assert axis.attrs["units"] == "qtot_nm^-1"
+        np.testing.assert_allclose(axis[()], radial * 10, rtol=2e-7)
+
+
 def _exit_intent(tmp_path, raw, *, mode):
     from dataclasses import replace
     intent = _intent(tmp_path, raw, _optical(), mode=mode)

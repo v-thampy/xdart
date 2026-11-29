@@ -2603,14 +2603,23 @@ def _core_plan(selected: Mapping[str, Any], shared: Mapping[str, Any], mask=None
         from xrd_tools.reduction.core import GI_RANGE_ORIGINS
         plan = replace(plan, extra={**plan.extra, GI_RANGE_ORIGINS: _plain(selected["gi_range_origins"])})
     return plan
-def _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot=None, target_revision=None):
-    """The plan with the output's saved grid when the replay asks for the same projection of its dimension (the saved
-    mode, the saved bin counts, every authored window unchanged) and that grid verifies; the plan itself otherwise: a
-    deliberately changed projection, or a saved grid it cannot verify, scouts its own grid, as before (a Reintegrate
-    replaces its whole dimension; only an Append must join the saved stack) (GI-APPEND-AXIS)."""
+def _bind_saved_grid_for_replay(target, entry, plan, selected, persisted_selected, snapshot=None, target_revision=None):
+    """Use the saved grid for the same verified mode, coordinate units, producer, binning and authored windows.
+
+    A changed projection or an unverifiable grid prepares a new grid for the selected dimension (GI-APPEND-AXIS).
+    """
     from xrd_tools.io.gi_grid import saved_gi_grid_from
     from xrd_tools.reduction.core import SavedGIGridRefused, _gi_1d_freeze_key, _gi_2d_freeze_keys, bind_saved_gi_grid
     dimension = selected["dimension"]
+    mode = selected["gi_mode"]
+    if persisted_selected is None or persisted_selected["gi_mode"] != mode:
+        return plan
+    requested = selected["bai_args"]
+    recorded = persisted_selected["bai_args"]
+    projection_keys = ("unit", f"gi_method_{dimension}", "unit_ip", "unit_oop", "angle_degrees", "polar_degrees",
+                       "radial_integration")
+    if any(requested.get(key) != recorded.get(key) for key in projection_keys):
+        return plan
     try:
         # the same fenced target custody as every other read of the reopened output
         with _open_target_hdf(target) as handle:
@@ -2623,12 +2632,14 @@ def _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot=None, ta
     if saved is None:
         return plan
     group = saved.groups.get(f"integrated_{dimension}")
-    args = saved.bai_1d_args if dimension == "1d" else saved.bai_2d_args
-    if group is None or str(args.get(f"gi_mode_{dimension}")) != str(selected["gi_mode"]):
+    if group is None:
         return plan
-    requested = dict(selected["bai_args"])
     if dimension == "1d":
-        same_bins = int(requested.get("npt", -1)) == group.axes[0].size
+        npt = requested["npt"]
+        npt_oop = requested.get("npt_oop", npt)
+        out_bins = npt_oop if mode == "q_oop" else npt
+        same_bins = (out_bins == group.axes[0].size and npt == recorded.get("npt")
+                     and npt_oop == recorded.get("npt_oop", recorded.get("npt")))
         frozen = {_gi_1d_freeze_key(plan)}
     else:
         same_bins = (int(requested.get("npt_rad", -1)), int(requested.get("npt_azim", -1))) == (group.axes[0].size, group.axes[1].size)
@@ -2636,7 +2647,7 @@ def _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot=None, ta
 
     def window(value):
         return None if value is None else tuple(float(v) for v in value)
-    same_windows = all(window(requested.get(key)) == window(args.get(key))
+    same_windows = all(window(requested.get(key)) == window(recorded.get(key))
                        for key in ("radial_range", "azimuth_range", "x_range", "y_range") if key not in frozen)
     if not (same_bins and same_windows):
         return plan
@@ -2676,7 +2687,8 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
     if missing:
         # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, section 3): a same-projection replay keeps the output's saved
         # grid; its own scouts (the incidence extrema) can pick another one than its Run's endpoints did
-        bound = _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot, target_revision)
+        bound = _bind_saved_grid_for_replay(target, entry, plan, selected, observed.persisted_selected_plan,
+                                            snapshot, target_revision)
         if bound is not plan:
             from xrd_tools.reduction import provenance_config
             args = (provenance_config._integration_1d_args(bound.integration_1d, bound.gi) if selected["dimension"] == "1d" else provenance_config._integration_2d_args(bound.integration_2d, bound.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
