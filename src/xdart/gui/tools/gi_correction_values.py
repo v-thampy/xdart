@@ -368,12 +368,14 @@ def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_o
         return out
     where = "" if energy_eV is None else f" at {energy_eV / 1000:.3f} keV ({energy_origin})"
     constants = {}
+    typed_references = {}
     try:
         for role, material in (("film", film), ("substrate", spec.substrate)):
             if material is None:
                 continue
             if material.kind == "typed" and material.reference_energy_eV is not None:
                 constants[role] = optical_constants(material, material.reference_energy_eV)
+                typed_references[role] = f"{material.reference_energy_eV / 1000:.3f} keV (typed reference)"
             elif energy_eV is not None:
                 constants[role] = optical_constants(material.bind_reference_energy(energy_eV)
                                                     if material.kind == "typed" else material, energy_eV)
@@ -388,11 +390,14 @@ def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_o
     for role, material in (("film", film), ("substrate", spec.substrate)):
         if material is None:
             continue
+        suffix = where if typed_references else ""
+        if role in typed_references:
+            suffix = f" at {typed_references[role]}"
         if constants.get(role) is not None:
-            parts.append(f"{role} {_fmt_angle(constants[role].alpha_c_rad)}")
+            parts.append(f"{role} {_fmt_angle(constants[role].alpha_c_rad)}{suffix}")
         elif material.kind == "typed":
-            parts.append(f"{role} {_fmt_angle(math.sqrt(2.0 * material.delta))}")
-    out["critical_angle"] = (", ".join(parts) + where, True)
+            parts.append(f"{role} {_fmt_angle(math.sqrt(2.0 * material.delta))}{suffix}")
+    out["critical_angle"] = (", ".join(parts) + ("" if typed_references else where), True)
     if energy_eV is not None:
         from xrd_tools.corrections.optics import near_absorption_edge  # noqa: PLC0415
         near = [role for role, material in (("film", film), ("substrate", spec.substrate))
@@ -410,8 +415,10 @@ def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_o
         out["depth"] = ("needs the Run's energy" if constants.get("film") is None else "", constants.get("film") is None)
         return out
     depth = float(penetration_depth_1e(incidence, constants["film"]))
+    reference = typed_references.get("film")
     out["depth"] = (("unbounded (no absorption)" if math.isinf(depth) else f"{depth * 1e9:.3g} nm")
-                    + f" at {math.degrees(incidence):.4g}°", True)
+                    + f" at {math.degrees(incidence):.4g}°"
+                    + (f" and {reference}" if reference is not None else ""), True)
     return out
 
 

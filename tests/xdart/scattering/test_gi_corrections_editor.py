@@ -402,6 +402,21 @@ def test_2c_the_spec_names_are_the_specs():
 
 
 
+def test_2c_readouts_name_each_layers_own_optical_energy():
+    from xdart.gui.tools.gi_correction_values import gi_readouts, gi_values_from_spec
+
+    mixed = _specs()["mixed energy policies"]
+    readouts = gi_readouts(gi_values_from_spec(mixed), energy_eV=11000.0, incidence_deg=0.2)
+    film, substrate = readouts["critical_angle"][0].split(", ")
+    assert film.startswith("film ") and film.endswith("at 11.000 keV (the PONI)")
+    assert substrate.startswith("substrate ") and substrate.endswith("at 10.000 keV (typed reference)")
+
+    literal = _specs()["literal typed, thick"]
+    readouts = gi_readouts(gi_values_from_spec(literal), energy_eV=11000.0, incidence_deg=0.2)
+    assert readouts["critical_angle"][0].endswith("at 12.700 keV (typed reference)")
+    assert readouts["depth"][0].endswith("and 12.700 keV (typed reference)")
+
+
 def test_2c_an_unrelated_edit_keeps_what_the_rows_cannot_show():
     """F: turning the footprint on keeps a substrate at its literal energy beside a film on the acquisition default,
     though one typed-energy row cannot show both."""
