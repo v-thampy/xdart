@@ -1280,7 +1280,7 @@ def test_t3_with_refraction_alone_the_unrefracted_q_ip_cut_keeps_its_below_horiz
 
 
 def test_t3_every_stitch_plan_admits_refraction():
-    """P (T3's scope, complete): the operation plan admits refraction for a native Stitch 2D, an I(q) chi window and
+    """F (T3's scope, complete): the operation plan admits refraction for a native Stitch 2D, an I(q) chi window and
     an xrayutilities Stitch alike."""
     from types import SimpleNamespace
 
