@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from tests.core.test_gi_record import same_rows
 
+from dataclasses import replace
 from pathlib import Path
 
 import fabio
@@ -178,6 +179,7 @@ def test_i6_reintegrate_replays_a_corrected_run_and_keeps_its_record(tmp_path, m
     Run's 1-D dimension from raw under the output's saved binding: equal to the Run's own 1-D result, its applied state
     recreated with the dimension, the common GI record and the 2-D dimension preserved."""
     from xdart.gui.tabs.scattering.page import ScatteringWorkspace
+    from xrd_tools.io import gi_record
     from xrd_tools.io.gi_record import GI_APPLIED_ATTR, GI_RECORD_GROUP, read_gi_record
     from xrd_tools.io.output_transaction import capture_target_snapshot
     from xrd_tools.reduction import ReintegrateSuccessorPlan, run_reintegrate_successor
@@ -189,7 +191,6 @@ def test_i6_reintegrate_replays_a_corrected_run_and_keeps_its_record(tmp_path, m
     intent = _intent(tmp_path, raw, _spec(), mode="Overwrite")
     intent.processing_mode = "Int 2D"
     if incidence == "Manual":
-        from dataclasses import replace
         intent.gi = replace(intent.gi, incidence_motor="Manual", th_val=0.2)
     # the motor angles are Combi4's, which a float32 scan column cannot hold exactly
     executor, identity, events = _run_to_terminal(intent, request_value=61 if incidence == "Manual" else 62)
@@ -206,6 +207,19 @@ def test_i6_reintegrate_replays_a_corrected_run_and_keeps_its_record(tmp_path, m
         artifact, entry="entry", dimension="1d", source_root=str(raw),
         expected_target_snapshot=capture_target_snapshot(artifact), expected_labels=labels,
         preparation=ScatteringWorkspace._reintegrate_preparation(intent, "1d"))
+
+    class NoScanLabels(tuple):
+        def __contains__(self, label):
+            raise AssertionError(f"replay scanned the GI record for label {label}")
+
+        def index(self, label, *args):
+            raise AssertionError(f"replay scanned the GI record for the position of label {label}")
+
+    def read_without_label_scans(entry):
+        saved = read_gi_record(entry)
+        return None if saved is None else replace(saved, labels=NoScanLabels(saved.labels))
+
+    monkeypatch.setattr(gi_record, "read_gi_record", read_without_label_scans)
     result = run_reintegrate_successor(plan)
     assert result.disposition == "COMMITTED", result
     with h5py.File(result.output_artifact, "r") as handle:

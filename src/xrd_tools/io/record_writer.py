@@ -5563,9 +5563,11 @@ class NexusRecordWriter:
             label = int(record.label)
             if dict(saved.header) != dict(record.gi_corrections.header):
                 raise WriterStateError("the replayed GI correction settings differ from the output's record")
-            if label not in saved.labels:
-                raise WriterStateError(f"frame {label} has no row in the output's GI correction record")
-            expected, observed = saved.row(label), record.gi_corrections.row
+            try:
+                expected = saved.row(label)
+            except ValueError as error:
+                raise WriterStateError(f"frame {label} has no row in the output's GI correction record") from error
+            observed = record.gi_corrections.row
             for name, same in (
                     ("theta", np.float32(observed["theta"]) == np.float32(expected["theta"])),
                     ("tilt", observed["tilt"] == expected["tilt"]),

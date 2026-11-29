@@ -15,6 +15,7 @@ configuration. An inactive or Standard-geometry Run writes neither the group nor
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import math
 from typing import Any, Mapping
@@ -282,8 +283,15 @@ class GIRecord:
     labels: tuple[int, ...]
     columns: Mapping[str, np.ndarray]
 
+    @cached_property
+    def _row_indices(self) -> dict[int, int]:
+        return {label: index for index, label in enumerate(self.labels)}
+
     def row(self, label: int) -> dict[str, float | int]:
-        index = self.labels.index(int(label))
+        try:
+            index = self._row_indices[int(label)]
+        except KeyError:
+            raise ValueError(f"{label} has no GI correction record row") from None
         return {name: self.columns[name][index].item() for name, _dtype, _units in GI_RECORD_COLUMNS}
 
 
