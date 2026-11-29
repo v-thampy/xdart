@@ -253,7 +253,8 @@ def pyfai_q_frames(
 STITCH_REFRACTION_CONVENTION = (
     "transmitted-transmitted refraction as Int's (grazing.GI_REFRACTION_CONVENTION); the measured q vector moved "
     "along the sample normal by the change of its normal component; |q| and the detector chi from the moved vector "
-    "(pyFAI's own values at delta = beta = 0); pixels above the horizon only, in the scout and the accumulation")
+    "with pyFAI's detector chi discontinuity (pyFAI's own values at delta = beta = 0); "
+    "pixels above the horizon only, in the scout and the accumulation")
 
 
 def refracted_stitch_q_chi(fi: Any, shape: tuple[int, int], q_oop_per_A: np.ndarray, q_per_A: np.ndarray,
@@ -286,8 +287,13 @@ def refracted_stitch_q_chi(fi: Any, shape: tuple[int, int], q_oop_per_A: np.ndar
     mx, my, mz = qx + shift * n_x, qy + shift * n_y, qz + shift * n_z
     q_new = np.asarray(q_per_A, dtype=np.float64) + (np.sqrt(mx * mx + my * my + mz * mz)
                                                        - np.sqrt(qx * qx + qy * qy + qz * qz))
-    turn = np.arctan2(qx * my - qy * mx, qx * mx + qy * my)  # the azimuth's change, never wrapped
-    chi_new = np.asarray(chi_deg, dtype=np.float64) + np.degrees(turn)
+    turn = np.degrees(np.arctan2(qx * my - qy * mx, qx * mx + qy * my))
+    chi_new = np.asarray(chi_deg, dtype=np.float64) + turn
+    # Keep pyFAI's measured branch. A wrap matters to Stitch's linear histograms.
+    low = -180.0 if fi.chiDiscAtPi else 0.0
+    moved = turn != 0.0
+    np.add(chi_new, 360.0, out=chi_new, where=moved & (chi_new < low))
+    np.subtract(chi_new, 360.0, out=chi_new, where=moved & (chi_new > low + 360.0))
     return q_new, chi_new
 
 
@@ -306,6 +312,8 @@ def _as_fiber(ai: Any) -> Any:
         rot1=ai.rot1, rot2=ai.rot2, rot3=ai.rot3,
         detector=ai.detector, wavelength=ai.wavelength)
     fiber.auto_gc = False  # no pyFAI gc.collect() on each geometry change (CI-VIEWERS-HANG-128)
+    if not ai.chiDiscAtPi:
+        fiber.setChiDiscAtZero()
     return fiber
 
 

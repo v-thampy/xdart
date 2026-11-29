@@ -53,10 +53,13 @@ def _stock(fi, theta, tilt, orientation):
 
 
 @pytest.mark.parametrize("tilt, orientation", [(0.0, 1), (3.0, 1), (-2.0, 2)])
-def test_r1_zero_optics_give_pyfai_s_own_q_and_chi(tilt, orientation):
+@pytest.mark.parametrize("at_pi", [True, False])
+def test_r1_zero_optics_give_pyfai_s_own_q_and_chi(tilt, orientation, at_pi):
     """F: with delta = beta = 0 the refracted |q| and detector chi are pyFAI's own values, bit for bit."""
     from xrd_tools.integrate.stitch_hist import refracted_stitch_q_chi
     fi = _fiber(THETA, tilt, orientation)
+    if not at_pi:
+        fi.setChiDiscAtZero()
     shape, pose, q_oop, q, chi, _admitted = _stock(fi, THETA, tilt, orientation)
     q2, chi2 = refracted_stitch_q_chi(fi, shape, q_oop, q, chi, theta_rad=pose["incident_angle"],
                                       tilt_rad=pose["tilt_angle"], sample_orientation=orientation, delta=0.0, beta=0.0)
@@ -133,6 +136,35 @@ def test_r1_a_tilted_two_d_map_bins_the_refracted_detector_chi():
     assert result.azimuthal[0] - width / 2 == pytest.approx(float(np.min(chi[admitted])), abs=1e-9)
     assert result.azimuthal[-1] + width / 2 == pytest.approx(float(np.max(chi[admitted])), abs=1e-9)
     assert np.any(np.isfinite(result.intensity))
+
+
+@pytest.mark.parametrize("at_pi", [True, False])
+def test_r1_a_pixel_crossing_the_detector_chi_seam_stays_in_the_full_map(at_pi):
+    from xrd_tools.integrate.stitch_hist import pyfai_gi_q_frames, stitch_q_grid
+    _film()
+    ai = _ai()
+    ai.dist = 0.5
+    # A ray just above the detector's x-axis, with positive physical exit at the chosen tilt.
+    ai.poni1 = ai.detector.pixel1 / 2 - 1e-5
+    ai.poni2 = ai.detector.pixel2 / 2 + (0.06 if at_pi else -0.06)
+    if not at_pi:
+        ai.setChiDiscAtZero()
+    tilt = 3.0 if at_pi else -3.0
+    shape = tuple(ai.detector.shape)
+    mask = np.ones(shape, dtype=bool)
+    mask[0, 0] = False
+    image = np.full(shape, 123.0)
+    measured = np.degrees(ai.chiArray(shape)[0, 0])
+    assert (179.0 < measured < 180.0) if at_pi else (0.0 < measured < 1.0)
+    frame = next(pyfai_gi_q_frames([image], [ai], gi=_stack(), incident_angles_deg=[THETA],
+                                  tilt_deg=tilt, mask=mask))
+    low, high = (-180.0, 180.0) if at_pi else (0.0, 360.0)
+    q, chi, _, _ = frame
+    assert (-180.0 < chi[0, 0] < -175.0) if at_pi else (355.0 < chi[0, 0] < 360.0)
+    result = stitch_q_grid([frame], mode="2d", npt=2, npt_azim=36, radial_range=(0, 2),
+                           azimuth_range=(low, high))
+    assert 0 < q[0, 0] < 2
+    np.testing.assert_array_equal(result.intensity[np.isfinite(result.intensity)], [123.0])
 
 
 def test_r1_a_refracting_stitch_records_its_convention():
