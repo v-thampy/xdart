@@ -5572,6 +5572,82 @@ def bind_saved_gi_grid(plan: ReductionPlan, saved: Any) -> ReductionPlan:
     return plan
 
 
+def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: Any, saved: Any, *,
+                     saved_labels: tuple[int, ...], write_labels: tuple[int, ...]) -> dict[str, tuple[int, ...]]:
+    """Which adopted automatic outputs the new frames' poses reach beyond, and at which frames (GI-APPEND-AXIS; the
+    maintainer's legacy coverage policy, 2026-11-28: "Append, report clipping (Rec.)").
+
+    The saved grid came from its Run's scouts, the endpoints of its frames; the new frames' extreme poses are compared
+    with those endpoints the same way: each bound axis's pixel coordinate extent at that pose, in the saved axis's own
+    units, from geometry alone (no image is read). A pose reaching more than half a bin past the saved endpoints'
+    extent is clipped there. Returns output label -> clipped frame labels (empty when nothing is clipped).
+    """
+    if bound_plan.gi is None or scan is None or getattr(scan, "integrator", None) is None or not write_labels:
+        return {}
+    frames = {int(frame.index): frame for frame in scan.frames}
+    checks: list[tuple[str, str, int, tuple[float, float], int]] = []  # (output, unit, axis, bounds, bins)
+    one_key = _gi_1d_freeze_key(auto_plan)
+    group = saved.groups.get("integrated_1d")
+    if one_key is not None and group is not None:
+        bounds = getattr(bound_plan.integration_1d, one_key)
+        checks.append((str(bound_plan.gi.mode_1d.value), group.units[0], 0, bounds, group.axes[0].size))
+    group = saved.groups.get("integrated_2d")
+    if group is not None:
+        p2d = bound_plan.integration_2d
+        for key in sorted(_gi_2d_freeze_keys(auto_plan)):
+            axis = 0 if key in ("x_range", "radial_range") else 1
+            bounds = p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key)
+            checks.append((str(bound_plan.gi.mode_2d.value), group.units[axis], axis, bounds, group.axes[axis].size))
+    from xrd_tools.io.schema import mode_subgroup_name  # noqa: PLC0415
+    auto_companions = (auto_plan.extra.get(COMPANION_RANGES_2D) or {})
+    for mode, ranges in (bound_plan.extra.get(COMPANION_RANGES_2D) or {}).items():
+        group = saved.groups.get(f"integrated_2d/{mode_subgroup_name(mode)}")
+        if group is None:
+            continue
+        for key, bounds in ranges.items():
+            if (auto_companions.get(mode) or {}).get(key) is not None:
+                continue  # an authored companion range: clipped as requested
+            axis = 0 if key in ("x_range", "radial_range") else 1
+            checks.append((mode, group.units[axis], axis, bounds, group.axes[axis].size))
+    if not checks:
+        return {}
+
+    def pose(label):
+        return float(_resolve_gi_incident_angle(frames[int(label)], bound_plan.gi))
+    old = sorted({pose(label) for label in (saved_labels[0], saved_labels[-1]) if int(label) in frames})
+    new = {int(label): pose(label) for label in write_labels if int(label) in frames}
+    if not old or not new:
+        return {}
+    extremes = sorted({min(new.values()), max(new.values())})
+    import pyFAI.units as U  # noqa: PLC0415
+    from xrd_tools.integrate.gid import _fiber_from_integrator  # noqa: PLC0415
+    shape = tuple(int(n) for n in scan.integrator.detector.shape)
+    gi = bound_plan.gi
+    extent: dict[tuple[float, str], tuple[float, float]] = {}
+    with _PYFAI_COLD_GEOMETRY_LOCK:
+        for angle in sorted(set(old) | set(extremes)):
+            fi = _fiber_from_integrator(scan.integrator, incident_angle=angle, tilt_angle=float(gi.tilt_angle),
+                                        sample_orientation=int(gi.sample_orientation))
+            for unit_name in sorted({check[1] for check in checks}):
+                unit = U.get_unit_fiber(unit_name, incident_angle=np.radians(angle),
+                                        tilt_angle=np.radians(float(gi.tilt_angle)),
+                                        sample_orientation=int(gi.sample_orientation))
+                # the pose reset clears pyFAI's array cache, which would otherwise serve the first pose's values
+                fi.reset_integrator(np.radians(angle), np.radians(float(gi.tilt_angle)), int(gi.sample_orientation))
+                values = np.asarray(fi.array_from_unit(shape, "center", unit), dtype=np.float64)
+                extent[(angle, unit_name)] = (float(np.nanmin(values)), float(np.nanmax(values)))
+    clipped: dict[str, set[int]] = {}
+    for output, unit_name, _axis, bounds, bins in checks:
+        low = min(extent[(angle, unit_name)][0] for angle in old)
+        high = max(extent[(angle, unit_name)][1] for angle in old)
+        half = (float(bounds[1]) - float(bounds[0])) / max(1, int(bins)) / 2.0
+        for angle in extremes:
+            new_low, new_high = extent[(angle, unit_name)]
+            if new_low < low - half or new_high > high + half:
+                clipped.setdefault(output, set()).update(label for label, value in new.items() if value == angle)
+    return {output: tuple(sorted(labels)) for output, labels in clipped.items()}
+
+
 def _replace_integration_1d_range(
     plan: ReductionPlan,
     key: str,

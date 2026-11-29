@@ -775,6 +775,7 @@ def _writer_source_snapshots(
 class DynamicOutputAdapter:
     def __init__(self, configuration, integrator_reuse: WarmIntegrators | None = None) -> None:
         self.configuration = configuration
+        self._grid_notice = ""  # GI-APPEND-AXIS: what the current output's adopted grid clips
         self._graphs: dict[str, dict[str, Any]] = {}
         self._pending_preflights: list[Any] = []
         self._pending_nexus: list[NexusSink] = []
@@ -878,6 +879,11 @@ class DynamicOutputAdapter:
                 )
         if primary is not None:
             raise primary
+
+    @property
+    def grid_notice(self) -> str:
+        """What the current output's adopted GI grid clips (GI-APPEND-AXIS), for the Run's status; "" when nothing."""
+        return self._grid_notice
 
     @property
     def session(self):
@@ -1349,6 +1355,7 @@ class DynamicOutputAdapter:
         xye = None
         nexus = None
         adopted_grid = False
+        self._grid_notice = ""
         try:
             if cancelled():
                 raise RuntimeError("admission cancelled")
@@ -1360,9 +1367,19 @@ class DynamicOutputAdapter:
                 # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, signed off 2026-11-28): the output's saved grid,
                 # verified, instead of re-scouting the grown scan, whose endpoints can move its automatic ranges
                 from xrd_tools.io.gi_grid import read_saved_gi_grid
-                from xrd_tools.reduction.core import bind_saved_gi_grid
-                plan = bind_saved_gi_grid(plan, read_saved_gi_grid(target))
+                from xrd_tools.reduction.core import bind_saved_gi_grid, gi_grid_clipping
+                saved_grid = read_saved_gi_grid(target)
+                auto_plan, plan = plan, bind_saved_gi_grid(plan, saved_grid)
                 adopted_grid = True
+                # his legacy coverage policy (2026-11-28): append on the saved grid and say what it clips
+                clipping = gi_grid_clipping(auto_plan, plan, scan, saved_grid,
+                                            saved_labels=tuple(sorted(persisted_prefix_labels)),
+                                            write_labels=tuple(write_labels))
+                self._grid_notice = "; ".join(
+                    f"{Path(target).name}: frame{'s' if len(labels) > 1 else ''} "
+                    f"{', '.join(str(label) for label in labels)} reach beyond the saved {mode} grid, and the data "
+                    "outside it are left out; Overwrite rebuilds the output with all frames"
+                    for mode, labels in clipping.items())
             if coordinated:
                 choice, _prepared_heavy_request = heavy_residency_choice(
                     self.configuration.run_options

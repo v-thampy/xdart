@@ -2587,6 +2587,40 @@ def _core_plan(selected: Mapping[str, Any], shared: Mapping[str, Any], mask=None
         from xrd_tools.corrections.grazing import GICorrections
         plan = replace(plan, gi_corrections=GICorrections.from_dict(_plain(shared["gi_corrections"])))
     return plan
+def _bind_saved_grid_for_replay(target, entry, plan, selected):
+    """The plan with the output's saved grid when the replay asks for the same projection of its dimension (the saved
+    mode, the saved bin counts, every authored window unchanged) and that grid verifies; the plan itself otherwise: a
+    deliberately changed projection, or a saved grid it cannot verify, scouts its own grid, as before (a Reintegrate
+    replaces its whole dimension; only an Append must join the saved stack) (GI-APPEND-AXIS)."""
+    from xrd_tools.io.gi_grid import read_saved_gi_grid
+    from xrd_tools.reduction.core import SavedGIGridRefused, _gi_1d_freeze_key, _gi_2d_freeze_keys, bind_saved_gi_grid
+    dimension = selected["dimension"]
+    try:
+        saved = read_saved_gi_grid(target, entry=entry)
+    except (OSError, ValueError, KeyError):
+        return plan
+    group = saved.groups.get(f"integrated_{dimension}")
+    args = saved.bai_1d_args if dimension == "1d" else saved.bai_2d_args
+    if group is None or str(args.get(f"gi_mode_{dimension}")) != str(selected["gi_mode"]):
+        return plan
+    requested = dict(selected["bai_args"])
+    if dimension == "1d":
+        same_bins = int(requested.get("npt", -1)) == group.axes[0].size
+        frozen = {_gi_1d_freeze_key(plan)}
+    else:
+        same_bins = (int(requested.get("npt_rad", -1)), int(requested.get("npt_azim", -1))) == (group.axes[0].size, group.axes[1].size)
+        frozen = _gi_2d_freeze_keys(plan)
+
+    def window(value):
+        return None if value is None else tuple(float(v) for v in value)
+    same_windows = all(window(requested.get(key)) == window(args.get(key))
+                       for key in ("radial_range", "azimuth_range", "x_range", "y_range") if key not in frozen)
+    if not (same_bins and same_windows):
+        return plan
+    try:
+        return bind_saved_gi_grid(plan, saved)
+    except SavedGIGridRefused:
+        return plan
 def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, target_revision, *, cancel_token=None):
     _event(cancel_token); gi = shared["gi"]
     # A GI energy scan's common grid comes from its Run's scouts; Reintegrate does not repeat them yet.
@@ -2604,6 +2638,14 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
     class Manifest: scan_manifest = lambda self: [(label, {gi["resolved_motor"]: value}) for label, value in observed.gi_values.items()]
     plan, diagnostic = prepare_gi_freeze(Manifest(), _core_plan(selected, shared, observed.mask), incidence_motor=gi["resolved_motor"])
     _reject(diagnostic.status == "unverifiable", "GI metadata extrema are unverifiable"); missing = _gi_1d_freeze_key(plan) is not None or bool(_gi_2d_freeze_keys(plan))
+    if missing:
+        # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, section 3): a same-projection replay keeps the output's saved
+        # grid; its own scouts (the incidence extrema) can pick another one than its Run's endpoints did
+        bound = _bind_saved_grid_for_replay(target, entry, plan, selected)
+        if bound is not plan:
+            from xrd_tools.reduction import provenance_config
+            args = (provenance_config._integration_1d_args(bound.integration_1d, bound.gi) if selected["dimension"] == "1d" else provenance_config._integration_2d_args(bound.integration_2d, bound.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
+            return {**selected, "bai_args": json.loads(json.dumps(args))}, bootstrap
     if not missing: return selected, bootstrap
     scouts = diagnostic.scout_indices if diagnostic.status == "frozen" else tuple(dict.fromkeys((observed.labels[0], observed.labels[-1]))) if manual else (observed.labels[0],); plan = plan if diagnostic.status == "frozen" else __import__("dataclasses").replace(plan, extra={**plan.extra, "gi_freeze_scout_indices": list(scouts)})
     holder = {"frame": None}; frames = []

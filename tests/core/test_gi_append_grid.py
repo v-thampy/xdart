@@ -79,3 +79,24 @@ def test_a_companion_range_rebuilds_exactly_or_refuses():
     single = _cython_histogram_centers((0.5, 1.5), 1)
     assert _bounds_from_centers(single, "cython") is None  # one bin fixes no width
     assert _bounds_from_centers(_cython_histogram_centers((0.5, 1.5), 30), "splitpixel") is None  # another engine
+
+
+def test_a4_the_clipping_report_compares_new_poses_with_the_saved_endpoints(tmp_path):
+    """His legacy coverage policy (2026-11-28): the report names the outputs and frames whose pose reaches more than half
+    a bin past the saved endpoints' extent, from geometry alone; a repeated or nearby pose says nothing."""
+    from xrd_tools.io.gi_grid import read_saved_gi_grid
+    from xrd_tools.reduction.core import bind_saved_gi_grid, gi_grid_clipping
+    auto = ReductionPlan(integration_1d=Integration1DPlan(npt=40, unit="q_A^-1", radial_range=(-2.0, 2.0)),
+                         gi=GIMode(incidence_motor="th", mode_1d="exit_angle", mode_2d="qip_qoop"))
+    path = tmp_path / "exit.nexus"
+    result = run_reduction(auto, _scan((0.25, 0.5)), NexusSink(path, overwrite=True, flush_every=None), executor=1,
+                           gi_freeze_mode="scout_union")
+    assert not result.failed, result.error
+    saved = read_saved_gi_grid(path)
+    bound = bind_saved_gi_grid(auto, saved)
+
+    def clipping(thetas):
+        return gi_grid_clipping(auto, bound, _scan(thetas, loadable=False), saved, saved_labels=(0, 1),
+                                write_labels=(2,))
+    assert clipping((0.25, 0.5, 0.25)) == {} and clipping((0.25, 0.5, 0.1)) == {}
+    assert clipping((0.25, 0.5, 2.0)) == {"exit_angle": (2,)}

@@ -697,6 +697,7 @@ class _StandardRun:
     showing_saved: bool = False
     background_capsule: _PreparedSingleFrameBackground | _PreparedSeriesFrameBackground | None = None
     energy_notice_sent: bool = False
+    grid_notice_sent: str = ""
     coverage_notice_sent: bool = False
 
     def __post_init__(self) -> None:
@@ -2567,7 +2568,11 @@ class StandardRunExecutor:
             if isinstance(run.capture.source, DirectorySourceSpec):
                 energy = f"{run.artifact.name}: {energy}"
         coverage = "" if saved_only or run.coverage_notice_sent else _coverage_notice(run)
-        detail = " ".join(part for part in (energy, coverage) if part)
+        # GI-APPEND-AXIS: what an adopted saved GI grid clips, said once, by mode and frame
+        grid = "" if saved_only or run.output is None else run.output.grid_notice
+        if grid and grid == run.grid_notice_sent:
+            grid = ""
+        detail = " ".join(part for part in (energy, coverage, grid) if part)
         if created or context.hydration_owner != previous or detail:
             self._events.put(StandardRunEvent(
                 run.identity, StandardEventKind.CONTEXT_READY,
@@ -2575,6 +2580,8 @@ class StandardRunExecutor:
             ))
             run.energy_notice_sent |= bool(energy)
             run.coverage_notice_sent |= bool(coverage)
+            if grid:
+                run.grid_notice_sent = grid
         return context
 
     def _run(self, run: _StandardRun) -> None:
