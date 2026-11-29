@@ -82,6 +82,9 @@ def test_t1_an_inactive_spec_is_no_correction_and_the_specular_check_is_int_s():
         _gi(corrections=_spec(specular_check=True))
     with pytest.raises(TypeError, match="GICorrections"):
         _gi(corrections=_spec().to_dict())
+    # until a Stitch moves its coordinates (T3), refraction refuses by name rather than apply only the intensity terms
+    with pytest.raises(ValueError, match="refraction is not yet available"):
+        _gi(corrections=_spec(refraction=True))
 
 
 def test_t1_the_notebook_replay_round_trips_a_corrected_gi_stitch():

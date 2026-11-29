@@ -169,6 +169,9 @@ class StitchGI:
                 raise TypeError("Stitch GI corrections must be an exact GICorrections")
             if self.corrections.specular_check:
                 raise ValueError("the specular incidence check is Int's: a Stitch has no specular check")
+            if self.corrections.refraction:  # until a Stitch moves its coordinates (DESIGN T3): never claimed unapplied
+                raise ValueError("refraction is not yet available in a GI Stitch: turn Refraction off (Fresnel, "
+                                 "absorption and the footprint apply)")
             effective = self.corrections.effective()
             object.__setattr__(self, "corrections", effective if effective.active else None)
 
