@@ -321,6 +321,47 @@ def test_i3_cold_radial_gi_geometry_uses_the_shared_numexpr_lock(monkeypatch):
     assert entered
 
 
+
+def test_i3_fiber_centres_match_pyfai_and_pose_free_ones_survive_a_pose_reset():
+    """F (P3): the project fiber integrator's centres equal pyFAI's own (Geometry.center_array, as pinned) bit for bit
+    for q, 2theta, chi at either seam and a fiber unit; a pose-only reset keeps the plain centres (equal to a fresh
+    integrator's at the new pose) and recomputes the fiber ones there, so a variable-angle series does not rebuild the
+    plain ones for every frame under the NumExpr lock; a wavelength change stays pyFAI's own (q rescaled)."""
+    import pyFAI.units as U
+    from pyFAI.integrator.fiber import FiberIntegrator
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    scan = _scan((0.25,))
+    shape = tuple(scan.integrator.detector.shape)
+
+    def fiber(theta, seam_at_zero=False):
+        fi = _fiber_from_integrator(scan.integrator, incident_angle=theta, tilt_angle=0.0, sample_orientation=1)
+        fi.reset_integrator(np.radians(theta), 0.0, 1)
+        if seam_at_zero:
+            fi.setChiDiscAtZero()
+        return fi
+
+    def qoop(theta):
+        return U.get_unit_fiber("qoop_A^-1", incident_angle=np.radians(theta), tilt_angle=0.0, sample_orientation=1)
+    for seam in (False, True):
+        fi, reference = fiber(0.25, seam), fiber(0.25, seam)
+        for unit in ("q_A^-1", "2th_deg", "chi_deg", qoop(0.25)):
+            np.testing.assert_array_equal(fi.center_array(shape, unit),
+                                          FiberIntegrator.center_array(reference, shape, unit), err_msg=str(unit))
+    fi = fiber(0.25)
+    plain = fi.center_array(shape, "q_A^-1", scale=False)
+    before = np.array(fi.center_array(shape, qoop(0.25)))
+    fi.reset_integrator(np.radians(0.3), 0.0, 1)
+    assert fi._cached_array.get("q_center") is plain  # kept across the pose change
+    fresh = fiber(0.3)
+    np.testing.assert_array_equal(fi.center_array(shape, "q_A^-1"), FiberIntegrator.center_array(fresh, shape, "q_A^-1"))
+    after = fi.center_array(shape, qoop(0.3))
+    np.testing.assert_array_equal(after, FiberIntegrator.center_array(fresh, shape, qoop(0.3)))
+    assert not np.array_equal(after, before)  # the fiber centre is the new pose's
+    fi.wavelength = fresh.wavelength = scan.integrator.wavelength * 1.1
+    np.testing.assert_allclose(fi.center_array(shape, "q_A^-1"), FiberIntegrator.center_array(fresh, shape, "q_A^-1"),
+                               rtol=1e-12)
+
+
 # ---------------------------------------------------------------------------- I11: the headless adapter
 
 def test_i11_legacy_stack_uses_the_shared_model():

@@ -4,20 +4,55 @@ Imported lazily by :mod:`xrd_tools.integrate.gid` so importing the public
 headless module does not select a Qt binding through pyFAI.
 """
 
+import numpy
 from pyFAI.integrator.fiber import FiberIntegrator
+from pyFAI.units import UnitFiber, to_unit
 
 from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+
+
+#: pyFAI's centre arrays that depend on the detector geometry and wavelength alone, never on the sample pose (its own
+#: cache keys; a wavelength change rescales or clears them and a chi seam change clears chi, as pyFAI keeps them).
+_POSE_FREE_CENTRES = ("2th_center", "q_center", "chi_center", "r_center", "d*2_center")
 
 
 class _XrdToolsFiberIntegrator(FiberIntegrator):
     """Apply the shared pyFAI geometry and reset policies to the GI producer."""
 
+    def reset_integrator(self, incident_angle, tilt_angle, sample_orientation):
+        # A new pose resets every cached array, but only the fiber units depend on it: keep the pose-free centres,
+        # which a variable-angle series would otherwise rebuild for every frame (positions included), one worker at a
+        # time under the NumExpr lock below (GI-CORRECTIONS-1222 P3: +48 % on a 16-pose 9.4 Mpixel series).
+        kept = {key: value for key in _POSE_FREE_CENTRES
+                if (value := self._cached_array.get(key)) is not None}
+        before = self._cached_array
+        super().reset_integrator(incident_angle, tilt_angle, sample_orientation)
+        if kept and self._cached_array is not before:  # the pose changed: only its own arrays went
+            self._cached_array.update(kept)
+
     def center_array(self, shape=None, unit="2th_deg", scale=True):
-        # The full-χ radial fast path asks for centers inside integrate1d.
-        # A cold center evaluates a shared NumExpr expression; the subsequent
-        # histogram engine stays outside the lock.
-        with PYFAI_NUMEXPR_LOCK:
-            return super().center_array(shape, unit, scale)
+        # pyFAI's own centre computation (Geometry.center_array, as pinned: its cache key, positions, equation and chi
+        # seam) with only the shared NumExpr equation under the lock: a cold centre evaluates a compiled NumExpr
+        # expression that parallel workers must not share (native aborts), while the positions come from pyFAI's
+        # reentrant compiled geometry (55 ms of the 63 at 9.4 Mpixel) and the histogram engine stays outside too.
+        unit = to_unit(unit)
+        key = f"{unit.space}_center"
+        shape = self.get_shape(shape)
+        ary = self._cached_array.get(key)
+        if ary is None or ary.shape != shape:
+            pos = self.position_array(shape, corners=False)
+            x, y, z = pos[..., 2], pos[..., 1], pos[..., 0]
+            with PYFAI_NUMEXPR_LOCK:
+                if isinstance(unit, UnitFiber):
+                    ary = unit.equation(x, y, z, self.wavelength, unit.incident_angle, unit.tilt_angle,
+                                        unit.sample_orientation)
+                else:
+                    ary = unit.equation(x, y, z, self.wavelength)
+            del pos, x, y, z
+            if unit.space == "chi" and not self.chiDiscAtPi:
+                numpy.mod(ary, 2.0 * numpy.pi, out=ary)
+            self._cached_array[key] = ary
+        return ary * unit.scale if scale and unit else ary
 
     def reset(self, collect_garbage: bool = True) -> None:
         # ``collect_garbage`` is intentionally ignored for this project-owned
