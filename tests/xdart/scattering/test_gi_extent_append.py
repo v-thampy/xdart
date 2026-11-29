@@ -259,6 +259,28 @@ def _reintegrate(output, raw, intent, dimension, preparation=None, *, destinatio
         preparation=preparation or ScatteringWorkspace._reintegrate_preparation(intent, dimension))
 
 
+def test_l4_reintegrate_rebinned_auto_grid_covers_the_interior_pose(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    # At 0.28 degrees an extra detector row sits just above the physical horizon.
+    for k, theta in enumerate((0.25, 0.28, 0.5)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+    terminal, events = _run(tmp_path, raw, mode="Overwrite", request=178)
+    assert terminal == ["FINISHED"], _said_all(events)
+    (output,) = (tmp_path / "processed").rglob("scanA*.nexus")
+    with h5py.File(output, "r") as handle:
+        bounds = json.loads(handle["entry/reduction/config/bai_1d_args"][()])["azimuth_range"]
+    intent = _exit_intent(tmp_path, raw, mode="Overwrite")
+    intent.bai_1d_args = {**intent.bai_1d_args, "npt": 400}
+    plan = _reintegrate(output, raw, intent, "1d")
+    assert plan.selected_plan["bai_args"]["npt"] == 400
+    # Reintegrate's persisted motor column stores the same angle at float32 precision.
+    np.testing.assert_allclose(plan.selected_plan["bai_args"]["azimuth_range"], bounds, rtol=1e-7)
+
+
 def test_l4_a_reintegrated_extent_frozen_output_still_refuses_an_append_beyond_it(tmp_path, monkeypatch):
     """F: Reintegrate of an extent-frozen corrected exit-angle profile keeps its admitted-support origin (the replay
     derives it from the grid it binds; a preparation cannot supply one), its recipe carries it and refuses a malformed

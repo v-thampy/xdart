@@ -2680,24 +2680,48 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
     try: bootstrap = None if manual else float(observed.gi_values[observed.labels[0]]); angle = float(gi["th_val"]) if manual else bootstrap
     except (KeyError, TypeError, ValueError) as error: raise ValueError("REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED") from error
     _reject(not math.isfinite(angle), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED")
-    from xrd_tools.reduction.core import Frame, Scan, _apply_gi_freeze_policy, _gi_1d_freeze_key, _gi_2d_freeze_keys, prepare_gi_freeze; metadata_keys, include_geometry = _fact_projection(selected, shared)
-    class Manifest: scan_manifest = lambda self: [(label, {gi["resolved_motor"]: value}) for label, value in observed.gi_values.items()]
-    plan, diagnostic = prepare_gi_freeze(Manifest(), _core_plan(selected, shared, observed.mask), incidence_motor=gi["resolved_motor"])
-    _reject(diagnostic.status == "unverifiable", "GI metadata extrema are unverifiable"); missing = _gi_1d_freeze_key(plan) is not None or bool(_gi_2d_freeze_keys(plan))
-    if missing:
-        # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, section 3): a same-projection replay keeps the output's saved
-        # grid; its own scouts (the incidence extrema) can pick another one than its Run's endpoints did
-        bound = _bind_saved_grid_for_replay(target, entry, plan, selected, observed.persisted_selected_plan,
-                                            snapshot, target_revision)
-        if bound is not plan:
-            from xrd_tools.reduction import provenance_config
-            args = (provenance_config._integration_1d_args(bound.integration_1d, bound.gi) if selected["dimension"] == "1d" else provenance_config._integration_2d_args(bound.integration_2d, bound.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
-            return _with_range_origins({**selected, "bai_args": json.loads(json.dumps(args))}, bound), bootstrap
+    from dataclasses import replace
+    from xrd_tools.reduction.core import (
+        Frame, GI1DMode, Scan, _apply_gi_freeze_policy, _gi_1d_freeze_key, _gi_2d_freeze_keys,
+        _gi_output_corrected, prepare_gi_freeze,
+    )
+
+    plan = _core_plan(selected, shared, observed.mask)
+    missing = _gi_1d_freeze_key(plan) is not None or bool(_gi_2d_freeze_keys(plan))
     if not missing: return selected, bootstrap
-    scouts = diagnostic.scout_indices if diagnostic.status == "frozen" else tuple(dict.fromkeys((observed.labels[0], observed.labels[-1]))) if manual else (observed.labels[0],); plan = plan if diagnostic.status == "frozen" else __import__("dataclasses").replace(plan, extra={**plan.extra, "gi_freeze_scout_indices": list(scouts)})
+
+    bound = _bind_saved_grid_for_replay(target, entry, plan, selected, observed.persisted_selected_plan,
+                                        snapshot, target_revision)
+    if bound is not plan:
+        from xrd_tools.reduction import provenance_config
+        args = (provenance_config._integration_1d_args(bound.integration_1d, bound.gi) if selected["dimension"] == "1d" else provenance_config._integration_2d_args(bound.integration_2d, bound.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
+        return _with_range_origins({**selected, "bai_args": json.loads(json.dumps(args))}, bound), bootstrap
+
+    mode = selected["gi_mode"]
+    extent_owned = mode != GI1DMode.CHI_GI.value and _gi_output_corrected(plan.gi_corrections, mode)
+    if extent_owned:
+        # A corrected Auto grid includes interior geometry states and needs no detector images.
+        scouts = observed.labels
+    else:
+        class Manifest:
+            def scan_manifest(self):
+                return [(label, {gi["resolved_motor"]: value}) for label, value in observed.gi_values.items()]
+
+        plan, diagnostic = prepare_gi_freeze(Manifest(), plan, incidence_motor=gi["resolved_motor"])
+        _reject(diagnostic.status == "unverifiable", "GI metadata extrema are unverifiable")
+        if diagnostic.status == "frozen":
+            scouts = diagnostic.scout_indices
+        else:
+            scouts = tuple(dict.fromkeys((observed.labels[0], observed.labels[-1]))) if manual else (observed.labels[0],)
+            plan = replace(plan, extra={**plan.extra, "gi_freeze_scout_indices": list(scouts)})
+
+    metadata_keys, include_geometry = _fact_projection(selected, shared)
     holder = {"frame": None}; frames = []
     for label in scouts:
         frame = Frame(label, metadata={} if manual else {gi["resolved_motor"]: observed.gi_values[label]}); frames.append(frame)
+        if extent_owned:
+            continue
+
         def load(current, label=label):
             import h5py; from xrd_tools.io.record_writer import _decode_replacement_fact
             prior = holder["frame"]; _scrub_frame(prior) if prior is not None else None; _event(cancel_token)
