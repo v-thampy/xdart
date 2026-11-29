@@ -1052,15 +1052,16 @@ class GICorrections:
         specular = _SPECULAR_BYTES_PER_PIXEL * pixels + _SPECULAR_BLOCK_BYTES if self.specular_check else 0
         if not self.needs_exit_angles:
             return int(specular)
-        peak = max(_EXIT_PHASE_BYTES_PER_PIXEL * pixels, specular)
+        peak = _EXIT_PHASE_BYTES_PER_PIXEL * pixels
         if self.optical:
             block = min(height, max(1, _TERMS_BLOCK_PIXELS // max(1, width))) * width
             per = _BLOCK_BYTES_PER_PIXEL_SUBSTRATE if self.substrate is not None else _BLOCK_BYTES_PER_PIXEL_SINGLE
             peak = max(peak, _FIELD_PHASE_BYTES_PER_PIXEL * pixels + per * block, _HELD_BYTES_PER_PIXEL * pixels)
-        if self.refraction:  # a refracted integration beside what the worker holds (the entry, or the horizon)
-            held = _HELD_BYTES_PER_PIXEL if self.optical else 1
-            peak = max(peak, (held + _REFRACTION_BYTES_PER_PIXEL) * pixels)
-        return int(peak)
+        held = (_HELD_BYTES_PER_PIXEL if self.optical else 1) * pixels  # the entry, or the horizon alone
+        if self.refraction:  # a refracted integration beside what the worker holds
+            peak = max(peak, held + _REFRACTION_BYTES_PER_PIXEL * pixels)
+        # the specular check runs after the frame's integrations, while the worker still holds its terms
+        return int(max(peak, held + specular))
 
     def unbound(self) -> "GICorrections":
         """The authored spec of a bound one: every acquisition-default reference energy cleared (``bound``'s

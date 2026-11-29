@@ -226,3 +226,11 @@ def test_the_specular_check_stays_within_its_funded_bytes():
     finally:
         tracemalloc.stop()
     assert 0 < peak <= spec.worker_memory_bytes(*shape), (peak, spec.worker_memory_bytes(*shape))
+    # beside an optical or refracted spec's held terms (the check runs after the frame's integrations, while the
+    # worker still holds them) its bytes add to theirs (a pin of the composition: at detector sizes the exit-angle
+    # build binds either way)
+    from dataclasses import replace
+    pixels = shape[0] * shape[1]
+    for base, held in ((_spec("single"), 14 * pixels), (GICorrections(film=_spec("single").film, refraction=True),
+                                                         pixels)):
+        assert held + peak <= replace(base, specular_check=True).worker_memory_bytes(*shape), base
