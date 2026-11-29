@@ -410,6 +410,23 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
   </section>
 
   <section>
+    <h2>In Stitch</h2>
+    <p>Stitch applies the same corrections, set in the same Grazing-incidence corrections group of its Advanced
+      dialog (shown in Grazing). Each frame takes its physical angles from its own geometry: the sample surface
+      normal n̂ of its four sample circles (eta, chi, mu and phi, with the Diffractometer panel's zeros and senses)
+      and each pixel's scattered ray, αi = asin(−k̂_in·n̂) and αf = asin(k̂_out·n̂). Every output of a frame
+      (I(q), a Stitch 2D's map and the I(q) beside it, the GI cuts and the q_ip–q_oop map) divides by that frame's
+      footprint factor and G once and leaves out its pixels below the horizon; the xrayutilities backend multiplies
+      each pixel's weight by f·G instead and keeps the monitor or foil divisor on the signal. The specular check is
+      Int's alone.</p>
+    <p>With refraction, a pyFAI Stitch bins its refracted outputs by fiber passes on the refracted |q|′ and q_oop′,
+      and a map or a χ window on the azimuth of the moved q vector on the detector; an xrayutilities Stitch moves
+      each pixel's q vector along n̂ before binning. Either way a refracted profile has no uncertainty, and its
+      angular coverage is not recorded (refracted projection). An automatic range spans the pixels the corrected
+      outputs admit, at every frame. The result records the spec, its digest and each output's applied state.</p>
+  </section>
+
+  <section>
     <h2>When the counts are not the model's</h2>
     <figure>
       <div class="plot"><!-- figure:gi-fringe -->

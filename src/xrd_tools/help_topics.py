@@ -1099,7 +1099,9 @@ xrd_tools/corrections/grazing.py — penetration_depth_1e and scattering_depth.
     HelpTopic("gi_corrections.factors", "Grazing incidence: the corrections Int applies", """Purpose
 Set the grazing-incidence corrections Int divides out of each frame and pixel:
 the footprint, Fresnel transmission and absorption, from the film's optics and
-optionally a substrate, and the refraction that moves each pixel's q. The
+optionally a substrate, and the refraction that moves each pixel's q (Stitch's
+Advanced shows the same group in Grazing and applies it to each frame from its
+own sample circles; the specular check is Int's). The
 illustrated guide explains the physics.
 
 Required inputs
