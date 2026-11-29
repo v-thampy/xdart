@@ -877,7 +877,7 @@ def gi_film_g() -> str:
         svg.text(frame.X(1.98), frame.Y(float(g[-1])) - 7, f"αi = {incidence:.2f}°", "lab", "end")
     critical = float(np.degrees(film.alpha_c_rad))
     svg.line(frame.X(critical), frame.Y(0.0), frame.X(critical), frame.Y(25.0), "marker")
-    svg.text(frame.X(critical) + 5, frame.Y(15.0), "film αc", "lab")
+    svg.text(frame.X(critical) - 5, frame.Y(23.5), "film αc", "lab", "end")
     return svg.render()
 
 
