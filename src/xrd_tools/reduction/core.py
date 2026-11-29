@@ -5291,8 +5291,7 @@ def _apply_gi_freeze_policy(
             authored = {other: getattr(p1d, other)} if getattr(p1d, other) is not None else {}
             mode = plan.gi.mode_1d.value
             bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=(extent_1d,),
-                                                           poses=poses, authored=authored,
-                                                           suffix=_gi_suffix(p1d.unit)))
+                                                           poses=poses, authored=authored))
             plan = _replace_integration_1d_range(plan, extent_1d, bounds[extent_1d])
             origins.setdefault("1d", {})[extent_1d] = "admitted_support"
             needs_1d = None
@@ -5301,9 +5300,8 @@ def _apply_gi_freeze_policy(
             mode = plan.gi.mode_2d.value
             authored = {key: value for key, value in _gi_ranges_2d(p2d, mode).items()
                         if key not in extent_2d and value is not None}
-            suffix = _gi_suffix(_qip_qoop_unit(p2d.unit) if mode == GI2DMode.QIP_QOOP.value else p2d.unit)
             bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=sorted(extent_2d),
-                                                           poses=poses, authored=authored, suffix=suffix))
+                                                           poses=poses, authored=authored))
             plan = _replace_integration_2d_ranges(plan, bounds)
             origins.setdefault("2d", {}).update({key: "admitted_support" for key in bounds})
             needs_2d = set(needs_2d) - extent_2d
@@ -5627,11 +5625,11 @@ def _gi_ranges_2d(p2d: Any, mode: str) -> dict[str, Any]:
     return {"radial_range": p2d.radial_range, "azimuth_range": p2d.azimuth_range}
 
 
-def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tuple[str, ...], dict, str, dict]]:
+def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tuple[str, ...], dict, dict]]:
     """The outputs whose automatic ranges came from admitted support (``GI_RANGE_ORIGINS``: a corrected output's
-    frozen or saved extent), each as (mode, plan of that mode, those keys, its authored windows, unit suffix, bounds)."""
+    frozen or saved extent), each as (mode, plan of that mode, those keys, its authored windows, bounds)."""
     origins = (plan.extra or {}).get(GI_RANGE_ORIGINS) or {}
-    checks: list[tuple[str, ReductionPlan, tuple[str, ...], dict, str, dict]] = []
+    checks: list[tuple[str, ReductionPlan, tuple[str, ...], dict, dict]] = []
 
     def strict(own):
         return tuple(sorted(key for key, origin in (own or {}).items() if origin == "admitted_support"))
@@ -5640,18 +5638,16 @@ def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tup
         p1d = plan.integration_1d
         authored = {key: getattr(p1d, key) for key in ("radial_range", "azimuth_range")
                     if key not in keys and getattr(p1d, key) is not None}
-        checks.append((plan.gi.mode_1d.value, plan, keys, authored, _gi_suffix(p1d.unit),
+        checks.append((plan.gi.mode_1d.value, plan, keys, authored,
                        {key: getattr(p1d, key) for key in keys}))
 
     def two_d(mode, plan_of_mode, ranges, own):
         keys = strict(own)
         if not keys:
             return
-        unit = plan_of_mode.integration_2d.unit
-        suffix = _gi_suffix(_qip_qoop_unit(unit) if mode == GI2DMode.QIP_QOOP.value else unit)
         checks.append((mode, plan_of_mode, keys, {key: value for key, value in ranges.items()
                                                   if key not in keys and value is not None},
-                       suffix, {key: ranges[key] for key in keys}))
+                       {key: ranges[key] for key in keys}))
     if plan.integration_2d is not None:
         mode = plan.gi.mode_2d.value
         two_d(mode, plan, _gi_ranges_2d(plan.integration_2d, mode), origins.get("2d"))
@@ -5682,10 +5678,10 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
         modes = None if known is None else known.get(pose)
         if modes is None:
             reached = set()
-            for mode, plan_of_mode, keys, authored, suffix, bounds in checks:
+            for mode, plan_of_mode, keys, authored, bounds in checks:
                 try:
                     extents = gi_admitted_extents(plan_of_mode, scan.integrator, mode=mode, keys=keys, poses=(pose,),
-                                                  authored=authored, suffix=suffix, pixel_margin=False)
+                                                  authored=authored, pixel_margin=False)
                 except GIFreezeError:
                     continue  # nothing of this output is admitted at that pose: nothing reaches beyond it
                 for key in keys:
@@ -5867,20 +5863,28 @@ def _gi_clamped(mode: str, bounds: Mapping[str, tuple[float, float]]) -> dict[st
     return out
 
 
-def _gi_axis_unit(mode: str, key: str, *, suffix: str, refraction: tuple[float, float] | None, exit_units: Any) -> Any:
+def _gi_axis_unit(p: Integration1DPlan | Integration2DPlan, mode: str, key: str, *,
+                  refraction: tuple[float, float] | None, exit_units: Any) -> Any:
     """The unit a GI producer bins one output axis on (its own refracted unit when refraction moves this mode)."""
-    from xrd_tools.integrate.gid import refracted_fiber_units  # noqa: PLC0415
-    units = None if refraction is None else refracted_fiber_units(*refraction, radial_unit=suffix)
-    q_oop = units.q_oop if units is not None else f"qoop_{suffix}"
+    from xrd_tools.integrate.gid import _DEFAULT_UNIT_IP, _DEFAULT_UNIT_OOP, refracted_fiber_units  # noqa: PLC0415
+    suffix = _gi_suffix(p.unit)
+    q_ip = p.extra.get("unit_ip", _DEFAULT_UNIT_IP)
+    q_oop = _DEFAULT_UNIT_OOP
+    if mode == "qip_qoop":
+        q_ip = _qip_qoop_unit(p.unit)
+        q_oop = p.extra.get("unit_oop", _DEFAULT_UNIT_OOP)
+    radial_unit = _gi_suffix(q_oop) if mode in ("q_oop", "qip_qoop") else suffix
+    units = None if refraction is None else refracted_fiber_units(*refraction, radial_unit=radial_unit)
+    q_oop = units.q_oop if units is not None else q_oop
     q_total = units.q_total if units is not None else f"qtot_{suffix}"
     chi = units.chi_gi if units is not None else "chigi_deg"
     table = {
-        "q_oop": {"azimuth_range": q_oop, "radial_range": f"qip_{suffix}"},
-        "q_ip": {"radial_range": f"qip_{suffix}", "azimuth_range": f"qoop_{suffix}"},
+        "q_oop": {"azimuth_range": q_oop, "radial_range": q_ip},
+        "q_ip": {"radial_range": q_ip, "azimuth_range": q_oop},
         "q_total": {"radial_range": q_total, "azimuth_range": chi},
         "chi_gi": {"azimuth_range": chi, "radial_range": q_total},
         "exit_angle": {"azimuth_range": exit_units[1], "radial_range": exit_units[0]},
-        "qip_qoop": {"x_range": f"qip_{suffix}", "y_range": q_oop},
+        "qip_qoop": {"x_range": q_ip, "y_range": q_oop},
         "q_chi": {"radial_range": q_total, "azimuth_range": chi},
         "exit_angles": {"radial_range": exit_units[0], "azimuth_range": exit_units[1]},
     }
@@ -5898,7 +5902,7 @@ def _pixel_step(values: np.ndarray, flat_index: int) -> float:
 
 def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys: Iterable[str],
                         poses: Iterable[_GIExtentPose], authored: Mapping[str, tuple[float, float]] | None = None,
-                        suffix: str = "A^-1", pixel_margin: bool = True) -> dict[str, tuple[float, float]]:
+                        pixel_margin: bool = True) -> dict[str, tuple[float, float]]:
     """Each named axis's min and max over the pixels a corrected GI output admits, across ``poses`` (DESIGN §5's frozen
     grid, L4): the producer's own unit (refracted where refraction moves ``mode``), the detector and plan masks, the
     horizon, and the ``authored`` orthogonal windows, from geometry alone (no image is read; the GI histogram engines
@@ -5914,6 +5918,7 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
     from xrd_tools.integrate.gid import _fiber_from_integrator, _posed, _xdart_exit_angle_units  # noqa: PLC0415
     import pyFAI.units as U  # noqa: PLC0415
     gi, spec = plan.gi, plan.gi_corrections
+    item = plan.integration_2d if mode in ("qip_qoop", "q_chi", "exit_angles") else plan.integration_1d
     keys = tuple(keys)
     shape = tuple(int(n) for n in integrator.detector.shape)
     plan_mask = _cached_mask_for_shape(plan.mask, shape, "ReductionPlan.mask", {})
@@ -5946,7 +5951,7 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
                           if mode in ("exit_angle", "exit_angles") else (None, None))
 
             def values(key):
-                unit = _gi_axis_unit(mode, key, suffix=suffix, refraction=refraction, exit_units=exit_units)
+                unit = _gi_axis_unit(item, mode, key, refraction=refraction, exit_units=exit_units)
                 unit = (U.get_unit_fiber(unit, incident_angle=theta, tilt_angle=tilt_rad,
                                          sample_orientation=orientation) if isinstance(unit, str)
                         else _posed(unit, theta, tilt_rad, orientation))

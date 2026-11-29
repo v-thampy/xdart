@@ -141,6 +141,16 @@ def test_l4_qip_qoop_radial_window_alias_has_the_same_orthogonal_support():
     assert alias.integration_2d.extra["y_range"] == explicit.integration_2d.extra["y_range"]
 
 
+def test_l4_qip_qoop_grid_matches_each_axis_units_independently():
+    scan = _scan((0.25,))
+    plan = replace(_plan("q_ip", "qip_qoop", gi_corrections=_refraction()), integration_1d=None)
+    p2d = replace(plan.integration_2d, radial_range=None, azimuth_range=None)
+    angstrom = _freeze(replace(plan, integration_2d=p2d), scan).integration_2d.extra
+    mixed = _freeze(replace(plan, integration_2d=replace(p2d, unit="qip_nm^-1")), scan).integration_2d.extra
+    assert mixed["x_range"] == pytest.approx(np.asarray(angstrom["x_range"]) * 10)
+    assert mixed["y_range"] == angstrom["y_range"]
+
+
 def test_l4_a_measured_q_ip_keeps_its_scout_grid_beside_a_corrected_primary_and_companion():
     """F/P: under refraction alone the measured q_ip profile keeps exactly the scout freeze an uncorrected Run gives
     (P), while the refracted q_ip-q_oop primary and q-chi companion hold every admitted pixel at each pose of a
