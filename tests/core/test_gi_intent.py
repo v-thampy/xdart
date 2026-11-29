@@ -85,6 +85,32 @@ def test_l3_an_inactive_authored_spec_is_kept_but_is_no_run_science():
     assert "gi_corrections" not in json.loads(dump_run_intent_profile(_intent()))["intent"]
 
 
+def test_l3_inactive_finite_values_are_kept_but_are_no_run_science():
+    """F (DESIGN §5, stage 3): a beam height, sample length and profile under the Unbounded or Off model are authored
+    inactive values: the profile, the session and a candidate keep them; the fingerprint, the provenance, the Append
+    identity and the reduction plan see only the effective spec."""
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    from xrd_tools.session.readiness import native_int_reduction_plan
+    unbounded = GICorrections(footprint=Footprint("unbounded", beam_height_m=5e-5, sample_length_m=0.02,
+                                                  profile="gaussian"))
+    plain = GICorrections(footprint=Footprint("unbounded"))
+    kept, science = _intent(unbounded).freeze(), _intent(plain).freeze()
+    assert kept.gi_corrections == unbounded and kept.effective_gi_corrections == plain
+    assert kept.fingerprint == science.fingerprint and kept.as_provenance() == science.as_provenance()
+    assert _append_identity(kept) == _append_identity(science)
+    assert native_int_reduction_plan(kept, energy_selection=_selection()).gi_corrections == plain
+    document = json.loads(dump_run_intent_profile(_intent(unbounded)))
+    assert document["intent"]["gi_corrections"] == unbounded.to_dict()
+    assert load_run_intent_profile(json.dumps(document)).gi_corrections == unbounded
+    assert RunIntent.from_frozen(kept).gi_corrections == unbounded
+    # Off with finite values only: an inactive spec, kept, and no science at all
+    off = GICorrections(footprint=Footprint("off", beam_height_m=5e-5, sample_length_m=0.02))
+    frozen = _intent(off).freeze()
+    assert not off.active and frozen.gi_corrections == off and frozen.effective_gi_corrections is None
+    assert frozen.fingerprint == _intent().freeze().fingerprint
+    assert load_run_intent_profile(dump_run_intent_profile(_intent(off))).gi_corrections == off
+
+
 def test_l3_standard_geometry_has_no_gi_correction_science():
     from xrd_tools.session.readiness import native_int_reduction_plan
     active = _spec()

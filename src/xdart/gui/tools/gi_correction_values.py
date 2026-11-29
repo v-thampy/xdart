@@ -284,8 +284,8 @@ def gi_spec_from_values(values: GICorrectionValues):
     if substrate is not None and fresnel != absorption:
         raise GIValueError("absorption", "With a substrate, Fresnel transmission and absorption are one calculation: "
                                          "turn both on or both off.")
-    if film is None and footprint.model == "off" and not specular:
-        return None
+    if film is None and footprint == Footprint("off") and not specular:
+        return None  # nothing authored (an Off footprint holding finite values is kept: an inactive spec)
     try:
         return GICorrections(film=film, film_thickness_m=thickness, substrate=substrate, footprint=footprint,
                              fresnel=fresnel, absorption=absorption, refraction=refraction, specular_check=specular)

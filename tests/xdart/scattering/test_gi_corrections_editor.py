@@ -37,7 +37,7 @@ def _typed(delta, beta, *, energy=None):
 #: The specs the round trips use, by name (resolved inside each row, so this file collects on the parent too)
 SPEC_NAMES = ("typed film on substrate", "literal typed, thick", "formula, finite", "footprint only", "inactive optics",
               "refraction on", "saved crystal", "finite Gaussian", "finite top-hat optics", "inactive finite values",
-              "mixed energy policies")
+              "inactive values only", "mixed energy policies")
 
 
 class _Specs(Mapping):
@@ -77,6 +77,8 @@ def _specs():
                                                                    sample_length_m=0.0125), fresnel=True),
         "inactive finite values": lambda: GICorrections(footprint=Footprint("unbounded", beam_height_m=5e-5,
                                                                     sample_length_m=0.02, profile="gaussian")),
+        "inactive values only": lambda: GICorrections(footprint=Footprint("off", beam_height_m=5e-5,
+                                                                          sample_length_m=0.02)),
         # one typed-energy row cannot show a film on the acquisition default over a substrate at a literal energy
         "mixed energy policies": lambda: GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
                                                substrate=_typed(*CXRO_SI, energy=10000.0), fresnel=True,
