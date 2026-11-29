@@ -7,6 +7,8 @@ output's new applied state with the common record and the sibling output unchang
 """
 from __future__ import annotations
 
+from tests.core.test_gi_record import same_rows
+
 import json
 from dataclasses import replace
 
@@ -91,8 +93,8 @@ def test_r5_a_refracted_run_records_it_once_and_reintegrate_rebuilds_it_from_raw
     np.testing.assert_array_equal(after["2d"], before["2d"])
     assert after["applied"] == before["applied"] and after["sigma_1d"] is False
     assert after["record"].header == before["record"].header
-    assert [after["record"].row(label) for label in before["labels"]] == [
-        before["record"].row(label) for label in before["labels"]]
+    assert same_rows([after["record"].row(label) for label in before["labels"]],
+                     [before["record"].row(label) for label in before["labels"]])
 
 
 def test_i6_reintegrate_changes_measured_exit_angles_to_refracted_q(tmp_path, monkeypatch):
@@ -111,8 +113,8 @@ def test_i6_reintegrate_changes_measured_exit_angles_to_refracted_q(tmp_path, mo
     assert after["applied"]["2d"] == before["applied"]["2d"]
     np.testing.assert_array_equal(after["2d"], before["2d"])
     assert after["record"].header == before["record"].header
-    assert [after["record"].row(label) for label in before["labels"]] == [
-        before["record"].row(label) for label in before["labels"]]
+    assert same_rows([after["record"].row(label) for label in before["labels"]],
+                     [before["record"].row(label) for label in before["labels"]])
     assert after["axis_1d"] != before["axis_1d"]  # the selected output's axis is now q
 
 

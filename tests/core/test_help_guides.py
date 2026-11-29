@@ -27,7 +27,7 @@ FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles
            "strain.html": ("sin2psi", "scatter"),
            # GI-CORRECTIONS-1222: his "detailed visual guide ... the formulae, the physics, and how they are applied"
            "gi_corrections.html": ("gi-depth", "gi-fresnel", "gi-absorption", "gi-field", "gi-film-g", "gi-footprint",
-                                   "gi-pose", "gi-refraction", "gi-cut", "gi-fringe")}
+                                   "gi-pose", "gi-refraction", "gi-specular", "gi-cut", "gi-fringe")}
 
 
 def _figures():
@@ -206,6 +206,7 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
     text = _gi_guide()
     fresnel, absorption, footprint = figures.gi_fresnel(), figures.gi_absorption(), figures.gi_footprint()
     cut, fringe, refraction = figures.gi_cut(), figures.gi_fringe(), figures.gi_refraction()
+    specular = figures.gi_specular()
     for quoted in (f"{fresnel.substrate_peak:.2f} for Si at {fresnel.substrate_peak_deg:.3f}°",
                    f"{fresnel.film_peak:.2f} for HfO2 at {fresnel.film_peak_deg:.3f}°",
                    f"αi = {absorption.incidence_deg:g}°", f"αf = {absorption.low_exit_deg:g}°",
@@ -224,6 +225,10 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
                    f"−{abs(refraction.film_shift_at_five) * 1e3:.2f} × 10⁻³ for HfO2",
                    f"αf = {refraction.film_sign_change_deg:.4f}° for HfO2 and {refraction.substrate_sign_change_deg:.5f}° "
                    "for Si",
+                   f"At D = {specular.distance_mm:g} mm and αi = {specular.incidence_deg:g}° the spot sits "
+                   f"{specular.height_mm:.2f} mm above the direct beam",
+                   f"an incidence {specular.offset_deg:g}° off moves it {specular.shift_mm:.2f} mm, "
+                   f"{specular.shift_px:.1f} pixels of 172 µm",
                    f"by −{abs(refraction.film_shift_at_one_percent):.1f} % for HfO2 and "
                    f"−{abs(refraction.substrate_shift_at_one_percent):.1f} % for Si",
                    f"Rows 0 to {cut.horizon_row - 1}", f"row {cut.beam_row} among them", f"({cut.excluded_rows} rows here)",

@@ -243,6 +243,8 @@ class StandardRunEvent:
     #: named with (PlannedOutput.artifact_family), which its XYE folder and files are named after. A renamed scan's
     #: source keeps its own name, so the family is never re-derived from it (Codex N-978a0cde FLAT-R2).
     artifact_families: tuple[tuple[str, str], ...] = ()
+    #: Terminal-only: the Run's advisory summary for its status line (GI-CORRECTIONS-1222: the specular check).
+    summary: str = ""
 
 @dataclass(frozen=True, slots=True)
 class StandardDisplayPayload:

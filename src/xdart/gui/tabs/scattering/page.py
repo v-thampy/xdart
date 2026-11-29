@@ -6435,7 +6435,7 @@ class ScatteringWorkspace(QtWidgets.QWidget):
                 event.kind is StandardEventKind.STOPPED
                 or stop_was_requested
             )
-            else ""
+            else event.summary  # the Run's advisory summary (the specular check), else nothing
         )
         notes = []
         if event.warnings:

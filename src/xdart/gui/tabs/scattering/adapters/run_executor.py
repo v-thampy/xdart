@@ -609,6 +609,8 @@ class _StandardRun:
     frames_new: int = 0
     # An Append Run, which reports frames_new; kept here because cleanup drops the configuration before the end.
     appends: bool = False
+    # GI-CORRECTIONS-1222 C1a: the Run checks the specular spot (its summary is read at the end, after cleanup).
+    specular_check: bool = False
     # A Live Run's output name for each (folder, scan) so far: a scan keeps its output's name (flat outputs,
     # output_preflight._name_output_groups).
     live_output_names: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -885,6 +887,47 @@ def _shown_new_frames(run: _StandardRun) -> int:
     return max(0, run.current_published - run.current_completed)
 
 
+def _specular_summary(run: Any) -> str:
+    """GI-CORRECTIONS-1222 C1a: the Run's specular check in one status line, from each output's record (advisory; an
+    unreadable record says so and never fails the Run)."""
+    if not run.specular_check:  # captured at the start: cleanup drops the configuration before the end
+        return ""
+    import math  # noqa: PLC0415
+
+    import h5py  # noqa: PLC0415
+
+    from xrd_tools.corrections.specular import SPECULAR_REASONS  # noqa: PLC0415
+    from xrd_tools.io.gi_record import read_gi_record  # noqa: PLC0415
+    offsets, reasons, checked = [], {}, 0
+    for artifact in run.artifacts:
+        try:
+            with h5py.File(str(artifact), "r") as handle:
+                record = read_gi_record(handle["entry"]) if "entry" in handle else None
+        except Exception:  # noqa: BLE001 - a summary, not a gate
+            return "Specular check: the outputs' records could not be read for its summary."
+        if record is None:
+            continue
+        for label in record.labels:
+            row = record.row(label)
+            code = int(row["specular_reason"])
+            if code < 0:
+                continue
+            checked += 1
+            if SPECULAR_REASONS[code] == "found" and not math.isnan(float(row["specular_offset"])):
+                offsets.append(float(row["specular_offset"]))
+            else:
+                reasons[SPECULAR_REASONS[code]] = reasons.get(SPECULAR_REASONS[code], 0) + 1
+    if not checked:
+        return ""
+    text = f"Specular check: spot found in {len(offsets)} of {checked} frames"
+    if offsets:
+        text += (f"; implied minus recorded incidence {min(offsets):+.4f}° to {max(offsets):+.4f}°"
+                 if len(offsets) > 1 else f"; implied minus recorded incidence {offsets[0]:+.4f}°")
+    if reasons:
+        text += " (" + ", ".join(f"{reason.replace('_', ' ')} {count}" for reason, count in sorted(reasons.items())) + ")"
+    return text + "."
+
+
 def _directory_event_fields(
     run: _StandardRun,
     *,
@@ -1154,6 +1197,7 @@ class StandardRunExecutor:
             capture=source,
             resources=resources,
             appends=configuration.output_mode == "Append",
+            specular_check=bool(getattr(configuration.effective_gi_corrections, "specular_check", False)),
         )
         run.display.set_factories(FrameRecordStore, PublicationStore)
         run.display.bind_transport(event_sink=self._events.put)
@@ -4650,6 +4694,7 @@ class StandardRunExecutor:
                 (str(item), run.artifact_families[str(item)])
                 for item in run.artifacts if str(item) in run.artifact_families
             ),
+            summary=_specular_summary(run) if kind is StandardEventKind.FINISHED else "",
             **_directory_event_fields(
                 run,
                 in_flight_processed=_terminal_in_flight_files(run),

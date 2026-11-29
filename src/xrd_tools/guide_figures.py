@@ -1068,6 +1068,52 @@ def gi_refraction() -> GIRefractionFigure:
 
 
 @dataclass(frozen=True)
+class GISpecularFigure:
+    distance_mm: float
+    incidence_deg: float
+    height_mm: float
+    offset_deg: float
+    shift_mm: float
+    shift_px: float
+    svg: str
+
+
+def gi_specular() -> GISpecularFigure:
+    """The specular geometry the incidence check uses (a side view, angles drawn larger than life): the beam meets the
+    surface at the incidence, the specular ray leaves 2 αi from the beam, and its spot sits D tan 2αi above the direct
+    beam on a detector D away. The numbers are for D = 500 mm, αi = 1.2 degrees and 172 µm pixels."""
+    distance, incidence, offset, pixel = 500.0, 1.2, 0.05, 0.172
+    height = distance * float(np.tan(np.radians(2.0 * incidence)))
+    shift = distance * float(np.tan(np.radians(2.0 * (incidence + offset)))) - height
+    svg = _Svg(700, 300, "Side view of the specular reflection: a horizontal beam meets a tilted surface at the "
+                         "incidence angle, the specular ray leaves at twice that angle from the beam, and its spot sits "
+                         "above the direct beam on a detector some distance away; angles drawn larger than life")
+    drawn = 7.0  # degrees, for the drawing only
+    ox, oy, dx = 150.0, 230.0, 600.0
+    svg.line(30, oy, ox, oy, "c2")                                     # the incident beam
+    svg.line(ox, oy, dx, oy, "zero")                                   # the direct beam's continuation
+    surface = np.radians(drawn)
+    svg.line(ox - 110 * np.cos(surface), oy + 110 * np.sin(surface), ox + 260 * np.cos(surface),
+             oy - 260 * np.sin(surface), "fit")                        # the sample surface
+    reflected = np.radians(2.0 * drawn)
+    top = oy - (dx - ox) * np.tan(reflected)
+    svg.line(ox, oy, dx, top, "c3")                                    # the specular ray
+    svg.line(dx, oy + 40, dx, top - 40, "marker")                      # the detector
+    svg.add("circle", {"cx": _f(dx), "cy": _f(top), "r": "4", "class": "pt"})
+    svg.add("circle", {"cx": _f(dx), "cy": _f(oy), "r": "3", "class": "pt"})
+    svg.text(dx + 10, top + 4, "specular spot", "lab")
+    svg.text(dx + 10, oy + 4, "direct beam", "lab")
+    svg.text(ox + 150, oy - 4, "αi", "lab")                           # in the wedge under the surface
+    svg.text(ox + 340, oy - 40, "2αi", "lab")                         # between the direct beam and the specular ray
+    svg.text(ox + 264 * np.cos(surface), oy - 260 * np.sin(surface) + 18, "sample surface", "lab")
+    svg.text((ox + dx) / 2, oy + 24, f"D = {distance:g} mm", "lab", "middle")
+    svg.text(dx - 8, (oy + top) / 2, f"h = D tan 2αi = {height:.2f} mm", "lab", "end")
+    svg.text(30, oy - 14, "beam", "lab")
+    return GISpecularFigure(distance, incidence, round(height, 2), offset, round(shift, 2),
+                            round(shift / pixel, 1), svg.render())
+
+
+@dataclass(frozen=True)
 class GICutFigure:
     incidence_deg: float
     beam_row: int
@@ -1122,7 +1168,7 @@ FIGURES = {
     "gi-depth": lambda: gi_depth().svg, "gi-field": gi_field, "gi-pose": gi_pose,
     "gi-fresnel": lambda: gi_fresnel().svg, "gi-absorption": lambda: gi_absorption().svg, "gi-film-g": gi_film_g,
     "gi-fringe": lambda: gi_fringe().svg, "gi-footprint": lambda: gi_footprint().svg, "gi-cut": lambda: gi_cut().svg,
-    "gi-refraction": lambda: gi_refraction().svg,
+    "gi-refraction": lambda: gi_refraction().svg, "gi-specular": lambda: gi_specular().svg,
     "measures": _measures, "williamson-hall": lambda: williamson_hall().svg, "anatomy": _anatomy,
     "profiles": _profiles, "template": lambda: template_fit().svg, "weights": _weights,
     "pattern": _pattern, "widths": _widths, "texture": _texture, "mixture": _mixture,

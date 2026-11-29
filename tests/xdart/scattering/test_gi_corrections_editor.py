@@ -569,3 +569,23 @@ def test_4_the_uncertainty_notice_shows_for_a_refracted_total_q_only():
         assert dialog._gi_readouts["uncertainty"].current_value() == gv.REFRACTED_TOTAL_Q_NOTICE
     finally:
         dialog.close()
+
+
+# ---- stage 5 (C1a): the specular check's row ------------------------------------------------------------------------
+
+def test_5_the_specular_check_is_a_row_with_the_design_s_option_text():
+    """F: the specular check is a plain row (no longer shown only to be turned off), labelled as DESIGN §3.6 names
+    Int's option, and turning it on reaches the intent."""
+    from xdart.gui.tabs.scattering.controls_editing import reduce_advanced_settings
+    from xdart.gui.tools import gi_correction_values as gv
+    assert gv.LABELS["specular_check"] == "Check the incidence angle on the specular spot"
+    dialog, store = _dialog(_specs()["footprint only"])
+    try:
+        dialog.show()
+        row = dialog._gi_rows["specular_check"]
+        assert row.isVisible() and row.editor.isEnabled()
+        _set(dialog, "specular_check", True)
+        candidate = reduce_advanced_settings(store.snapshot(), dialog.values())
+        assert candidate.gi_corrections.specular_check is True
+    finally:
+        dialog.close()

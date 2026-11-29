@@ -7458,6 +7458,8 @@ def _reduce_frame(
             produced = {"1d": r1d is not None, "2d": r2d is not None}
             gi_record = {**gi_terms.record(), "outputs": {
                 key: value for key, value in gi_applied.items() if produced.get(key, True)}}
+            if gi_spec.specular_check:  # C1a: advisory, on the accepted raw image; no reduction array or mask changes
+                gi_record["specular"] = _gi_specular(raw_image_arr, fi, plan, mask, incident_angle).record()
         done = getattr(integrators, "fiber_done", None)
         if done is not None:
             done()  # every GI integration of this frame succeeded: its integrator may go back to the store
@@ -8121,6 +8123,22 @@ def _gi_refraction(terms: Any, spec: Any, mode: Any) -> tuple[float, float] | No
     if terms is None or spec is None or not spec.refraction or str(getattr(mode, "value", mode)) not in _REFRACTED_MODES:
         return None
     return float(terms.film.delta), float(terms.film.beta)
+
+
+def _gi_specular(raw: np.ndarray, fi: Any, plan: ReductionPlan, mask: np.ndarray | None, incident_angle: float):
+    """A frame's specular check (DESIGN §3.6) on its accepted raw image: the geometric mask (detector gaps, plan and
+    frame masks) and, apart from the reduction's own value policy, the native saturation and invalid values."""
+    from xrd_tools.core.invalid import UINT32_CEILING, integer_saturation_ceiling, saturation_pixels  # noqa: PLC0415
+    from xrd_tools.corrections.specular import specular_check  # noqa: PLC0415
+    from xrd_tools.integrate.detector_mask import mask_with_detector  # noqa: PLC0415
+    native = np.asarray(raw)
+    invalid = (native < 0) | (native >= UINT32_CEILING)
+    saturated = saturation_pixels(native, ceiling=integer_saturation_ceiling(native))
+    if plan.saturation is not None:
+        saturated = saturated | (native >= plan.saturation)
+    return specular_check(native, fi, theta_deg=float(incident_angle), tilt_deg=float(plan.gi.tilt_angle),
+                          sample_orientation=int(plan.gi.sample_orientation),
+                          geometric_mask=mask_with_detector(fi, mask), invalid_mask=invalid, saturated_mask=saturated)
 
 
 def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, user_flat: np.ndarray | None,

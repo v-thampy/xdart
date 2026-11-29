@@ -8,6 +8,8 @@ every frame is saved).
 """
 from __future__ import annotations
 
+from tests.core.test_gi_record import same_rows
+
 from pathlib import Path
 
 import fabio
@@ -134,7 +136,7 @@ def test_l1_an_equal_spec_rewrites_nothing_and_appends_only_new_rows(tmp_path):
     new = tuple(label for label in labels if label not in first_a.labels)
     assert grown.labels == labels and len(new) == 1 and labels[:2] == first_a.labels
     assert grown.spec == first_a.spec and grown.spec.film.reference_energy_eV == pytest.approx(10000.0)
-    assert [grown.row(label) for label in first_a.labels] == [first_a.row(label) for label in first_a.labels]
+    assert same_rows([grown.row(label) for label in first_a.labels], [first_a.row(label) for label in first_a.labels])
     assert grown.row(new[0])["theta"] == 0.25
     assert path_b.read_bytes() == saved_b and _record(tmp_path, "scanB")[0].spec == first_b.spec
 
@@ -215,7 +217,7 @@ def test_i6_reintegrate_replays_a_corrected_run_and_keeps_its_record(tmp_path, m
         replayed = read_gi_record(entry)
         assert GI_RECORD_GROUP in entry
     assert replayed.header == record.header and replayed.labels == record.labels
-    assert [replayed.row(label) for label in labels] == [record.row(label) for label in labels]
+    assert same_rows([replayed.row(label) for label in labels], [record.row(label) for label in labels])
     # a saved input the replay does not reproduce refuses, naming it
     original = artifact.read_bytes()
     with h5py.File(artifact, "r+") as handle:

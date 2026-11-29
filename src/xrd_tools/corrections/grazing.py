@@ -905,6 +905,11 @@ _BLOCK_BYTES_PER_PIXEL_SINGLE = 128
 # |q|' and chi_GI' where the measured full-chi path holds fewer arrays (8.0 B per pixel more at 9.4 Mpixel; q_oop and
 # the maps 0.0; probes/s4/refraction_memory.py), funded at 10; the shift's own arithmetic runs in 2^18-pixel blocks.
 _REFRACTION_BYTES_PER_PIXEL = 10
+# The specular check (C1a) holds the frame's geometric, invalid and saturated masks and the detector's own (4 B per
+# pixel) and one block of the nearest-ray search at a time (2^16 pixels, about 100 B each); its window is a few hundred
+# pixels. Measured peaks: 7.2 MB on 1.02 Mpixel, 11.6 MB on 2.48 Mpixel (tests/core/test_gi_memory.py).
+_SPECULAR_BYTES_PER_PIXEL = 4
+_SPECULAR_BLOCK_BYTES = (1 << 16) * 100
 
 
 @dataclass(frozen=True)
@@ -1039,13 +1044,15 @@ class GICorrections:
 
     def worker_memory_bytes(self, height: int, width: int) -> int:
         """The bytes one worker needs for this spec's terms on a ``height`` x ``width`` frame, beyond its frame and
-        integrator: the larger of a build's two phases and what it holds between builds (0 with no exit angles: the
-        footprint factor is one number per frame). The session's memory plan funds it per worker."""
-        if not self.needs_exit_angles:
-            return 0
+        integrator: the larger of a build's two phases and what it holds between builds (0 with no exit angles and no
+        specular check: the footprint factor is one number per frame). The session's memory plan funds it per
+        worker."""
         height, width = int(height), int(width)
         pixels = height * width
-        peak = _EXIT_PHASE_BYTES_PER_PIXEL * pixels
+        specular = _SPECULAR_BYTES_PER_PIXEL * pixels + _SPECULAR_BLOCK_BYTES if self.specular_check else 0
+        if not self.needs_exit_angles:
+            return int(specular)
+        peak = max(_EXIT_PHASE_BYTES_PER_PIXEL * pixels, specular)
         if self.optical:
             block = min(height, max(1, _TERMS_BLOCK_PIXELS // max(1, width))) * width
             per = _BLOCK_BYTES_PER_PIXEL_SUBSTRATE if self.substrate is not None else _BLOCK_BYTES_PER_PIXEL_SINGLE
@@ -1205,10 +1212,6 @@ def gi_frame_terms(
     """
     from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
 
-    # GI-CORRECTIONS-1222: Int runs the specular check (stage 5) only when it lands; until then it refuses it rather
-    # than reducing as if it were off
-    if spec.specular_check:
-        raise _optics_error("Int cannot run the specular check yet; turn the specular check off in Advanced")
     theta = float(np.radians(float(theta_deg)))
     tilt = float(np.radians(float(tilt_deg)))
     if not (np.isfinite(theta) and np.isfinite(tilt)):

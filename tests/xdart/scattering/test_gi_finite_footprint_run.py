@@ -6,6 +6,8 @@ Run with equal record columns and equal numbers (as I6 and I8 do for the unbound
 """
 from __future__ import annotations
 
+from tests.core.test_gi_record import same_rows
+
 import math
 
 import h5py
@@ -68,7 +70,7 @@ def test_f3_reintegrate_replays_a_finite_footprint_run(tmp_path, monkeypatch):
                                    equal_nan=True)
         replayed = read_gi_record(entry)
     assert replayed.header == record.header and replayed.labels == record.labels
-    assert [replayed.row(label) for label in labels] == [record.row(label) for label in labels]
+    assert same_rows([replayed.row(label) for label in labels], [record.row(label) for label in labels])
 
 
 def _inactive_spec():

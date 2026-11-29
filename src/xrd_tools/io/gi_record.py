@@ -43,9 +43,16 @@ GI_RECORD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("depth_1e", "float64", "m"),
     ("footprint", "float64", "1"),
     ("below_horizon", "int64", "pixels"),
+    # the specular check (C1a, advisory): the implied physical incidence, its offset from the recorded one, and why
+    ("specular_incidence", "float64", "deg"),
+    ("specular_offset", "float64", "deg"),
+    ("specular_reason", "int64", "1"),
 )
 GI_RECORD_MISSING = ("NaN: not applicable (no film: film_* and depth_1e; no substrate: substrate_*); below_horizon -1: "
-                     "exit angles not evaluated (no optical factor and no refraction)")
+                     "exit angles not evaluated (no optical factor and no refraction); specular_reason -1: the check "
+                     "is off, else the index of found, off_detector, empty_window, zero_background, below_threshold, "
+                     "invalid_core, masked_core, saturated_core, unsupported_centroid (specular_incidence and "
+                     "specular_offset NaN unless found)")
 #: What theta, tilt, the physical incidence and frame_index mean in this record.
 GI_RECORD_CONVENTIONS_TEXT = (
     "theta is the Run's incidence angle (its motor or Manual value), tilt the in-plane tilt about the beam, both pyFAI's "
@@ -149,7 +156,19 @@ def gi_record_row(facts: Mapping[str, Any]) -> dict[str, float | int]:
         "substrate_critical_angle": optics("substrate", "critical_angle_deg"),
         "depth_1e": math.nan if facts["depth_1e_m"] is None else float(facts["depth_1e_m"]),
         "footprint": float(facts["footprint_factor"]), "below_horizon": -1 if below is None else int(below),
+        **_specular_columns(facts.get("specular")),
     }
+
+
+def _specular_columns(result: Mapping[str, Any] | None) -> dict[str, float | int]:
+    """A frame's specular-check columns (``SpecularResult.record()``), or the check-off values."""
+    from xrd_tools.corrections.specular import SPECULAR_REASONS  # noqa: PLC0415
+    if result is None:
+        return {"specular_incidence": math.nan, "specular_offset": math.nan, "specular_reason": -1}
+    found = result["reason"] == "found"
+    return {"specular_incidence": float(result["implied_incidence_deg"]) if found else math.nan,
+            "specular_offset": float(result["offset_deg"]) if found else math.nan,
+            "specular_reason": SPECULAR_REASONS.index(result["reason"])}
 
 
 #: The automatic range keys an output's applied state may name an origin for (L4).

@@ -40,7 +40,7 @@ LABELS = {
     "substrate_density": "Substrate density (g/cm³)", "substrate_delta": "Substrate δ", "substrate_beta": "Substrate β",
     "typed_energy": "Typed δ, β at (eV)", "footprint": "Footprint", "beam_height": "Beam height (µm)",
     "sample_length": "Sample length (mm)", "beam_profile": "Beam profile", "fresnel": "Fresnel transmission",
-    "absorption": "Absorption", "refraction": "Refraction", "specular_check": "Specular check",
+    "absorption": "Absorption", "refraction": "Refraction", "specular_check": "Check the incidence angle on the specular spot",
 }
 TIPS = {
     "film_kind": "The film's refractive index n = 1 − δ + iβ: from a chemical formula and its density "
@@ -72,7 +72,10 @@ TIPS = {
                   "k0 [Re q1(αi) − sin αi + Re q1(αf) − sin αf] with q1 = √(sin²α − 2δ + 2iβ); q_ip is kept and |q| and "
                   "χ_GI come from both. Only pixels above the horizon enter a refracted output; q_ip and the exit "
                   "angles stay measured. Needs the film's optics.",
-    "specular_check": "Int does not run the specular check yet: turn it off to run.",
+    "specular_check": "Advisory, per frame: finds the specular spot near where the recorded incidence reflects the "
+                      "beam and records the physical incidence it implies (half the spot's scattering angle) and the "
+                      "offset from the recorded one, or why no spot was accepted. It changes no reduction; the Run's "
+                      "status sums it up.",
 }
 #: The read-only rows under the group's inputs.
 READOUT_KEYS = ("critical_angle", "depth", "incidence", "near_edge", "uncertainty")
@@ -311,8 +314,7 @@ class GIRowState:
 
 def gi_row_states(values: GICorrectionValues) -> dict[str, GIRowState]:
     """Each row's state: a kind shows only its own inputs, the factors name the missing optics, and with a substrate
-    Absorption follows Fresnel (one linked calculation). The specular check shows only when on, to be turned off (Int
-    does not run it yet)."""
+    Absorption follows Fresnel (one linked calculation)."""
     rows = values.as_dict()
     film, substrate = rows["film_kind"], rows["substrate_kind"]
     has_film = film != NONE
@@ -333,7 +335,6 @@ def gi_row_states(values: GICorrectionValues) -> dict[str, GIRowState]:
         reason=missing if not has_film else ("With a substrate, absorption is computed with Fresnel transmission "
                                              "in one calculation: it follows Fresnel." if linked else ""))
     states["refraction"] = GIRowState(enabled=has_film, reason="" if has_film else missing)
-    states["specular_check"] = GIRowState(visible=bool(rows["specular_check"]))
     return states
 
 

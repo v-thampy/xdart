@@ -1121,7 +1121,9 @@ Steps
    follows Fresnel.
 5. Turn on Refraction to bin q_oop, |q| and χ_GI where the film refracts each
    pixel; q_ip and the exit angles stay measured.
-6. Read the critical angle and depth rows, then press OK. The summary under
+6. Optionally check the incidence angle on the specular spot: each frame
+   records the incidence its specular spot implies (advisory).
+7. Read the critical angle and depth rows, then press OK. The summary under
    Grazing names what is on.
 
 Units and conventions
@@ -1142,12 +1144,16 @@ The corrected intensity changes absolute scale. With Fresnel or absorption on,
 pixels at or below the sample horizon are left out, and the record counts them
 for each frame; with refraction, so are they in each refracted output. Peaks
 move to lower q_oop, most near the critical angles. A refracted total-q
-profile has no uncertainty and no angular coverage.
+profile has no uncertainty and no angular coverage. With the specular check,
+each frame records the implied incidence and its offset from the recorded
+one (or why no spot was accepted), and the Run's status line sums them up.
 
 Diagnostics
 OK names a missing input (a formula without its density, a substrate without a
-thickness) and keeps the dialog open. A formula needs xrayutilities. Int does
-not run the specular check yet: a Run refuses until it is off.
+thickness) and keeps the dialog open. A formula needs xrayutilities. The
+specular check names why it accepted no spot: off detector, an empty window, a
+zero background, below the 10× threshold, or an invalid, masked or saturated
+core.
 
 Common mistakes and corrective actions
 Correcting counts that hold much substrate or background scattering: subtract

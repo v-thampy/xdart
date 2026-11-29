@@ -348,6 +348,31 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
   <div class="group">How xdart uses it</div>
 
   <section>
+    <h2>Checking the incidence on the specular spot</h2>
+    <p>A flat sample reflects part of the beam specularly: the ray leaves at the incidence angle on the other side of
+      the surface, 2αi from the direct beam. With the option "Check the incidence angle on the specular spot" Int
+      predicts, for each frame, where that ray meets the detector from the recorded incidence and the sample pose,
+      searches a small window there, and turns the spot's direction k_s back into an incidence: the reflection
+      plane's normal lies along k_s − k_in, so the implied physical incidence is asin(−k_in·n_s), half the spot's
+      scattering angle.</p>
+    <figure>
+      <div class="plot"><!-- figure:gi-specular -->
+<svg viewBox="0 0 700 300" role="img" aria-label="Side view of the specular reflection: a horizontal beam meets a tilted surface at the incidence angle, the specular ray leaves at twice that angle from the beam, and its spot sits above the direct beam on a detector some distance away; angles drawn larger than life"><line x1="30.0" y1="230.0" x2="150.0" y2="230.0" class="c2"></line><line x1="150.0" y1="230.0" x2="600.0" y2="230.0" class="zero"></line><line x1="40.8" y1="243.4" x2="408.1" y2="198.3" class="fit"></line><line x1="150.0" y1="230.0" x2="600.0" y2="117.8" class="c3"></line><line x1="600.0" y1="270.0" x2="600.0" y2="77.8" class="marker"></line><circle cx="600.0" cy="117.8" r="4" class="pt"></circle><circle cx="600.0" cy="230.0" r="3" class="pt"></circle><text x="610.0" y="121.8" class="lab">specular spot</text><text x="610.0" y="234.0" class="lab">direct beam</text><text x="300.0" y="226.0" class="lab">αi</text><text x="490.0" y="190.0" class="lab">2αi</text><text x="412.0" y="216.3" class="lab">sample surface</text><text x="375.0" y="254.0" class="lab" text-anchor="middle">D = 500 mm</text><text x="592.0" y="173.9" class="lab" text-anchor="end">h = D tan 2αi = 20.96 mm</text><text x="30.0" y="216.0" class="lab">beam</text></svg>
+<!-- /figure --></div>
+      <figcaption>The specular geometry, angles drawn larger than life. At D = 500 mm and αi = 1.2° the spot sits
+        20.96 mm above the direct beam, and an incidence 0.05° off moves it 0.87 mm, 5.1 pixels of 172 µm: a spot's
+        centroid pins the incidence far more finely than a pixel.</figcaption>
+    </figure>
+    <p>A candidate counts only with a valid core (a masked, invalid or natively saturated pixel at the peak vetoes it,
+      however bright the valid shoulder), a smoothed peak at least 10 times the window's background median, and a
+      supported centroid. Each frame records the implied incidence and the offset (implied minus recorded physical
+      incidence), or why no spot was accepted: off detector, an empty window, a zero background, below the threshold,
+      or an invalid, masked or saturated core. The check is advisory: it changes no reduction array or mask, and the
+      Run's status line sums it up. The direct beam need not be on the detector when its calibrated geometry is
+      trusted.</p>
+  </section>
+
+  <section>
     <h2>From pixel weights to bin intensity</h2>
     <p>For each frame Int works out the physical incidence, resolves any configured optics at the frame's energy
       and evaluates the footprint factor f. With Fresnel or absorption on, it computes the physical exit angle
@@ -449,6 +474,9 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
           <tr><td><code>depth_1e</code></td><td>m</td><td>the film's 1/e intensity depth at the physical incidence</td></tr>
           <tr><td><code>footprint</code></td><td>1</td><td>the footprint factor f</td></tr>
           <tr><td><code>below_horizon</code></td><td>pixels</td><td>geometric pixel count outside the optical exit-angle interval (0°, 90°)</td></tr>
+          <tr><td><code>specular_incidence</code></td><td>deg</td><td>the physical incidence the specular spot implies (half its scattering angle); NaN unless found</td></tr>
+          <tr><td><code>specular_offset</code></td><td>deg</td><td>implied minus recorded physical incidence; NaN unless found</td></tr>
+          <tr><td><code>specular_reason</code></td><td>1</td><td>−1 with the check off, else the index of found, off_detector, empty_window, zero_background, below_threshold, invalid_core, masked_core, saturated_core, unsupported_centroid</td></tr>
         </tbody>
       </table>
     </div>

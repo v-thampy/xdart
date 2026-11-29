@@ -199,3 +199,30 @@ def test_a_refracted_integration_stays_within_the_funded_bytes(optical):
     held = (14 if optical else 1) * pixels  # the held entry (horizon, G, composed flat), or the horizon alone
     assert 0 < extra <= 10 * pixels, extra / pixels
     assert held + extra <= spec.worker_memory_bytes(*shape)
+
+
+def test_the_specular_check_stays_within_its_funded_bytes():
+    """Stage 5: the specular check on a 1 Mpixel frame (its masks built as the reduction builds them) peaks within the
+    bytes a specular-only spec funds, which are not zero though it evaluates no exit angle."""
+    from xrd_tools.core.containers import PONI
+    from xrd_tools.core.invalid import UINT32_CEILING, integer_saturation_ceiling, saturation_pixels
+    from xrd_tools.corrections.grazing import GICorrections
+    from xrd_tools.corrections.specular import specular_check
+    from xrd_tools.integrate.calibration import poni_to_integrator
+    from xrd_tools.integrate.detector_mask import mask_with_detector
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    ai = poni_to_integrator(PONI(dist=0.25, poni1=0.0, poni2=0.084, wavelength=1.0e-10, detector="Pilatus1M"))
+    shape = tuple(ai.detector.shape)
+    raw = np.random.default_rng(9).poisson(30, shape).astype(np.uint32)
+    fi = _fiber_from_integrator(ai, incident_angle=0.5, tilt_angle=0.0, sample_orientation=1)
+    spec = GICorrections(specular_check=True)
+    tracemalloc.start()
+    try:
+        invalid = (raw < 0) | (raw >= UINT32_CEILING)
+        saturated = saturation_pixels(raw, ceiling=integer_saturation_ceiling(raw))
+        specular_check(raw, fi, theta_deg=0.5, tilt_deg=0.0, sample_orientation=1,
+                       geometric_mask=mask_with_detector(fi, None), invalid_mask=invalid, saturated_mask=saturated)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert 0 < peak <= spec.worker_memory_bytes(*shape), (peak, spec.worker_memory_bytes(*shape))

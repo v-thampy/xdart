@@ -614,7 +614,9 @@ _GI_CORRECTION_DATASETS = MappingProxyType({
            ("energy", "float64", "eV"), ("film_delta", "float64", "1"), ("film_beta", "float64", "1"),
            ("film_critical_angle", "float64", "deg"), ("substrate_delta", "float64", "1"),
            ("substrate_beta", "float64", "1"), ("substrate_critical_angle", "float64", "deg"),
-           ("depth_1e", "float64", "m"), ("footprint", "float64", "1"), ("below_horizon", "int64", "pixels"))},
+           ("depth_1e", "float64", "m"), ("footprint", "float64", "1"), ("below_horizon", "int64", "pixels"),
+           ("specular_incidence", "float64", "deg"), ("specular_offset", "float64", "deg"),
+           ("specular_reason", "int64", "1"))},
 })
 
 
