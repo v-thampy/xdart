@@ -1383,3 +1383,53 @@ def test_t5_a_corrected_xu_preview_scouts_the_admitted_footprint_a_run_freezes(t
     step = (radial[-1] - radial[0]) / (len(radial) - 1)
     np.testing.assert_allclose(scout.footprint["radial"], (radial[0] - step / 2, radial[-1] + step / 2),
                                rtol=1e-9, atol=0)
+
+
+def test_t3_the_refracted_detector_chi_is_pyfai_s_chi_at_zero_optics_and_the_moved_vector_s_azimuth_for_a_film():
+    """F (T3's detector-chi output): the native refracted detector chi (a private unit at the frame's pose) is pyFAI's
+    own chi bit for bit with zero optics, and for a real film the detector-plane azimuth of the q vector moved along
+    an independently built sample normal by the shared kernel (wrapped across the seam), 1e-9 degrees above the
+    horizon, its turn of a measurable size."""
+    import math
+
+    import numpy as np
+    from pyFAI.units import to_unit
+    from xrd_tools.corrections.grazing import refracted_normal_sine
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator, _posed
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.integrate.stitch_hist import refracted_detector_chi_unit
+    spec = _refraction_spec()
+    gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2, corrections=spec)
+    integrator = next(iter(_arm_series((1.0,), (0.5,))))
+    shape = tuple(integrator.detector.shape)
+    theta, tilt = gi.pyfai_angles(gi.normal({"eta": 0.3, "chi": 90.6}))
+    fiber = _fiber_from_integrator(integrator, incident_angle=theta, tilt_angle=tilt, sample_orientation=2)
+    angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
+
+    def values(delta, beta):
+        unit = _posed(refracted_detector_chi_unit(delta, beta), angle, tilt_rad, orientation)
+        return np.asarray(fiber.array_from_unit(shape, "center", unit, scale=True), dtype=np.float64)
+    stock = np.asarray(fiber.array_from_unit(shape, "center", to_unit("chi_deg"), scale=True), dtype=np.float64)
+    np.testing.assert_array_equal(values(0.0, 0.0), stock)
+    up, _q_oop_r, _q_r, (delta, beta) = _oracle_refracted(spec, integrator, 0.3)
+    mine = values(delta, beta)
+    positions = np.asarray(integrator.position_array(shape, corners=False), dtype=np.float64)
+    x, y, z = positions[..., 2], positions[..., 1], positions[..., 0]
+    k0 = 2 * np.pi / (integrator.wavelength * 1e10)
+    r = np.sqrt(x * x + y * y + z * z)
+    # the oracle's moved vector: the circles' normal mapped into pyFAI's lab frame (psic x = rows y, y = beam z,
+    # z = -columns x), the shift from the shared kernel at the physical angles of its own rays
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    n_pyfai = np.array((-normal[2], normal[0], normal[1]))  # (x, y, z) in pyFAI's lab frame
+    k_out = np.stack((x / r, y / r, z / r), axis=-1)
+    si = float(-normal[1])
+    sf = k_out @ n_pyfai
+    shift = np.zeros(shape)
+    shift[up] = k0 * ((refracted_normal_sine(si, delta, beta) - si) + (refracted_normal_sine(sf[up], delta, beta)
+                                                                         - sf[up]))
+    expected = np.degrees(np.arctan2(k0 * y / r + shift * n_pyfai[1], k0 * x / r + shift * n_pyfai[0]))
+    wrap = (mine - expected + 180.0) % 360.0 - 180.0
+    turn = (mine - stock + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(wrap[up])) < 1e-9 and np.max(np.abs(turn[up])) > 1e-4
+    assert np.all(mine[up] > -180.0) and np.all(mine[up] <= 180.0)
+    assert math.isclose(float(si), math.sin(math.radians(theta)) * math.cos(math.radians(tilt)), rel_tol=1e-12)

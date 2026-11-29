@@ -267,24 +267,11 @@ def refracted_stitch_q_chi(fi: Any, shape: tuple[int, int], q_oop_per_A: np.ndar
     vector moves along the sample normal by that much, in pyFAI's lab frame, and |q| and the detector chi (R-c: the
     existing convention, projected) are pyFAI's own values plus their change, so delta = beta = 0 returns them exactly.
     Pixels at or below the horizon are the caller's to exclude."""
-    from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
     k0 = 2.0 * np.pi / (float(fi.wavelength) * 1.0e10)  # per Angstrom, from the mapping wavelength
-    ct, st = float(np.cos(tilt_rad)), float(np.sin(tilt_rad))
-    si = float(np.sin(theta_rad)) * ct
-    sf = np.asarray(q_oop_per_A, dtype=np.float64) / k0 - si
-    shift = np.zeros(np.shape(sf), dtype=np.float64)
-    up = sf > 0.0
-    if np.any(up):
-        shift[up] = refracted_normal_sine(sf[up], delta, beta) - sf[up]
-    shift += float(refracted_normal_sine(si, delta, beta)) - si
-    shift *= k0
     pos = fi.position_array(shape, corners=False)
-    x, y, z = pos[..., 2], pos[..., 1], pos[..., 0]
-    r = np.sqrt(x * x + y * y + z * z)
-    qx, qy, qz = k0 * x / r, k0 * y / r, k0 * (z / r - 1.0)
-    n_x, n_y = _UNORIENT[int(sample_orientation)](-st, float(np.cos(theta_rad)) * ct)  # the normal on the detector
-    n_z = -float(np.sin(theta_rad)) * ct
-    mx, my, mz = qx + shift * n_x, qy + shift * n_y, qz + shift * n_z
+    (qx, qy, qz), (mx, my, mz) = moved_q_vector(
+        pos[..., 2], pos[..., 1], pos[..., 0], q_oop_per_A, k0, theta_rad=theta_rad, tilt_rad=tilt_rad,
+        sample_orientation=sample_orientation, delta=delta, beta=beta)
     q_new = np.asarray(q_per_A, dtype=np.float64) + (np.sqrt(mx * mx + my * my + mz * mz)
                                                        - np.sqrt(qx * qx + qy * qy + qz * qz))
     turn = np.degrees(np.arctan2(qx * my - qy * mx, qx * mx + qy * my))
@@ -295,6 +282,68 @@ def refracted_stitch_q_chi(fi: Any, shape: tuple[int, int], q_oop_per_A: np.ndar
     np.add(chi_new, 360.0, out=chi_new, where=moved & (chi_new < low))
     np.subtract(chi_new, 360.0, out=chi_new, where=moved & (chi_new > low + 360.0))
     return q_new, chi_new
+
+
+def moved_q_vector(x: np.ndarray, y: np.ndarray, z: np.ndarray, q_oop: np.ndarray, k0: float, *, theta_rad: float,
+                   tilt_rad: float, sample_orientation: int, delta: float,
+                   beta: float) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+    """Each pixel's measured q vector and its refracted move, in pyFAI's lab frame (pixel positions x, y, z from the
+    sample; ``q_oop`` and ``k0`` in one inverse length): the normal component moves by k0 [Re q1(ai) - sin ai +
+    Re q1(af) - sin af] along the documented sample normal (the shared kernel; zero for delta = beta = 0). The one
+    owner of the moved vector: Stitch's histogram provider and the native refracted detector chi
+    (``refracted_detector_chi_unit``) use it."""
+    from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
+    ct, st = float(np.cos(tilt_rad)), float(np.sin(tilt_rad))
+    si = float(np.sin(theta_rad)) * ct
+    sf = np.asarray(q_oop, dtype=np.float64) / k0 - si
+    shift = np.zeros(np.shape(sf), dtype=np.float64)
+    up = sf > 0.0
+    if np.any(up):
+        shift[up] = refracted_normal_sine(sf[up], delta, beta) - sf[up]
+    shift += float(refracted_normal_sine(si, delta, beta)) - si
+    shift *= k0
+    r = np.sqrt(x * x + y * y + z * z)
+    qx, qy, qz = k0 * x / r, k0 * y / r, k0 * (z / r - 1.0)
+    n_x, n_y = _UNORIENT[int(sample_orientation)](-st, float(np.cos(theta_rad)) * ct)  # the normal on the detector
+    n_z = -float(np.sin(theta_rad)) * ct
+    return (qx, qy, qz), (qx + shift * n_x, qy + shift * n_y, qz + shift * n_z)
+
+
+def refracted_detector_chi_unit(delta: float, beta: float) -> Any:
+    """Stitch's refracted detector chi as a private pyFAI fiber unit, in degrees (GI-CORRECTIONS-1222 T3): pyFAI's own
+    chi of each pixel plus the detector-plane turn of its moved q vector (``moved_q_vector``) at the unit's pose,
+    kept on pyFAI's measured branch at pi (MultiGeometry's); pyFAI's chi exactly where nothing moves (zero optics).
+    A native Stitch 2D's map and an I(q) chi window bin on it. Its stock NumExpr evaluations take the shared lock."""
+    from pyFAI.units import UnitFiber, get_unit_fiber, to_unit  # noqa: PLC0415
+
+    from xrd_tools.integrate.gid import _refraction_tag  # noqa: PLC0415
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK  # noqa: PLC0415
+    delta, beta = float(delta), float(beta)
+    stock_chi = to_unit("chi_rad")
+
+    def equation(x, y, z, wavelength=None, incident_angle=0.0, tilt_angle=0.0, sample_orientation=1):
+        q_oop_unit = get_unit_fiber("qoop_nm^-1", incident_angle=float(incident_angle), tilt_angle=float(tilt_angle),
+                                    sample_orientation=int(sample_orientation))
+        with PYFAI_NUMEXPR_LOCK:
+            chi = np.array(stock_chi.equation(x, y, z, wavelength), dtype=np.float64)
+            q_oop = np.array(q_oop_unit.equation(x, y, z, wavelength), dtype=np.float64)
+        k0 = 2.0 * np.pi / (float(wavelength) * 1.0e9)  # per nm, as the stock q_oop
+        (qx, qy, _qz), (mx, my, _mz) = moved_q_vector(
+            np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64), np.asarray(z, dtype=np.float64), q_oop,
+            k0, theta_rad=float(incident_angle), tilt_rad=float(tilt_angle), sample_orientation=sample_orientation,
+            delta=delta, beta=beta)
+        turn = np.arctan2(qx * my - qy * mx, qx * mx + qy * my)
+        moved = turn != 0.0
+        out = chi + turn
+        np.add(out, 2.0 * np.pi, out=out, where=moved & (out <= -np.pi))
+        np.subtract(out, 2.0 * np.pi, out=out, where=moved & (out > np.pi))
+        return out
+
+    unit = UnitFiber(f"chidet_{_refraction_tag(delta, beta)}_deg", scale=180.0 / np.pi,
+                     label="Refracted detector chi (deg)", equation=equation, short_name="chi", unit_symbol="degree",
+                     period=360.0, incident_angle=0.0, tilt_angle=0.0, sample_orientation=1, positive=False)
+    unit.locks_numexpr = True  # the project fiber integrator then leaves its own evaluation outside the lock
+    return unit
 
 
 def _as_fiber(ai: Any) -> Any:
