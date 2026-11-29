@@ -152,6 +152,8 @@ def gi_record_row(facts: Mapping[str, Any]) -> dict[str, float | int]:
     }
 
 
+#: The automatic range keys an output's applied state may name an origin for (L4).
+_RANGE_KEYS = frozenset({"radial_range", "azimuth_range", "x_range", "y_range"})
 #: The coordinates an output was binned on: measured, refracted, or measured with refraction on and the reason.
 GI_COORDINATES = ("measured", "refracted", "refraction does not change q_ip", "measured angles; refraction not applied")
 
@@ -170,6 +172,8 @@ def applied_state_text(applied: Mapping[str, Any], spec: Any) -> str:
         "refraction": state(spec.refraction, bool(applied["refraction"])),
         "horizon": "applied" if applied["horizon_excluded"] else "disabled",
         "coordinates": str(applied["coordinates"]),
+        # where each automatic range came from (L4): "admitted_support" for a corrected output's frozen extent
+        "range_origin": {str(key): str(value) for key, value in (applied.get("range_origin") or {}).items()},
     })
 
 
@@ -186,11 +190,14 @@ def read_applied_state(group: Any) -> dict[str, Any] | None:
     except json.JSONDecodeError as error:
         raise GIRecordError(f"{group.name} applied GI state is malformed") from error
     keys = {"schema", "version", "spec_digest", "footprint", "fresnel", "absorption", "refraction", "horizon",
-            "coordinates"}
+            "coordinates", "range_origin"}
     if (type(value) is not dict or set(value) != keys or value["schema"] != GI_APPLIED_SCHEMA
             or value["version"] != GI_APPLIED_VERSION or _canonical(value) != text
             or any(value[name] not in _STATES for name in ("footprint", "fresnel", "absorption", "refraction"))
-            or value["horizon"] not in {"applied", "disabled"} or value["coordinates"] not in GI_COORDINATES):
+            or value["horizon"] not in {"applied", "disabled"} or value["coordinates"] not in GI_COORDINATES
+            or type(value["range_origin"]) is not dict
+            or any(key not in _RANGE_KEYS or origin != "admitted_support"
+                   for key, origin in value["range_origin"].items())):
         raise GIRecordError(f"{group.name} applied GI state is malformed")
     return value
 

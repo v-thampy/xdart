@@ -1270,6 +1270,8 @@ class DynamicOutputAdapter:
             graph["item"] = item
             graph["write_labels"] = write_labels
             graph["background_bindings"] = decision.background_bindings
+            if write_labels and self.configuration.gi.enabled:
+                self._grid_notice = self._live_grid_notice(graph, scan, write_labels, Path(item.group.target).name)
             self._arm(graph, write_labels, revision)
             self._current = graph
             if cancelled():
@@ -1367,9 +1369,14 @@ class DynamicOutputAdapter:
                 # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, signed off 2026-11-28): the output's saved grid,
                 # verified, instead of re-scouting the grown scan, whose endpoints can move its automatic ranges
                 from xrd_tools.io.gi_grid import read_saved_gi_grid
-                from xrd_tools.reduction.core import bind_saved_gi_grid, gi_grid_clipping
+                from xrd_tools.reduction.core import bind_saved_gi_grid, gi_extent_refusal, gi_grid_clipping
                 saved_grid = read_saved_gi_grid(target)
                 auto_plan, plan = plan, bind_saved_gi_grid(plan, saved_grid)
+                # GI-CORRECTIONS-1222 L4 (A4's strict half): a corrected output's recorded extent is not exceeded;
+                # the refusal comes before the writer opens
+                refusal = gi_extent_refusal(plan, scan, write_labels=tuple(write_labels))
+                if refusal is not None:
+                    raise refusal
                 adopted_grid = True
                 # his legacy coverage policy (2026-11-28): append on the saved grid and say what it clips; the report
                 # never fails the Run
@@ -1789,6 +1796,23 @@ class DynamicOutputAdapter:
             if cleanup is not None:
                 raise primary from cleanup
             raise
+
+    def _live_grid_notice(self, graph: dict[str, Any], scan: Any, write_labels: tuple[int, ...], name: str) -> str:
+        """GI-CORRECTIONS-1222 L4: a continuing Live session keeps the grid it started on; which new frames' admitted
+        pixels reach beyond a corrected output's automatic range (those data are left out), said through the Run
+        status. Never fails the Run."""
+        from xrd_tools.reduction.core import gi_extent_overreach  # noqa: PLC0415
+        try:
+            plan = graph["session"].reduction_plan  # the grid this session started on
+            beyond = {} if plan is None else gi_extent_overreach(plan, scan, labels=write_labels)
+        except Exception as error:  # noqa: BLE001 - a report, not a gate
+            return (f"{name}: whether the new frames reach beyond the grazing-incidence grid this Live session "
+                    f"started on could not be checked ({error})")
+        return "; ".join(
+            f"{name}: frame{'s' if len(labels) > 1 else ''} {', '.join(str(label) for label in labels)} reach "
+            f"beyond the {mode} grid this Live session started on, and the data outside it are left out; Overwrite "
+            "rebuilds the output with all frames"
+            for mode, labels in beyond.items())
 
     def _arm(
         self,

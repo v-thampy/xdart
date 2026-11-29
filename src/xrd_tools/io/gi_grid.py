@@ -7,7 +7,7 @@ output group's axis centers and units and the effective ranges its Run saved (``
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Any, Mapping
 
@@ -21,6 +21,9 @@ class SavedAxisGroup:
     name: str
     axes: tuple[np.ndarray, ...]
     units: tuple[str, ...]
+    #: GI-CORRECTIONS-1222 L4: each automatic range's origin from the group's applied state ("admitted_support": a
+    #: corrected output's qualified extent, which a reopened Append may not exceed); empty for a legacy grid
+    origins: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,10 @@ def saved_gi_grid_from(root: Any) -> SavedGIGrid:
                 axes.append(np.asarray(axis[()], dtype=np.float64).copy())
                 units.append(_text(axis.attrs.get("units", "")))
             if len(axes) == count:
-                groups[name] = SavedAxisGroup(name=name, axes=tuple(axes), units=tuple(units))
+                from xrd_tools.io.gi_record import read_applied_state  # noqa: PLC0415
+                applied = read_applied_state(node)
+                origins = {} if applied is None else dict(applied["range_origin"])
+                groups[name] = SavedAxisGroup(name=name, axes=tuple(axes), units=tuple(units), origins=origins)
     config = local_hard_group_path(root, "reduction/config", role="reduction/config")
     return SavedGIGrid(groups=groups, bai_1d_args=_json_node(config, "bai_1d_args"),
                        bai_2d_args=_json_node(config, "bai_2d_args"))

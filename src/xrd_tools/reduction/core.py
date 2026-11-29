@@ -5612,7 +5612,101 @@ def bind_saved_gi_grid(plan: ReductionPlan, saved: Any) -> ReductionPlan:
                     raise _grid_refusal(mode)
                 own[key] = bounds
         plan = replace(plan, extra={**plan.extra, COMPANION_RANGES_2D: frozen})
+    # each saved output's range origins (L4), so the appended rows' applied states equal the saved ones
+    from xrd_tools.io.schema import mode_subgroup_name  # noqa: PLC0415
+    origins = {}
+    for key, name in (("1d", "integrated_1d"), ("2d", "integrated_2d"), *(
+            (f"2d:{mode}", f"integrated_2d/{mode_subgroup_name(mode)}") for mode in companions)):
+        group = groups.get(name)
+        if group is not None and getattr(group, "origins", None):
+            origins[key] = dict(group.origins)
+    if origins:
+        plan = replace(plan, extra={**plan.extra, GI_RANGE_ORIGINS: origins})
     return plan
+
+
+class GIExtentRefused(SavedGIGridRefused):
+    """A reopened Append's new frames admit pixels beyond a corrected output's saved extent (L4; A4's strict half)."""
+
+
+def _gi_ranges_2d(p2d: Any, mode: str) -> dict[str, Any]:
+    keys = ("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value else ("radial_range", "azimuth_range")
+    return {key: (p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key)) for key in keys}
+
+
+def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tuple[str, ...], dict, str, dict]]:
+    """The outputs whose automatic ranges came from admitted support (``GI_RANGE_ORIGINS``: a corrected output's
+    frozen or saved extent), each as (mode, plan of that mode, those keys, its authored windows, unit suffix, bounds)."""
+    origins = (plan.extra or {}).get(GI_RANGE_ORIGINS) or {}
+    checks: list[tuple[str, ReductionPlan, tuple[str, ...], dict, str, dict]] = []
+
+    def strict(own):
+        return tuple(sorted(key for key, origin in (own or {}).items() if origin == "admitted_support"))
+    keys = strict(origins.get("1d"))
+    if keys and plan.integration_1d is not None:
+        p1d = plan.integration_1d
+        authored = {key: getattr(p1d, key) for key in ("radial_range", "azimuth_range")
+                    if key not in keys and getattr(p1d, key) is not None}
+        checks.append((plan.gi.mode_1d.value, plan, keys, authored, _gi_suffix(p1d.unit),
+                       {key: getattr(p1d, key) for key in keys}))
+
+    def two_d(mode, plan_of_mode, ranges, own):
+        keys = strict(own)
+        if not keys:
+            return
+        unit = plan_of_mode.integration_2d.unit
+        suffix = _gi_suffix(_qip_qoop_unit(unit) if mode == GI2DMode.QIP_QOOP.value else unit)
+        checks.append((mode, plan_of_mode, keys, {key: value for key, value in ranges.items()
+                                                  if key not in keys and value is not None},
+                       suffix, {key: ranges[key] for key in keys}))
+    if plan.integration_2d is not None:
+        mode = plan.gi.mode_2d.value
+        two_d(mode, plan, _gi_ranges_2d(plan.integration_2d, mode), origins.get("2d"))
+    for mode, ranges in (plan.extra.get(COMPANION_RANGES_2D) or {}).items():
+        companion = _companion_plan(plan, mode)
+        two_d(mode, companion, _gi_ranges_2d(companion.integration_2d, mode), origins.get(f"2d:{mode}"))
+    return checks
+
+
+def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]) -> dict[str, tuple[int, ...]]:
+    """Which corrected outputs' automatic extents (origin: admitted support) the frames ``labels`` reach beyond, and at
+    which of those labels: each distinct pose (sampled as the freeze does, the extremes kept) is evaluated with the
+    freeze's own extent owner; within ``_GRID_TOLERANCE_ULPS`` float32 steps of a bound is the same grid (a companion's
+    saved bounds are rebuilt from its float32 centres). Outputs without a recorded origin are not checked."""
+    checks = _gi_extent_checks(plan)
+    if not checks or plan.gi is None or scan is None or getattr(scan, "integrator", None) is None:
+        return {}
+    frames = {int(frame.index): frame for frame in scan.frames}
+    by_pose: dict[float, list[int]] = {}
+    for label in labels:
+        if int(label) in frames:
+            by_pose.setdefault(float(_resolve_gi_incident_angle(frames[int(label)], plan.gi)), []).append(int(label))
+    beyond: dict[str, set[int]] = {}
+    for pose in _gi_sampled_poses(by_pose):
+        for mode, plan_of_mode, keys, authored, suffix, bounds in checks:
+            try:
+                extents = gi_admitted_extents(plan_of_mode, scan.integrator, mode=mode, keys=keys, poses=(pose,),
+                                              authored=authored, suffix=suffix, pixel_margin=False)
+            except GIFreezeError:
+                continue  # nothing of this output is admitted at that pose: nothing reaches beyond it
+            for key in keys:
+                low, high = (float(value) for value in bounds[key])
+                tolerance = _GRID_TOLERANCE_ULPS * float(np.finfo(np.float32).eps) * max(abs(low), abs(high))
+                if extents[key][0] < low - tolerance or extents[key][1] > high + tolerance:
+                    beyond.setdefault(mode, set()).update(by_pose[pose])
+    return {mode: tuple(sorted(found)) for mode, found in sorted(beyond.items())}
+
+
+def gi_extent_refusal(bound_plan: ReductionPlan, scan: Any, *, write_labels: tuple[int, ...]) -> GIExtentRefused | None:
+    """A reopened Append's refusal when its new frames reach beyond a corrected output's saved automatic extent
+    (codex/DESIGN-GI-APPEND-AXES.md §2; DESIGN §5's frozen grid), or None. The bound plan carries the saved outputs'
+    range origins (``bind_saved_gi_grid``); a legacy grid keeps the clipping report."""
+    beyond = gi_extent_overreach(bound_plan, scan, labels=write_labels)
+    if not beyond:
+        return None
+    mode = next(iter(beyond))
+    return GIExtentRefused(f"New grazing-incidence data extend beyond the saved {mode} grid. Choose Overwrite to "
+                           "rebuild this output with all frames.")
 
 
 #: How many distinct new poses the clipping report checks (more are sampled evenly, extremes included). One pose's
@@ -5637,13 +5731,15 @@ def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: 
     checks: list[tuple[str, str, int, tuple[float, float], int]] = []  # (output, unit, axis, bounds, bins)
     one_key = _gi_1d_freeze_key(auto_plan)
     group = saved.groups.get("integrated_1d")
-    if one_key is not None and group is not None:
+    if one_key is not None and group is not None and group.origins.get(one_key) != "admitted_support":
         bounds = getattr(bound_plan.integration_1d, one_key)
         checks.append((str(bound_plan.gi.mode_1d.value), group.units[0], 0, bounds, group.axes[0].size))
     group = saved.groups.get("integrated_2d")
     if group is not None:
         p2d = bound_plan.integration_2d
         for key in sorted(_gi_2d_freeze_keys(auto_plan)):
+            if group.origins.get(key) == "admitted_support":
+                continue  # a corrected extent: gi_extent_refusal checks it strictly
             axis = 0 if key in ("x_range", "radial_range") else 1
             bounds = p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key)
             checks.append((str(bound_plan.gi.mode_2d.value), group.units[axis], axis, bounds, group.axes[axis].size))
@@ -5656,6 +5752,8 @@ def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: 
         for key, bounds in ranges.items():
             if (auto_companions.get(mode) or {}).get(key) is not None:
                 continue  # an authored companion range: clipped as requested
+            if group.origins.get(key) == "admitted_support":
+                continue  # a corrected extent: gi_extent_refusal checks it strictly
             axis = 0 if key in ("x_range", "radial_range") else 1
             checks.append((mode, group.units[axis], axis, bounds, group.axes[axis].size))
     if not checks:
@@ -5758,13 +5856,27 @@ def _gi_axis_unit(mode: str, key: str, *, suffix: str, refraction: tuple[float, 
     return table[mode][key]
 
 
+def _pixel_step(values: np.ndarray, flat_index: int) -> float:
+    """The largest coordinate change from one pixel to its four detector neighbours (its own coordinate step)."""
+    row, col = np.unravel_index(int(flat_index), values.shape)
+    here = float(values[row, col])
+    steps = [abs(float(values[r, c]) - here) for r, c in ((row - 1, col), (row + 1, col), (row, col - 1), (row, col + 1))
+             if 0 <= r < values.shape[0] and 0 <= c < values.shape[1] and np.isfinite(values[r, c])]
+    return max(steps, default=0.0)
+
+
 def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys: Iterable[str],
                         poses: Iterable[float], authored: Mapping[str, tuple[float, float]] | None = None,
-                        suffix: str = "A^-1") -> dict[str, tuple[float, float]]:
+                        suffix: str = "A^-1", pixel_margin: bool = True) -> dict[str, tuple[float, float]]:
     """Each named axis's min and max over the pixels a corrected GI output admits, across ``poses`` (DESIGN §5's frozen
     grid, L4): the producer's own unit (refracted where refraction moves ``mode``), the detector and plan masks, the
     horizon, and the ``authored`` orthogonal windows, from geometry alone (no image is read; the GI histogram engines
-    split no pixel, so centres are the support). A pose with no admitted pixel is skipped; none at all refuses."""
+    split no pixel, so centres are binned). With ``pixel_margin`` each end reaches one coordinate step past its
+    extreme admitted centre (that pixel's step to its neighbours): the horizon cuts the detector between pixel rows,
+    and any change of pose moves the first admitted row by a fraction of a pixel (0.25 to 0.2501 degrees lowers the
+    lowest admitted exit angle by 9e-5 degrees), so a grid of bare centres would exclude the next pose's boundary
+    pixels; the overreach check compares bare centres against such bounds. A pose with no admitted pixel is skipped;
+    none at all refuses."""
     from xrd_tools.corrections.grazing import physical_exit_from_qoop  # noqa: PLC0415
     from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
     from xrd_tools.integrate.detector_mask import mask_with_detector  # noqa: PLC0415
@@ -5812,10 +5924,15 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
             if not np.any(~excluded):
                 continue  # nothing admitted at this pose
             for key in keys:
-                admitted = values(key)[~excluded]
-                admitted = admitted[np.isfinite(admitted)]
-                if admitted.size:
-                    found.setdefault(key, []).extend((float(admitted.min()), float(admitted.max())))
+                axis = values(key)
+                admitted = np.where(~excluded & np.isfinite(axis), axis, np.nan)
+                if not np.any(np.isfinite(admitted)):
+                    continue
+                low_at, high_at = int(np.nanargmin(admitted)), int(np.nanargmax(admitted))
+                low, high = float(admitted.flat[low_at]), float(admitted.flat[high_at])
+                if pixel_margin:
+                    low, high = low - _pixel_step(axis, low_at), high + _pixel_step(axis, high_at)
+                found.setdefault(key, []).extend((low, high))
     missing = [key for key in keys if key not in found]
     if missing:
         raise GIFreezeError(f"no pixel of the corrected {mode} output is admitted at any of its poses "
@@ -7232,8 +7349,11 @@ def _reduce_frame(
                     else _frame_gi_terms(integrators, gi_spec, fi, incident_angle, plan.gi, image.shape,
                                          energy_eV=_frame_admitted_energy_eV(integrators, plan, frame.index)))
         gi_applied: dict[str, dict] = {}
+        origins = (plan.extra or {}).get(GI_RANGE_ORIGINS) or {}
         mask_1d, flat_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(
             gi_terms, gi_spec, mask, plan.flat, integrators, mode=plan.gi.mode_1d)
+        if gi_applied["1d"]:
+            gi_applied["1d"]["range_origin"] = dict(origins.get("1d") or {})
         r1d = (
             _run_gi_1d(
                 image,
@@ -7256,6 +7376,8 @@ def _reduce_frame(
                 support_capture, fi, mask_1d, plan, p1_frame, incident_angle, r1d, grouped, cancel_token)
         mask_2d, flat_2d, footprint_2d, gi_applied["2d"] = _gi_dispatch(
             gi_terms, gi_spec, mask, plan.flat, integrators, mode=plan.gi.mode_2d)
+        if gi_applied["2d"]:
+            gi_applied["2d"]["range_origin"] = dict(origins.get("2d") or {})
         r2d = (
             _run_gi_2d(
                 image,
@@ -7279,6 +7401,8 @@ def _reduce_frame(
                 extra_results_2d = {}
             mask_c, flat_c, footprint_c, gi_applied[f"2d:{companion}"] = _gi_dispatch(
                 gi_terms, gi_spec, mask, plan.flat, integrators, mode=single.gi.mode_2d)
+            if gi_applied[f"2d:{companion}"]:
+                gi_applied[f"2d:{companion}"]["range_origin"] = dict(origins.get(f"2d:{companion}") or {})
             extra_results_2d[companion] = _run_gi_2d(
                 image,
                 fi,

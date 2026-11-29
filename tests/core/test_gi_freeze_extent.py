@@ -56,13 +56,15 @@ def _horizon(fi, theta):
     return horizon(fi, _pose(theta))
 
 
-def _count(scan, theta, ip, oop, ip_range, oop_range, *, refracted, npt=40):
-    """Admitted pixels pyFAI bins inside both ranges at one pose (the horizon masked, as a corrected output's is)."""
+def _count(scan, theta, ip, oop, ip_range, oop_range, *, refracted, npt=40, engine="cython"):
+    """Admitted pixels pyFAI bins inside both ranges at one pose (the horizon masked, as a corrected output's is). The
+    Cython engine folds values up to one bin below a lower bound into the first bin; the Python engine keeps the range
+    exactly (`evidence/stage4/histogram_lower_edge.txt`)."""
     fi = _fiber(scan, theta)
     units = _units(theta, refracted)
     result = fi.integrate2d_fiber(_image(0), npt_ip=npt, unit_ip=units[ip], ip_range=ip_range, npt_oop=npt,
                                   unit_oop=units[oop], oop_range=oop_range, mask=_horizon(fi, theta),
-                                  method=("no", "histogram", "cython"), **_pose(theta))
+                                  method=("no", "histogram", engine), **_pose(theta))
     return int(np.sum(result.count))
 
 
@@ -152,3 +154,24 @@ def test_l4_an_authored_window_clips_as_requested_and_never_refuses():
     window = (-0.3, 0.3)
     assert _count(scan, 0.25, "qip", "qoop", window, frozen, refracted=True, npt=10) == _count(
         scan, 0.25, "qip", "qoop", window, GENEROUS["q"], refracted=True, npt=10)
+
+
+def test_l4_the_corrected_grid_holds_the_next_pose_s_boundary_pixels():
+    """F: the horizon cuts the detector between pixel rows, and any change of pose moves the first admitted row by a
+    fraction of a pixel (0.25 to 0.2501 degrees lowers the lowest admitted exit angle by 9e-5 degrees). A corrected
+    grid frozen at 0.25 degrees holds every admitted pixel at 0.2501 and 0.40 degrees, and frames there reach nothing
+    beyond it; a frame at 0.10 degrees does (its top rows climb 0.15 degrees, over two pixels)."""
+    scan = _scan((0.25,))
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, radial_range=None, azimuth_range=None))
+    frozen = _freeze(plan, scan)
+    vertical = frozen.integration_1d.azimuth_range
+    for theta in (0.2501, 0.40):  # the exact range (the Cython engine would fold a lower sliver into bin 0)
+        held = _count(scan, theta, "exit_h", "exit_v", GENEROUS["angle"], vertical, refracted=False, engine="python")
+        every = _count(scan, theta, "exit_h", "exit_v", GENEROUS["angle"], GENEROUS["angle"], refracted=False,
+                       engine="python")
+        assert held == every, theta
+    from xrd_tools.reduction.core import gi_extent_overreach
+    later = _scan((0.2501, 0.40, 0.10))
+    assert gi_extent_overreach(frozen, later, labels=(0, 1)) == {}
+    assert gi_extent_overreach(frozen, later, labels=(0, 1, 2)) == {"exit_angle": (2,)}
