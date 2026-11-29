@@ -196,8 +196,17 @@ def run_int_replay(configuration, *, data_root, output_root, on_progress=None, s
             bgstate = _BackgroundState()
             frames = {int(frame.index): frame for frame in scan.frames}
             selector = graph.descriptor.dataset_path if graph.descriptor is not None else None
-            descriptor = graph.descriptor or SimpleNamespace(
-                frame_shape=graph.detector_shape, dtype=np.dtype(graph.native_dtype))
+            descriptor = graph.descriptor
+            if descriptor is None:
+                shape, dtype = graph.detector_shape, graph.native_dtype
+                if shape is None or dtype is None:
+                    # a pixel-free graph (a TIFF series): its first frame gives the shape and dtype, as the Run reads
+                    # them (GI-TIFF-REPLAY)
+                    first = scan.frames[0]
+                    if first.image is None:
+                        first.load_image()
+                    shape, dtype = first.image.shape, first.image.dtype
+                descriptor = SimpleNamespace(frame_shape=tuple(int(n) for n in shape), dtype=np.dtype(dtype))
             pixels = int(np.prod(descriptor.frame_shape))
             G, R, B, bindings = background_resource_terms(frozen.background, pixels)
             policy = resolve_session_policy(requirements_from(descriptor, plan,

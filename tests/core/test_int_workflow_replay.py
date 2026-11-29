@@ -209,3 +209,33 @@ def test_int_replay_background_uses_the_shared_submission_owner(tmp_path, mode):
         actual = open_scan(outputs[0]).get_1d(0).intensity
         expected = open_scan(reference[0]).get_1d(0).intensity
     np.testing.assert_allclose(actual, expected * .8, rtol=2e-7)
+
+
+def test_int_replay_of_a_tiff_series_reads_its_frame_shape_like_the_run(tmp_path):
+    """GI-TIFF-REPLAY (his "Fix it here (Rec.)", 2026-11-28): a TIFF series' execution graph carries no frame shape or
+    dtype; the replay takes them from the first frame, as the GUI Run does, instead of failing before it reduces."""
+    import fabio
+    from xrd_tools.notebooks.int_replay import run_int_replay
+    from xrd_tools.session.run_configuration import GIIntent
+    from xrd_tools.session.run_intent_profile import dump_run_intent_profile
+    shape = (195, 487)
+    raw = tmp_path / 'raw'
+    raw.mkdir()
+    poni = tmp_path / 'cal.poni'
+    poni.write_text('poni_version: 2\nDetector: Pilatus100k\nDetector_config: {}\nDistance: 0.15\nPoni1: 0.012\n'
+                    'Poni2: 0.04\nRot1: 0.0\nRot2: 0.0\nRot3: 0.0\nWavelength: 1.0e-10\n')
+    for k, theta in enumerate((0.15, 0.2)):
+        (raw / f'scan_{k:04d}.txt').write_text(f'# Counters\nI0 = {1000 + k}\n# Motors\nth = {theta}, energy = 10.0\n'
+                                               'User: energy, time: Mon Jan 15 10:30:00 2024  # Temp\n')
+        image = (np.random.default_rng(k).poisson(60, shape) + 5).astype(np.uint16)
+        fabio.tifimage.TifImage(data=image).write(str(raw / f'scan_{k:04d}.tif'))
+    for gi in (GIIntent(), GIIntent(enabled=True, incidence_motor='th', mode_1d='q_oop', mode_2d='qip_qoop')):
+        intent = RunIntent(source_spec=DirectorySourceSpec(raw, suffixes=('.tif',), metadata_format='txt'),
+                           poni_file=str(poni), project_root=str(raw), save_path=str(tmp_path / 'old'),
+                           processing_mode='Int 1D', max_cores=1, gi=gi,
+                           bai_1d_args={'npt': 40, 'method': 'numpy', 'unit': 'q_A^-1'},
+                           bai_2d_args={'npt_rad': 30, 'npt_azim': 24, 'method': 'numpy'})
+        output_root = raw / ('gi_replay' if gi.enabled else 'replay')
+        outputs = run_int_replay(json.loads(dump_run_intent_profile(intent)), data_root=raw, output_root=output_root)
+        assert len(outputs) == 1
+        assert tuple(open_scan(outputs[0]).frame_indices) == (1, 2)
