@@ -2587,17 +2587,24 @@ def _core_plan(selected: Mapping[str, Any], shared: Mapping[str, Any], mask=None
         from xrd_tools.corrections.grazing import GICorrections
         plan = replace(plan, gi_corrections=GICorrections.from_dict(_plain(shared["gi_corrections"])))
     return plan
-def _bind_saved_grid_for_replay(target, entry, plan, selected):
+def _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot=None, target_revision=None):
     """The plan with the output's saved grid when the replay asks for the same projection of its dimension (the saved
     mode, the saved bin counts, every authored window unchanged) and that grid verifies; the plan itself otherwise: a
     deliberately changed projection, or a saved grid it cannot verify, scouts its own grid, as before (a Reintegrate
     replaces its whole dimension; only an Append must join the saved stack) (GI-APPEND-AXIS)."""
-    from xrd_tools.io.gi_grid import read_saved_gi_grid
+    from xrd_tools.io.gi_grid import saved_gi_grid_from
     from xrd_tools.reduction.core import SavedGIGridRefused, _gi_1d_freeze_key, _gi_2d_freeze_keys, bind_saved_gi_grid
     dimension = selected["dimension"]
     try:
-        saved = read_saved_gi_grid(target, entry=entry)
-    except (OSError, ValueError, KeyError):
+        # the same fenced target custody as every other read of the reopened output
+        with _open_target_hdf(target) as handle:
+            _target_hdf_fence(handle, target, snapshot, target_revision)
+            group = _replacement_hard_group(handle, entry)
+            saved = None if group is None else saved_gi_grid_from(group)
+            _target_hdf_fence(handle, target, snapshot, target_revision)
+    except (OSError, KeyError):
+        return plan
+    if saved is None:
         return plan
     group = saved.groups.get(f"integrated_{dimension}")
     args = saved.bai_1d_args if dimension == "1d" else saved.bai_2d_args
@@ -2641,7 +2648,7 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
     if missing:
         # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, section 3): a same-projection replay keeps the output's saved
         # grid; its own scouts (the incidence extrema) can pick another one than its Run's endpoints did
-        bound = _bind_saved_grid_for_replay(target, entry, plan, selected)
+        bound = _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot, target_revision)
         if bound is not plan:
             from xrd_tools.reduction import provenance_config
             args = (provenance_config._integration_1d_args(bound.integration_1d, bound.gi) if selected["dimension"] == "1d" else provenance_config._integration_2d_args(bound.integration_2d, bound.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)

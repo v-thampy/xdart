@@ -5443,23 +5443,23 @@ def _bin_centers(bounds: tuple[float, float], count: int) -> np.ndarray:
     return low + (high - low) * (np.arange(count, dtype=np.float64) + 0.5) / count
 
 
-#: How far (in bins) the centers a range gives may sit from the saved float32 centers and still be that grid. The
-#: centers this midpoint form gives and pyFAI's own differ by float32 rounding (about 6e-8 near a q_oop zero, over 1e-8
-#: of the writer's absolute term); a refrozen grid moves them by about 2e-3 of a bin. The stack writer's own exact
-#: check of the produced axis stays the final word.
-_GRID_TOLERANCE_BINS = 1e-4
+#: How far, in float32 steps of the range's magnitude, the centers a recorded range gives may sit from the saved float32
+#: centers and still be that grid. Independent of the bin count: pyFAI's engines widen the upper bound by float32
+#: epsilon and store centers in float32, each a few such steps; a refrozen grid moves an end by thousands of them. The
+#: stack writer's own bit-exact check of the produced axis stays the final word.
+_GRID_TOLERANCE_ULPS = 10.0
 
 
 def _grid_reproduces(bounds: Any, centers: np.ndarray) -> bool:
-    """Whether ``bounds`` gives the saved (float32) centers: each within ``_GRID_TOLERANCE_BINS`` of a bin."""
+    """Whether ``bounds`` gives the saved (float32) centers, within ``_GRID_TOLERANCE_ULPS`` float32 steps."""
     try:
         low, high = (float(value) for value in bounds)
     except (TypeError, ValueError):
         return False
     if not (np.isfinite(low) and np.isfinite(high) and high > low) or centers.size < 1:
         return False
-    step = (high - low) / centers.size
-    return bool(np.all(np.abs(_bin_centers((low, high), centers.size) - centers) <= _GRID_TOLERANCE_BINS * step))
+    tolerance = _GRID_TOLERANCE_ULPS * float(np.finfo(np.float32).eps) * max(abs(low), abs(high))
+    return bool(np.all(np.abs(_bin_centers((low, high), centers.size) - centers) <= tolerance))
 
 
 #: pyFAI's histogram engines widen an upper bound by float32 epsilon so its last edge is included.
@@ -5572,6 +5572,11 @@ def bind_saved_gi_grid(plan: ReductionPlan, saved: Any) -> ReductionPlan:
     return plan
 
 
+#: How many distinct new poses the clipping report checks (more are sampled evenly, extremes included). One pose's
+#: unit arrays cost about 0.075 s each on a 3072 x 3072 detector (four units: 0.3 s per pose).
+_CLIPPING_POSES = 8
+
+
 def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: Any, saved: Any, *,
                      saved_labels: tuple[int, ...], write_labels: tuple[int, ...]) -> dict[str, tuple[int, ...]]:
     """Which adopted automatic outputs the new frames' poses reach beyond, and at which frames (GI-APPEND-AXIS; the
@@ -5580,7 +5585,8 @@ def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: 
     The saved grid came from its Run's scouts, the endpoints of its frames; the new frames' extreme poses are compared
     with those endpoints the same way: each bound axis's pixel coordinate extent at that pose, in the saved axis's own
     units, from geometry alone (no image is read). A pose reaching more than half a bin past the saved endpoints'
-    extent is clipped there. Returns output label -> clipped frame labels (empty when nothing is clipped).
+    extent is clipped there; each distinct new pose is checked (up to ``_CLIPPING_POSES``, spread evenly). Returns output
+    label -> clipped frame labels (empty when nothing is clipped).
     """
     if bound_plan.gi is None or scan is None or getattr(scan, "integrator", None) is None or not write_labels:
         return {}
@@ -5618,14 +5624,19 @@ def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: 
     new = {int(label): pose(label) for label in write_labels if int(label) in frames}
     if not old or not new:
         return {}
-    extremes = sorted({min(new.values()), max(new.values())})
+    # every distinct new pose up to _CLIPPING_POSES, else that many spread evenly from the smallest to the largest
+    distinct = sorted(set(new.values()))
+    if len(distinct) > _CLIPPING_POSES:
+        picks = np.unique(np.linspace(0, len(distinct) - 1, _CLIPPING_POSES).round().astype(int))
+        distinct = [distinct[int(index)] for index in picks]
+    extremes = distinct
     import pyFAI.units as U  # noqa: PLC0415
     from xrd_tools.integrate.gid import _fiber_from_integrator  # noqa: PLC0415
     shape = tuple(int(n) for n in scan.integrator.detector.shape)
     gi = bound_plan.gi
     extent: dict[tuple[float, str], tuple[float, float]] = {}
-    with _PYFAI_COLD_GEOMETRY_LOCK:
-        for angle in sorted(set(old) | set(extremes)):
+    for angle in sorted(set(old) | set(extremes)):
+        with _PYFAI_COLD_GEOMETRY_LOCK:  # per pose: pyFAI compiles unit formulas; other sessions wait one pose at most
             fi = _fiber_from_integrator(scan.integrator, incident_angle=angle, tilt_angle=float(gi.tilt_angle),
                                         sample_orientation=int(gi.sample_orientation))
             for unit_name in sorted({check[1] for check in checks}):

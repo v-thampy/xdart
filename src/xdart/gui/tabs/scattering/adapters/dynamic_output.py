@@ -1371,14 +1371,25 @@ class DynamicOutputAdapter:
                 saved_grid = read_saved_gi_grid(target)
                 auto_plan, plan = plan, bind_saved_gi_grid(plan, saved_grid)
                 adopted_grid = True
-                # his legacy coverage policy (2026-11-28): append on the saved grid and say what it clips
-                clipping = gi_grid_clipping(auto_plan, plan, scan, saved_grid,
-                                            saved_labels=tuple(sorted(persisted_prefix_labels)),
-                                            write_labels=tuple(write_labels))
-                self._grid_notice = "; ".join(
+                # his legacy coverage policy (2026-11-28): append on the saved grid and say what it clips; the report
+                # never fails the Run
+                try:
+                    clipping = gi_grid_clipping(auto_plan, plan, scan, saved_grid,
+                                                saved_labels=tuple(sorted(persisted_prefix_labels)),
+                                                write_labels=tuple(write_labels))
+                except Exception as error:  # noqa: BLE001 - a report, not a gate
+                    clipping = {}
+                    self._grid_notice = (f"{Path(target).name}: whether the new frames reach beyond the saved "
+                                         f"grazing-incidence grid could not be checked ({error})")
+                from xrd_tools.reduction.core import _CLIPPING_POSES
+                poses = len({float(getattr(frame, "metadata", {}).get(self.configuration.gi.incidence_motor, 0.0))
+                             for frame in scan.frames if int(frame.index) in set(write_labels)})
+                sampled = (f" (checked at {_CLIPPING_POSES} of the {poses} new angles; frames between them may be "
+                           "clipped too)") if poses > _CLIPPING_POSES else ""
+                self._grid_notice = self._grid_notice or "; ".join(
                     f"{Path(target).name}: frame{'s' if len(labels) > 1 else ''} "
                     f"{', '.join(str(label) for label in labels)} reach beyond the saved {mode} grid, and the data "
-                    "outside it are left out; Overwrite rebuilds the output with all frames"
+                    f"outside it are left out{sampled}; Overwrite rebuilds the output with all frames"
                     for mode, labels in clipping.items())
             if coordinated:
                 choice, _prepared_heavy_request = heavy_residency_choice(

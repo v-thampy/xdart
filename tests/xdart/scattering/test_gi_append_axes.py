@@ -40,13 +40,15 @@ def _frame(raw: Path, stem: str, k: int, *, theta: float, energy_kev: float) -> 
     partial.replace(target)
 
 
-def _intent(tmp_path: Path, raw: Path, *, mode: str, mode_1d: str = "q_oop") -> RunIntent:
+def _intent(tmp_path: Path, raw: Path, *, mode: str, mode_1d: str = "q_oop", npt: int = 40,
+            window: tuple | None = Q_IP_WINDOW, bins_2d: tuple[int, int] = (30, 24)) -> RunIntent:
+    one = {"npt": npt, "method": "numpy", **({} if window is None else {"radial_range": window})}
     return RunIntent(
         source_spec=DirectorySourceSpec(raw, suffixes=(".tif",), metadata_format="txt"),
         poni_file=str(_poni(tmp_path)), project_root=str(raw), save_path=str(tmp_path / "processed"),
         output_mode=mode, processing_mode="Int 1D", live_mode=False, max_cores=1,
-        bai_1d_args={"npt": 40, "method": "numpy", "radial_range": Q_IP_WINDOW},
-        bai_2d_args={"npt_rad": 30, "npt_azim": 24, "method": "numpy"},
+        bai_1d_args=one,
+        bai_2d_args={"npt_rad": bins_2d[0], "npt_azim": bins_2d[1], "method": "numpy"},
         gi=GIIntent(enabled=True, incidence_motor="th", mode_1d=mode_1d, mode_2d="qip_qoop"))
 
 
@@ -109,26 +111,29 @@ def _maps(path: Path) -> dict[str, tuple]:
         return out
 
 
-def _two_d_intent(tmp_path, raw, *, mode):
-    intent = _intent(tmp_path, raw, mode=mode)
+def _two_d_intent(tmp_path, raw, *, mode, bins_2d=(30, 24)):
+    intent = _intent(tmp_path, raw, mode=mode, bins_2d=bins_2d)
     intent.processing_mode = "Int 2D"
     intent.bai_2d_args = {**intent.bai_2d_args, "gi_companion_modes_2d": ["q_chi"]}  # unequal axes: 30 x 24
     return intent
 
 
-def test_a3_a_2d_primary_and_its_companion_append_on_their_own_saved_grids(tmp_path):
+@pytest.mark.parametrize("bins_2d", [(30, 24), (1000, 360)])
+def test_a3_a_2d_primary_and_its_companion_append_on_their_own_saved_grids(tmp_path, bins_2d):
     raw = tmp_path / "raw"
     raw.mkdir()
     _frame(raw, "scanA", 0, theta=0.25, energy_kev=10.0)
     _frame(raw, "scanA", 1, theta=0.5, energy_kev=10.0)
-    executor, identity, events = _run_to_terminal(_two_d_intent(tmp_path, raw, mode="Overwrite"), request_value=103)
+    executor, identity, events = _run_to_terminal(_two_d_intent(tmp_path, raw, mode="Overwrite", bins_2d=bins_2d),
+                                                  request_value=103)
     executor.close(identity)
     assert [e.kind.name for e in events if e.kind in _TERMINAL] == ["FINISHED"], _said(events)
     output = sorted((tmp_path / "processed").rglob("scanA*int2d*.nexus"))[0]
     before = _maps(output)
     _frame(raw, "scanA", 2, theta=0.25, energy_kev=10.0)
     (raw / "scanA_0002.tif").write_bytes((raw / "scanA_0000.tif").read_bytes())
-    executor, identity, events = _run_to_terminal(_two_d_intent(tmp_path, raw, mode="Append"), request_value=104)
+    executor, identity, events = _run_to_terminal(_two_d_intent(tmp_path, raw, mode="Append", bins_2d=bins_2d),
+                                                  request_value=104)
     executor.close(identity)
     assert [e.kind.name for e in events if e.kind in _TERMINAL] == ["FINISHED"], _said(events)
     after = _maps(output)
@@ -266,3 +271,30 @@ def test_a2_a_single_scan_append_and_a_live_resume_use_the_saved_grid(tmp_path, 
     resumed, resumed_axis, resumed_units, _rows, _args = _saved(output)
     assert len(resumed) == 4 and (resumed_axis, resumed_units) == (axis, units)
     assert "scanA_0000.tif" not in decoded and "scanA_0001.tif" not in decoded, decoded
+
+
+@pytest.mark.parametrize("mode_1d", ["q_oop", "q_ip", "q_total", "chi_gi"])
+def test_a1_his_1d_modes_append_on_a_2000_bin_automatic_grid(tmp_path, mode_1d):
+    """Every GI 1-D mode on an automatic output axis at a realistic bin count (q_total takes the radial fast path, its
+    axis in the standard q unit): the repeated pose's row equals the first frame's, on the saved grid."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    _frame(raw, "scanA", 0, theta=0.25, energy_kev=10.0)
+    _frame(raw, "scanA", 1, theta=0.5, energy_kev=10.0)
+
+    def run(mode, request):
+        executor, identity, events = _run_to_terminal(
+            _intent(tmp_path, raw, mode=mode, mode_1d=mode_1d, npt=2000, window=None), request_value=request)
+        executor.close(identity)
+        return [event.kind.name for event in events if event.kind in _TERMINAL], events
+    terminal, events = run("Overwrite", 121)
+    assert terminal == ["FINISHED"], _said(events)
+    output = sorted((tmp_path / "processed").rglob("scanA*int1d*.nexus"))[0]
+    labels, axis, units, rows, _args = _saved(output)
+    _frame(raw, "scanA", 2, theta=0.25, energy_kev=10.0)
+    (raw / "scanA_0002.tif").write_bytes((raw / "scanA_0000.tif").read_bytes())
+    terminal, events = run("Append", 122)
+    assert terminal == ["FINISHED"], _said(events)
+    grown, grown_axis, grown_units, grown_rows, _args = _saved(output)
+    assert len(grown) == 3 and (grown_axis, grown_units) == (axis, units)
+    np.testing.assert_allclose(grown_rows[2], rows[0], rtol=1e-6, equal_nan=True)
