@@ -750,7 +750,7 @@ def gi_depth() -> GIDepthFigure:
     svg.text(frame.X(critical) + 6, frame.Y(3.6), f"αc = {critical:.3f}°", "lab")
     svg.line(76, frame.Y(np.log10(floor)), 660, frame.Y(np.log10(floor)), "half")
     svg.text(654, frame.Y(np.log10(floor)) - 6, f"λ/(4παc) = {floor:.2f} nm", "note", "end")
-    svg.text(frame.X(0.42), frame.Y(1.2), "below αc the wave is evanescent: a few nm", "note")
+    svg.text(frame.X(0.42), frame.Y(1.2), "far below αc: depth approaches the floor", "note")
     return GIDepthFigure(critical, floor, svg.render())
 
 
@@ -807,7 +807,7 @@ def gi_fresnel() -> GIFresnelFigure:
     film, substrate = _gi_constants(*_GI_HFO2), _gi_constants(*_GI_SI)
     alphas = np.linspace(0.004, 0.8, 1991)
     svg = _Svg(680, 300, "The Fresnel transmission intensity of hafnium oxide and silicon at 10 keV against the angle, "
-                         "rising from near zero to a peak at each critical angle and falling back towards one")
+                         "rising from near zero to a peak near each critical angle and falling back towards one")
     frame = _frame(svg, (76, 16, 584, 222), (0.0, 0.8), (0.0, 4.0), nx=8, ny=4, xlabel="angle α (°)",
                    ylabel="|T(α)|²")
     peaks = []
@@ -830,7 +830,8 @@ class GIAbsorptionFigure:
     incidence_deg: float
     thick_nm: float
     finite_nm: float
-    floor_nm: float
+    low_exit_deg: float
+    low_exit_nm: float
     svg: str
 
 
@@ -855,9 +856,9 @@ def gi_absorption() -> GIAbsorptionFigure:
     svg.text(frame.X(critical) + 5, frame.Y(36.0), f"film αc = {critical:.3f}°", "lab")
     svg.text(frame.X(1.98), frame.Y(float(thick[-1])) - 8, f"thick film: Λ = {thick[-1]:.1f} nm", "lab", "end")
     svg.text(frame.X(1.98), frame.Y(float(finite[-1])) + 18, f"t = 20 nm: {finite[-1]:.1f} nm", "lab", "end")
-    svg.text(frame.X(0.36), frame.Y(4.5), "exit below αc: only the top nanometres", "note")
+    svg.text(frame.X(0.36), frame.Y(4.5), "near the horizon: small effective thickness", "note")
     return GIAbsorptionFigure(incidence, round(float(thick[-1]), 1), round(float(finite[-1]), 1),
-                              round(float(thick[0]), 1), svg.render())
+                              float(exits[0]), round(float(thick[0]), 1), svg.render())
 
 
 def gi_film_g() -> str:

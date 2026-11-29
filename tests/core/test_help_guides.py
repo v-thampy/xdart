@@ -130,6 +130,7 @@ def test_g6_the_gi_figures_compute_with_the_correction_owner():
     text = (ROOT / "src" / "xrd_tools" / "assets" / "help" / "gi_corrections.html").read_text(encoding="utf-8")
     assert f"{np.degrees(physical_incidence(np.radians(1.0), np.radians(7.0))):.5f}" in figures.gi_pose()
     assert "0.99255" in text
+    assert f"{depth.floor_nm:.2f} nm for the silicon example" in text
 
 
 def _gi_guide() -> str:
@@ -139,8 +140,7 @@ def _gi_guide() -> str:
 
 
 def test_g6_each_gi_formula_printed_is_the_correction_owner_s():
-    """His "the formulae, the physics, and how they are applied" (2026-11-28): every formula the GI guide prints,
-    evaluated as printed, equals xdart's owner of that quantity (the linked film field by direct quadrature)."""
+    """The guide's optical equations agree with their owners, including the printed linked-film field."""
     import numpy as np
     from scipy.integrate import quad
     from xrd_tools.corrections.grazing import (Footprint, film_field, film_field_factor, fresnel_transmission,
@@ -150,10 +150,25 @@ def test_g6_each_gi_formula_printed_is_the_correction_owner_s():
     text = _gi_guide()
     for printed in ("q(α) = √(sin²α − 2δ + 2iβ)", "T(α) = 2 sin α / (sin α + q(α))", "F = |T(αi)|²·|T(αf)|²",
                     "1/Λ = 2k0·(Im q(αi) + Im q(αf))", "A = Λ for a thick film and A = Λ(1 − e^(−t/Λ))", "G = F·A",
+                    "sin αc = √(2δ)", "C = T₀₁/(1 + r₀₁r₁₂e^{2ikt})",
+                    "E(z) = C[e^{ikz} + r₁₂e^{ik(2t − z)}]",
                     "G(αi, αf) = ∫ |E(z; αi)|² |E(z; αf)|² dz", "f = 1/sin αi", "asin(sin θ · cos t)",
                     "asin(q_oop/k0 − sin θ · cos t)", "1/(2k0·Im q)", "I(bin) = Σ counts / Σ (flat · G · Ω · P · N · f)"):
         assert printed in text, printed
     k0, t = film.k0_per_m, 20e-9
+
+    def printed_field(alpha):
+        q0 = np.sin(alpha)
+        q1 = np.sqrt(q0**2 - 2 * film.delta + 2j * film.beta)
+        q2 = np.sqrt(q0**2 - 2 * substrate.delta + 2j * substrate.beta)
+        k = k0 * q1
+        r01, r12 = (q0 - q1) / (q0 + q1), (q1 - q2) / (q1 + q2)
+        amplitude = (2 * q0 / (q0 + q1)) / (1 + r01 * r12 * np.exp(2j * k * t))
+        return lambda z: amplitude * (np.exp(1j * k * z) + r12 * np.exp(1j * k * (2 * t - z)))
+
+    lossless = figures._gi_constants(film.delta, 0.0)
+    cutoff = np.arcsin(np.sqrt(2 * lossless.delta))
+    assert abs(fresnel_transmission(cutoff, lossless)) ** 2 == pytest.approx(4.0)
     for ai_deg, af_deg in ((0.12, 0.27), (0.4, 0.13), (0.5, 1.7), (0.31, 0.33)):
         ai, af = np.radians(ai_deg), np.radians(af_deg)
         q = lambda alpha: np.sqrt(np.sin(alpha) ** 2 - 2 * film.delta + 2j * film.beta)  # noqa: E731 (as printed)
@@ -168,8 +183,11 @@ def test_g6_each_gi_formula_printed_is_the_correction_owner_s():
         assert np.isclose(A * 1e9, film_field_factor(ai, af, film=film, thickness_m=t, fresnel=False, absorption=True),
                           rtol=1e-12)
         assert np.isclose(F * A * 1e9, film_field_factor(ai, af, film=film, thickness_m=t), rtol=1e-12)
-        linked, _err = quad(lambda z: abs(film_field(z, ai, film, t, substrate)) ** 2
-                            * abs(film_field(z, af, film, t, substrate)) ** 2, 0.0, t, epsabs=0.0, epsrel=1e-12, limit=200)
+        incoming, outgoing = printed_field(ai), printed_field(af)
+        depths = np.linspace(0.0, t, 5)
+        np.testing.assert_allclose(incoming(depths), film_field(depths, ai, film, t, substrate), rtol=1e-12)
+        linked, _err = quad(lambda z: abs(incoming(z)) ** 2 * abs(outgoing(z)) ** 2, 0.0, t,
+                            epsabs=0.0, epsrel=1e-12, limit=200)
         assert np.isclose(linked * 1e9, film_field_factor(ai, af, film=film, thickness_m=t, substrate=substrate),
                           rtol=1e-9)
         assert np.isclose(1.0 / (2 * k0 * q(ai).imag), penetration_depth_1e(ai, film), rtol=1e-13)
@@ -190,7 +208,8 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
     cut, fringe = figures.gi_cut(), figures.gi_fringe()
     for quoted in (f"{fresnel.substrate_peak:.2f} for Si at {fresnel.substrate_peak_deg:.3f}°",
                    f"{fresnel.film_peak:.2f} for HfO2 at {fresnel.film_peak_deg:.3f}°",
-                   f"αi = {absorption.incidence_deg:g}°", f"top {absorption.floor_nm:.1f} nm",
+                   f"αi = {absorption.incidence_deg:g}°", f"αf = {absorption.low_exit_deg:g}°",
+                   f"effective scattering thickness is {absorption.low_exit_nm:.1f} nm",
                    f"Λ is {absorption.thick_nm:.1f} nm", f"factor {absorption.finite_nm:.1f} nm",
                    f"the factor is {footprint.factor:.1f}", f"a {footprint.beam_um:g} µm beam spans {footprint.length_mm:.1f} mm",
                    f"Rows 0 to {cut.horizon_row - 1}", f"row {cut.beam_row} among them", f"({cut.excluded_rows} rows here)",
