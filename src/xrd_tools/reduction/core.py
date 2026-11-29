@@ -5258,12 +5258,8 @@ def _apply_gi_freeze_policy(
             single = single_plan.integration_2d
             if (single_plan.extra.get(GI_RANGE_ORIGINS) or {}).get("2d"):
                 origins[f"2d:{mode}"] = dict(single_plan.extra[GI_RANGE_ORIGINS]["2d"])
-            keys = (("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value
-                    else ("radial_range", "azimuth_range"))
             frozen[mode] = {
-                key: value for key in keys
-                if (value := (single.extra.get(key) if key in ("x_range", "y_range")
-                              else getattr(single, key))) is not None
+                key: value for key, value in _gi_ranges_2d(single, mode).items() if value is not None
             }
         return replace(primary, extra={
             **primary.extra,
@@ -5303,12 +5299,8 @@ def _apply_gi_freeze_policy(
         if extent_2d:
             p2d = plan.integration_2d
             mode = plan.gi.mode_2d.value
-            pairs = (("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value else ("radial_range", "azimuth_range"))
-            authored = {}
-            for key in pairs:
-                value = (p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key))
-                if key not in extent_2d and value is not None:
-                    authored[key] = value
+            authored = {key: value for key, value in _gi_ranges_2d(p2d, mode).items()
+                        if key not in extent_2d and value is not None}
             suffix = _gi_suffix(_qip_qoop_unit(p2d.unit) if mode == GI2DMode.QIP_QOOP.value else p2d.unit)
             bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=sorted(extent_2d),
                                                            poses=poses, authored=authored, suffix=suffix))
@@ -5463,20 +5455,8 @@ def _gi_1d_freeze_key(plan: ReductionPlan) -> str | None:
 def _gi_2d_freeze_keys(plan: ReductionPlan) -> set[str]:
     if plan.gi is None or plan.integration_2d is None:
         return set()
-    p2d = plan.integration_2d
-    if plan.gi.mode_2d is GI2DMode.QIP_QOOP:
-        out: set[str] = set()
-        if p2d.extra.get("x_range") is None and p2d.radial_range is None:
-            out.add("x_range")
-        if p2d.extra.get("y_range") is None and p2d.azimuth_range is None:
-            out.add("y_range")
-        return out
-    out = set()
-    if p2d.radial_range is None:
-        out.add("radial_range")
-    if p2d.azimuth_range is None:
-        out.add("azimuth_range")
-    return out
+    ranges = _gi_ranges_2d(plan.integration_2d, plan.gi.mode_2d.value)
+    return {key for key, value in ranges.items() if value is None}
 
 
 class SavedGIGridRefused(ValueError):
@@ -5641,8 +5621,10 @@ _GIExtentPose = tuple[float, float, float | None]  # pitch, projection wavelengt
 
 
 def _gi_ranges_2d(p2d: Any, mode: str) -> dict[str, Any]:
-    keys = ("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value else ("radial_range", "azimuth_range")
-    return {key: (p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key)) for key in keys}
+    if mode == GI2DMode.QIP_QOOP.value:
+        return {"x_range": p2d.extra.get("x_range", p2d.radial_range),
+                "y_range": p2d.extra.get("y_range", p2d.azimuth_range)}
+    return {"radial_range": p2d.radial_range, "azimuth_range": p2d.azimuth_range}
 
 
 def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tuple[str, ...], dict, str, dict]]:

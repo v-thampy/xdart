@@ -131,6 +131,16 @@ def test_l4_overreach_reports_each_outside_pose_in_a_long_suffix():
     assert gi_extent_overreach(frozen, scan, labels=labels) == {"exit_angle": labels}
 
 
+def test_l4_qip_qoop_radial_window_alias_has_the_same_orthogonal_support():
+    scan = _scan((0.25,))
+    plan = replace(_plan("q_ip", "qip_qoop", gi_corrections=_refraction()), integration_1d=None)
+    p2d = replace(plan.integration_2d, radial_range=(1.5, 2.0), azimuth_range=None)
+    alias = _freeze(replace(plan, integration_2d=p2d), scan)
+    explicit = _freeze(replace(plan, integration_2d=replace(p2d, radial_range=None, extra={
+        **p2d.extra, "x_range": p2d.radial_range})), scan)
+    assert alias.integration_2d.extra["y_range"] == explicit.integration_2d.extra["y_range"]
+
+
 def test_l4_a_measured_q_ip_keeps_its_scout_grid_beside_a_corrected_primary_and_companion():
     """F/P: under refraction alone the measured q_ip profile keeps exactly the scout freeze an uncorrected Run gives
     (P), while the refracted q_ip-q_oop primary and q-chi companion hold every admitted pixel at each pose of a
