@@ -71,7 +71,7 @@ from xrd_tools.sources.selection import (
     INPUT_MODE_PURPOSE as _INPUT_MODE_TIP, INPUT_MODES, page_source_kind,
 )
 from xdart.gui.tabs.scattering.controls_inventory import (
-    GI_1D_AXES, GI_ENABLED, GI_MOTOR, GI_ORIENTATION, GI_THETA, INT_1D_AXIS, INT_1D_AZIM_AUTO, INT_1D_AZIM_HIGH,
+    GI_CORRECTIONS_SUMMARY, GI_1D_AXES, GI_ENABLED, GI_MOTOR, GI_ORIENTATION, GI_THETA, INT_1D_AXIS, INT_1D_AZIM_AUTO, INT_1D_AZIM_HIGH,
     INT_1D_AZIM_LOW, INT_1D_POINTS, INT_1D_RADIAL_AUTO,
     MASK_FILE, PONI_FILE, RECORD_ANGULAR_SUPPORT,
     INT_1D_RADIAL_HIGH, INT_1D_RADIAL_LOW, INT_2D_AXIS, INT_2D_AZIM_AUTO, INT_2D_AZIM_HIGH, INT_2D_AZIM_LOW,
@@ -794,6 +794,7 @@ class StitchPage(QtWidgets.QWidget):
         # Int's own rows, rebuilt from this page's values (_render_gi).
         # tilt_motor None: the default (chi, gonchi, else Manual) once the scan's motors are known
         self._gi = dict(enabled=False, motor=None, angle="0.1", orientation="2", tilt_motor=None, tilt_angle="0")
+        self._gi_corrections_spec = None  # the GI corrections group's applied spec (GI-CORRECTIONS-1222 T1)
         self._gi_catalog = None
         self._gi_host = QtWidgets.QWidget()
         QtWidgets.QVBoxLayout(self._gi_host).setContentsMargins(0, 0, 0, 0)
@@ -994,6 +995,16 @@ class StitchPage(QtWidgets.QWidget):
             row.draftChanged.connect(self._edited)
             frames_card.add_row(row)
         self._render_tilt(self._gi_catalog)
+        # GI-CORRECTIONS-1222 T1: Int's grazing-incidence corrections group (the shared owner), shown in Grazing; its
+        # rows commit as they are edited and the page's GI value carries the spec (Int's specular check is Int's)
+        from xdart.gui.tabs.scattering.advanced_editor import GICorrectionsGroup
+        from xdart.gui.tools import gi_correction_values as gi_values
+        self._gi_corrections = GICorrectionsGroup(
+            self.advanced, keys=tuple(key for key in gi_values.GI_KEYS if key != "specular_check"),
+            on_change=self._gi_corrections_edited)
+        self._gi_corrections.context = (None, "each frame's energy", None, 0.0)
+        self._gi_corrections.load(gi_values.gi_values_from_spec(self._gi_corrections_spec))
+        self._gi_corrections.card.setVisible(bool(self._gi["enabled"]))
         self.corrections_card = self.advanced.add_group("Corrections")
         card = self.corrections_card
         # the shared Corrections rows, RSM's too (``correction_values``); Stitch's own Error model after Polarization
@@ -1086,6 +1097,9 @@ class StitchPage(QtWidgets.QWidget):
         fields = [ControlFormField(SectionId.EXPERIMENT, "Grazing", GI_ENABLED, gi["enabled"], ControlFieldKind.BOOL)]
         if not gi["enabled"]:
             return tuple(fields)
+        # GI-CORRECTIONS-1222 T1: what the corrections do, read-only, as Int's Grazing row says it; Advanced edits them
+        from xdart.gui.tools.gi_correction_values import gi_summary
+        summary, summary_tip = gi_summary(self._gi_corrections_spec)
         motor = gi["motor"] or "Manual"
         catalog = self._gi_catalog
         choices = ("Manual", *(catalog if catalog is not None else (() if motor == "Manual" else (motor,))))
@@ -1095,6 +1109,8 @@ class StitchPage(QtWidgets.QWidget):
             fields.append(ControlFormField(SectionId.EXPERIMENT, "Incidence angle", GI_THETA, gi["angle"]))
         # the tilt is read per frame like the incidence: Advanced ▸ GI tilt motor
         fields.append(ControlFormField(SectionId.EXPERIMENT, "Sample orientation", GI_ORIENTATION, gi["orientation"]))
+        fields.append(replace(ControlFormField(SectionId.EXPERIMENT, "GI corrections", GI_CORRECTIONS_SUMMARY, summary,
+                                               reason=summary_tip), enabled=False))
         return tuple(fields)
 
     def _gi_status(self):
@@ -1166,6 +1182,8 @@ class StitchPage(QtWidgets.QWidget):
                 self._rows[key].apply_field(self._fields[key])
         for row in self._gi_rows:
             row.setVisible(grazing)
+        if getattr(self, "_gi_corrections", None) is not None:  # the corrections group, in Grazing only
+            self._gi_corrections.card.setVisible(grazing)
         status = self._gi_status()
         if getattr(self, "_gi_card", None) is not None:
             self._gi_card.status.setText(status)
@@ -1209,13 +1227,30 @@ class StitchPage(QtWidgets.QWidget):
             tilt_motor=None if tilt == "Manual" else tilt,
             tilt_angle_deg=float(self._gi["tilt_angle"]) if tilt == "Manual" else None,
             sample_orientation=int(self._gi["orientation"]), sample_motors=sample_motors,
-            ip_range=ip, oop_range=oop, motor_zeros=zeros, reversed_motors=flipped)
+            ip_range=ip, oop_range=oop, motor_zeros=zeros, reversed_motors=flipped,
+            corrections=self._gi_corrections_spec)
+
+    def _gi_corrections_edited(self):
+        """The corrections group's rows commit as they are edited (Stitch's Advanced path): a complete spec joins the
+        page's GI value and the Grazing row's summary; an incomplete one keeps the spec last applied, and the group's
+        status names the row."""
+        spec = self._gi_corrections.validate(focus=False)
+        if spec is None:
+            return
+        self._gi_corrections_spec = spec
+        self._render_gi()
+        self._edited()
 
     def _load_gi(self, gi):
         """A form's (or settings') grazing incidence onto the page. A GI form writes both cuts; the cut a
         result opens on is the page's view (the GI axis last chosen, which settings keep), not the
         form's."""
         self._gi["enabled"] = gi is not None
+        # the GI value's corrections onto the shared group (none: its defaults)
+        self._gi_corrections_spec = None if gi is None else gi.corrections
+        if getattr(self, "_gi_corrections", None) is not None:
+            from xdart.gui.tools.gi_correction_values import gi_values_from_spec
+            self._gi_corrections.load(gi_values_from_spec(self._gi_corrections_spec))
         if gi is not None:
             self._gi.update(motor=gi.incidence_motor or "Manual", tilt_motor=gi.tilt_motor or "Manual",
                             orientation=str(gi.sample_orientation))

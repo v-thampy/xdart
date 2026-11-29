@@ -688,9 +688,11 @@ def test_stitchs_advanced_is_ints_advanced_dialog_with_its_three_groups(qapp):
         assert isinstance(page.advanced, AdvancedDialog) and not page.advanced.isModal()
         assert page.advanced.buttons.standardButtons() == QtWidgets.QDialogButtonBox.StandardButton.Close
         cards = {card.title.text(): card for card in page.advanced.findChildren(SubsectionCard)}
+        # GI-CORRECTIONS-1222 T1: Int's shared grazing-incidence corrections group (shown in Grazing only)
         assert set(cards) == {"Integrate 1D", "Source and geometry", "Frames and sample", "Corrections",
-                              "Images per point"}
+                              "Images per point", "Grazing-incidence corrections"}
         assert cards["Corrections"] is page.corrections_card
+        assert cards["Grazing-incidence corrections"] is page._gi_corrections.card
         for title, keys in (("Integrate 1D", ("record_angular_support",)),
                             ("Source and geometry", ("geometry_kind", "detector_rows", "raw_dtype", "camera",
                                                      "frame_step", "max_frame_mib", "output_family")),

@@ -477,3 +477,71 @@ def test_the_diffractometer_panels_sample_zeros_reach_grazing_incidence(qapp, tm
         assert page.build_form().gi.reversed_motors == ("phi",)  # nu is no motor grazing incidence reads
     finally:
         _close(page, qapp)
+
+
+def _set_row(row, value):
+    """Edit one shared row as a user does (Int's editor tests' way: the editor's own signal)."""
+    from pyqtgraph.Qt import QtTest
+    app = QtWidgets.QApplication.instance()
+    if isinstance(value, bool):
+        if row.editor.isChecked() != value:
+            row.editor.click()
+    elif row.editor.metaObject().className().endswith("ComboBox"):
+        index = row.editor.findData(value) if row._choice_labels else row.editor.findText(value)
+        assert index >= 0, value
+        row.editor.setCurrentIndex(index)
+        row.editor.textActivated.emit(row.editor.itemText(index))
+        app.processEvents()
+    else:
+        row.editor.setFocus()
+        row.editor.selectAll()
+        QtTest.QTest.keyClicks(row.editor, value)
+        row.editor.editingFinished.emit()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t1_stitch_mounts_int_s_gi_corrections_group_in_grazing_and_its_spec_reaches_the_plan(tmp_path, qapp,
+                                                                                           backend):
+    """F (GI-CORRECTIONS-1222 T1, the GUI half): Stitch's Advanced mounts Int's GI corrections group (the shared
+    owner and its declaration's rows, each with its tooltip; Int's specular check is not offered), shown only in
+    Grazing; real edits commit as they are made: the page's GI value, the form and the prepared plan carry the spec,
+    and the Grazing row's summary says it; an incomplete row keeps the spec last applied and names itself in the
+    group's status; reopening the form restores the rows."""
+    from xdart.gui.tabs.scattering.advanced_editor import GICorrectionsGroup
+    from xdart.gui.tools import gi_correction_values as gv
+    from xdart.gui.tools.stitch_values import prepare_stitch_tool
+    page = _page(tmp_path, backend)
+    try:
+        group = page._gi_corrections
+        assert type(group) is GICorrectionsGroup and set(group.rows) == set(gv.GI_KEYS) - {"specular_check"}
+        assert all(row._purpose_tooltip == gv.TIPS[key] for key, row in group.rows.items())
+        assert not group.card.isVisibleTo(page.advanced)
+        _click(page, "Grazing")
+        assert group.card.isVisibleTo(page.advanced)
+        for key, value in (("film_kind", gv.TYPED), ("film_delta", "15.1052745"), ("film_beta", "1.90960441"),
+                           ("typed_energy", ""), ("footprint", "Unbounded"), ("fresnel", True)):
+            _set_row(group.rows[key], value)
+        expected = gv.gi_spec_from_values(group.current())
+        assert expected.fresnel and expected.footprint.model == "unbounded"
+        assert page._gi_value().corrections == expected.effective()
+        form = page.build_form()
+        assert form.gi.corrections == expected.effective()
+        request = prepare_stitch_tool(form).requests[0]
+        assert request.plan.gi.corrections == expected.effective()
+        summary = _row(page, ("GI", "corrections_summary"))
+        assert summary is not None and summary.current_value() == gv.gi_summary(expected.effective())[0]
+        # an incomplete row: the spec last applied stands, and the group's status names the row
+        _set_row(group.rows["film_kind"], gv.FORMULA)
+        assert group.card.status.text() and page._gi_value().corrections == expected.effective()
+        _set_row(group.rows["film_kind"], gv.TYPED)
+        # reopening the form restores the rows
+        page.load_form(form)
+        restored = gv.gi_spec_from_values(page._gi_corrections.current())
+        assert restored.effective() == expected.effective()
+        _click(page, "Standard")
+        assert not group.card.isVisibleTo(page.advanced) and page._gi_value() is None
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        qapp.processEvents()

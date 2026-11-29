@@ -147,6 +147,150 @@ class AdvancedDialog(QtWidgets.QDialog):
         self.buttons.setEnabled(enabled)
 
 
+class GICorrectionsGroup:
+    """Int's grazing-incidence corrections group for any page's Advanced dialog (GI-CORRECTIONS-1222 T1, the one
+    owner): its card, its input rows and its read-only rows, all shared Controls rows built from the one Qt-free
+    declaration (``gi_correction_values``), added with ``AdvancedDialog.add_group``. A page mounts it and keeps its own
+    edit path: Int's modal transaction (OK validates, Cancel restores), Stitch's rows that commit as they are edited
+    (``on_change`` after each edit). ``keys``: the input rows the page offers (all of Int's, or without its specular
+    check). The page sets ``context`` (energy, its origin, Manual incidence, tilt) and ``mode_1d`` for the readouts."""
+
+    def __init__(self, dialog: AdvancedDialog, *, keys=None, on_change: Callable[[], None] | None = None) -> None:
+        from xdart.gui.tools import gi_correction_values as gv
+        self.keys = tuple(gv.GI_KEYS if keys is None else keys)
+        self.context: tuple[float | None, str, float | None, float] = (None, "the PONI", None, 0.0)
+        #: the page's GI 1-D output (the refracted total-q notice reads it)
+        self.mode_1d: str | None = None
+        self.loaded = None
+        self._on_change = on_change
+        self.card, self.rows, self.readouts = self._build(dialog)
+
+    def _build(self, dialog):
+        """The group's card, its input rows and its read-only rows; hidden until the page shows it (Grazing)."""
+        from xdart.gui.tools import gi_correction_values as gv
+        from xdart.gui.widgets.controls_panel import FormRow
+        card = dialog.add_group("Grazing-incidence corrections")
+        card.setObjectName("vnextGICorrectionsCard")
+        card.set_purpose_tooltip("The film's optics and the corrections divided out of each frame and pixel; the "
+                                 "illustrated guide explains the physics.")
+        card.set_help_topic("gi_corrections.factors")
+        rows = {}
+        for key in self.keys:
+            kind = "combo" if key in gv.COMBO_KEYS else "bool" if key in gv.BOOL_KEYS else "line"
+            choices = self.choices(key, None)
+            row = FormRow(label=gv.LABELS[key], path=(_GI_PATH, key), kind=kind, choices=choices,
+                          choice_labels=dict(gv.FOOTPRINT_LABELS) if key == "footprint" else None,
+                          value=False if kind == "bool" else (choices[0] if choices else ""))
+            row.setObjectName(f"vnextGI_{key}")
+            row.set_purpose_tooltip(gv.TIPS[key])
+            row.valueChanged.connect(self.row_changed)
+            card.add_row(row)
+            rows[key] = row
+        readouts = {}
+        for key in gv.READOUT_KEYS:
+            row = FormRow(label=gv.READOUT_LABELS[key], path=(_GI_PATH, key), value="", kind="line",
+                          enabled=False, reason=gv.READOUT_TIPS[key])
+            row.setObjectName(f"vnextGI_{key}")
+            row.set_purpose_tooltip(gv.READOUT_TIPS[key])
+            card.add_row(row)
+            readouts[key] = row
+        # one label width, so the editors line up as the dialog's form groups do
+        width = max(row.label.sizeHint().width() for row in (*rows.values(), *readouts.values()))
+        for row in (*rows.values(), *readouts.values()):
+            row.label.setMinimumWidth(width)
+        card.setVisible(False)
+        return card, rows, readouts
+
+    @staticmethod
+    def choices(key: str, base) -> tuple[str, ...]:
+        from xdart.gui.tools import gi_correction_values as gv
+        if key == "footprint":
+            return gv.FOOTPRINT_CHOICES
+        if key == "beam_profile":
+            return gv.PROFILE_CHOICES
+        if key in {"film_kind", "substrate_kind"}:
+            material = None if base is None else getattr(base, key.split("_")[0])
+            saved = material is not None and material.kind == "crystal"
+            return gv.MATERIAL_CHOICES + ((gv.CRYSTAL,) if saved else ())
+        return ()
+
+    def field(self, key: str, value, *, enabled: bool = True, reason: str = ""):
+        from xdart.gui.tools import gi_correction_values as gv
+        from xrd_tools.session.readiness import ControlFieldKind, ControlFormField, SectionId
+        kind = (ControlFieldKind.COMBO if key in gv.COMBO_KEYS else ControlFieldKind.BOOL if key in gv.BOOL_KEYS
+                else ControlFieldKind.LINE)
+        label = gv.LABELS.get(key) or gv.READOUT_LABELS[key]
+        base = None if self.loaded is None else self.loaded.base
+        return ControlFormField(SectionId.PROCESSING, label, (_GI_PATH, key), value, kind=kind,
+                                choices=self.choices(key, base), enabled=enabled, reason=reason,
+                                choice_labels=gv.FOOTPRINT_LABELS if key == "footprint" else ())
+
+    def load(self, values) -> None:
+        """The rows from ``values`` (a ``GICorrectionValues``), which become the group's restore point."""
+        self.loaded = values
+        for key, row in self.rows.items():
+            row.apply_field(self.field(key, values[key]))
+        self.card.set_status_text("")
+        self.refresh()
+
+    def current(self):
+        """The rows' committed values; a key the page does not offer keeps its loaded (or default) value."""
+        from xdart.gui.tools import gi_correction_values as gv
+        offered = {key: (bool(row.current_value()) if key in gv.BOOL_KEYS else row.current_value())
+                   for key, row in self.rows.items()}
+        base = None if self.loaded is None else self.loaded.base
+        fallback = self.loaded if self.loaded is not None else gv.gi_values_from_spec(None)
+        texts = tuple((key, offered[key] if key in offered else fallback[key]) for key in gv.GI_KEYS)
+        return gv.GICorrectionValues(texts, base)
+
+    def refresh(self) -> None:
+        """Each row's state from the committed values (a kind shows only its inputs; a factor names the missing
+        optics; Absorption follows Fresnel with a substrate) and the read-only rows."""
+        from xdart.gui.tools import gi_correction_values as gv
+        current = self.current()
+        for key, state in gv.gi_row_states(current).items():
+            row = self.rows.get(key)
+            if row is None:
+                continue
+            row.setVisible(state.visible)
+            row.apply_field(self.field(key, current[key], enabled=state.enabled, reason=state.reason))
+        energy, origin, incidence, tilt = self.context
+        for key, (text, shown) in gv.gi_readouts(current, energy_eV=energy, energy_origin=origin,
+                                                 incidence_deg=incidence, tilt_deg=tilt,
+                                                 mode_1d=self.mode_1d).items():
+            row = self.readouts[key]
+            row.apply_field(self.field(key, text, enabled=False, reason=gv.READOUT_TIPS[key]))
+            row.setVisible(shown)
+
+    def row_changed(self, path, value) -> None:
+        from xdart.gui.tools import gi_correction_values as gv
+        key = tuple(path)[-1]
+        if key == "fresnel" and self.current()["substrate_kind"] != gv.NONE:
+            # with a substrate Fresnel and absorption are one calculation: Absorption follows
+            self.rows["absorption"].apply_field(self.field("absorption", bool(value), enabled=False))
+        if key == "substrate_kind" and value != gv.NONE:
+            self.rows["absorption"].apply_field(self.field("absorption", bool(self.current()["fresnel"])))
+        self.card.set_status_text("")
+        self.refresh()
+        if self._on_change is not None:
+            self._on_change()
+
+    def validate(self, *, focus: bool = True):
+        """The rows' spec (``gi_spec_from_values``), or None with the failing row focused (``focus``) and its reason
+        in the group's status (a formula without its density, a substrate without a thickness): nothing typed is
+        lost."""
+        from xdart.gui.tools.gi_correction_values import GIValueError, gi_spec_from_values
+        try:
+            return gi_spec_from_values(self.current())
+        except GIValueError as error:
+            row = self.rows.get(error.key)
+            if focus and row is not None and row.isVisible():
+                row.editor.setFocus()  # first: a row committing as focus leaves it refreshes the group
+            self.card.set_status_text(str(error), tooltip="Fix this row, or press Cancel to leave the corrections "
+                                                          "as they were.")
+            return None
+
+
 class AdvancedSettingsDialog(AdvancedDialog):
     """A combined 1D/2D editor containing values, not legacy widgets."""
 
@@ -205,11 +349,9 @@ class AdvancedSettingsDialog(AdvancedDialog):
         self.add_section(self.gi_group)
         # GI-CORRECTIONS-1222 (2c): the corrections group, composed from the shared declaration with shared rows
         self._gi_energy = gi_energy
-        self._gi_context: tuple[float | None, str, float | None, float] = (None, "the PONI", None, 0.0)
-        #: the Run's GI 1-D output (the refracted total-q notice reads it)
-        self._gi_mode_1d: str | None = None
-        self._gi_loaded = None
-        self.gi_corrections_card, self._gi_rows, self._gi_readouts = self._gi_corrections_group()
+        self._gi_group = GICorrectionsGroup(self)  # the shared owner (Stitch and RSM mount it too)
+        self.gi_corrections_card, self._gi_rows, self._gi_readouts = (
+            self._gi_group.card, self._gi_group.rows, self._gi_group.readouts)
         self.poni_v3_group = QtWidgets.QGroupBox(
             "Detector sensor / parallax (PONI v3)"
         )
@@ -581,122 +723,35 @@ class AdvancedSettingsDialog(AdvancedDialog):
 
     # ---- GI-CORRECTIONS-1222 (2c): the grazing-incidence corrections group ----------------------------------------
 
-    def _gi_corrections_group(self):
-        """The group's card, its input rows and its read-only rows, all shared Controls rows built from the one
-        declaration (``gi_correction_values``); hidden until a Grazing snapshot loads."""
-        from xdart.gui.tools import gi_correction_values as gv
-        from xdart.gui.widgets.controls_panel import FormRow
-        card = self.add_group("Grazing-incidence corrections")
-        card.setObjectName("vnextGICorrectionsCard")
-        card.set_purpose_tooltip("The film's optics and the corrections Int divides out of each frame and pixel; "
-                                 "the illustrated guide explains the physics.")
-        card.set_help_topic("gi_corrections.factors")
-        rows = {}
-        for key in gv.GI_KEYS:
-            kind = "combo" if key in gv.COMBO_KEYS else "bool" if key in gv.BOOL_KEYS else "line"
-            choices = self._gi_choices(key, None)
-            row = FormRow(label=gv.LABELS[key], path=(_GI_PATH, key), kind=kind, choices=choices,
-                          choice_labels=dict(gv.FOOTPRINT_LABELS) if key == "footprint" else None,
-                          value=False if kind == "bool" else (choices[0] if choices else ""))
-            row.setObjectName(f"vnextGI_{key}")
-            row.set_purpose_tooltip(gv.TIPS[key])
-            row.valueChanged.connect(self._gi_row_changed)
-            card.add_row(row)
-            rows[key] = row
-        readouts = {}
-        for key in gv.READOUT_KEYS:
-            row = FormRow(label=gv.READOUT_LABELS[key], path=(_GI_PATH, key), value="", kind="line",
-                          enabled=False, reason=gv.READOUT_TIPS[key])
-            row.setObjectName(f"vnextGI_{key}")
-            row.set_purpose_tooltip(gv.READOUT_TIPS[key])
-            card.add_row(row)
-            readouts[key] = row
-        # one label width, so the editors line up as the dialog's form groups do
-        width = max(row.label.sizeHint().width() for row in (*rows.values(), *readouts.values()))
-        for row in (*rows.values(), *readouts.values()):
-            row.label.setMinimumWidth(width)
-        card.setVisible(False)
-        return card, rows, readouts
-
-    @staticmethod
-    def _gi_choices(key: str, base) -> tuple[str, ...]:
-        from xdart.gui.tools import gi_correction_values as gv
-        if key == "footprint":
-            return gv.FOOTPRINT_CHOICES
-        if key == "beam_profile":
-            return gv.PROFILE_CHOICES
-        if key in {"film_kind", "substrate_kind"}:
-            material = None if base is None else getattr(base, key.split("_")[0])
-            saved = material is not None and material.kind == "crystal"
-            return gv.MATERIAL_CHOICES + ((gv.CRYSTAL,) if saved else ())
-        return ()
+    # the group's state and helpers, under the names Int's code and tests use (GICorrectionsGroup owns them)
+    _gi_context = property(lambda self: self._gi_group.context,
+                           lambda self, value: setattr(self._gi_group, "context", value))
+    _gi_mode_1d = property(lambda self: self._gi_group.mode_1d,
+                           lambda self, value: setattr(self._gi_group, "mode_1d", value))
+    _gi_loaded = property(lambda self: self._gi_group.loaded,
+                          lambda self, value: setattr(self._gi_group, "loaded", value))
+    _gi_choices = staticmethod(GICorrectionsGroup.choices)
 
     def _gi_field(self, key: str, value, *, enabled: bool = True, reason: str = ""):
-        from xdart.gui.tools import gi_correction_values as gv
-        from xrd_tools.session.readiness import ControlFieldKind, ControlFormField, SectionId
-        kind = (ControlFieldKind.COMBO if key in gv.COMBO_KEYS else ControlFieldKind.BOOL if key in gv.BOOL_KEYS
-                else ControlFieldKind.LINE)
-        label = gv.LABELS.get(key) or gv.READOUT_LABELS[key]
-        base = None if self._gi_loaded is None else self._gi_loaded.base
-        return ControlFormField(SectionId.PROCESSING, label, (_GI_PATH, key), value, kind=kind,
-                                choices=self._gi_choices(key, base), enabled=enabled, reason=reason,
-                                choice_labels=gv.FOOTPRINT_LABELS if key == "footprint" else ())
+        return self._gi_group.field(key, value, enabled=enabled, reason=reason)
 
     def _gi_load(self, values) -> None:
-        for key, row in self._gi_rows.items():
-            row.apply_field(self._gi_field(key, values[key]))
-        self.gi_corrections_card.set_status_text("")
-        self._gi_refresh()
+        self._gi_group.load(values)
 
     def _gi_current(self):
-        from xdart.gui.tools import gi_correction_values as gv
-        texts = tuple((key, bool(row.current_value()) if key in gv.BOOL_KEYS else row.current_value())
-                      for key, row in self._gi_rows.items())
-        return gv.GICorrectionValues(texts, None if self._gi_loaded is None else self._gi_loaded.base)
+        return self._gi_group.current()
 
     def _gi_refresh(self) -> None:
-        """Each row's state from the committed values (a kind shows only its inputs; a factor names the missing
-        optics; Absorption follows Fresnel with a substrate) and the read-only rows."""
-        from xdart.gui.tools import gi_correction_values as gv
-        current = self._gi_current()
-        for key, state in gv.gi_row_states(current).items():
-            row = self._gi_rows[key]
-            row.setVisible(state.visible)
-            row.apply_field(self._gi_field(key, current[key], enabled=state.enabled, reason=state.reason))
-        energy, origin, incidence, tilt = self._gi_context
-        for key, (text, shown) in gv.gi_readouts(current, energy_eV=energy, energy_origin=origin,
-                                                 incidence_deg=incidence, tilt_deg=tilt,
-                                                 mode_1d=self._gi_mode_1d).items():
-            row = self._gi_readouts[key]
-            row.apply_field(self._gi_field(key, text, enabled=False, reason=gv.READOUT_TIPS[key]))
-            row.setVisible(shown)
+        self._gi_group.refresh()
 
     def _gi_row_changed(self, path, value) -> None:
-        from xdart.gui.tools import gi_correction_values as gv
-        key = tuple(path)[-1]
-        if key == "fresnel" and self._gi_current()["substrate_kind"] != gv.NONE:
-            # with a substrate Fresnel and absorption are one calculation: Absorption follows
-            self._gi_rows["absorption"].apply_field(self._gi_field("absorption", bool(value), enabled=False))
-        if key == "substrate_kind" and value != gv.NONE:
-            self._gi_rows["absorption"].apply_field(
-                self._gi_field("absorption", bool(self._gi_current()["fresnel"])))
-        self.gi_corrections_card.set_status_text("")
-        self._gi_refresh()
+        self._gi_group.row_changed(path, value)
 
     def accept(self) -> None:
         """OK keeps the dialog open, with the row's reason in the group's status, when the corrections rows do not
         describe a spec (a formula without its density, a substrate without a thickness): nothing typed is lost."""
-        from xdart.gui.tools.gi_correction_values import GIValueError, gi_spec_from_values
-        if self._gi_enabled is True:
-            try:
-                gi_spec_from_values(self._gi_current())
-            except GIValueError as error:
-                row = self._gi_rows.get(error.key)
-                if row is not None and row.isVisible():
-                    row.editor.setFocus()  # first: a row committing as focus leaves it refreshes the group
-                self.gi_corrections_card.set_status_text(
-                    str(error), tooltip="Fix this row, or press Cancel to leave the corrections as they were.")
-                return
+        if self._gi_enabled is True and self._gi_group.validate() is None:
+            return
         super().accept()
 
     @staticmethod
