@@ -17,6 +17,9 @@ guard_fiber_worker_formulas()
 
 #: pyFAI's centre arrays that depend on the detector geometry and wavelength alone, never on the sample pose (its own
 #: cache keys; a wavelength change rescales or clears them and a chi seam change clears chi, as pyFAI keeps them).
+#: A GI worker keeps at most the 2theta, q and chi centres (8 B a pixel each; 226 MB at 9.4 Mpixel), counted with
+#: pyFAI's other cached arrays in the memory plan's per-worker integrator reserve (GI-CORRECTIONS-1222 choice 4;
+#: tests/core/test_gi_memory.py bounds them across every GI mode).
 _POSE_FREE_CENTRES = ("2th_center", "q_center", "chi_center", "r_center", "d*2_center")
 
 

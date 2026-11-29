@@ -418,6 +418,7 @@ class ScanSession:
         executor: Any | None = None,
         inflight_max: int | None = None,
         gi_freeze_mode: str | None = None,
+        gi_freeze_cancelled: Any = None,
         cancel_token: Any | None = None,
         clear_frame_images: bool = False,
         record_store: FrameRecordStore | None = None,
@@ -680,6 +681,7 @@ class ScanSession:
                 executor=executor,
                 inflight_max=inflight_max,
                 gi_freeze_mode=gi_freeze_mode,
+                gi_freeze_cancelled=gi_freeze_cancelled,
                 cancel_token=cancel_token,
                 # Strictness policy (default loud, matching ReductionSession).  The GUI
                 # GUI write path passes graceful() so a per-frame

@@ -31,7 +31,7 @@ from xrd_tools.reduction import (
     NexusSink,
     TransactionalXYESink,
 )
-from xrd_tools.reduction.core import WarmIntegrators, result_1d_has_sigma
+from xrd_tools.reduction.core import GIFreezeCancelled, WarmIntegrators, result_1d_has_sigma
 from xrd_tools.session import (
     DynamicAccountingLimits,
     DynamicFrameIdentity,
@@ -1388,7 +1388,10 @@ class DynamicOutputAdapter:
                 auto_plan, plan = plan, bind_saved_gi_grid(plan, saved_grid)
                 # GI-CORRECTIONS-1222 L4 (A4's strict half): a corrected output's recorded extent is not exceeded;
                 # the refusal comes before the writer opens
-                refusal = gi_extent_refusal(plan, scan, write_labels=tuple(write_labels))
+                try:
+                    refusal = gi_extent_refusal(plan, scan, write_labels=tuple(write_labels), cancelled=cancelled)
+                except GIFreezeCancelled:  # Stop between its poses: nothing was opened
+                    raise RuntimeError("admission cancelled") from None
                 if refusal is not None:
                     raise refusal
                 adopted_grid = True
@@ -1610,37 +1613,42 @@ class DynamicOutputAdapter:
                 "[WARM-TABLES] plan: RAM %s B, envelope %s B, assigned %s B, headroom %s B, %d workers funded %d B, "
                 "allowance %d B", ram, envelope, assigned, None if allocation is None else max(0, envelope - assigned),
                 workers, max(1, int(workers)) * INTEGRATOR_RESERVE_BYTES, allowance)
-            session = open_headless_scan_session(
-                session_scan,
-                plan,
-                ring_geometry=ring_geometry,
-                sink=sink,
-                # the session starts the workers its own tables repay (WarmIntegrators, exact key)
-                executor=workers,
-                inflight_max=inflight_max,
-                gi_freeze_mode=(
-                    "scout_union" if self.configuration.gi.enabled else None
-                ),
-                record_store=record_store,
-                record_store_persisted_on_write=False,
-                nexus_target=None if nexus is None else f"nexus:{nexus.path}",
-                xye_target=None if xye is None else xye.canonical_target,
-                accounting=accounting,
-                xye_receipt_boundary=xye,
-                policy=policy,
-                background_plan=self.configuration.background,
-                dynamic_nexus_checkpoint=bool(
-                    nexus is not None
-                    and policy is not None
-                ),
-                dynamic_nexus_checkpoint_threshold=(
-                    pipeline_v2.semantic_checkpoint_frame_cap
-                    if pipeline_v2 is not None else None
-                ),
-                integrator_reuse=self._integrator_reuse,
-                growing=bool(self.configuration.live_mode),
-                remaining_frames=remaining_frames,
-            )
+            try:
+                session = open_headless_scan_session(
+                    session_scan,
+                    plan,
+                    ring_geometry=ring_geometry,
+                    sink=sink,
+                    # the session starts the workers its own tables repay (WarmIntegrators, exact key)
+                    executor=workers,
+                    inflight_max=inflight_max,
+                    gi_freeze_mode=(
+                        "scout_union" if self.configuration.gi.enabled else None
+                    ),
+                    # Stop during the GI grid computation ends it between calculations, before workers or the writer
+                    gi_freeze_cancelled=cancelled,
+                    record_store=record_store,
+                    record_store_persisted_on_write=False,
+                    nexus_target=None if nexus is None else f"nexus:{nexus.path}",
+                    xye_target=None if xye is None else xye.canonical_target,
+                    accounting=accounting,
+                    xye_receipt_boundary=xye,
+                    policy=policy,
+                    background_plan=self.configuration.background,
+                    dynamic_nexus_checkpoint=bool(
+                        nexus is not None
+                        and policy is not None
+                    ),
+                    dynamic_nexus_checkpoint_threshold=(
+                        pipeline_v2.semantic_checkpoint_frame_cap
+                        if pipeline_v2 is not None else None
+                    ),
+                    integrator_reuse=self._integrator_reuse,
+                    growing=bool(self.configuration.live_mode),
+                    remaining_frames=remaining_frames,
+                )
+            except GIFreezeCancelled:
+                raise RuntimeError("admission cancelled") from None
             if loaded_scout_frame is not None:
                 loaded_scout_frame.image = None
                 loaded_scout_frame = None

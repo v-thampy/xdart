@@ -370,7 +370,10 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       an invalid, masked or saturated core, or an unsupported centroid (fewer than two core pixels at the threshold,
       so a lone hot pixel is never taken for the spot). The check is advisory: it changes no reduction array or mask, and the
       Run's status line sums it up. The direct beam need not be on the detector when its calibrated geometry is
-      trusted.</p>
+      trusted. On a detector described by a distortion map or a curved sensor, or with parallax on, the predicted
+      pixel comes from a search whose edge test is approximate: a ray that meets the detector just outside its edge
+      can still be searched at the edge, so treat the offset of a spot found at such a detector's edge as
+      provisional.</p>
   </section>
 
   <section>

@@ -277,6 +277,18 @@ class GIFreezeError(ValueError):
     """
 
 
+class GIFreezeCancelled(RuntimeError):
+    """Raised when Stop arrives while a GI output's grid is being computed, before any worker or writer starts
+    (GI-CORRECTIONS-1222 choice 8, Codex: "Check for cancellation between pose/energy states and output projections.
+    Let the current native calculation finish, then stop before starting another one or opening the writer")."""
+
+
+def _gi_freeze_check(cancelled: Callable[[], bool] | None) -> None:
+    """Stop the GI freeze between its native calculations when ``cancelled`` says so."""
+    if cancelled is not None and cancelled():
+        raise GIFreezeCancelled("stopped while the grazing-incidence grid was being computed")
+
+
 def poni_to_integrator(*args: Any, **kwargs: Any) -> Any:
     from xrd_tools.integrate.calibration import poni_to_integrator as _impl
 
@@ -3459,6 +3471,10 @@ class ReductionSession:
     cancel_token: Any | None = None
     executor: Any | None = None
     gi_freeze_mode: str | None = None
+    #: A caller's Stop while the GI freeze runs (GI-CORRECTIONS-1222 choice 8): asked between the freeze's native
+    #: calculations and once after it, before any worker or writer starts; when it is true the session raises
+    #: ``GIFreezeCancelled`` and nothing was started or opened. ``cancel_token`` is asked as well.
+    gi_freeze_cancelled: Callable[[], bool] | None = None
     # Execution policy.  "chunked" (default) keeps the existing
     # ``process(chunk)`` submit-then-drain-in-order loop.  "streaming" exposes
     # ``submit(frame)`` — each frame is dispatched to the persistent pool the
@@ -3751,6 +3767,7 @@ class ReductionSession:
             fi = _accepted_reintegrate_fi(self.scan)
             if self._freeze_policy in {"first_frame", "scout_union"}:
                 self._apply_gi_freeze(self._freeze_policy)
+                _gi_freeze_check(self._freeze_stop)  # a Stop during the last calculation: no worker, no writer
         else:
             ai = self.scan.integrator
             if ai is None and self.scan.poni is None:
@@ -4693,8 +4710,14 @@ class ReductionSession:
             initial_incident_angle=self._initial_incident_angle,
             warned_monitor_keys=self._warned_monitor_keys,
             reuse=reuse,
+            cancelled=self._freeze_stop,
         )
         self._gi_freeze_applied = True
+
+    def _freeze_stop(self) -> bool:
+        """Whether a Stop arrived while the GI freeze runs (the caller's freeze callable or the cancel token)."""
+        stop = self.gi_freeze_cancelled
+        return (stop is not None and bool(stop())) or _cancel_requested(self.cancel_token)
 
     def _normalize_process_input(
         self,
@@ -5221,6 +5244,7 @@ def _apply_gi_freeze_policy(
     initial_incident_angle: float | None,
     warned_monitor_keys: set[str] | None = None,
     reuse: WarmIntegrators | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> ReductionPlan:
     """Return a copy of *plan* with missing GI output ranges frozen.
 
@@ -5245,15 +5269,16 @@ def _apply_gi_freeze_policy(
                                  if k != "enabled_modes_2d"}),
             scan, freeze_policy=freeze_policy, fi=fi,
             initial_incident_angle=initial_incident_angle,
-            warned_monitor_keys=warned_monitor_keys, reuse=reuse,
+            warned_monitor_keys=warned_monitor_keys, reuse=reuse, cancelled=cancelled,
         )
         frozen = dict(plan.extra.get(COMPANION_RANGES_2D) or {})
         origins = {key: dict(value) for key, value in (primary.extra.get(GI_RANGE_ORIGINS) or {}).items()}
         for mode in companions:
+            _gi_freeze_check(cancelled)  # between output projections
             single_plan = _apply_gi_freeze_policy(
                 _companion_plan(plan, mode), scan, freeze_policy=freeze_policy,
                 fi=fi, initial_incident_angle=initial_incident_angle,
-                warned_monitor_keys=warned_monitor_keys, reuse=reuse,
+                warned_monitor_keys=warned_monitor_keys, reuse=reuse, cancelled=cancelled,
             )
             single = single_plan.integration_2d
             if (single_plan.extra.get(GI_RANGE_ORIGINS) or {}).get("2d"):
@@ -5291,7 +5316,7 @@ def _apply_gi_freeze_policy(
             authored = {other: getattr(p1d, other)} if getattr(p1d, other) is not None else {}
             mode = plan.gi.mode_1d.value
             bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=(extent_1d,),
-                                                           poses=poses, authored=authored))
+                                                           poses=poses, authored=authored, cancelled=cancelled))
             plan = _replace_integration_1d_range(plan, extent_1d, bounds[extent_1d])
             origins.setdefault("1d", {})[extent_1d] = "admitted_support"
             needs_1d = None
@@ -5300,8 +5325,9 @@ def _apply_gi_freeze_policy(
             mode = plan.gi.mode_2d.value
             authored = {key: value for key, value in _gi_ranges_2d(p2d, mode).items()
                         if key not in extent_2d and value is not None}
+            _gi_freeze_check(cancelled)  # between output projections
             bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=sorted(extent_2d),
-                                                           poses=poses, authored=authored))
+                                                           poses=poses, authored=authored, cancelled=cancelled))
             plan = _replace_integration_2d_ranges(plan, bounds)
             origins.setdefault("2d", {}).update({key: "admitted_support" for key in bounds})
             needs_2d = set(needs_2d) - extent_2d
@@ -5327,6 +5353,7 @@ def _apply_gi_freeze_policy(
         scout_results_2d: list[IntegrationResult2D] = []
         masks: dict[tuple[int, int], np.ndarray | None] = {}
         for idx in scout_indices:
+            _gi_freeze_check(cancelled)  # one scout frame at a time
             frame = scan._frame_by_index[int(idx)]
             was_empty = frame.image is None
             reduction = _reduce_frame(frame, None, plan, scout_integrators, masks,
@@ -5658,13 +5685,15 @@ def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tup
 
 
 def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int],
-                        known: dict[_GIExtentPose, frozenset[str]] | None = None) -> dict[str, tuple[int, ...]]:
+                        known: dict[_GIExtentPose, frozenset[str]] | None = None,
+                        cancelled: Callable[[], bool] | None = None) -> dict[str, tuple[int, ...]]:
     """Which corrected outputs' automatic extents (origin: admitted support) the frames ``labels`` reach beyond, and at
     which of those labels: each distinct pose and energy is evaluated with the
     freeze's own extent owner; within ``_GRID_TOLERANCE_ULPS`` float32 steps of a bound is the same grid (a companion's
     saved bounds are rebuilt from its float32 centres). Outputs without a recorded origin are not checked. ``known``
     (the caller's, for one plan and integrator) memoizes each evaluated pose's outputs beyond, so a Live session at a
-    repeated pose pays once (9.4 Mpixel, three corrected outputs: 1.6 s a pose)."""
+    repeated pose pays once (9.4 Mpixel, three corrected outputs: 1.6 s a pose). ``cancelled`` is asked before each
+    pose (``GIFreezeCancelled``)."""
     checks = _gi_extent_checks(plan)
     if not checks or plan.gi is None or scan is None or getattr(scan, "integrator", None) is None:
         return {}
@@ -5681,7 +5710,7 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
             for mode, plan_of_mode, keys, authored, bounds in checks:
                 try:
                     extents = gi_admitted_extents(plan_of_mode, scan.integrator, mode=mode, keys=keys, poses=(pose,),
-                                                  authored=authored, pixel_margin=False)
+                                                  authored=authored, pixel_margin=False, cancelled=cancelled)
                 except GIFreezeError:
                     continue  # nothing of this output is admitted at that pose: nothing reaches beyond it
                 for key in keys:
@@ -5697,11 +5726,12 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
     return {mode: tuple(sorted(found)) for mode, found in sorted(beyond.items())}
 
 
-def gi_extent_refusal(bound_plan: ReductionPlan, scan: Any, *, write_labels: tuple[int, ...]) -> GIExtentRefused | None:
+def gi_extent_refusal(bound_plan: ReductionPlan, scan: Any, *, write_labels: tuple[int, ...],
+                      cancelled: Callable[[], bool] | None = None) -> GIExtentRefused | None:
     """A reopened Append's refusal when its new frames reach beyond a corrected output's saved automatic extent
     (codex/DESIGN-GI-APPEND-AXES.md §2; DESIGN §5's frozen grid), or None. The bound plan carries the saved outputs'
     range origins (``bind_saved_gi_grid``); a legacy grid keeps the clipping report."""
-    beyond = gi_extent_overreach(bound_plan, scan, labels=write_labels)
+    beyond = gi_extent_overreach(bound_plan, scan, labels=write_labels, cancelled=cancelled)
     if not beyond:
         return None
     mode = next(iter(beyond))
@@ -5902,7 +5932,8 @@ def _pixel_step(values: np.ndarray, flat_index: int) -> float:
 
 def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys: Iterable[str],
                         poses: Iterable[_GIExtentPose], authored: Mapping[str, tuple[float, float]] | None = None,
-                        pixel_margin: bool = True) -> dict[str, tuple[float, float]]:
+                        pixel_margin: bool = True,
+                        cancelled: Callable[[], bool] | None = None) -> dict[str, tuple[float, float]]:
     """Each named axis's min and max over the pixels a corrected GI output admits, across ``poses`` (DESIGN §5's frozen
     grid, L4): the producer's own unit (refracted where refraction moves ``mode``), the detector and plan masks, the
     static flat and dark validity, the horizon, and the ``authored`` orthogonal windows (no image is read; the engines
@@ -5911,7 +5942,7 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
     and any change of pose moves the first admitted row by a fraction of a pixel (0.25 to 0.2501 degrees lowers the
     lowest admitted exit angle by 9e-5 degrees), so a grid of bare centres would exclude the next pose's boundary
     pixels; the overreach check compares bare centres against such bounds. A pose with no admitted pixel is skipped;
-    none at all refuses."""
+    none at all refuses. ``cancelled`` is asked before each pose and energy state (``GIFreezeCancelled``)."""
     from xrd_tools.corrections.grazing import physical_exit_from_qoop  # noqa: PLC0415
     from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
     from xrd_tools.integrate.detector_mask import mask_with_detector  # noqa: PLC0415
@@ -5931,6 +5962,7 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
     tilt, orientation = float(gi.tilt_angle), int(gi.sample_orientation)
     found: dict[str, list[float]] = {}
     for angle, wavelength, energy in poses:
+        _gi_freeze_check(cancelled)  # the current pose's native calculation finishes; the next one does not start
         refraction = None
         if spec is not None and spec.refraction and mode in _REFRACTED_MODES:
             film = optical_constants(spec.film, energy if energy is not None else 1.239841984e-6 / wavelength)

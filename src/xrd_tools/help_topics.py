@@ -1154,7 +1154,8 @@ thickness) and keeps the dialog open. A formula needs xrayutilities. The
 specular check names why it accepted no spot: off detector, an empty window, a
 zero background, below the 10× threshold, an invalid, masked or saturated core,
 or an unsupported centroid (fewer than two core pixels at the threshold: a lone
-hot pixel is not a spot).
+hot pixel is not a spot). With a distortion map, a curved sensor or parallax,
+the edge test is approximate: a spot found at the detector's edge is provisional.
 
 Common mistakes and corrective actions
 Correcting counts that hold much substrate or background scattering: subtract

@@ -242,3 +242,36 @@ def test_the_specular_check_stays_within_its_funded_bytes(monkeypatch):
     for base, held in ((_spec("single"), 14 * pixels), (GICorrections(film=_spec("single").film, refraction=True),
                                                          pixels)):
         assert held + peak <= replace(base, specular_check=True).worker_memory_bytes(*shape), base
+
+
+@pytest.mark.parametrize("mode_1d, mode_2d", [("q_total", "q_chi"), ("q_oop", "qip_qoop"), ("q_ip", "qip_qoop"),
+                                              ("exit_angle", "exit_angles"), ("chi_gi", "q_chi")])
+@pytest.mark.parametrize("corrected", [False, True], ids=["uncorrected", "optics"])
+def test_choice4_a_gi_worker_keeps_its_three_pose_free_centres_within_the_integrator_reserve(mode_1d, mode_2d,
+                                                                                            corrected, monkeypatch):
+    """Choice 4 (Codex: "Agree, provided their residency is accounted for"): across a pose reset a GI worker keeps only
+    pyFAI's 2theta, q and chi centres, 8 B a pixel each, and with the arrays pyFAI caches at that pose (cos-incidence,
+    solid angle, the pose's fiber centres; q_oop with optics) it holds at most eight float64 arrays a pixel at a pose
+    boundary (here 48 B with optics on total q and q-chi): 604 MB on a 3072 x 3072 detector, inside the 1 GiB
+    integrator reserve the memory plan funds for each worker, where pyFAI's cached arrays are counted (``grazing.py``'s
+    memory note; measured on Combi4's 9.4 Mpixel, uncorrected: the three centres 226 MB, 377 MB in all, no engine)."""
+    from tests.core.test_gi_int_stack import _plan, _reduced, _scan, _spec as optics
+    from xrd_tools.integrate import _fiber
+    from xrd_tools.session.policy import INTEGRATOR_RESERVE_BYTES
+    seen = []
+    reset = _fiber._XrdToolsFiberIntegrator.reset_integrator
+
+    def logged(self, *args, **kwargs):
+        before = self._cached_array
+        reset(self, *args, **kwargs)
+        if self._cached_array is not before:  # a new pose: what survived it, and what the pose had cached
+            pixels = int(np.prod(self.detector.shape))
+            held = sum(int(getattr(value, "nbytes", 0)) for value in before.values())
+            seen.append((frozenset(self._cached_array) & set(_fiber._POSE_FREE_CENTRES), held / pixels))
+    monkeypatch.setattr(_fiber._XrdToolsFiberIntegrator, "reset_integrator", logged)
+    _reduced(_plan(mode_1d, mode_2d, gi_corrections=optics() if corrected else None), _scan((0.2, 0.25)))
+    assert seen
+    for kept, held_per_pixel in seen:
+        assert kept <= {"2th_center", "q_center", "chi_center"}, kept
+        assert held_per_pixel <= 64.0, held_per_pixel
+    assert 64 * 3072 * 3072 <= 0.6 * INTEGRATOR_RESERVE_BYTES

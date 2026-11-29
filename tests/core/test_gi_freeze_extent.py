@@ -317,3 +317,78 @@ def test_l4_the_live_overreach_evaluates_each_pose_once_with_its_memo(monkeypatc
     first, outside = (0.40, base_wavelength, None), (0.10, base_wavelength, None)
     assert calls == [(first,), (outside,)]  # 0.40 evaluated once, then served from the memo
     assert known == {first: frozenset(), outside: frozenset({"exit_angle"})}
+
+
+def _stop_after(monkeypatch, poses_before_stop):
+    """Count each pose the extent owner starts (one fiber integrator a pose) and raise the Stop flag after
+    ``poses_before_stop`` of them."""
+    from xrd_tools.integrate import gid
+    started, flag = [], {"stop": False}
+    original = gid._fiber_from_integrator
+
+    def counted(*args, **kwargs):
+        started.append(kwargs.get("incident_angle"))
+        if len(started) >= poses_before_stop:
+            flag["stop"] = True
+        return original(*args, **kwargs)
+    monkeypatch.setattr(gid, "_fiber_from_integrator", counted)
+    return started, (lambda: flag["stop"])
+
+
+def _corrected_auto_exit_plan():
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_2d=None)
+    return replace(plan, integration_1d=replace(plan.integration_1d, radial_range=None, azimuth_range=None))
+
+
+def test_choice8_stop_between_poses_ends_the_corrected_freeze_before_the_next_pose(monkeypatch):
+    """F (choice 8, Codex: "Check for cancellation between pose/energy states and output projections. Let the current
+    native calculation finish, then stop before starting another one"): a Stop raised during the first of three
+    distinct poses ends the freeze with ``GIFreezeCancelled`` before the second pose starts; without one all three
+    run."""
+    from xrd_tools.reduction.core import GIFreezeCancelled, _apply_gi_freeze_policy
+    scan, plan = _scan((0.20, 0.25, 0.30)), _corrected_auto_exit_plan()
+    started, stop = _stop_after(monkeypatch, 1)
+    with pytest.raises(GIFreezeCancelled):
+        _apply_gi_freeze_policy(plan, scan, freeze_policy="scout_union", fi=None, initial_incident_angle=None,
+                                cancelled=stop)
+    assert len(started) == 1
+    started.clear()
+    _apply_gi_freeze_policy(plan, scan, freeze_policy="scout_union", fi=None, initial_incident_angle=None,
+                            cancelled=lambda: False)
+    assert len(started) == 3
+
+
+def test_choice8_a_stop_during_the_last_pose_opens_no_writer_and_starts_no_worker(monkeypatch):
+    """F (choice 8): a Stop that arrives during the freeze's last pose (after the loop's last check) still ends the
+    session's construction with ``GIFreezeCancelled``: the sink never begins, no worker starts."""
+    from xrd_tools.reduction import core
+    from xrd_tools.reduction.core import GIFreezeCancelled, ReductionSession
+    scan, plan = _scan((0.20, 0.25)), _corrected_auto_exit_plan()
+    started, stop = _stop_after(monkeypatch, 2)
+    begun, workers = [], []
+
+    class Sink:
+        def begin(self, *args):
+            begun.append(args)
+
+        def write(self, *args):
+            raise AssertionError("no frame is written")
+
+        def finish(self, *args):
+            pass
+    monkeypatch.setattr(core.ReductionSession, "_start_workers", lambda self: workers.append(1) or 1)
+    with pytest.raises(GIFreezeCancelled):
+        ReductionSession(plan, scan, Sink(), gi_freeze_mode="scout_union", gi_freeze_cancelled=stop)
+    assert len(started) == 2 and begun == [] and workers == []
+
+
+def test_choice8_the_append_extent_check_stops_between_poses(monkeypatch):
+    """F (choice 8): a reopened Append's pre-write extent check over new poses honours Stop between them."""
+    from xrd_tools.reduction import core
+    from xrd_tools.reduction.core import GIFreezeCancelled
+    frozen = _freeze(_corrected_auto_exit_plan(), _scan((0.25,)))
+    later = _scan((0.40, 0.30, 0.10))
+    started, stop = _stop_after(monkeypatch, 1)
+    with pytest.raises(GIFreezeCancelled):
+        core.gi_extent_refusal(frozen, later, write_labels=(0, 1, 2), cancelled=stop)
+    assert len(started) == 1

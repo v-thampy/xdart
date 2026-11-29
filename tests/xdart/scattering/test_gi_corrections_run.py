@@ -447,3 +447,92 @@ def test_i14_the_metadata_window_and_scan_plot_show_the_gi_facts(tmp_path):
     finally:
         dialog.close()
         plot.close()
+
+
+def test_choice8_stop_during_the_corrected_grid_ends_the_run_stopped_before_the_writer(tmp_path, monkeypatch):
+    """F (choice 8, Codex: "Change this before release. Check for cancellation between pose/energy states and output
+    projections. Let the current native calculation finish, then stop before starting another one or opening the
+    writer"): Stop pressed while a corrected Run computes its Auto grid over three distinct poses ends the Run
+    Stopped after the current pose: the later poses are not computed, no output is written, and the next Run
+    finishes."""
+    import threading
+    from tests.xdart.scattering.test_p1b_output_graph import _drain_until, _start
+    from xdart.gui.tabs.scattering.adapters.run_executor import StandardRunExecutor
+    from xrd_tools.integrate import gid
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2, 0.25)):
+        _frame(raw, "scan", k, theta=theta, energy_kev=10.0)
+    intent = _intent(tmp_path, raw, _spec(), mode="Overwrite")
+    intent.bai_1d_args = {"npt": 40, "method": "numpy", "unit": "q_A^-1"}  # Auto: the corrected grid is computed
+    entered, release, poses = threading.Event(), threading.Event(), []
+    original = gid._fiber_from_integrator
+
+    def paced(*args, **kwargs):
+        poses.append(kwargs.get("incident_angle"))
+        if len(poses) == 1:  # the grid's first pose: Stop is pressed while it is being computed
+            entered.set()
+            assert release.wait(60)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(gid, "_fiber_from_integrator", paced)
+    executor = StandardRunExecutor(join_timeout=2.0)
+    identity = _start(executor, intent, request_value=81)
+    assert entered.wait(60)
+    executor.stop(identity)
+    release.set()
+    events = _drain_until(executor, lambda values: any(event.kind in _TERMINAL for event in values), timeout=120)
+    executor.close(identity)
+    assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["STOPPED"], _said(events)
+    assert len(poses) == 1, poses
+    assert not list((tmp_path / "processed").rglob("*.nexus"))
+    terminal, events = _run(tmp_path, raw, _spec(), mode="Overwrite", request=82)
+    assert terminal.kind.name == "FINISHED", _said(events)
+
+
+def test_choice8_reintegrate_stops_between_the_corrected_grid_s_poses(tmp_path, monkeypatch):
+    """F (choice 8): Reintegrate's corrected grid over a saved output's three distinct poses honours its cancel token
+    between poses: a Stop during the first ends the replay's preparation ``ReintegrateCancelled`` before the second."""
+    import threading
+    from xdart.gui.tabs.scattering.page import ScatteringWorkspace
+    from xrd_tools.integrate import gid
+    from xrd_tools.io.output_transaction import capture_target_snapshot
+    from xrd_tools.reduction import ReintegrateSuccessorPlan
+    from xrd_tools.reduction.reintegrate import ReintegrateCancelled
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2, 0.25)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+    intent = _intent(tmp_path, raw, _spec(), mode="Overwrite")
+    intent.bai_1d_args = {"npt": 40, "method": "numpy", "unit": "q_A^-1"}  # Auto: the replay recomputes the grid
+    executor, identity, events = _run_to_terminal(intent, request_value=83)
+    executor.close(identity)
+    assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["FINISHED"], _said(events)
+    artifact = sorted((tmp_path / "processed").rglob("scanA*.nexus"))[0]
+    with h5py.File(artifact, "r") as handle:
+        labels = tuple(int(v) for v in handle["entry/integrated_1d/frame_index"][()])
+    from xrd_tools.reduction import core
+    stop, poses, inside = threading.Event(), [], []
+    original, extents = gid._fiber_from_integrator, core.gi_admitted_extents
+
+    def stopping(*args, **kwargs):
+        if inside:  # a pose of the corrected grid (the calibration builds its own integrators too)
+            poses.append(kwargs["incident_angle"])
+            stop.set()  # Stop pressed while this pose is computed
+        return original(*args, **kwargs)
+
+    def grid(*args, **kwargs):
+        inside.append(1)
+        try:
+            return extents(*args, **kwargs)
+        finally:
+            inside.pop()
+    monkeypatch.setattr(gid, "_fiber_from_integrator", stopping)
+    monkeypatch.setattr(core, "gi_admitted_extents", grid)
+    intent.bai_1d_args = {**intent.bai_1d_args, "npt": 50}  # a new grid: the saved one does not bind, it is computed
+    with pytest.raises(ReintegrateCancelled):
+        ReintegrateSuccessorPlan.from_artifact(
+            artifact, entry="entry", dimension="1d", source_root=str(raw),
+            expected_target_snapshot=capture_target_snapshot(artifact), expected_labels=labels,
+            preparation=ScatteringWorkspace._reintegrate_preparation(intent, "1d"), cancel_token=stop)
+    assert len(poses) == 1, poses

@@ -2682,7 +2682,7 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
     _reject(not math.isfinite(angle), "REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED")
     from dataclasses import replace
     from xrd_tools.reduction.core import (
-        Frame, GI1DMode, Scan, _apply_gi_freeze_policy, _gi_1d_freeze_key, _gi_2d_freeze_keys,
+        Frame, GI1DMode, GIFreezeCancelled, Scan, _apply_gi_freeze_policy, _gi_1d_freeze_key, _gi_2d_freeze_keys,
         _gi_output_corrected, prepare_gi_freeze,
     )
 
@@ -2736,8 +2736,9 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
             holder["frame"] = current; return image
         frame.loader = load
     calibration, integrator, fi = _calibration(shared, bootstrap)
-    try: frozen = _apply_gi_freeze_policy(plan, Scan("reintegrate-scout", frames, poni=None if calibration is None else calibration.poni, integrator=integrator), freeze_policy="scout_union", fi=fi, initial_incident_angle=angle)
+    try: frozen = _apply_gi_freeze_policy(plan, Scan("reintegrate-scout", frames, poni=None if calibration is None else calibration.poni, integrator=integrator), freeze_policy="scout_union", fi=fi, initial_incident_angle=angle, cancelled=None if cancel_token is None else cancel_token.is_set)
     except __import__("xrd_tools.io.record_writer", fromlist=["WriterStateError"]).WriterStateError as error: raise ValueError("REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED") from error
+    except GIFreezeCancelled: raise ReintegrateCancelled("reintegration cancelled") from None  # Stop between grid poses
     finally: [_scrub_frame(frame) for frame in frames]
     from xrd_tools.reduction.provenance_config import _integration_1d_args, _integration_2d_args
     _reject(_gi_1d_freeze_key(frozen) is not None or _gi_2d_freeze_keys(frozen), "GI range freeze is incomplete"); args = (_integration_1d_args(frozen.integration_1d, frozen.gi) if selected["dimension"] == "1d" else _integration_2d_args(frozen.integration_2d, frozen.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
