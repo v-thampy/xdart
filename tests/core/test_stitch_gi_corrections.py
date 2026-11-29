@@ -641,3 +641,103 @@ def test_t1_a_corrected_gi_stitch_records_its_spec_applied_state_and_holds_and_t
     mine, theirs = (read_frame_view(path, 1, mode_1d="q_total") for path in (target, plain_target))
     np.testing.assert_array_equal(mine.axis_1d.values, theirs.axis_1d.values)
     assert not np.allclose(mine.intensity_1d, theirs.intensity_1d, equal_nan=True)
+
+
+# ---- T5 (native): the corrected Auto bounds span the admitted pixels at every frame ----------------------------------
+
+_T5_FRAMES = ((1.0, 0.5, 0.3), (2.6, 1.6, 0.4), (1.4, 0.8, 0.5))  # (del, nu, eta): the middle frame reaches furthest
+
+
+def _admitted_centres(spec, frames, unit):
+    """The oracle's admitted pixel-centre values of ``unit`` over every frame (the horizon from the circles' normal
+    and the producer's rays, the detector's mask), and the same over every pixel."""
+    import numpy as np
+    from pyFAI import units
+    admitted, every = [], []
+    for integrator, (_d, _n, eta) in zip(_arm_series([f[0] for f in frames], [f[1] for f in frames]), frames):
+        shape = tuple(integrator.detector.shape)
+        horizon, _optical, _f, _rays, _ai = _independent_terms(spec, integrator, _circle_normal(0.0, eta, 90.6, 0.0),
+                                                               shape)
+        integrator.setChiDiscAtPi()
+        values = np.asarray(integrator.array_from_unit(unit=units.to_unit(unit)), dtype=float)
+        detector = integrator.detector.mask
+        keep = ~horizon & (True if detector is None else ~np.asarray(detector, dtype=bool))
+        admitted.append(values[keep])
+        every.append(values.ravel())
+        integrator.reset(collect_garbage=False)
+    return np.concatenate(admitted), np.concatenate(every)
+
+
+def test_t5_native_corrected_auto_bounds_span_the_admitted_pixels_of_every_frame():
+    """F (T5, native ``_resolve_streaming_ranges``): a corrected Stitch's Auto I(q) range is the extent of the admitted
+    pixel centres over all three frames (the middle frame's reach included; the horizon's pixels, which reach further,
+    left out), where the uncorrected range keeps MultiGeometry's every-pixel guess (P); its Auto q_oop cut bins (pyFAI's
+    no-split fiber histogram, ``_gi_bins``) span the admitted q_oop inside the authored q_ip window and count every
+    pixel a generous range counts."""
+    import numpy as np
+    from xrd_tools.integrate.multi import _resolve_streaming_ranges, _streaming_multigeometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    spec = _acquisition_spec()
+    admitted, every = _admitted_centres(spec, _T5_FRAMES, "q_A^-1")
+    series = _arm_series([f[0] for f in _T5_FRAMES], [f[1] for f in _T5_FRAMES])
+    plain = _resolve_streaming_ranges(series.__iter__, 3, unit="q_A^-1", radial_range=None, azimuth_range=(-60, 60))
+    assert plain[0] == (float(every.min()), float(every.max()))  # the uncorrected guess: every pixel (P)
+    assert (float(admitted.min()), float(admitted.max())) != plain[0]  # the horizon's pixels reach beyond
+    rng = np.random.default_rng(3)
+    shape = tuple(next(iter(series)).detector.shape)
+    images = [rng.uniform(20.0, 80.0, shape) for _ in _T5_FRAMES]
+
+    def run(oop_range):
+        gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                      corrections=spec, ip_range=(-1.5, 1.5), oop_range=oop_range)
+        normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in _T5_FRAMES]
+        return _streaming_multigeometry(
+            images, 3, series.__iter__, mode="1d", npt_rad=48, npt_azim=1, unit="q_A^-1", method="full",
+            radial_range=None, azimuth_range=None, mask=None, normalization=None, correct_solid_angle=True,
+            error_model=None, polarization_factor=None, gi=gi, gi_angles=[gi.pyfai_angles(n) for n in normals],
+            gi_normals=normals)
+    auto, (cut,), _profile = run(None)
+    radial = np.asarray(auto.radial, dtype=float)  # the producer's own Auto grid: its bin centres' outer edges
+    step = (radial[-1] - radial[0]) / (len(radial) - 1)
+    np.testing.assert_allclose((radial[0] - step / 2, radial[-1] + step / 2), (admitted.min(), admitted.max()),
+                               rtol=1e-6, atol=0)
+    bounds = _resolve_streaming_ranges(series.__iter__, 3, unit="q_A^-1", radial_range=None, azimuth_range=(-60, 60),
+                                       excluded=lambda index, integrator: _excluded(spec, integrator, index))
+    assert bounds[0] == (float(admitted.min()), float(admitted.max()))
+    generous, (wide,), _ = run((-1.0, 10.0))
+    assert float(np.sum(cut[2])) == float(np.sum(wide[2])) > 0  # every admitted pixel in the window, counted
+    assert cut[3][0] >= wide[3][0] and cut[3][-1] <= wide[3][-1]
+
+
+def _excluded(spec, integrator, index):
+    import numpy as np
+    shape = tuple(integrator.detector.shape)
+    horizon, *_ = _independent_terms(spec, integrator, _circle_normal(0.0, _T5_FRAMES[index][2], 90.6, 0.0), shape)
+    detector = integrator.detector.mask
+    return horizon | (np.zeros(shape, bool) if detector is None else np.asarray(detector, dtype=bool))
+
+
+def test_t5_native_stop_between_scouted_frames_and_a_named_refusal_when_nothing_is_admitted():
+    """F (T5 with choice 8's ruling): the corrected scout asks Stop before each frame (a Stop during the first ends it
+    before the second), and a corrected Stitch whose frames admit no pixel refuses by name."""
+    import numpy as np
+    from xrd_tools.integrate.multi import _resolve_streaming_ranges
+    spec = _acquisition_spec()
+    series = _arm_series([f[0] for f in _T5_FRAMES], [f[1] for f in _T5_FRAMES])
+    calls = []
+
+    class Stopped(RuntimeError):
+        pass
+
+    def check():
+        calls.append(1)
+        if len(calls) > 1:
+            raise Stopped
+    with pytest.raises(Stopped):
+        _resolve_streaming_ranges(series.__iter__, 3, unit="q_A^-1", radial_range=None, azimuth_range=(-60, 60),
+                                  excluded=lambda index, integrator: _excluded(spec, integrator, index),
+                                  check_cancelled=check)
+    assert len(calls) == 2  # the first frame scouted, the second never started
+    with pytest.raises(ValueError, match="no pixel of the corrected Stitch is admitted"):
+        _resolve_streaming_ranges(series.__iter__, 3, unit="q_A^-1", radial_range=None, azimuth_range=(-60, 60),
+                                  excluded=lambda index, integrator: np.ones(integrator.detector.shape, dtype=bool))

@@ -1277,7 +1277,7 @@ def _frame_terms(spec: GICorrections, *, theta_deg: float, tilt_deg: float, inci
     horizon = optical = None
     below = 0
     if spec.needs_exit_angles:
-        horizon = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2.0)
+        horizon = gi_horizon(exit_angle)
         below = int(np.count_nonzero(horizon))
         if spec.optical:
             optical = np.ones(tuple(shape), dtype=np.float32)
@@ -1302,6 +1302,23 @@ def _frame_terms(spec: GICorrections, *, theta_deg: float, tilt_deg: float, inci
     return GIFrameTerms(theta_deg=float(theta_deg), tilt_deg=float(tilt_deg), incidence_rad=incidence,
                         energy_eV=energy, film=film, substrate=substrate, footprint_factor=footprint,
                         horizon=horizon, optical=optical, depth_1e_m=depth, below_horizon_pixels=below)
+
+
+def gi_horizon(exit_angle: np.ndarray) -> np.ndarray:
+    """The pixels a corrected output leaves out: a physical exit angle at or below 0 (under the surface), or at or
+    above 90 degrees."""
+    return (exit_angle <= 0.0) | (exit_angle >= np.pi / 2.0)
+
+
+def exit_angles_from_rays(rays: np.ndarray, normal: np.ndarray) -> np.ndarray:
+    """Each pixel's physical exit angle asin(k_out.n) from its scattered direction ``rays`` (..., 3; any length) and the
+    unit surface normal, in one lab frame (DESIGN 3.0)."""
+    normal = np.asarray(normal, dtype=np.float64)
+    normal = normal / float(np.linalg.norm(normal))
+    rays = np.asarray(rays, dtype=np.float64)
+    projection = rays @ normal
+    projection /= np.sqrt(np.einsum("...i,...i->...", rays, rays))
+    return np.arcsin(np.clip(projection, -1.0, 1.0), out=projection)
 
 
 def gi_frame_terms_from_rays(
@@ -1349,11 +1366,7 @@ def gi_frame_terms_from_rays(
     with nullcontext() if geometry_lock is None else geometry_lock:
         film = None if spec.film is None else optical_constants(spec.film, energy)
         substrate = None if spec.substrate is None else optical_constants(spec.substrate, energy)
-    exit_angle = None
-    if spec.needs_exit_angles:
-        projection = rays @ normal
-        projection /= np.sqrt(np.einsum("...i,...i->...", rays, rays))
-        exit_angle = np.arcsin(np.clip(projection, -1.0, 1.0), out=projection)
+    exit_angle = exit_angles_from_rays(rays, normal) if spec.needs_exit_angles else None
     return _frame_terms(spec, theta_deg=theta_deg, tilt_deg=tilt_deg, incidence=incidence, exit_angle=exit_angle,
                         energy=energy, film=film, substrate=substrate, shape=shape, role=role)
 

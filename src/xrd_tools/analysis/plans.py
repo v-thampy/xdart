@@ -854,7 +854,7 @@ def run_stitch(
                 payload, auxiliary, *profile, gi_cuts, gi_map = stitch_2d_with_1d_streaming(
                     _iter_images(report=False), len(labels), integrator_series.__iter__, npt_1d=plan.npt_1d,
                     gi=plan.stitch_gi, gi_angles=gi_angles, gi_normals=gi_normals, workers=workers, progress=merged,
-                    support=angular_support,
+                    support=angular_support, check_cancelled=lambda: _stitch_cancelled(cancel_token),
                     **(dict(unit_1d=plan.unit, radial_range_1d=plan.radial_range) if own_map else {}),
                     **_chi_window(plan, "azimuth_range_1d"),
                     **arguments)
@@ -880,7 +880,7 @@ def run_stitch(
                 radial_range=plan.radial_range,
                 mask=plan.mask, normalization=normalization,
                 frame_screen=frame_screen, preview=preview, gi=plan.stitch_gi, gi_angles=gi_angles,
-                gi_normals=gi_normals, workers=workers,
+                gi_normals=gi_normals, workers=workers, check_cancelled=lambda: _stitch_cancelled(cancel_token),
                 progress=merged, support=angular_support, **_chi_window(plan, "azimuth_range"), **corrections,
             )
         else:

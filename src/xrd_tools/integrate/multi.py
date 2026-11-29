@@ -89,12 +89,13 @@ def _normalization_factors(
     return values
 
 
-def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool):
+def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, excluded=None):
     """One frame's (radial (min, max), χ (min, max)) for MultiGeometry's range guesses, each None when not
     asked: what ``array_from_unit`` gives (pyFAI's ``center_array`` formula), its pixel positions (pyFAI's
     Cython) computed once for both and outside the numexpr lock, only the unit formulas under it. A geometry
     with a parallax correction, whose positions evaluate numexpr, or a fiber unit takes pyFAI's own call
-    under the lock."""
+    under the lock. ``excluded`` (a corrected Stitch's: its static mask with the frame's horizon) leaves those pixels
+    out of both extents, as its passes do; a frame that admits none gives None for each."""
     from pyFAI import units
 
     try:
@@ -115,6 +116,10 @@ def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool):
                 values = unit.equation(positions[..., 2], positions[..., 1], positions[..., 0],
                                        integrator.wavelength) * unit.scale
             values = np.asarray(values, dtype=float)
+            if excluded is not None:
+                values = values[~excluded & np.isfinite(values)]
+                if not values.size:
+                    return None
             return float(values.min()), float(values.max())
 
         with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:  # the unit formulas are numexpr's
@@ -132,9 +137,13 @@ def _resolve_streaming_ranges(
     radial_range: tuple[float, float] | None,
     azimuth_range: tuple[float, float] | None,
     workers: int = 1,
+    excluded: Callable[[int, Any], np.ndarray] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Match MultiGeometry's global range guesses with O(one-AI) residency (one a worker: ``workers``
-    frames scouted at once, ``_scout_extents``; their extents merge in frame order)."""
+    frames scouted at once, ``_scout_extents``; their extents merge in frame order). A corrected Stitch's
+    ``excluded(index, integrator)`` gives each frame's left-out pixels (GI-CORRECTIONS-1222 T5: the Auto bounds span
+    what its passes admit, at every frame); ``check_cancelled`` runs before each frame's scout (a Stop raises)."""
 
     if radial_range is not None and azimuth_range is not None:
         return radial_range, azimuth_range
@@ -148,6 +157,8 @@ def _resolve_streaming_ranges(
     integrators = iter(integrator_factory())
 
     def read(index):
+        if check_cancelled is not None:
+            check_cancelled()  # between frames: the current scout finishes, the next does not start
         try:
             return (next(integrators),)
         except StopIteration as error:
@@ -156,8 +167,9 @@ def _resolve_streaming_ranges(
                 f"expected {image_count}"
             ) from error
 
-    def scout(_index, integrator):
-        return _scout_extents(integrator, radial_unit, radial_range is None, azimuth_range is None)
+    def scout(index, integrator):
+        return _scout_extents(integrator, radial_unit, radial_range is None, azimuth_range is None,
+                              None if excluded is None else excluded(index, integrator))
 
     def merge(extents):
         nonlocal radial_min, radial_max, azimuth_min, azimuth_max
@@ -184,6 +196,10 @@ def _resolve_streaming_ranges(
     resolved_azimuth = (
         azimuth_range if azimuth_range is not None else (azimuth_min, azimuth_max)
     )
+    if excluded is not None and (radial_range is None and radial_min > radial_max
+                                 or azimuth_range is None and azimuth_min > azimuth_max):
+        raise ValueError("no pixel of the corrected Stitch is admitted at any of its frames: check the incidence, the "
+                         "masks and the windows")
     if any(
         not math.isfinite(value)
         for value in (*resolved_radial, *resolved_azimuth)
@@ -332,6 +348,7 @@ def _streaming_multigeometry(
     preview: StitchPreviewStream | None = None,
     gi_normals: Sequence[np.ndarray] | None = None,
     optics_energy_eV: float | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ):
     """Returns (pyFAI's merged result, each GI cut's [signal, normalization, count, axis] in the plan's
     order, or () without GI, and with ``profile_npt`` beside a 2-D map pyFAI's merged I(q) over every χ,
@@ -380,12 +397,26 @@ def _streaming_multigeometry(
     flat, flat_invalid = correction_image(flat, "flat", min_fraction=flat_min_fraction)
     invalid = (dark_invalid if flat_invalid is None else flat_invalid if dark_invalid is None
                else dark_invalid | flat_invalid)
+    static = mask if invalid is None else invalid if mask is None else np.logical_or(mask, invalid)
     if gi is not None and (gi_angles is None or len(gi_angles) != image_count
                            or (mode == "2d" and (profile_npt is None or gi_map_npt is None))):
         raise ValueError("a GI cut needs one (incidence, tilt) per frame, and in 2-D I(q) and the GI map")
     spec = None if gi is None else getattr(gi, "corrections", None)
     if spec is not None and (gi_normals is None or len(gi_normals) != image_count):
         raise ValueError("a corrected GI Stitch needs each frame's surface normal")
+
+    def admitted_out(index, integrator):
+        """A corrected frame's pixels its passes leave out (T5): the static mask with the detector's, and its
+        horizon; the Auto bounds span the rest, at every frame."""
+        from xrd_tools.corrections.grazing import exit_angles_from_rays, gi_horizon
+        shape = tuple(integrator.detector.shape)
+        left = mask_with_detector(integrator, static)
+        out = np.zeros(shape, dtype=bool) if left is None else np.array(left, dtype=bool)
+        if spec.needs_exit_angles:
+            out |= gi_horizon(exit_angles_from_rays(_psic_rays(integrator, shape, pyfai_numexpr.PYFAI_NUMEXPR_LOCK),
+                                                    gi_normals[index]))
+        return out
+    excluded = None if spec is None else admitted_out
     if profile_npt is not None and (mode != "2d" or type(profile_npt) is not int or profile_npt < 1):
         raise ValueError("an I(q) profile goes beside a 2-D Stitch, with a positive point count")
     if profile_azimuth_range is not None and profile_npt is None:
@@ -409,7 +440,7 @@ def _streaming_multigeometry(
     else:
         fixed_radial, fixed_azimuth = _resolve_streaming_ranges(
             integrator_factory, image_count, unit=unit, radial_range=radial_range,
-            azimuth_range=azimuth_range, workers=workers)
+            azimuth_range=azimuth_range, workers=workers, excluded=excluded, check_cancelled=check_cancelled)
         footprint = {"radial": fixed_radial, "azimuthal": fixed_azimuth}
         automatic = {axis for axis, explicit in (("radial", radial_range), ("azimuthal", azimuth_range))
                      if explicit is None}
@@ -420,13 +451,15 @@ def _streaming_multigeometry(
             if profile_radial is None or profile_azimuth is None:
                 profile_radial, profile_azimuth = _resolve_streaming_ranges(
                     integrator_factory, image_count, unit=profile_unit, radial_range=profile_radial,
-                    azimuth_range=profile_azimuth, workers=workers)
+                    azimuth_range=profile_azimuth, workers=workers, excluded=excluded,
+                    check_cancelled=check_cancelled)
             footprint.update(profile_radial=profile_radial, profile_azimuthal=profile_azimuth)
             if (radial_range if shared else profile_radial_range) is None:
                 automatic.add("profile_radial")
             if profile_azimuth_range is None:
                 automatic.add("profile_azimuthal")
-        gi_bins = {} if gi is None else _gi_bins(integrator_factory, gi_angles, gi)
+        gi_bins = ({} if gi is None else
+                   _gi_bins(integrator_factory, gi_angles, gi, excluded=excluded, check_cancelled=check_cancelled))
         if preview is not None:  # geometry-only scout
             footprint.update(gi_bins)
             automatic.update(cut for cut in gi_bins if gi.bins(cut) is None)
@@ -793,10 +826,11 @@ def _gi_window_mask(fiber, shape, gi, units, mask):
                       dtype=bool)
 
 
-def _gi_bins(integrator_factory, gi_angles, gi):
+def _gi_bins(integrator_factory, gi_angles, gi, excluded=None, check_cancelled=None):
     """Both coordinates' ranges (the one 2-D pass needs both, whichever cuts are written): each its
     own range, else its full extent inside the other's range over every frame (one pass, no image
-    reads)."""
+    reads). A corrected Stitch's ``excluded(index, integrator)`` leaves each frame's static mask and horizon out
+    (T5); ``check_cancelled`` runs before each frame."""
     bins = {cut: gi.bins(cut) for cut in GI_CUTS}
     scouted = [cut for cut in GI_CUTS if bins[cut] is None]
     if not scouted:
@@ -804,8 +838,11 @@ def _gi_bins(integrator_factory, gi_angles, gi):
     from pyFAI.units import get_unit_fiber
     from xrd_tools.integrate.gid import _fiber_from_integrator
     low, high = dict.fromkeys(scouted, np.inf), dict.fromkeys(scouted, -np.inf)
-    for integrator, (incidence, tilt) in zip(integrator_factory(), gi_angles):
+    for index, (integrator, (incidence, tilt)) in enumerate(zip(integrator_factory(), gi_angles)):
+        if check_cancelled is not None:
+            check_cancelled()
         try:
+            left_out = None if excluded is None else excluded(index, integrator)
             with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:  # fiber units compile and evaluate numexpr formulas
                 fiber = _fiber_from_integrator(integrator, incident_angle=float(incidence), tilt_angle=float(tilt),
                                                sample_orientation=gi.sample_orientation)
@@ -818,7 +855,7 @@ def _gi_bins(integrator_factory, gi_angles, gi):
                     shape, "center", get_unit_fiber("qoop_A^-1", **unit), scale=True))
                 for cut in scouted:
                     values, other = (q_ip, q_oop) if cut == "q_ip" else (q_oop, q_ip)
-                    inside = np.isfinite(values)
+                    inside = np.isfinite(values) if left_out is None else np.isfinite(values) & ~left_out
                     window = gi.window(cut)
                     if window is not None:
                         inside &= (other >= window[0]) & (other <= window[1])
@@ -881,6 +918,7 @@ def stitch_1d_streaming(
     preview: StitchPreviewStream | None = None,
     gi_normals: Sequence[np.ndarray] | None = None,
     optics_energy_eV: float | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[IntegrationResult1D, StitchDiagnostics,
            tuple[tuple[IntegrationResult1D, StitchDiagnostics], ...]]:
     """Sequential MultiGeometry merge that retains only one detector frame per worker
@@ -916,6 +954,7 @@ def stitch_1d_streaming(
         gi_angles=gi_angles,
         gi_normals=gi_normals,
         optics_energy_eV=optics_energy_eV,
+        check_cancelled=check_cancelled,
         workers=workers,
         progress=progress,
         support=support,
@@ -1059,6 +1098,7 @@ def stitch_2d_with_1d_streaming(
     preview: StitchPreviewStream | None = None,
     gi_normals: Sequence[np.ndarray] | None = None,
     optics_energy_eV: float | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple:
     """The 2-D map and I(q) beside it, as an Int 2D record holds them, from one pass over the frames:
     the map as :func:`stitch_2d_streaming` makes it, and I(q) over every χ in ``npt_1d`` bins as
@@ -1095,6 +1135,7 @@ def stitch_2d_with_1d_streaming(
         gi_angles=gi_angles,
         gi_normals=gi_normals,
         optics_energy_eV=optics_energy_eV,
+        check_cancelled=check_cancelled,
         gi_map_npt=None if gi is None else (npt_rad, npt_azim),
         profile_unit=unit_1d,
         profile_radial_range=radial_range_1d,
