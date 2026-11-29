@@ -455,7 +455,10 @@ def strain_input_from_view(view: Any, *, receipt: Any, wavelength_m: "float | No
     return AnalysisInput(str(view.label), np.empty(0), np.empty(0), metadata={
         "result_2d": result2d, "incident_angle_deg": float(incidence),
         "energy_eV": wavelength_m_to_energy_eV(wavelength_m), "wavelength_m": float(wavelength_m),
-        "receipt": receipt})
+        "receipt": receipt,
+        # GI-CORRECTIONS-1222: a map whose q was refracted when it was reduced, or whose GI state cannot be read, is
+        # never refracted again
+        "refracted": (getattr(view, "extra", None) or {}).get("gi_coordinates_2d") in {"refracted", "unreadable"}})
 
 
 @dataclass
@@ -481,7 +484,7 @@ class StrainAnalyzer:
                                    message="strain needs a frame's GI q_chi map (see strain_input_from_view)")
         try:
             result = run_strain(self.plan, result2d, incident_angle_deg=metadata.get("incident_angle_deg"),
-                                energy_eV=metadata.get("energy_eV"))
+                                energy_eV=metadata.get("energy_eV"), refracted=bool(metadata.get("refracted")))
         except Exception as exc:  # sector/fit/regression refusal -> inert
             return AnalysisOutcome(inp.label, ok=False, message=str(exc))
         receipt = metadata.get("receipt")

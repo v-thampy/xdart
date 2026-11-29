@@ -901,6 +901,10 @@ _FIELD_PHASE_BYTES_PER_PIXEL = 13
 _HELD_BYTES_PER_PIXEL = 14
 _BLOCK_BYTES_PER_PIXEL_SUBSTRATE = 640
 _BLOCK_BYTES_PER_PIXEL_SINGLE = 128
+# A refracted integration runs beside the held entry (or the horizon alone): pyFAI's fiber path for total q holds
+# |q|' and chi_GI' where the measured full-chi path holds fewer arrays (8.0 B per pixel more at 9.4 Mpixel; q_oop and
+# the maps 0.0; probes/s4/refraction_memory.py), funded at 10; the shift's own arithmetic runs in 2^18-pixel blocks.
+_REFRACTION_BYTES_PER_PIXEL = 10
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1050,9 @@ class GICorrections:
             block = min(height, max(1, _TERMS_BLOCK_PIXELS // max(1, width))) * width
             per = _BLOCK_BYTES_PER_PIXEL_SUBSTRATE if self.substrate is not None else _BLOCK_BYTES_PER_PIXEL_SINGLE
             peak = max(peak, _FIELD_PHASE_BYTES_PER_PIXEL * pixels + per * block, _HELD_BYTES_PER_PIXEL * pixels)
+        if self.refraction:  # a refracted integration beside what the worker holds (the entry, or the horizon)
+            held = _HELD_BYTES_PER_PIXEL if self.optical else 1
+            peak = max(peak, (held + _REFRACTION_BYTES_PER_PIXEL) * pixels)
         return int(peak)
 
     def unbound(self) -> "GICorrections":

@@ -1860,6 +1860,8 @@ class FrameViewReader:
         self._axis_2d_x_modes: dict[str, Axis] = {}
         self._axis_2d_y_modes: dict[str, Axis] = {}
         self._two_d_kind_modes: dict[str, TwoDKind] = {}
+        #: GI-CORRECTIONS-1222: each 2-D mode's GI coordinates from its applied state ("refracted", ...), if any
+        self._gi_coordinates_2d_modes: dict[str, str] = {}
         self._primary_mode_1d: str = DEFAULT_MODE_KEY
         self._primary_mode_2d: str = DEFAULT_MODE_KEY
         self._multi_result_modes: bool = False
@@ -2082,6 +2084,7 @@ class FrameViewReader:
             axis_2d_x_modes: dict[str, Axis] = {}
             axis_2d_y_modes: dict[str, Axis] = {}
             two_d_kind_modes: dict[str, TwoDKind] = {}
+            gi_coordinates_2d_modes: dict[str, str] = {}
 
             def register_1d(mode, group):
                 intensity_node = _required_direct_dataset(
@@ -2176,6 +2179,14 @@ class FrameViewReader:
                     qu,
                     cu,
                 )
+                from xrd_tools.io.gi_record import GIRecordError, read_applied_state  # noqa: PLC0415
+                try:
+                    applied = read_applied_state(group)
+                except GIRecordError:  # the map still shows; what reads its coordinates treats them as unknown
+                    gi_coordinates_2d_modes[mode] = "unreadable"
+                else:
+                    if applied is not None:
+                        gi_coordinates_2d_modes[mode] = str(applied["coordinates"])
 
             for key, group in processed.mode_groups_1d:
                 register_1d(key, group)
@@ -2209,6 +2220,7 @@ class FrameViewReader:
         self._axis_2d_x_modes = axis_2d_x_modes
         self._axis_2d_y_modes = axis_2d_y_modes
         self._two_d_kind_modes = two_d_kind_modes
+        self._gi_coordinates_2d_modes = gi_coordinates_2d_modes
         self._primary_mode_1d = primary_mode_1d
         self._primary_mode_2d = primary_mode_2d
         self._multi_result_modes = multi_result_modes
@@ -3087,6 +3099,11 @@ class FrameViewReader:
         )
         return str(resolved) if resolved is not None else stored, source_idx
 
+    def _gi_extra_2d(self, mode: str | None) -> dict[str, str]:
+        """A 2-D view's GI fact: the coordinates its map was binned on (``gi_coordinates_2d``), when it has one."""
+        coordinates = None if mode is None else self._gi_coordinates_2d_modes.get(mode)
+        return {} if coordinates is None else {"gi_coordinates_2d": coordinates}
+
     def _common_fields(
         self,
         frame: int,
@@ -3197,6 +3214,7 @@ class FrameViewReader:
                 sigma_2d=sigma_2d,
                 two_d_kind=self._two_d_kind_modes.get(m2, TwoDKind.Q_CHI),
                 **self._common_fields(frame, bundle=bundle),
+                extra=self._gi_extra_2d(m2 if intensity_2d is not None else None),
                 angular_support=support,
             )
             bundle.finish()
@@ -3335,6 +3353,7 @@ class FrameViewReader:
             ),
             sigma_2d=sig,
             two_d_kind=self._two_d_kind_modes.get(mode, TwoDKind.Q_CHI),
+            extra=self._gi_extra_2d(mode),
             **(
                 common
                 if common is not None
@@ -3669,6 +3688,7 @@ class FrameViewReader:
         self._map_1d_modes = self._map_2d_modes = {}
         self._axis_1d_modes = self._axis_2d_x_modes = self._axis_2d_y_modes = {}
         self._two_d_kind_modes = {}
+        self._gi_coordinates_2d_modes = {}
         self._scan_data_items = ()
 
     def _clear_open_state(self) -> None:

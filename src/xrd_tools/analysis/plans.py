@@ -1372,9 +1372,15 @@ class StrainPlan:
     density_kg_m3: float | None = None
 
 
+#: The refraction notice of a map whose q was refracted when it was reduced (GI-CORRECTIONS-1222: never twice).
+REFRACTION_ALREADY_CORRECTED = ("refraction not estimated: this map's grazing-incidence record says its q was "
+                                "refracted when it was reduced, or cannot be read")
+
+
 def run_strain(plan: StrainPlan, result2d: IntegrationResult2D, *, incident_angle_deg: float | None = None,
-               energy_eV: float | None = None) -> AnalysisResult:
-    """The strain analysis of one GI fiber map; missing refraction context is explicitly apparent/unknown."""
+               energy_eV: float | None = None, refracted: bool = False) -> AnalysisResult:
+    """The strain analysis of one GI fiber map; missing refraction context is explicitly apparent/unknown, and a map
+    already refracted at reduction (``refracted``) gets no second estimate."""
     from xrd_tools.analysis.axis_units import require_inverse_angstrom
     from xrd_tools.analysis.strain import (
         RefractionEstimate, StrainAnalysisResult, fit_strain_sectors, refraction_estimate, strain_regression,
@@ -1410,14 +1416,16 @@ def run_strain(plan: StrainPlan, result2d: IntegrationResult2D, *, incident_angl
     missing = [name for name, value in (("incidence", incident_angle_deg), ("energy", energy_eV)) if value is None]
     refraction = RefractionEstimate(None, True, None, None,
                                    "refraction unknown: missing " + " and ".join(missing) + "; stress is apparent")
-    if incident_angle_deg is not None and energy_eV is not None:
+    if refracted:
+        refraction = RefractionEstimate(None, False, None, None, REFRACTION_ALREADY_CORRECTED)
+    elif incident_angle_deg is not None and energy_eV is not None:
         refraction = refraction_estimate(
             points, fit, incident_angle_deg=incident_angle_deg, energy_eV=energy_eV, material=plan.material,
             density_kg_m3=plan.density_kg_m3)
     payload = StrainAnalysisResult(sectors, points, fit, branch_fits, refraction)
     return AnalysisResult(kind="strain", payload=payload, provenance={
         "plan": _plan_dict(plan), "incident_angle_deg": incident_angle_deg, "energy_eV": energy_eV,
-        "sigma_recorded": result2d.sigma is not None})
+        "sigma_recorded": result2d.sigma is not None, "refracted_source": bool(refracted)})
 
 
 def make_phase_fitter(

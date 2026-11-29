@@ -233,3 +233,84 @@ def test_r6_refraction_alone_leaves_q_ip_and_the_exit_angles_measured_and_says_w
             np.testing.assert_array_equal(refracted.result_2d.intensity, measured.result_2d.intensity)
         else:
             assert outputs["2d"]["refraction"] is True and outputs["2d"]["horizon_excluded"] is True
+
+
+# ---------------------------------------------------------------------------- R7: uncertainty and support
+
+@pytest.mark.parametrize("mode_1d, window", [("q_total", None), ("q_total", (-65.0, 65.0)), ("q_oop", None),
+                                             ("chi_gi", None)])
+@pytest.mark.parametrize("model", ["poisson", "azimuthal"])
+def test_r7_the_sigma_rule_follows_refraction(mode_1d, window, model):
+    """F/P: the plan's sigma predicate equals each producer's output with refraction on and off; the measured full-χ
+    q_total keeps its sigma (P) and the refracted one, on the fiber path, has none (F)."""
+    from xrd_tools.reduction.core import result_1d_has_sigma
+    base = _plan(mode_1d, "qip_qoop", chi_window=window)
+    # the production backend: pyFAI's numpy histogram ("no") cannot assess azimuthal variance on any path
+    base = replace(base, gi=replace(base.gi, method="cython"),
+                   integration_1d=replace(base.integration_1d, error_model=model))
+    for spec in (None, _refraction(*CXRO_HFO2)):
+        plan = base if spec is None else replace(base, gi_corrections=spec)
+        result = _reduced(plan, _scan((THETA,)))[0].result_1d
+        assert (result.sigma is not None) is result_1d_has_sigma(plan), (mode_1d, window, spec is not None)
+        if mode_1d == "q_total" and window is None:
+            assert (result.sigma is not None) is (spec is None)
+
+
+def test_r7_a_refracted_q_total_records_support_unavailable():
+    """F: with coverage recording on, a refracted q_total records support unavailable (refracted projection), while a
+    corrected but unrefracted q_total keeps its measured support."""
+    from xrd_tools.analysis.angular_support import AngularSupportPolicy
+    from xrd_tools.core.angular_support import REASON_TEXT, SupportReason
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    from xrd_tools.reduction import run_reduction
+    plan = _plan("q_total", "q_chi")
+    support = {}
+    for name, spec in (("refracted", _refraction(*CXRO_HFO2)),
+                       ("footprint", GICorrections(footprint=Footprint("unbounded")))):
+        result = run_reduction(replace(plan, gi_corrections=spec), _scan((THETA,)), execution="chunked",
+                               executor=False, angular_support=AngularSupportPolicy(enabled=True))
+        assert not result.failed, result.error
+        support[name] = result.frames[0].angular_support_1d
+    assert support["refracted"].reason is SupportReason.REFRACTED_PROJECTION and not support["refracted"].available
+    assert REASON_TEXT[SupportReason.REFRACTED_PROJECTION]
+    assert support["footprint"].available
+
+
+# ---------------------------------------------------------------------------- R5: never twice (Strain's estimate)
+
+def test_r5_strain_gives_no_second_refraction_to_a_refracted_map(tmp_path):
+    """F: a saved GI q-χ map whose applied state says refracted reaches Strain marked so, and its refraction
+    estimate is skipped with a named notice; the same map without the mark keeps the existing estimate (P)."""
+    import h5py
+    from tests.core.test_strain_analysis_128 import _polar_map, _receipt, _saved_polar_views
+    from xrd_tools.analysis.plans import REFRACTION_ALREADY_CORRECTED, StrainPlan, run_strain
+    from xrd_tools.analysis.runner import strain_input_from_view
+    from xrd_tools.io.frame_view import read_frame_views
+    from xrd_tools.io.gi_record import GI_APPLIED_ATTR, applied_state_text
+    maps = [(0.4, _polar_map())]
+    path, views, wavelength_m = _saved_polar_views(tmp_path, maps, 0.97625e-10)
+    plain = strain_input_from_view(views[0], receipt=_receipt(path, views[0].label), wavelength_m=wavelength_m)
+    assert plain.metadata["refracted"] is False
+    spec = _refraction(*CXRO_HFO2)
+    applied = {"footprint": "off", "fresnel": False, "absorption": False, "refraction": True, "horizon_excluded": True,
+               "coordinates": "refracted"}
+    with h5py.File(path, "r+") as handle:
+        handle["entry/integrated_2d"].attrs[GI_APPLIED_ATTR] = applied_state_text(applied, spec)
+    (view,) = read_frame_views(path, [views[0].label], include_thumbnail=False)
+    assert view.extra["gi_coordinates_2d"] == "refracted"
+    marked = strain_input_from_view(view, receipt=_receipt(path, view.label), wavelength_m=wavelength_m)
+    assert marked.metadata["refracted"] is True
+    with h5py.File(path, "r+") as handle:  # a malformed state still opens, and is never refracted again
+        handle["entry/integrated_2d"].attrs[GI_APPLIED_ATTR] = "{not json"
+    (broken,) = read_frame_views(path, [views[0].label], include_thumbnail=False)
+    assert broken.extra["gi_coordinates_2d"] == "unreadable"
+    assert strain_input_from_view(broken, receipt=_receipt(path, broken.label),
+                                  wavelength_m=wavelength_m).metadata["refracted"] is True
+    plan = StrainPlan(q_range=(3.0, 3.48), chi_range=(15.0, 85.0), chi_width=10.0, n_sectors=7, material="Si")
+    for inp, expected in ((plain, False), (marked, True)):
+        result = run_strain(plan, inp.metadata["result_2d"], incident_angle_deg=inp.metadata["incident_angle_deg"],
+                            energy_eV=inp.metadata["energy_eV"], refracted=inp.metadata["refracted"])
+        estimate = result.payload.refraction
+        assert (estimate.notice == REFRACTION_ALREADY_CORRECTED) is expected
+        assert (estimate.slope is None) is expected  # the unmarked map keeps its estimate
+        assert result.provenance["refracted_source"] is expected

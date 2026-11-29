@@ -6926,7 +6926,8 @@ def result_1d_has_sigma(plan: ReductionPlan) -> bool:
     explicit ``variance``. Only pyFAI's radial integration propagates it: the
     standard q/2θ profile and the grazing-incidence total-q profile over the full
     χ range. The χ profile, a total-q χ wedge (``integrate1d_polar``) and the
-    other grazing-incidence profiles return none. The dispatch uses the same
+    other grazing-incidence profiles return none, as does a refracted total-q
+    profile (the fiber path, GI-CORRECTIONS-1222). The dispatch uses the same
     predicates, and a test pins this rule to every producer's actual output.
     """
     p1 = plan.integration_1d
@@ -6939,7 +6940,8 @@ def result_1d_has_sigma(plan: ReductionPlan) -> bool:
         return not standard_chi_profile(plan)
     from xrd_tools.integrate.gid import gi_total_q_uses_radial
 
-    return plan.gi.mode_1d is GI1DMode.Q_TOTAL and gi_total_q_uses_radial(p1.azimuth_range)
+    refracted = plan.gi_corrections is not None and bool(plan.gi_corrections.refraction)
+    return plan.gi.mode_1d is GI1DMode.Q_TOTAL and gi_total_q_uses_radial(p1.azimuth_range) and not refracted
 
 
 def _reduce_frame(
@@ -7401,6 +7403,9 @@ def _gi_frame_support(capture: Any, fi: Any, explicit: np.ndarray | None, plan: 
         return None
     if gi.mode_1d is not GI1DMode.Q_TOTAL:
         return _support_unavailable(SupportReason.NOT_RADIAL_PROFILE, str(getattr(r1d, "unit", "") or unit))
+    if plan.gi_corrections is not None and plan.gi_corrections.refraction:
+        # GI-CORRECTIONS-1222: the support owner computes coverage on the measured projection only
+        return _support_unavailable(SupportReason.REFRACTED_PROJECTION, unit)
     if not capture.policy.enabled:  # “Record angular coverage” off: no mask or kernel work at all
         return _support_unavailable(SupportReason.RECORDING_DISABLED, unit)
 

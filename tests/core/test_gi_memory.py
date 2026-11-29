@@ -163,3 +163,39 @@ def test_an_uncorrected_run_keeps_its_resource_identity_recipe_and_average_paylo
     assert tuple(_allocation_payload(allocation)["requirements"]) == PARENT_TERMS
     point = SessionResourceRequirements(195, 487, 8, modes_1d=1, npt_1d=24, source_auxiliary_bytes=8 * 195 * 487)
     assert point.fingerprint == tuple(getattr(point, name) for name in PARENT_TERMS)
+
+
+@pytest.mark.parametrize("optical", [True, False])
+def test_a_refracted_integration_stays_within_the_funded_bytes(optical):
+    """Stage 4: a refracted total-q integration at a pose the integrator has not seen needs at most what a measured
+    one does plus a few bytes per pixel (pyFAI's fiber path holds |q|' and chi_GI'); beside what the worker holds (the
+    entry, or the horizon alone) it stays within the funded bytes."""
+    from dataclasses import replace
+
+    from xrd_tools.core.containers import PONI
+    from xrd_tools.corrections.grazing import GICorrections
+    from xrd_tools.integrate.calibration import poni_to_integrator
+    from xrd_tools.integrate.gid import _fiber_from_integrator, integrate_gi_polar_1d
+    ai = poni_to_integrator(PONI(dist=0.25, poni1=0.0, poni2=0.084, wavelength=1.0e-10, detector="Pilatus1M"))
+    shape = tuple(ai.detector.shape)
+    pixels = shape[0] * shape[1]
+    image = np.random.default_rng(5).poisson(50, shape).astype(np.float32)
+    mask = np.zeros(shape, dtype=bool)
+    mask[: shape[0] // 3] = True
+    peaks = {}
+    for which, refraction in (("measured", None), ("refracted", (1.51052745e-05, 1.90960441e-06))):
+        fi = _fiber_from_integrator(ai, incident_angle=0.2 + (0.01 if refraction else 0.0), tilt_angle=0.0,
+                                    sample_orientation=1)
+        tracemalloc.start()
+        try:
+            integrate_gi_polar_1d(image, fi, npt=500, unit="q_A^-1", radial_range=(0.1, 3.0), mask=mask,
+                                  refraction=refraction, method="cython")
+            peaks[which] = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    extra = peaks["refracted"] - peaks["measured"]
+    spec = _spec("single") if optical else GICorrections(film=_spec("single").film)
+    spec = replace(spec, refraction=True)
+    held = (14 if optical else 1) * pixels  # the held entry (horizon, G, composed flat), or the horizon alone
+    assert 0 < extra <= 10 * pixels, extra / pixels
+    assert held + extra <= spec.worker_memory_bytes(*shape)

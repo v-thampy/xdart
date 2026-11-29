@@ -68,6 +68,8 @@ class SupportReason(str, Enum):
     PENDING = "pending"
     #: “Record angular coverage” was off when processed; saved Standard Int may qualify for display reconstruction.
     RECORDING_DISABLED = "recording_disabled"
+    #: GI-CORRECTIONS-1222: a refracted GI total-q profile; its coverage is not computed on the refracted projection.
+    REFRACTED_PROJECTION = "refracted_projection"
 
 
 #: One sentence per reason, shown wherever a profile has no support (tooltips, the strip, hover).
@@ -80,6 +82,8 @@ REASON_TEXT: Mapping[SupportReason, str] = MappingProxyType({
     SupportReason.WINDOW_TRUNCATED: (
         "The integration did not admit part of the requested χ window that the detector reaches "
         "(the window crosses χ = ±180°)."),
+    SupportReason.REFRACTED_PROJECTION: (
+        "Refracted grazing-incidence q: angular coverage is not computed on the refracted projection."),
     SupportReason.UNQUALIFIED_GEOMETRY: (
         "This detector geometry (parallax, curved, distorted or non-uniform pixels) is not qualified for "
         "angular coverage."),
