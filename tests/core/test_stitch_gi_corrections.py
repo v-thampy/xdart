@@ -1581,3 +1581,51 @@ def test_t3_xu_moves_its_lease_s_q_by_the_shared_kernel_and_zero_optics_are_bit_
             np.testing.assert_array_equal(zero._values[axis], q[axis])
         zero.release()
         lease.release()
+
+
+def test_t5_an_authored_orthogonal_window_clips_the_corrected_auto_gi_bins():
+    """F (T5's window witness): with an authored q_ip window the corrected Auto q_oop bins span the admitted pixels
+    inside it over every frame (pyFAI's float32 axis, 1e-6), narrower than the unwindowed corrected bins; the window
+    keeps its authored bounds."""
+    import numpy as np
+    from pyFAI.units import get_unit_fiber
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    spec = _acquisition_spec()
+    frames = _T5_FRAMES
+    shape = tuple(next(iter(_arm_series((1.0,), (0.5,)))).detector.shape)
+    images = [np.random.default_rng(130 + i).uniform(20, 80, shape) for i in range(len(frames))]
+
+    def run(ip_range):
+        gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                      corrections=spec, ip_range=ip_range)
+        normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in frames]
+        series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+        _result, (cut,), _ = _streaming_multigeometry(
+            images, len(frames), series.__iter__, mode="1d", npt_rad=48, npt_azim=1, unit="q_A^-1", method="full",
+            radial_range=(0.3, 2.9), azimuth_range=None, mask=None, normalization=None, correct_solid_angle=True,
+            error_model=None, polarization_factor=None, gi=gi, gi_angles=[gi.pyfai_angles(n) for n in normals],
+            gi_normals=normals)
+        axis = np.asarray(cut[3], dtype=float)
+        step = (axis[-1] - axis[0]) / (len(axis) - 1)
+        return axis[0] - step / 2, axis[-1] + step / 2
+    window = (-0.4, 0.4)
+    admitted = []
+    for integrator, (_d, _n, eta) in zip(_arm_series([f[0] for f in frames], [f[1] for f in frames]), frames):
+        normal = _circle_normal(0.0, eta, 90.6, 0.0)
+        horizon, *_ = _independent_terms(spec, integrator, normal, shape)
+        theta, tilt = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi",
+                               sample_orientation=2).pyfai_angles(normal)
+        fiber = _fiber_from_integrator(integrator, incident_angle=theta, tilt_angle=tilt, sample_orientation=2)
+        pose = dict(incident_angle=np.radians(theta), tilt_angle=np.radians(tilt), sample_orientation=2)
+        q_ip = np.asarray(fiber.array_from_unit(shape, "center", get_unit_fiber("qip_A^-1", **pose), scale=True))
+        q_oop = np.asarray(fiber.array_from_unit(shape, "center", get_unit_fiber("qoop_A^-1", **pose), scale=True))
+        detector = integrator.detector.mask
+        keep = (~horizon & (q_ip >= window[0]) & (q_ip <= window[1])
+                & (True if detector is None else ~np.asarray(detector, dtype=bool)))
+        admitted.append(q_oop[keep])
+    admitted = np.concatenate(admitted)
+    windowed, open_ = run(window), run(None)
+    np.testing.assert_allclose(windowed, (admitted.min(), admitted.max()), rtol=1e-6, atol=1e-9)
+    assert windowed[0] >= open_[0] and windowed[1] <= open_[1] and windowed != open_
