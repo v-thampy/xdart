@@ -776,6 +776,9 @@ class DynamicOutputAdapter:
     def __init__(self, configuration, integrator_reuse: WarmIntegrators | None = None) -> None:
         self.configuration = configuration
         self._grid_notice = ""  # GI-APPEND-AXIS: what the current output's adopted grid clips
+        # GI-CORRECTIONS-1222 L4: per Live target, the poses already checked against its started grid (with the plan
+        # and integrator they were checked under, held so a changed one starts afresh)
+        self._live_extent_known: dict[Any, tuple[Any, Any, dict[float, frozenset[str]]]] = {}
         self._graphs: dict[str, dict[str, Any]] = {}
         self._pending_preflights: list[Any] = []
         self._pending_nexus: list[NexusSink] = []
@@ -1804,7 +1807,13 @@ class DynamicOutputAdapter:
         from xrd_tools.reduction.core import gi_extent_overreach  # noqa: PLC0415
         try:
             plan = graph["session"].reduction_plan  # the grid this session started on
-            beyond = {} if plan is None else gi_extent_overreach(plan, scan, labels=write_labels)
+            beyond = {}
+            if plan is not None:
+                integrator = getattr(scan, "integrator", None)
+                cached = self._live_extent_known.get(graph["target"])
+                if cached is None or cached[0] is not plan or cached[1] is not integrator:
+                    cached = self._live_extent_known[graph["target"]] = (plan, integrator, {})
+                beyond = gi_extent_overreach(plan, scan, labels=write_labels, known=cached[2])
         except Exception as error:  # noqa: BLE001 - a report, not a gate
             return (f"{name}: whether the new frames reach beyond the grazing-incidence grid this Live session "
                     f"started on could not be checked ({error})")

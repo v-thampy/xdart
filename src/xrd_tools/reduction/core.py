@@ -5676,11 +5676,14 @@ def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tup
     return checks
 
 
-def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]) -> dict[str, tuple[int, ...]]:
+def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int],
+                        known: dict[float, frozenset[str]] | None = None) -> dict[str, tuple[int, ...]]:
     """Which corrected outputs' automatic extents (origin: admitted support) the frames ``labels`` reach beyond, and at
     which of those labels: each distinct pose (sampled as the freeze does, the extremes kept) is evaluated with the
     freeze's own extent owner; within ``_GRID_TOLERANCE_ULPS`` float32 steps of a bound is the same grid (a companion's
-    saved bounds are rebuilt from its float32 centres). Outputs without a recorded origin are not checked."""
+    saved bounds are rebuilt from its float32 centres). Outputs without a recorded origin are not checked. ``known``
+    (the caller's, for one plan and integrator) memoizes each evaluated pose's outputs beyond, so a Live session at a
+    repeated pose pays once (9.4 Mpixel, three corrected outputs: 1.6 s a pose)."""
     checks = _gi_extent_checks(plan)
     if not checks or plan.gi is None or scan is None or getattr(scan, "integrator", None) is None:
         return {}
@@ -5693,17 +5696,25 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
                 by_pose.setdefault(pose[0], []).append(int(label))
     beyond: dict[str, set[int]] = {}
     for pose in _gi_sampled_poses(by_pose):
-        for mode, plan_of_mode, keys, authored, suffix, bounds in checks:
-            try:
-                extents = gi_admitted_extents(plan_of_mode, scan.integrator, mode=mode, keys=keys, poses=(pose,),
-                                              authored=authored, suffix=suffix, pixel_margin=False)
-            except GIFreezeError:
-                continue  # nothing of this output is admitted at that pose: nothing reaches beyond it
-            for key in keys:
-                low, high = (float(value) for value in bounds[key])
-                tolerance = _GRID_TOLERANCE_ULPS * float(np.finfo(np.float32).eps) * max(abs(low), abs(high))
-                if extents[key][0] < low - tolerance or extents[key][1] > high + tolerance:
-                    beyond.setdefault(mode, set()).update(by_pose[pose])
+        modes = None if known is None else known.get(pose)
+        if modes is None:
+            reached = set()
+            for mode, plan_of_mode, keys, authored, suffix, bounds in checks:
+                try:
+                    extents = gi_admitted_extents(plan_of_mode, scan.integrator, mode=mode, keys=keys, poses=(pose,),
+                                                  authored=authored, suffix=suffix, pixel_margin=False)
+                except GIFreezeError:
+                    continue  # nothing of this output is admitted at that pose: nothing reaches beyond it
+                for key in keys:
+                    low, high = (float(value) for value in bounds[key])
+                    tolerance = _GRID_TOLERANCE_ULPS * float(np.finfo(np.float32).eps) * max(abs(low), abs(high))
+                    if extents[key][0] < low - tolerance or extents[key][1] > high + tolerance:
+                        reached.add(mode)
+            modes = frozenset(reached)
+            if known is not None:
+                known[pose] = modes
+        for mode in modes:
+            beyond.setdefault(mode, set()).update(by_pose[pose])
     return {mode: tuple(sorted(found)) for mode, found in sorted(beyond.items())}
 
 

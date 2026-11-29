@@ -219,3 +219,28 @@ def test_l4_each_frozen_range_stays_in_its_axis_domain():
         "radial_range": (0.0, 1.5), "azimuth_range": (-180.0, 95.0)}
     assert _gi_clamped("exit_angles", {"radial_range": (-190.0, 190.0)}) == {"radial_range": (-180.0, 180.0)}
     assert _gi_clamped("q_oop", {"azimuth_range": (-0.01, 0.5)}) == {"azimuth_range": (-0.01, 0.5)}
+
+
+def test_l4_the_live_overreach_evaluates_each_pose_once_with_its_memo(monkeypatch):
+    """F (before milestone A): with the caller's memo a repeated pose is answered without evaluating it again (a Live
+    session at a fixed incidence paid 1.6 s a poll at 9.4 Mpixel, three corrected outputs) and the answers equal the
+    unmemoized ones, a pose beyond the grid included."""
+    from xrd_tools.reduction import core
+    scan = _scan((0.25,))
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, radial_range=None, azimuth_range=None))
+    frozen = _freeze(plan, scan)
+    later = _scan((0.40, 0.40, 0.10, 0.40))
+    expected = [core.gi_extent_overreach(frozen, later, labels=(label,)) for label in range(4)]
+    assert expected == [{}, {}, {"exit_angle": (2,)}, {}]
+    calls = []
+    original = core.gi_admitted_extents
+
+    def counted(*args, **kwargs):
+        calls.append(tuple(kwargs["poses"]))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(core, "gi_admitted_extents", counted)
+    known = {}
+    assert [core.gi_extent_overreach(frozen, later, labels=(label,), known=known) for label in range(4)] == expected
+    assert calls == [(0.40,), (0.10,)]  # 0.40 evaluated once, then served from the memo
+    assert known == {0.40: frozenset(), 0.10: frozenset({"exit_angle"})}
