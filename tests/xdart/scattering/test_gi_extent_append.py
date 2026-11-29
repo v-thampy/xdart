@@ -218,7 +218,7 @@ def _exit_intent(tmp_path, raw, *, mode):
     return intent
 
 
-def _reintegrate(output, raw, intent, dimension, preparation=None):
+def _reintegrate(output, raw, intent, dimension, preparation=None, *, destination_directory=None):
     from xdart.gui.tabs.scattering.page import ScatteringWorkspace
     from xrd_tools.io.output_transaction import capture_target_snapshot
     from xrd_tools.reduction import ReintegrateSuccessorPlan
@@ -227,6 +227,7 @@ def _reintegrate(output, raw, intent, dimension, preparation=None):
     return ReintegrateSuccessorPlan.from_artifact(
         output, entry="entry", dimension=dimension, source_root=str(raw),
         expected_target_snapshot=capture_target_snapshot(output), expected_labels=labels,
+        destination_directory=destination_directory,
         preparation=preparation or ScatteringWorkspace._reintegrate_preparation(intent, dimension))
 
 
@@ -283,6 +284,14 @@ def test_l4_a_reintegrated_extent_frozen_output_still_refuses_an_append_beyond_i
     assert result.disposition == "COMMITTED", result
     replayed = Path(result.output_artifact)
     with h5py.File(replayed, "r") as handle:
+        assert read_applied_state(handle["entry/integrated_1d"])["range_origin"] == saved
+    second_destination = tmp_path / "second-replay"
+    second_destination.mkdir()
+    second_plan = _reintegrate(replayed, raw, intent, "1d", destination_directory=second_destination)
+    assert plain(second_plan.selected_plan["gi_range_origins"]) == {"1d": saved}
+    second = run_reintegrate_successor(second_plan)
+    assert second.disposition == "COMMITTED", second
+    with h5py.File(second.output_artifact, "r") as handle:
         assert read_applied_state(handle["entry/integrated_1d"])["range_origin"] == saved
     before = replayed.read_bytes()
     _frame(raw, "scanA", 2, theta=0.1, energy_kev=10.0)

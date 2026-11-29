@@ -2547,6 +2547,12 @@ def _inspect_artifact(target: Path, entry: str, dimension: str,
                 "bai_args": bai,
                 "gi_mode": gi_mode,
             }
+            if prior is not None and "gi_corrections" in shared:
+                from xrd_tools.io.gi_record import read_applied_state
+
+                applied = read_applied_state(top)
+                if applied is not None and applied["range_origin"]:
+                    selected["gi_range_origins"] = {dimension: applied["range_origin"]}
             _validate_science(selected, shared, dimension)
             if prior is None:
                 _reject(
