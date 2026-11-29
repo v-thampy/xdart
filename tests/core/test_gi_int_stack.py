@@ -58,9 +58,10 @@ def _spec(**kw):
     return GICorrections(**defaults)
 
 
-def _plan(mode_1d="q_oop", mode_2d="qip_qoop", *, tilt=0.0, orientation=1, gi_corrections=None, **kw):
+def _plan(mode_1d="q_oop", mode_2d="qip_qoop", *, tilt=0.0, orientation=1, gi_corrections=None,
+          chi_window=None, **kw):
     p1 = Integration1DPlan(npt=40, unit={"q_total": "q_A^-1"}.get(mode_1d, "q_A^-1"),
-                           radial_range=RANGES_1D.get(mode_1d))
+                           radial_range=RANGES_1D.get(mode_1d), azimuth_range=chi_window)
     if mode_1d == "chi_gi":
         p1 = Integration1DPlan(npt=40, unit="chigi_deg", radial_range=(0.5, 3.0), azimuth_range=(-80.0, 80.0))
     p2 = Integration2DPlan(npt_rad=30, npt_azim=24, unit="qip_A^-1" if mode_2d == "qip_qoop" else "q_A^-1",
@@ -149,16 +150,24 @@ def test_i1_an_inactive_spec_is_exactly_no_correction(mode_1d, mode_2d):
 
 # ---------------------------------------------------------------------------- I2: the footprint alone
 
-@pytest.mark.parametrize("mode_1d, mode_2d", [("q_oop", "qip_qoop"), ("q_ip", "q_chi"), ("exit_angle", "exit_angles"),
-                                              ("chi_gi", "qip_qoop"), ("q_total", "q_chi")])
+_GI_PRODUCERS = (
+    ("q_oop", "qip_qoop", None),
+    ("q_ip", "q_chi", None),
+    ("exit_angle", "exit_angles", None),
+    ("chi_gi", "qip_qoop", None),
+    ("q_total", "q_chi", None),
+    ("q_total", "q_chi", (-65.0, 65.0)),
+)
+
+
+@pytest.mark.parametrize("mode_1d, mode_2d, chi_window", _GI_PRODUCERS)
 @pytest.mark.parametrize("monitor", [False, True])
-def test_i2_unbounded_footprint_scales_each_frame_by_sin_alpha_i(mode_1d, mode_2d, monitor):
+def test_i2_unbounded_footprint_scales_each_frame_by_sin_alpha_i(mode_1d, mode_2d, chi_window, monitor):
     from xrd_tools.corrections.grazing import Footprint, GICorrections, physical_incidence
     angles = (0.12, 0.2, 0.31)
     meta = [{"i0": 1000.0 + 50 * i} for i in range(3)] if monitor else None
     scan = _scan(angles, metadata=meta)
-    kwargs = {}
-    plan_off = _plan(mode_1d, mode_2d)
+    plan_off = _plan(mode_1d, mode_2d, chi_window=chi_window)
     if monitor:
         plan_off = replace(plan_off, integration_1d=replace(plan_off.integration_1d, monitor_key="i0"),
                            integration_2d=replace(plan_off.integration_2d, monitor_key="i0"))
@@ -167,6 +176,7 @@ def test_i2_unbounded_footprint_scales_each_frame_by_sin_alpha_i(mode_1d, mode_2
     on = _reduced(replace(plan_off, gi_corrections=spec), _scan(angles, metadata=meta))
     for index, angle in enumerate(angles):
         expected = _arrays(off[index])
+        assert np.any(np.isfinite(expected["1d"]))
         scale = np.sin(physical_incidence(np.radians(angle), 0.0))
         expected["1d"] = expected["1d"] * scale
         expected["2d"] = expected["2d"] * scale
@@ -175,16 +185,15 @@ def test_i2_unbounded_footprint_scales_each_frame_by_sin_alpha_i(mode_1d, mode_2
 
 # ---------------------------------------------------------------------------- I3, I5: G once, per pixel, in Σnorm
 
-@pytest.mark.parametrize("mode_1d, mode_2d", [("q_oop", "qip_qoop"), ("q_ip", "q_chi"), ("exit_angle", "exit_angles"),
-                                              ("chi_gi", "qip_qoop"), ("q_total", "q_chi")])
+@pytest.mark.parametrize("mode_1d, mode_2d, chi_window", _GI_PRODUCERS)
 @pytest.mark.parametrize("user_flat", [False, True])
-def test_i3_optical_factor_composes_once_into_the_normalization(mode_1d, mode_2d, user_flat):
+def test_i3_optical_factor_composes_once_into_the_normalization(mode_1d, mode_2d, chi_window, user_flat):
     from xrd_tools.corrections.grazing import Footprint
     theta = 0.24
     spec = _spec(footprint=Footprint("unbounded"))
     yy, xx = np.mgrid[:SHAPE[0], :SHAPE[1]]
     flat = (0.8 + 0.4 * np.sin(xx / 13.0) * np.cos(yy / 17.0)) if user_flat else None
-    plan = _plan(mode_1d, mode_2d, flat=flat)
+    plan = _plan(mode_1d, mode_2d, flat=flat, chi_window=chi_window)
     scan = _scan((theta,))
     corrected = _reduced(replace(plan, gi_corrections=spec), scan)
     g, horizon, f = _hand_terms(scan, theta, spec)
@@ -193,6 +202,7 @@ def test_i3_optical_factor_composes_once_into_the_normalization(mode_1d, mode_2d
     reference_scan = _scan((theta,))
     reference_scan.frames[0].normalization_factor = f
     reference = _reduced(reference_plan, reference_scan)
+    assert np.any(np.isfinite(_arrays(reference[0])["1d"]))
     # G is a float32 map (the memory budget); pyFAI works in float32, so the composed flat agrees to ~1e-7
     _assert_same(_arrays(corrected[0]), _arrays(reference[0]), rtol=1e-6)
     if flat is not None:  # the persisted user flat is the user's, unchanged
