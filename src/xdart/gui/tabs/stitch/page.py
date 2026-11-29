@@ -12,6 +12,7 @@ from pathlib import Path
 import functools
 import json
 import logging
+import math
 import time
 
 import re
@@ -1003,9 +1004,13 @@ class StitchPage(QtWidgets.QWidget):
         self._gi_corrections = GICorrectionsGroup(
             self.advanced, keys=tuple(key for key in gi_values.GI_KEYS if key != "specular_check"),
             on_change=self._gi_corrections_edited)
-        self._gi_corrections.context = (None, "each frame's energy", None, 0.0)
+        # its readouts: the calibration's energy, Manual angles, Stitch's total-q I(q) (``_refresh_gi_readouts``)
+        self._gi_corrections.mode_1d, self._gi_corrections.energy_needed = "q_total", "choose a calibration"
+        self._gi_corrections.context = self._gi_corrections_context()
         self._gi_corrections.load(gi_values.gi_values_from_spec(self._gi_corrections_spec))
         self._gi_corrections.card.setVisible(bool(self._gi["enabled"]))
+        for key in ("geometry_path", "project_root"):  # the readouts' energy is the calibration's
+            self._rows[key].valueChanged.connect(self._refresh_gi_readouts)
         self.corrections_card = self.advanced.add_group("Corrections")
         card = self.corrections_card
         # the shared Corrections rows, RSM's too (``correction_values``); Stitch's own Error model after Polarization
@@ -1148,6 +1153,69 @@ class StitchPage(QtWidgets.QWidget):
         self.controls.render_gi_rows(group, self._gi_fields())
         layout.addWidget(group)
         self._render_gi_axis()
+        self._refresh_gi_readouts()
+
+    def _calibration_energy_eV(self):
+        """The selected calibration's energy (eV) for the GI corrections readouts, else None: an xrayutilities
+        asset's acquisition energy, a goniometer record's recorded source energy, else its wavelength's (each
+        frame still binds its optics at its own energy). Read once per file revision."""
+        import json
+
+        from xrd_tools.core.energy import calibration_recorded_energy_eV, wavelength_m_to_energy_eV
+        named = str(self._value("geometry_path") or "").strip()
+        project = str(self._value("project_root") or "").strip()
+        if not named:
+            return None
+        path = Path(named).expanduser()
+        if not path.is_absolute() and project:
+            path = Path(project).expanduser() / path
+        try:
+            status = path.stat()
+        except OSError:
+            return None
+        stamp = (str(path), status.st_mtime_ns, status.st_size)
+        cached = getattr(self, "_calibration_energy_cache", None)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        energy = None
+        try:
+            if status.st_size <= 1 << 20:  # a calibration record, not a data file
+                record = json.loads(path.read_text(encoding="utf-8"))
+                acquisition = record.get("acquisition") if isinstance(record, dict) else None
+                if isinstance(acquisition, dict) and acquisition.get("energy_eV") is not None:
+                    energy = float(acquisition["energy_eV"])
+                elif isinstance(record, dict) and record.get("wavelength") is not None:
+                    energy = calibration_recorded_energy_eV(record) or wavelength_m_to_energy_eV(
+                        float(record["wavelength"]))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            energy = None
+        if energy is not None and not (math.isfinite(energy) and energy > 0):
+            energy = None
+        self._calibration_energy_cache = (stamp, energy)
+        return energy
+
+    def _gi_corrections_context(self):
+        """The shared GI corrections group's readout context (energy, its origin, Manual incidence, tilt): the
+        calibration's energy; with the incidence and the tilt both Manual, their angles (Int's incidence and tilt
+        angle), else the incidence varies per frame."""
+        def number(text):
+            try:
+                value = float(str(text))
+            except (TypeError, ValueError):
+                return None
+            return value if math.isfinite(value) else None
+        manual = (self._gi["motor"] or "Manual") == "Manual" and (self._gi["tilt_motor"] or "Manual") == "Manual"
+        incidence = number(self._gi["angle"]) if manual else None
+        tilt = (number(self._gi["tilt_angle"]) or 0.0) if manual else 0.0
+        return self._calibration_energy_eV(), "the calibration", incidence, tilt
+
+    def _refresh_gi_readouts(self, *_args):
+        """The GI corrections group's read-only rows after a GI setting or the calibration changes."""
+        group = getattr(self, "_gi_corrections", None)
+        if group is None or self._closing:
+            return
+        group.context = self._gi_corrections_context()
+        group.refresh()
 
     def _render_tilt(self, catalog):
         """The Advanced tilt rows from this page's values: the scan's motors as choices."""
@@ -1166,6 +1234,7 @@ class StitchPage(QtWidgets.QWidget):
             return
         self._gi[key] = str(value)
         self._tilt_rows[1].setVisible((self._gi["tilt_motor"] or "Manual") == "Manual")
+        self._refresh_gi_readouts()
         self._edited()
 
     def _render_gi_axis(self):
@@ -1202,6 +1271,8 @@ class StitchPage(QtWidgets.QWidget):
         self._gi[key] = value
         if key in ("enabled", "motor"):  # the rows shown change
             self._render_gi()
+        else:  # a Manual angle or the orientation: the corrections readouts follow
+            self._refresh_gi_readouts()
         self._edited()
 
     def _gi_value(self):
@@ -1575,6 +1646,7 @@ class StitchPage(QtWidgets.QWidget):
         if key in {"geometry_path", "project_root"}:
             self._refresh_xu_geometry()
             self._follow_calibration_shape()
+            self._refresh_gi_readouts()
         if key == "geometry_path":
             self._show_early_ceiling()
             self._sync_calibration_window()

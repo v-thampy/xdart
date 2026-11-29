@@ -347,12 +347,13 @@ def _fmt_angle(radians: float) -> str:
 
 def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_origin: str = "the PONI",
                 incidence_deg: float | None = None, tilt_deg: float = 0.0,
-                mode_1d: str | None = None) -> dict[str, tuple[str, bool]]:
+                mode_1d: str | None = None, energy_needed: str = "choose a PONI") -> dict[str, tuple[str, bool]]:
     """The read-only rows' (text, shown): the critical angle, the 1/e depth and, with a tilt, the physical incidence;
     the uncertainty notice when refraction is on and the Run's 1-D output (``mode_1d``) is total q.
 
     Evaluated on committed values only; a formula needs xrayutilities and an energy (named when missing).
-    ``incidence_deg`` None means the incidence comes from a motor or varies (the depth is then per frame)."""
+    ``incidence_deg`` None means the incidence comes from a motor or varies (the depth is then per frame).
+    ``energy_needed`` says where the page's energy comes from when it has none (Int: a PONI; Stitch: a calibration)."""
     from xrd_tools.corrections.grazing import penetration_depth_1e, physical_incidence  # noqa: PLC0415
     from xrd_tools.corrections.optics import OpticalInputError, optical_constants  # noqa: PLC0415
     out = {key: ("", False) for key in READOUT_KEYS}
@@ -382,7 +383,7 @@ def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_o
             elif material.kind == "typed":
                 constants[role] = None  # αc from δ alone; no energy for the depth
             else:
-                raise OpticalInputError("needs the Run's energy (choose a PONI)")
+                raise OpticalInputError(f"needs the Run's energy ({energy_needed})")
     except (OpticalInputError, ImportError, ValueError) as error:
         out["critical_angle"] = (f"cannot evaluate: {error}", True)
         return out

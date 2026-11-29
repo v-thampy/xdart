@@ -580,3 +580,44 @@ def test_t1_stitch_settings_keep_the_gi_corrections_and_the_page_shuts_down_with
                 assert value.shutdown().status is PageCleanup.CLEAN
                 value.deleteLater()
         qapp.processEvents()
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t1_stitch_s_gi_corrections_readouts_take_its_calibration_energy_manual_angles_and_total_q(
+        tmp_path, qapp, backend):
+    """F (T1's readouts): Stitch's GI corrections card evaluates its read-only rows from the page: the critical angle
+    of a formula film at the calibration's energy, the 1/e depth at the Manual incidence (per frame once a motor reads
+    the incidence), and, with refraction, the notice that Stitch's refracted total-q I(q) has no uncertainty and no
+    angular coverage; without a calibration the critical angle asks for one."""
+    from xdart.gui.tabs.stitch.page import GI_MOTOR, GI_THETA
+    from xdart.gui.tools import gi_correction_values as gv
+    page = _page(tmp_path, backend)
+    try:
+        _click(page, "Grazing")
+        group = page._gi_corrections
+        energy = page._calibration_energy_eV()
+        assert energy is not None and energy > 0
+        for key, value in (("film_kind", gv.FORMULA), ("film_formula", "HfO2"), ("film_density", "9.68"),
+                           ("footprint", "Unbounded"), ("absorption", True)):
+            _set_row(group.rows[key], value)
+        page._gi_edited(GI_MOTOR, "Manual")
+        page._gi_edited(GI_THETA, "0.2")
+        page._tilt_edited(("gi_tilt_motor",), "Manual")
+        readouts = {key: (row.current_value(), not row.isHidden()) for key, row in group.readouts.items()}
+        assert readouts["critical_angle"][1] and f"at {energy / 1000:.3f} keV (the calibration)" in readouts[
+            "critical_angle"][0]
+        assert readouts["depth"][1] and " at 0.2°" in readouts["depth"][0], readouts["depth"]
+        assert not readouts["uncertainty"][1]
+        _set_row(group.rows["refraction"], True)
+        assert group.readouts["uncertainty"].current_value() == gv.REFRACTED_TOTAL_Q_NOTICE
+        assert not group.readouts["uncertainty"].isHidden()
+        motors = [name for name in (page._gi_catalog or ()) if name != "Manual"]
+        if motors:  # a motor reads the incidence: the depth is per frame
+            page._gi_edited(GI_MOTOR, motors[0])
+            assert group.readouts["depth"].current_value().startswith("per frame")
+        page.set_field("geometry_path", "")
+        assert "choose a calibration" in group.readouts["critical_angle"].current_value()
+    finally:
+        assert page.shutdown().status is PageCleanup.CLEAN
+        page.deleteLater()
+        qapp.processEvents()

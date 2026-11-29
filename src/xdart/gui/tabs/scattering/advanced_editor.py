@@ -161,6 +161,8 @@ class GICorrectionsGroup:
         self.context: tuple[float | None, str, float | None, float] = (None, "the PONI", None, 0.0)
         #: the page's GI 1-D output (the refracted total-q notice reads it)
         self.mode_1d: str | None = None
+        #: where the page's energy comes from, named when it has none (Int: a PONI; Stitch: its calibration)
+        self.energy_needed = "choose a PONI"
         self.loaded = None
         self._on_change = on_change
         self.card, self.rows, self.readouts = self._build(dialog)
@@ -257,7 +259,7 @@ class GICorrectionsGroup:
         energy, origin, incidence, tilt = self.context
         for key, (text, shown) in gv.gi_readouts(current, energy_eV=energy, energy_origin=origin,
                                                  incidence_deg=incidence, tilt_deg=tilt,
-                                                 mode_1d=self.mode_1d).items():
+                                                 mode_1d=self.mode_1d, energy_needed=self.energy_needed).items():
             row = self.readouts[key]
             row.apply_field(self.field(key, text, enabled=False, reason=gv.READOUT_TIPS[key]))
             row.setVisible(shown)
