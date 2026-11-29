@@ -213,13 +213,28 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
                    f"Λ is {absorption.thick_nm:.1f} nm", f"factor {absorption.finite_nm:.1f} nm",
                    f"the factor is {footprint.factor:.1f}", f"a {footprint.beam_um:g} µm beam spans {footprint.length_mm:.1f} mm",
                    f"Rows 0 to {cut.horizon_row - 1}", f"row {cut.beam_row} among them", f"({cut.excluded_rows} rows here)",
-                   f"Row {cut.horizon_row} is the first row above the horizon", f"falls on row {cut.specular_row}",
-                   f"footprint factor is {cut.footprint:.1f}", f"up to ±{fringe.rough_percent:.1f} %",
-                   f"{fringe.mixed_at_low:.2f} times the true value at αf = {fringe.low_exit_deg:.2f}°",
-                   f"counts at {fringe.mixed_share:.0%}"):
+                   f"Row {cut.horizon_row} is the first row above the horizon", f"nearest row {cut.specular_row}",
+                   f"footprint factor is {cut.footprint:.1f}", f"departs from one by up to {fringe.rough_percent:.1f}%",
+                   f"{fringe.mixed_at_low:.2f} times the true film intensity at αf = {fringe.low_exit_deg:.2f}°",
+                   f"extra counts equal to {fringe.mixed_share:.0%} of the mean film counts for αf ≥ 0.5°"):
         assert quoted in text, quoted
     assert cut.excluded_rows == cut.horizon_row  # rows 0 .. horizon - 1, all left out
     assert fresnel.substrate_peak < 4.0 and fresnel.film_peak < fresnel.substrate_peak  # absorption rounds the peak
+
+
+@pytest.mark.parametrize(("name", "classes"), [("gi-field", {"c1", "c2", "c3"}), ("gi-fringe", {"fit", "c1"})])
+def test_g6_gi_field_and_fringe_curves_fit_their_plot_axes(name, classes):
+    from xml.etree import ElementTree
+
+    svg = ElementTree.fromstring(_figures().FIGURES[name]())
+    box = svg.find("./rect[@class='plotbox']")
+    top, bottom = float(box.attrib["y"]), float(box.attrib["y"]) + float(box.attrib["height"])
+    curves = {path.attrib["class"]: path.attrib["d"] for path in svg.findall("path")
+              if path.attrib["class"] in classes}
+    assert curves.keys() == classes
+    for cls, path in curves.items():
+        y = [float(value) for value in re.findall(r"[ML][\d.-]+ ([\d.-]+)", path)]
+        assert y and top <= min(y) <= max(y) <= bottom, (name, cls)
 
 
 def test_g6_the_gi_guide_s_record_table_is_the_record_schema():

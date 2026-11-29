@@ -762,14 +762,14 @@ def gi_field() -> str:
     z = np.linspace(0.0, thickness, 201)
     svg = _Svg(680, 300, "The field intensity in a 20 nanometre hafnium oxide film on silicon at 10 keV against depth, "
                          "for an incidence below both critical angles, between them, and above both")
-    frame = _frame(svg, (76, 16, 584, 222), (0.0, 20.0), (0.0, 2.5), nx=4, ny=5, xlabel="depth z in the film (nm)",
-                   ylabel="|E(z)|² / incident")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 20.0), (0.0, 3.0), nx=4, ny=6, xlabel="depth z in the film (nm)",
+                   ylabel="|E(z)|² / incident intensity")
     for angle, cls, label_z in ((0.15, "c2", 3.0), (0.30, "c1", 9.0), (0.45, "c3", 15.0)):
         intensity = np.abs(film_field(z, np.radians(angle), film, thickness, substrate)) ** 2
         svg.path(frame.d(z * 1e9, intensity), cls)
         index = int(round(label_z / 20.0 * 200))
         svg.text(frame.X(label_z), frame.Y(float(intensity[index])) - 7, f"αi = {angle:.2f}°", "lab")
-    svg.line(frame.X(20.0), frame.Y(0.0), frame.X(20.0), frame.Y(2.5), "marker")
+    svg.line(frame.X(20.0), frame.Y(0.0), frame.X(20.0), frame.Y(3.0), "marker")
     svg.text(frame.X(19.6), frame.Y(2.3), "Si substrate", "note", "end")
     return svg.render()
 
@@ -904,24 +904,23 @@ def gi_fringe() -> GIFringeFigure:
                                  absorption=True)
     rough = separate / linked
     share = 0.05
-    bulk = float(np.mean(linked[exits >= 0.5]))
+    reference_g = float(np.mean(linked[exits >= 0.5]))
     # the substrate-share curve starts at a fixed exit angle, so no threshold on a sampled value picks its first point
     start = 0.18
     exits_mixed = np.linspace(start, 2.0, 365)
-    mixed = 1.0 + share * bulk / film_field_factor(incidence, np.radians(exits_mixed), film=film, thickness_m=20e-9,
-                                                   substrate=substrate, fresnel=True, absorption=True)
-    svg = _Svg(680, 300, "Corrected over true intensity against the exit angle when the counts are not the model's: "
-                         "a rough film shows the model's fringes inverted, and a small substrate share rises "
-                         "steeply towards the horizon")
-    frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (0.9, 1.3), nx=8, ny=4, xlabel="exit angle αf (°)",
-                   ylabel="corrected / true")
+    mixed = 1.0 + share * reference_g / film_field_factor(incidence, np.radians(exits_mixed), film=film,
+                                                          thickness_m=20e-9, substrate=substrate)
+    svg = _Svg(680, 300, "Corrected intensity relative to true film intensity. The no-reflection example retains "
+                         "inverted fringes. A constant extra signal produces a larger error towards the horizon.")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (0.8, 1.3), nx=8, ny=5, xlabel="exit angle αf (°)",
+                   ylabel="corrected / true film")
     svg.line(76, frame.Y(1.0), 660, frame.Y(1.0), "half")
     svg.text(654, frame.Y(1.27), "dashed: the model's own film, exactly 1", "note", "end")
     svg.path(frame.d(exits, rough), "fit")
     svg.path(frame.d(exits_mixed, mixed), "c1")
-    svg.text(frame.X(start) + 8, frame.Y(1.27), f"{share:.0%} substrate counts", "lab")
+    svg.text(frame.X(start) + 8, frame.Y(1.27), f"{share:.0%} extra counts at reference", "lab")
     amplitude = round(float(np.max(np.abs(rough - 1.0))) * 100.0, 1)
-    svg.text(frame.X(1.98), frame.Y(0.94), f"rough film: fringes of ±{amplitude:.1f} %", "lab", "end")
+    svg.text(frame.X(1.98), frame.Y(0.86), f"no coherent reflection: up to {amplitude:.1f}% error", "lab", "end")
     return GIFringeFigure(amplitude, share, round(float(mixed[0]), 2), start, svg.render())
 
 
@@ -987,8 +986,8 @@ def gi_cut() -> GICutFigure:
                                                    substrate=substrate, fresnel=True, absorption=True)
     horizon_row = int(rows[above][0])
     specular_row = int(beam_row + round(np.tan(2.0 * ai) * distance / pixel))
-    svg = _Svg(680, 300, "One frame's correction divisor along the detector column through the direct beam on a log "
-                         "scale: rows at or below the sample horizon are left out, and the divisor peaks a few rows "
+    svg = _Svg(680, 300, "The product of footprint and optical factors along the detector column through the direct "
+                         "beam on a log scale. Rows at or below the sample horizon are left out, and the product peaks a few rows "
                          "above the specular row, where the exit angle passes the film's critical angle")
     frame = _frame(svg, (76, 16, 584, 222), (0.0, 120.0), (0.0, 4.0), nx=6, ny=4, xlabel="detector row (172 µm)",
                    ylabel="divisor f·G (nm, log)", ylabels=False)
