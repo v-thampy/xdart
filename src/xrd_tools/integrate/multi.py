@@ -482,7 +482,7 @@ def _streaming_multigeometry(
         return out
     excluded = None if spec is None else admitted_out
     refracting = spec is not None and spec.refraction
-    if refracting and (mode != "1d" or azimuth_range is not None or preview is not None):
+    if refracting and (mode != "1d" or azimuth_range is not None):
         from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL
         raise ValueError(REFRACTION_SCOPE_REFUSAL)
 
@@ -497,16 +497,19 @@ def _streaming_multigeometry(
         return float(film.delta), float(film.beta)
 
     def refracted_q(index, integrator):
-        """A refracted I(q)'s coordinate at one frame: Int's refracted |q|' at the frame's pose (T3, T5)."""
+        """A refracted I(q)'s coordinate at one frame: Int's refracted |q|' at the frame's pose (T3, T5). Its fiber
+        build and unit evaluation take the NumExpr lock, as ``_gi_bins`` and Int's extent owner do."""
         from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
         incidence, tilt = gi_angles[index]
-        fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
-                                       sample_orientation=gi.sample_orientation)
-        angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
-        unit = _posed_refracted(frame_refraction(index, integrator), angle, tilt_rad, orientation).q_total
-        fiber.reset_integrator(**unit.get_config_shared())
-        return np.asarray(fiber.array_from_unit(tuple(integrator.detector.shape), "center", unit, scale=True),
-                          dtype=np.float64)
+        refraction = frame_refraction(index, integrator)
+        with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:
+            fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
+                                           sample_orientation=gi.sample_orientation)
+            angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
+            unit = _posed_refracted(refraction, angle, tilt_rad, orientation).q_total
+            fiber.reset_integrator(**unit.get_config_shared())
+            return np.asarray(fiber.array_from_unit(tuple(integrator.detector.shape), "center", unit, scale=True),
+                              dtype=np.float64)
     if profile_npt is not None and (mode != "2d" or type(profile_npt) is not int or profile_npt < 1):
         raise ValueError("an I(q) profile goes beside a 2-D Stitch, with a positive point count")
     if profile_azimuth_range is not None and profile_npt is None:
@@ -739,7 +742,9 @@ def _streaming_multigeometry(
                         npt_rad if mode == "1d" else profile_npt,
                         mask=frame_mask, correct_solid_angle=correct_solid_angle,
                         polarization_factor=polarization_factor, dark=frame_dark, flat=frame_flat,
-                        monitor=pass_monitor, map_npt=gi_map_npt, refraction=refraction)
+                        monitor=pass_monitor, map_npt=gi_map_npt, refraction=refraction,
+                        # refraction alone leaves the q_ip cut unrefracted: it keeps the uncorrected mask (Int's rule)
+                        mask_ip=static_mask if refracting and not spec.optical else _SAME_MASK)
             total = None
             if frame_screen is not None:
                 # Whole-frame monitor-normalised total over valid pixels: the
@@ -851,8 +856,12 @@ def _drop_unsplit_bins(result):
     return result.__recalculate_means__()
 
 
+#: ``_gi_frame_sums``' default: the q_ip cut takes the frame's one mask (``mask_ip`` None means no mask at all)
+_SAME_MASK = object()
+
+
 def _gi_frame_sums(integrator, image, angles, gi, bins, npt, *, mask, correct_solid_angle,
-                   polarization_factor, dark, flat, monitor, map_npt=None, refraction=None):
+                   polarization_factor, dark, flat, monitor, map_npt=None, refraction=None, mask_ip=_SAME_MASK):
     """One frame's GI cuts as pyFAI's fiber sums, each [signal, normalization × pixel area/dist²,
     count, axis] in ``gi.cuts`` order, accumulated across frames as pyFAI's MultiGeometryFiber does.
 
@@ -882,6 +891,9 @@ def _gi_frame_sums(integrator, image, angles, gi, bins, npt, *, mask, correct_so
     # The configuration integrate2d_fiber sets (its angles modulo a turn), so it keeps the geometry.
     fiber.reset_integrator(**units["q_ip"].get_config_shared())
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
+    # ``mask_ip``: the q_ip cut's own mask, when refraction alone leaves it unrefracted (Int's rule: it keeps its
+    # below-horizon pixels); every other pass takes ``mask``
+    ip_mask = _gi_window_mask(fiber, image.shape, gi, units, mask if mask_ip is _SAME_MASK else mask_ip)
     mask = _gi_window_mask(fiber, image.shape, gi, units, mask)
     sums = []
     for cut in gi.cuts:
@@ -889,7 +901,8 @@ def _gi_frame_sums(integrator, image, angles, gi, bins, npt, *, mask, correct_so
         result = fiber.integrate2d_fiber(
             image, npt_ip=npt if in_plane else 1, unit_ip=units["q_ip"], ip_range=bins["q_ip"],
             npt_oop=1 if in_plane else npt, unit_oop=units["q_oop"], oop_range=bins["q_oop"],
-            correctSolidAngle=correct_solid_angle, mask=mask, polarization_factor=polarization_factor,
+            correctSolidAngle=correct_solid_angle, mask=ip_mask if in_plane else mask,
+            polarization_factor=polarization_factor,
             dark=dark, flat=flat, method=("no", "histogram", "cython"), normalization_factor=monitor,
             incident_angle=angle, tilt_angle=tilt, sample_orientation=orientation)
         axis = -2 if in_plane else -1  # the other coordinate's one bin, as integrate_fiber sums

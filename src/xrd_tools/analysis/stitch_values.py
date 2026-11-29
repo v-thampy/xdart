@@ -1153,7 +1153,7 @@ def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_toke
         overwrite=form.overwrite,
         max_frame_bytes=form.max_frame_bytes,
         holds=(
-            native_stitch_holds(form.gi)
+            native_stitch_holds(form.gi, mode=form.mode, chi_window=form.chi_range_1d)
             if form.backend == "multigeometry"
             else (
                 "xu-2d-and-chi",

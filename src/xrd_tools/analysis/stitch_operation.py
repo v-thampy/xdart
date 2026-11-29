@@ -2209,7 +2209,7 @@ def _provenance(
         },
         "engine": {"pyfai": _engine_version(), "numpy": np.__version__},
         "output": {"kind": output.kind.value},
-        "holds": list(native_stitch_holds(plan.gi)),
+        "holds": list(native_stitch_holds(plan.gi, mode=plan.mode, chi_window=plan.azimuth_range_1d)),
     }
     return native_provenance(value, source, output, plan, manifest, preparation=preparation)
 

@@ -1498,6 +1498,10 @@ def run_xu_hist_stitch_1d(
             or any(type(v) not in {int, float} or not math.isfinite(v) for v in azimuth_range_1d)
             or azimuth_range_1d[0] >= azimuth_range_1d[1]):
         raise ValueError("I(q)'s χ window must be finite and increasing")
+    if gi is not None and getattr(gi, "corrections", None) is not None and gi.corrections.refraction:
+        # GI-CORRECTIONS-1222 T3 so far: XU does not yet move its q; refused before any read (as its operation plan)
+        from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL
+        raise XuStitchScienceRefused("GI_REFRACTION_UNAVAILABLE", REFRACTION_SCOPE_REFUSAL)
     if type(allow_extrapolation) is not bool:
         raise TypeError("allow_extrapolation must be an exact bool")
     if type(receipt) is not XuStitchCalibrationReceipt:

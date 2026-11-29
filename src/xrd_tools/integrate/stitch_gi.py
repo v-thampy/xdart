@@ -285,11 +285,13 @@ REFRACTION_SCOPE_REFUSAL = ("refraction is available for a native (pyFAI) GI Sti
                             "off for an xrayutilities Stitch, a Stitch 2D or an I(q) chi window")
 
 
-def native_stitch_holds(gi) -> tuple[str, ...]:
-    """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds only refraction (GI-CORRECTIONS-1222);
-    every other keeps the holds it had."""
-    corrected = gi is not None and getattr(gi, "corrections", None) is not None
-    return ("2d-orientation-parity", "gi-refraction" if corrected else "gi-corrections")
+def native_stitch_holds(gi, *, mode: str, chi_window) -> tuple[str, ...]:
+    """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds refraction only where it is not yet applied
+    (a Stitch 2D, an I(q) chi window: ``REFRACTION_SCOPE_REFUSAL``), none for a 1-D Stitch over every chi
+    (GI-CORRECTIONS-1222 T3); every other keeps the holds it had."""
+    if gi is None or getattr(gi, "corrections", None) is None:
+        return ("2d-orientation-parity", "gi-corrections")
+    return ("2d-orientation-parity",) + (("gi-refraction",) if mode != "1d" or chi_window is not None else ())
 
 
 def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
@@ -308,8 +310,10 @@ def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
         moved = spec.refraction and name in ("q_total", "q_oop")
         coordinates = ("refracted" if moved else "refraction does not change q_ip" if spec.refraction and name == "q_ip"
                        else "measured")
+        # Int's rule (``_gi_dispatch``): the horizon joins every optical output, and with refraction alone only a
+        # refracted one
         applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
-                   "refraction": moved, "horizon_excluded": spec.needs_exit_angles, "coordinates": coordinates,
+                   "refraction": moved, "horizon_excluded": spec.optical or moved, "coordinates": coordinates,
                    "range_origin": {key: "admitted_support" for key in automatic}}
         out[name] = {"state": json.loads(applied_state_text(applied, spec)), "producer": producer}
         if moved and name == "q_total":
