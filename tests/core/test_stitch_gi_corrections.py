@@ -27,6 +27,16 @@ def _spec(**changes):
     return replace(spec, **changes) if changes else spec
 
 
+def _acquisition_spec():
+    """The HfO2-on-Si spec typed at the acquisition energy: each frame binds it at its own (17000.4 eV here)."""
+    from dataclasses import replace
+
+    from xrd_tools.corrections.optics import OpticalMaterial
+    spec = _spec()
+    return replace(spec, film=OpticalMaterial(delta=CXRO_HFO2[0], beta=CXRO_HFO2[1], energy_policy="acquisition"),
+                   substrate=OpticalMaterial(delta=CXRO_SI[0], beta=CXRO_SI[1], energy_policy="acquisition"))
+
+
 def _gi(**changes):
     from xrd_tools.integrate.stitch_gi import StitchGI
     return StitchGI(cuts=("q_ip", "q_oop"), incidence_motor="eta", sample_orientation=2, **changes)
@@ -81,3 +91,251 @@ def test_t1_the_notebook_replay_round_trips_a_corrected_gi_stitch():
     payload = _encode(gi, Path("/project"))
     assert payload["fields"]["corrections"] == {"$gi_corrections": _spec().to_dict()}
     assert _decode(payload, Path("/project"), Path("/output")) == gi
+
+
+# ---- T2a, T2b (native): the physical pose from the Stitch's own circles, and f.G once per frame ----------------------
+
+def _rotation(axis, degrees):
+    """A right-handed rotation about lab axis 0, 1 or 2 (the test's own, independent of the product's)."""
+    import numpy as np
+    c, s = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
+    i, j = [(1, 2), (2, 0), (0, 1)][axis]
+    m = np.eye(3)
+    m[i, i] = m[j, j] = c
+    m[i, j], m[j, i] = -s, s
+    return m
+
+
+def _circle_normal(mu, eta, chi, phi):
+    """psic's sample normal from its circles in the SURFACE lab frame (x up, y along the beam, z horizontal):
+    mu about x+, eta about z-, chi about y+, phi about z- (outermost first), acting on the sample's +z."""
+    import numpy as np
+    pose = _rotation(0, mu) @ _rotation(2, -eta) @ _rotation(1, chi) @ _rotation(2, -phi)
+    return pose @ np.array((0.0, 0.0, 1.0))
+
+
+def _arm_series(deltas, nus):
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import _calibration
+    from xrd_tools.core.geometry import Diffractometer
+    from xrd_tools.core.geometry.stacked_arm import StackedDetectorArm
+    from xrd_tools.integrate.multi import create_multigeometry_integrator_series_from_geometry
+    arm = StackedDetectorArm(nu_motor="nu", del_motor="del", nu_offset=.01, del_offset=-.02)
+    diff = Diffractometer.from_pyfai_goniometer(arm.to_pyfai_goniometer(_calibration()),
+                                                source_motors={"del_angle": "del", "nu_angle": "nu"})
+    return create_multigeometry_integrator_series_from_geometry(
+        diff, {"del": np.asarray(deltas, dtype=float), "nu": np.asarray(nus, dtype=float)})
+
+
+def _independent_terms(spec, integrator, normal, shape):
+    """The oracle's horizon, G and f at the producer's own pixel rays (pyFAI's positions: z beam, y rows, x columns;
+    psic: x up along the rows, y the beam, z against the columns) and the circles' normal, by the physical dot-product
+    definitions, with Int's field kernel and footprint at those angles."""
+    import numpy as np
+    from xrd_tools.corrections.grazing import film_field_factor
+    from xrd_tools.corrections.optics import optical_constants
+    positions = np.asarray(integrator.position_array(shape, corners=False), dtype=np.float64)
+    rays = np.stack((positions[..., 1], positions[..., 0], -positions[..., 2]), axis=-1)
+    k_out = rays / np.linalg.norm(rays, axis=-1, keepdims=True)
+    incidence = float(np.arcsin(-normal[1]))  # -k_in.n with k_in = (0, 1, 0)
+    exit_angle = np.arcsin(np.clip(k_out @ normal, -1.0, 1.0))
+    horizon = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2)
+    energy = 1.239841984e-6 / integrator.wavelength
+    spec = spec.bound(energy) if spec.needs_reference_energy else spec
+    film, substrate = optical_constants(spec.film, energy), optical_constants(spec.substrate, energy)
+    optical = np.ones(shape, dtype=np.float32)  # Int's terms hold G in float32
+    optical[~horizon] = film_field_factor(incidence, exit_angle[~horizon], film=film,
+                                          thickness_m=spec.film_thickness_m, substrate=substrate,
+                                          fresnel=spec.fresnel, absorption=spec.absorption)
+    return horizon, optical, spec.footprint.factor(incidence), rays, incidence
+
+
+@pytest.mark.parametrize("parallax", [False, True], ids=["no-parallax", "parallax"])
+def test_t2a_the_native_physical_pose_comes_from_the_circles_and_the_producer_s_rays(parallax):
+    """F (T2a): at a tilted pose (chi 90.6 degrees, orientation 2) and two incidences, a corrected native frame's
+    horizon, G and f equal the oracle's from an independently built circle normal and the producer's own pixel rays,
+    rtol 1e-12 for nonzero G and f; the oracle's ray frame is first checked against pyFAI's fiber q_oop at the
+    pyFAI angles of that normal (the theta and tilt parameters the frame records, not the physical incidence)."""
+    import numpy as np
+    import pyFAI.units as U
+    from xrd_tools.integrate import pyfai_numexpr
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    from xrd_tools.integrate.multi import _corrected_frame
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                  corrections=_acquisition_spec())
+    integrators = list(_arm_series((1.0, 1.5), (0.5, 1.0)))
+    for integrator, eta in zip(integrators, (0.3, 0.5)):
+        if parallax:
+            integrator.enable_parallax(True, sensor_material="Si", sensor_thickness=320e-6)
+        shape = tuple(integrator.detector.shape)
+        metadata = {"eta": eta, "chi": 90.6}
+        normal = _circle_normal(0.0, eta, 90.6, 0.0)
+        np.testing.assert_allclose(gi.normal(metadata), normal, rtol=0, atol=1e-15)
+        theta, tilt = gi.pyfai_angles(gi.normal(metadata))
+        assert abs(abs(tilt) - 0.6) < 0.01  # a tilted pose: pyFAI's tilt parameter
+        horizon, optical, footprint, rays, incidence = _independent_terms(gi.corrections, integrator, normal, shape)
+        assert 0 < np.count_nonzero(horizon) < horizon.size  # the frame straddles the sample horizon
+        # the oracle's ray frame against pyFAI's own fiber route: q_oop = k0 (k_out - k_in).n
+        fiber = _fiber_from_integrator(integrator, incident_angle=theta, tilt_angle=tilt, sample_orientation=2)
+        q_oop = np.asarray(fiber.array_from_unit(shape, "center", U.get_unit_fiber(
+            "qoop_A^-1", incident_angle=np.radians(theta), tilt_angle=np.radians(tilt), sample_orientation=2),
+            scale=True))
+        k0 = 2 * np.pi / (integrator.wavelength * 1e10)
+        k_out = rays / np.linalg.norm(rays, axis=-1, keepdims=True)
+        np.testing.assert_allclose(k0 * (k_out @ normal + np.sin(incidence)), q_oop, rtol=0, atol=1e-8)
+        flat, monitor, mask, terms = _corrected_frame(
+            gi.corrections, integrator, shape, (theta, tilt), gi.normal(metadata), None, flat=None, monitor=2.0,
+            mask=None, lock=pyfai_numexpr.PYFAI_NUMEXPR_LOCK)
+        assert terms.theta_deg == theta and terms.tilt_deg == tilt
+        assert terms.incidence_rad == pytest.approx(incidence, rel=1e-12, abs=0)
+        np.testing.assert_array_equal(terms.horizon, horizon)
+        np.testing.assert_allclose(terms.optical[~horizon], optical[~horizon], rtol=1e-12, atol=0)
+        assert terms.footprint_factor == pytest.approx(footprint, rel=1e-12, abs=0) and footprint > 1
+        assert monitor == pytest.approx(2.0 * footprint, rel=1e-15, abs=0)
+        np.testing.assert_allclose(flat[~mask], terms.optical[~mask], rtol=0, atol=0)  # G alone, no user flat
+        assert np.all(mask[horizon])  # the horizon left out of every pass
+
+
+def _stitch_two_frames(spec, *, normalization, frames=((1.0, 0.5, 0.3), (1.6, 0.9, 0.5)), flat=None, cuts=("q_oop",)):
+    """A two-frame native GI Stitch 1D (del, nu, eta per frame) with corrections ``spec`` (None: none), through the
+    streaming entry the Stitch operation runs, and the frames' integrators."""
+    import numpy as np
+    from xrd_tools.integrate.multi import stitch_1d_streaming
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+    gi = StitchGI(cuts=cuts, incidence_motor="eta", tilt_motor="chi", sample_orientation=2, corrections=spec,
+                  oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+    normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in frames]
+    angles = [gi.pyfai_angles(normal) for normal in normals]
+    rng = np.random.default_rng(17)
+    shape = tuple(next(iter(series)).detector.shape)
+    images = [rng.uniform(20.0, 80.0, shape) for _ in frames]
+    out = stitch_1d_streaming(images, len(frames), series.__iter__, npt=48, radial_range=(0.2, 3.0),
+                              correct_solid_angle=True, polarization_factor=0.99, normalization=normalization,
+                              flat=flat, gi=gi, gi_angles=angles, gi_normals=normals, method="full")
+    return out, images, list(series), gi, angles, normals
+
+
+def _merged_sums(spec, normalization, frames=((1.0, 0.5, 0.3), (1.6, 0.9, 0.5))):
+    """The producer's raw merged pyFAI result for ``_stitch_two_frames``' Stitch (the same frames and images)."""
+    import numpy as np
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+    gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2, corrections=spec,
+                  oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+    normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in frames]
+    rng = np.random.default_rng(17)
+    shape = tuple(next(iter(series)).detector.shape)
+    images = [rng.uniform(20.0, 80.0, shape) for _ in frames]
+    return _streaming_multigeometry(
+        images, len(frames), series.__iter__, mode="1d", npt_rad=48, npt_azim=1, unit="q_A^-1", method="full",
+        radial_range=(0.2, 3.0), azimuth_range=None, mask=None, normalization=normalization,
+        correct_solid_angle=True, error_model=None, polarization_factor=0.99, gi=gi,
+        gi_angles=[gi.pyfai_angles(normal) for normal in normals], gi_normals=normals)
+
+
+def test_t2b_native_f_and_g_enter_each_frame_once_numerator_denominator_and_ratio():
+    """F (T2b, native MultiGeometry and its fiber cut): two frames sharing bins, unequal monitors (1.0, 2.5) and
+    footprints (incidence about 0.3 and 0.5 degrees), a nonconstant G and pixels below each frame's horizon: the
+    merged numerator, denominator and their ratio equal, bin for bin, the sums of per-frame pyFAI passes given flat G,
+    the monitor times f and the horizon left out (the cut likewise with its fiber pass)."""
+    import numpy as np
+    from pyFAI.multi_geometry import MultiGeometry
+    from xrd_tools.integrate.detector_mask import mask_with_detector
+    from xrd_tools.integrate.multi import _gi_frame_sums, gi_cut_result
+    spec = _acquisition_spec()
+    monitors = (1.0, 2.5)
+    (result, diagnostics, cuts), images, integrators, gi, angles, normals = _stitch_two_frames(
+        spec, normalization=list(monitors))
+    signal = normalization = 0.0
+    cut_parts = []
+    factors = []
+    for image, integrator, monitor, angle, normal in zip(images, integrators, monitors, angles, normals):
+        shape = image.shape
+        horizon, optical, footprint, _rays, _incidence = _independent_terms(spec, integrator, normal, shape)
+        assert np.ptp(optical[~horizon]) > 0 and np.any(horizon)
+        factors.append(footprint)
+        mask = np.asarray(mask_with_detector(integrator, horizon), dtype=bool)
+        part = MultiGeometry([integrator], unit="q_A^-1", radial_range=(0.2, 3.0), azimuth_range=None,
+                             threadpoolsize=0).integrate1d(
+            [image], 48, correctSolidAngle=True, polarization_factor=0.99, normalization_factor=[monitor * footprint],
+            lst_mask=[mask], lst_flat=[optical], method="full")
+        signal = signal + np.asarray(part.sum_signal)
+        normalization = normalization + np.asarray(part.sum_normalization)
+        cut_parts.append(_gi_frame_sums(integrator, image, angle, gi, {"q_ip": gi.ip_range, "q_oop": gi.oop_range},
+                                        48, mask=mask, correct_solid_angle=True, polarization_factor=0.99,
+                                        dark=None, flat=optical, monitor=monitor * footprint)[0])
+        integrator.reset(collect_garbage=False)
+    assert factors[0] != pytest.approx(factors[1], rel=1e-3)  # unequal footprints
+    occupied = normalization > 0
+    # the producer's raw merged sums (its pyFAI result, the one stitch_1d_streaming publishes from), then the ratio
+    raw, _gi_totals, _profile = _merged_sums(spec, list(monitors))
+    np.testing.assert_allclose(np.asarray(raw.sum_signal), signal, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(np.asarray(raw.sum_normalization), normalization, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(diagnostics.normalization, normalization, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(np.asarray(result.intensity)[occupied], signal[occupied] / normalization[occupied],
+                               rtol=1e-6, atol=0)  # the published intensity is pyFAI's float32
+    totals = [sum(part[i] for part in cut_parts) for i in range(3)] + [cut_parts[0][3]]
+    expected, expected_diagnostics = gi_cut_result(totals, "qoop_A^-1")
+    (cut, cut_diagnostics), = cuts
+    np.testing.assert_allclose(cut_diagnostics.normalization, expected_diagnostics.normalization, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(cut.intensity, expected.intensity, rtol=1e-12, atol=0, equal_nan=True)
+
+
+def test_t2b_native_footprint_only_keeps_the_mask_and_corrections_off_keep_the_bytes():
+    """F (footprint only) and P (off): a footprint-only spec divides each frame by its own f without masking a pixel
+    (the uncorrected run with each monitor times f, bit for bit); an inactive spec is the uncorrected run's bytes."""
+    import numpy as np
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    plain, *_ = _stitch_two_frames(None, normalization=[1.0, 2.5])
+    off, *_ = _stitch_two_frames(GICorrections(), normalization=[1.0, 2.5])
+    for mine, theirs in zip((off[0].intensity, off[1].normalization, off[1].coverage),
+                            (plain[0].intensity, plain[1].normalization, plain[1].coverage)):
+        np.testing.assert_array_equal(mine, theirs)
+    footprint = GICorrections(footprint=Footprint("unbounded"))
+    (result, diagnostics, _), _images, _integrators, gi, _angles, normals = _stitch_two_frames(
+        footprint, normalization=[1.0, 2.5])
+    f = [footprint.footprint.factor(float(np.arcsin(-normal[1]))) for normal in normals]
+    scaled, *_ = _stitch_two_frames(None, normalization=[1.0 * f[0], 2.5 * f[1]])
+    np.testing.assert_array_equal(diagnostics.coverage, scaled[1].coverage)  # the same pixels
+    np.testing.assert_allclose(result.intensity, scaled[0].intensity, rtol=1e-12, atol=0, equal_nan=True)
+
+
+def test_t2b_native_a_newly_invalid_weight_on_an_eligible_pixel_refuses(monkeypatch):
+    """F (T2b): a G that is not finite on a pixel still eligible refuses the Stitch before it merges anything."""
+    import numpy as np
+    from xrd_tools.corrections import grazing
+    original = grazing.film_field_factor
+
+    def poisoned(*args, **kwargs):
+        values = np.array(original(*args, **kwargs), dtype=np.float64)
+        values.flat[0] = np.nan
+        return values
+    monkeypatch.setattr(grazing, "film_field_factor", poisoned)
+    with pytest.raises(ValueError, match="nonpositive or not finite"):
+        _stitch_two_frames(_acquisition_spec(), normalization=[1.0, 2.5])
+
+
+def test_t2b_native_corrected_frame_workers_merge_the_same_bytes_as_one():
+    """F (T2b): with corrections, frames integrated on two worker threads (each building its own terms) merge, bit for
+    bit, the sums one worker merges (the frame workers' contract, ``_streaming_multigeometry``)."""
+    import numpy as np
+    from xrd_tools.integrate import multi
+    spec = _acquisition_spec()
+    frames = ((1.0, 0.5, 0.3), (1.6, 0.9, 0.5), (2.2, 1.3, 0.4))
+    one = _merged_sums(spec, [1.0, 2.5, 1.7], frames=frames)
+    original = multi._streaming_multigeometry
+
+    def two_workers(*args, **kwargs):
+        return original(*args, **{**kwargs, "workers": 2})
+    try:
+        multi._streaming_multigeometry = two_workers
+        two = _merged_sums(spec, [1.0, 2.5, 1.7], frames=frames)
+    finally:
+        multi._streaming_multigeometry = original
+    for name in ("sum_signal", "sum_normalization", "count"):
+        np.testing.assert_array_equal(getattr(two[0], name), getattr(one[0], name))
+    for mine, theirs in zip(two[1][0][:3], one[1][0][:3]):
+        np.testing.assert_array_equal(mine, theirs)

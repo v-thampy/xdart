@@ -1225,12 +1225,7 @@ def gi_frame_terms(
     if not (np.isfinite(theta) and np.isfinite(tilt)):
         raise _optics_error("the GI incidence and tilt must be finite")
     incidence = physical_incidence(theta, tilt)
-    if (spec.needs_exit_angles or spec.footprint.model == "unbounded") and not (0.0 < incidence < np.pi / 2.0):
-        raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie strictly between 0 and "
-                            "90 degrees for a GI correction")
-    if spec.footprint.model == "finite" and not (0.0 <= incidence < np.pi / 2.0):
-        raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie from 0 up to 90 degrees "
-                            "for the finite footprint")
+    _check_incidence(spec, incidence)
     if spec.needs_exit_angles and validate_gi_exit_angle_convention(exit_angle_convention) != GI_EXIT_ANGLE_CONVENTION:
         raise ValueError("GI corrections need the current exit-angle convention; a result on the legacy exit-angle "
                          "convention cannot take Fresnel, absorption or refraction")
@@ -1242,9 +1237,7 @@ def gi_frame_terms(
     energy = 1.239841984e-6 / wavelength if energy_eV is None else float(energy_eV)
     if not (np.isfinite(energy) and energy > 0.0):
         raise _optics_error("the frame's X-ray energy must be finite and positive")
-    footprint = spec.footprint.factor(incidence)
-    horizon = optical = None
-    below = 0
+    exit_angle = None
     # Only pyFAI's pose reset and unit read (and the frame's optics lookup) take the caller's geometry lock: the field
     # evaluation, the cost of a variable-angle frame, runs concurrently across workers.
     with lock:
@@ -1260,6 +1253,30 @@ def gi_frame_terms(
     if spec.needs_exit_angles:
         exit_angle = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt, wavelength_m=wavelength)
         del q_oop
+    return _frame_terms(spec, theta_deg=theta_deg, tilt_deg=tilt_deg, incidence=incidence, exit_angle=exit_angle,
+                        energy=energy, film=film, substrate=substrate, shape=tuple(shape), role=role)
+
+
+def _check_incidence(spec: GICorrections, incidence: float) -> None:
+    """Refuse a physical incidence the spec's factors do not hold at."""
+    if (spec.needs_exit_angles or spec.footprint.model == "unbounded") and not (0.0 < incidence < np.pi / 2.0):
+        raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie strictly between 0 and "
+                            "90 degrees for a GI correction")
+    if spec.footprint.model == "finite" and not (0.0 <= incidence < np.pi / 2.0):
+        raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie from 0 up to 90 degrees "
+                            "for the finite footprint")
+
+
+def _frame_terms(spec: GICorrections, *, theta_deg: float, tilt_deg: float, incidence: float,
+                 exit_angle: np.ndarray | None, energy: float, film: Any, substrate: Any, shape: tuple[int, ...],
+                 role: str) -> GIFrameTerms:
+    """One frame's terms from its physical incidence and per-pixel physical exit angles (None without exit angles):
+    the footprint factor, the horizon (exit angle at or below 0, or at or above 90 degrees) and the optical factor
+    above it. ``exit_angle`` is consumed (freed here)."""
+    footprint = spec.footprint.factor(incidence)
+    horizon = optical = None
+    below = 0
+    if spec.needs_exit_angles:
         horizon = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2.0)
         below = int(np.count_nonzero(horizon))
         if spec.optical:
@@ -1285,6 +1302,60 @@ def gi_frame_terms(
     return GIFrameTerms(theta_deg=float(theta_deg), tilt_deg=float(tilt_deg), incidence_rad=incidence,
                         energy_eV=energy, film=film, substrate=substrate, footprint_factor=footprint,
                         horizon=horizon, optical=optical, depth_1e_m=depth, below_horizon_pixels=below)
+
+
+def gi_frame_terms_from_rays(
+    spec: GICorrections,
+    rays: np.ndarray | None,
+    normal: np.ndarray,
+    beam: np.ndarray,
+    *,
+    theta_deg: float,
+    tilt_deg: float,
+    energy_eV: float,
+    shape: tuple[int, ...] | None = None,
+    role: str = "stitch",
+    geometry_lock: Any = None,
+) -> GIFrameTerms:
+    """One frame's terms from its own geometry (DESIGN 3.0: a native Stitch's or RSM's adapter uses the ray and the
+    surface normal of its configured circles): ``rays`` (..., 3) are the pixels' scattered directions from the sample
+    (any length), ``normal`` the unit surface normal and ``beam`` the incident direction, in one lab frame. The
+    physical incidence is asin(-k_in.n), each pixel's physical exit asin(k_out.n); ``theta_deg`` and ``tilt_deg`` are
+    the pose parameters the frame records beside them (pyFAI's, for its fiber outputs). A spec without exit angles
+    (footprint only) takes ``rays`` None and the frame's ``shape``. The optics lookup takes ``geometry_lock``."""
+    from contextlib import nullcontext  # noqa: PLC0415
+
+    from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
+    normal = np.asarray(normal, dtype=np.float64)
+    beam = np.asarray(beam, dtype=np.float64)
+    if normal.shape != (3,) or beam.shape != (3,) or not (np.all(np.isfinite(normal)) and np.all(np.isfinite(beam))):
+        raise _optics_error("the surface normal and the beam must be finite 3-vectors")
+    normal = normal / float(np.linalg.norm(normal))
+    beam = beam / float(np.linalg.norm(beam))
+    incidence = float(np.arcsin(np.clip(-float(beam @ normal), -1.0, 1.0)))
+    _check_incidence(spec, incidence)
+    energy = float(energy_eV)
+    if not (np.isfinite(energy) and energy > 0.0):
+        raise _optics_error("the frame's X-ray energy must be finite and positive")
+    if rays is None:
+        if spec.needs_exit_angles or shape is None:
+            raise ValueError("exit angles need the pixel rays; a footprint-only frame needs its shape")
+        shape = tuple(int(n) for n in shape)
+    else:
+        rays = np.asarray(rays, dtype=np.float64)
+        if rays.ndim < 2 or rays.shape[-1] != 3:
+            raise ValueError("pixel rays must be (..., 3)")
+        shape = tuple(rays.shape[:-1])
+    with nullcontext() if geometry_lock is None else geometry_lock:
+        film = None if spec.film is None else optical_constants(spec.film, energy)
+        substrate = None if spec.substrate is None else optical_constants(spec.substrate, energy)
+    exit_angle = None
+    if spec.needs_exit_angles:
+        projection = rays @ normal
+        projection /= np.sqrt(np.einsum("...i,...i->...", rays, rays))
+        exit_angle = np.arcsin(np.clip(projection, -1.0, 1.0), out=projection)
+    return _frame_terms(spec, theta_deg=theta_deg, tilt_deg=tilt_deg, incidence=incidence, exit_angle=exit_angle,
+                        energy=energy, film=film, substrate=substrate, shape=shape, role=role)
 
 
 def corrected_weight_faults(user_flat: np.ndarray | None, composed: np.ndarray) -> np.ndarray:
@@ -1316,6 +1387,7 @@ __all__ = [
     "Footprint",
     "GICorrections",
     "GIFrameTerms",
+    "gi_frame_terms_from_rays",
     "GI_CORRECTIONS_SCHEMA",
     "GI_REFRACTION_CONVENTION",
     "refracted_normal_sine",

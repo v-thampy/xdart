@@ -253,6 +253,51 @@ def _preview_bin_centres(bounds, count):
     return np.linspace(lower + half_step, upper - half_step, count)
 
 
+#: The incident beam in psic's surface lab frame (``StitchGI.normal``'s: x up, y along the beam, z horizontal).
+_PSIC_BEAM = np.array((0.0, 1.0, 0.0))
+
+
+def _psic_rays(integrator, shape, lock):
+    """Each pixel's scattered direction from the sample in psic's surface lab frame, from the producer's own positions
+    (pyFAI's lab frame: z along the beam, y along the detector rows, x along its columns; the rows run along psic's x+
+    and the columns along its z-, ``stitch_gi``'s native detector frame). pyFAI's sensor parallax evaluates NumExpr:
+    it takes ``lock``."""
+    from contextlib import nullcontext
+    with lock if getattr(integrator, "_parallax", None) is not None else nullcontext():
+        positions = np.asarray(integrator.position_array(tuple(shape), corners=False), dtype=np.float64)
+    rays = np.empty(positions.shape, dtype=np.float64)
+    rays[..., 0] = positions[..., 1]
+    rays[..., 1] = positions[..., 0]
+    np.negative(positions[..., 2], out=rays[..., 2])
+    return rays
+
+
+def _corrected_frame(spec, integrator, shape, angles, normal, energy_eV, *, flat, monitor, mask, lock):
+    """A corrected native Stitch frame's inputs to each of its passes (GI-CORRECTIONS-1222 T2b): the transient flat
+    times G, the monitor times f, and the mask with the horizon left out (it already holds the detector's), from the
+    frame's own surface normal and pixel rays (T2a); and the frame's terms. Typed optics at the acquisition energy
+    bind at the frame's (``energy_eV``, else its wavelength's)."""
+    from xrd_tools.corrections.grazing import compose_corrected_flat, gi_frame_terms_from_rays
+    energy = float(energy_eV) if energy_eV is not None else 1.239841984e-6 / float(integrator.wavelength)
+    bound = spec.bound(energy) if spec.needs_reference_energy else spec
+    rays = _psic_rays(integrator, shape, lock) if bound.needs_exit_angles else None
+    terms = gi_frame_terms_from_rays(bound, rays, normal, _PSIC_BEAM, theta_deg=float(angles[0]),
+                                     tilt_deg=float(angles[1]), energy_eV=energy, shape=tuple(shape),
+                                     geometry_lock=lock)
+    del rays
+    frame_mask = mask
+    if terms.horizon is not None:
+        # a new array: pyFAI's engines take writable buffers, and the terms' horizon is read-only
+        frame_mask = np.asarray(mask_with_detector(
+            integrator, terms.horizon.copy() if mask is None else np.logical_or(mask, terms.horizon)), dtype=bool)
+    frame_flat = flat
+    if terms.optical is not None:
+        eligible = np.ones(tuple(shape), dtype=bool) if frame_mask is None else ~frame_mask
+        # writable for pyFAI's splitting engines (G alone is the terms' read-only map)
+        frame_flat = writable_for_pyfai(compose_corrected_flat(flat, terms.optical, eligible))
+    return frame_flat, float(monitor) * float(terms.footprint_factor), frame_mask, terms
+
+
 def _streaming_multigeometry(
     images: Iterable[np.ndarray],
     image_count: int,
@@ -285,6 +330,8 @@ def _streaming_multigeometry(
     progress: Callable[[int], object] | None = None,
     support: Any = None,
     preview: StitchPreviewStream | None = None,
+    gi_normals: Sequence[np.ndarray] | None = None,
+    optics_energy_eV: float | None = None,
 ):
     """Returns (pyFAI's merged result, each GI cut's [signal, normalization, count, axis] in the plan's
     order, or () without GI, and with ``profile_npt`` beside a 2-D map pyFAI's merged I(q) over every χ,
@@ -300,7 +347,13 @@ def _streaming_multigeometry(
     The profile is integrated in the same pass as the map, from the same frame and integrator, whose
     geometry pyFAI computes once for both (one pass instead of two: the frames are read and the
     integrators built once). It takes the map's unit and radial range, or with ``profile_unit`` its own
-    unit and ``profile_radial_range`` (None: its frames' extent), as Int's 1-D and 2-D integrations do."""
+    unit and ``profile_radial_range`` (None: its frames' extent), as Int's 1-D and 2-D integrations do.
+
+    A GI value with corrections (``gi.corrections``, Int's ``GICorrections``) corrects every pass of every frame once
+    (GI-CORRECTIONS-1222 T2a, T2b): ``gi_normals`` are the frames' surface normals in psic's lab frame
+    (``StitchGI.normal``), the physical angles their dot products with the pixel rays; each pass takes the transient
+    flat times G, the monitor times f and the horizon left out. ``optics_energy_eV``: the optics' energy (None: each
+    frame's wavelength's)."""
     from pyFAI.multi_geometry import MultiGeometry
 
     pyfai_numexpr.guard_result_means()
@@ -330,6 +383,9 @@ def _streaming_multigeometry(
     if gi is not None and (gi_angles is None or len(gi_angles) != image_count
                            or (mode == "2d" and (profile_npt is None or gi_map_npt is None))):
         raise ValueError("a GI cut needs one (incidence, tilt) per frame, and in 2-D I(q) and the GI map")
+    spec = None if gi is None else getattr(gi, "corrections", None)
+    if spec is not None and (gi_normals is None or len(gi_normals) != image_count):
+        raise ValueError("a corrected GI Stitch needs each frame's surface normal")
     if profile_npt is not None and (mode != "2d" or type(profile_npt) is not int or profile_npt < 1):
         raise ValueError("an I(q) profile goes beside a 2-D Stitch, with a positive point count")
     if profile_azimuth_range is not None and profile_npt is None:
@@ -446,6 +502,13 @@ def _streaming_multigeometry(
             if error_model == "poisson" and frame_dark is not None:
                 variance = np.maximum(image, 1.0) if variance is None else variance.copy()
                 variance += np.clip(frame_dark, 0.0, None)
+            terms = None
+            static_mask = frame_mask  # the operation's mask with the detector's and the invalid flat/dark pixels
+            frame_flat, pass_monitor = flat, monitor  # every pass's; the frame screen keeps the raw monitor
+            if spec is not None:
+                frame_flat, pass_monitor, frame_mask, terms = _corrected_frame(
+                    spec, integrator, image.shape, gi_angles[index], gi_normals[index], optics_energy_eV,
+                    flat=flat, monitor=monitor, mask=frame_mask, lock=numexpr_lock)
             if polarization_factor is not None:
                 # the integrations' one numexpr use: pyFAI keeps the array on the integrator, and both
                 # integrations below take this one
@@ -466,9 +529,9 @@ def _streaming_multigeometry(
                     error_model=error_model if variance is None else None,
                     lst_variance=None if variance is None else [variance],
                     polarization_factor=polarization_factor,
-                    normalization_factor=[monitor],
+                    normalization_factor=[pass_monitor],
                     lst_mask=None if frame_mask is None else [frame_mask],
-                    lst_flat=None if flat is None else [flat],
+                    lst_flat=None if frame_flat is None else [frame_flat],
                     method=method,
                 )
                 current_shape = (npt_rad,)
@@ -481,9 +544,9 @@ def _streaming_multigeometry(
                     error_model=error_model if variance is None else None,
                     lst_variance=None if variance is None else [variance],
                     polarization_factor=polarization_factor,
-                    normalization_factor=[monitor],
+                    normalization_factor=[pass_monitor],
                     lst_mask=None if frame_mask is None else [frame_mask],
-                    lst_flat=None if flat is None else [flat],
+                    lst_flat=None if frame_flat is None else [frame_flat],
                     method=method,
                 )
                 current_shape = (npt_azim, npt_rad)
@@ -500,9 +563,9 @@ def _streaming_multigeometry(
                     error_model=error_model if variance is None else None,
                     lst_variance=None if variance is None else [variance],
                     polarization_factor=polarization_factor,
-                    normalization_factor=[monitor],
+                    normalization_factor=[pass_monitor],
                     lst_mask=None if frame_mask is None else [frame_mask],
-                    lst_flat=None if flat is None else [flat],
+                    lst_flat=None if frame_flat is None else [frame_flat],
                     method=method,
                 )
                 if any(np.asarray(values).shape != (profile_npt,)
@@ -538,15 +601,15 @@ def _streaming_multigeometry(
                         integrator, image, gi_angles[index], gi, gi_bins,
                         npt_rad if mode == "1d" else profile_npt,
                         mask=frame_mask, correct_solid_angle=correct_solid_angle,
-                        polarization_factor=polarization_factor, dark=frame_dark, flat=flat, monitor=monitor,
-                        map_npt=gi_map_npt)
+                        polarization_factor=polarization_factor, dark=frame_dark, flat=frame_flat,
+                        monitor=pass_monitor, map_npt=gi_map_npt)
             total = None
             if frame_screen is not None:
                 # Whole-frame monitor-normalised total over valid pixels: the
                 # in-range signal legitimately shrinks at the output range edges.
                 valid = np.isfinite(image) & (image >= 0)
-                if frame_mask is not None:
-                    valid &= ~frame_mask
+                if static_mask is not None:  # the uncorrected frame's: the horizon is no dropped-frame evidence
+                    valid &= ~static_mask
                 signal = float(image[valid].sum())
                 if frame_dark is not None:
                     # A dropped frame on a detector with a pedestal still holds the dark.
@@ -554,8 +617,11 @@ def _streaming_multigeometry(
                 total = (float('nan') if statistics is not None and not statistics.exposure_multiplier
                          else signal / monitor)
             # the geometric pose only (the operation's mask with the detector's), never value-invalid pixels
+            # with corrections, the geometric horizon too: the producer's admitted detector and horizon mask (T4)
+            horizon = None if terms is None else terms.horizon
             member = (None if support is None or (mode == "2d" and profile_npt is None)
-                      else support.pose(integrator, mask))
+                      else support.pose(integrator, mask if horizon is None else
+                                        horizon if mask is None else np.logical_or(mask, horizon)))
             return (result, profile, gi_part, total, np.asarray(result.radial, dtype=float),
                     np.asarray(result.azimuthal, dtype=float) if mode == "2d" else None, member)
         finally:
@@ -816,6 +882,8 @@ def stitch_1d_streaming(
     azimuth_range: tuple[float, float] | None = None,
     support: Any = None,
     preview: StitchPreviewStream | None = None,
+    gi_normals: Sequence[np.ndarray] | None = None,
+    optics_energy_eV: float | None = None,
 ) -> tuple[IntegrationResult1D, StitchDiagnostics,
            tuple[tuple[IntegrationResult1D, StitchDiagnostics], ...]]:
     """Sequential MultiGeometry merge that retains only one detector frame per worker
@@ -849,6 +917,8 @@ def stitch_1d_streaming(
         flat_min_fraction=flat_min_fraction,
         gi=gi,
         gi_angles=gi_angles,
+        gi_normals=gi_normals,
+        optics_energy_eV=optics_energy_eV,
         workers=workers,
         progress=progress,
         support=support,
@@ -990,6 +1060,8 @@ def stitch_2d_with_1d_streaming(
     azimuth_range_1d: tuple[float, float] | None = None,
     support: Any = None,
     preview: StitchPreviewStream | None = None,
+    gi_normals: Sequence[np.ndarray] | None = None,
+    optics_energy_eV: float | None = None,
 ) -> tuple:
     """The 2-D map and I(q) beside it, as an Int 2D record holds them, from one pass over the frames:
     the map as :func:`stitch_2d_streaming` makes it, and I(q) over every χ in ``npt_1d`` bins as
@@ -1024,6 +1096,8 @@ def stitch_2d_with_1d_streaming(
         profile_npt=npt_1d,
         gi=gi,
         gi_angles=gi_angles,
+        gi_normals=gi_normals,
+        optics_energy_eV=optics_energy_eV,
         gi_map_npt=None if gi is None else (npt_rad, npt_azim),
         profile_unit=unit_1d,
         profile_radial_range=radial_range_1d,

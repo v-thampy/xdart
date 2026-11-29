@@ -840,7 +840,7 @@ def run_stitch(
                 unit=plan.unit, radial_range=plan.radial_range,
                 azimuth_range=plan.azimuth_range)
         elif plan.mode == "2d" and plan.streaming_multigeometry:
-            gi_angles = _stitch_gi_angles(plan, src, labels)
+            gi_angles, gi_normals = _stitch_gi_poses(plan, src, labels)
             own_map = plan.stitch_profile and plan.map_unit is not None  # else I(q) shares the map's axis
             arguments = dict(
                 npt_rad=plan.npt_rad_2d, npt_azim=plan.npt_azim_2d,
@@ -853,7 +853,7 @@ def run_stitch(
             if plan.stitch_profile:
                 payload, auxiliary, *profile, gi_cuts, gi_map = stitch_2d_with_1d_streaming(
                     _iter_images(report=False), len(labels), integrator_series.__iter__, npt_1d=plan.npt_1d,
-                    gi=plan.stitch_gi, gi_angles=gi_angles, workers=workers, progress=merged,
+                    gi=plan.stitch_gi, gi_angles=gi_angles, gi_normals=gi_normals, workers=workers, progress=merged,
                     support=angular_support,
                     **(dict(unit_1d=plan.unit, radial_range_1d=plan.radial_range) if own_map else {}),
                     **_chi_window(plan, "azimuth_range_1d"),
@@ -873,13 +873,14 @@ def run_stitch(
                 mask=plan.mask, normalization=normalization, **extra)
             auxiliary = None
         elif plan.streaming_multigeometry:
-            gi_angles = _stitch_gi_angles(plan, src, labels)
+            gi_angles, gi_normals = _stitch_gi_poses(plan, src, labels)
             payload, auxiliary, gi_cuts = stitch_1d_streaming(
                 _iter_images(report=False), len(labels), integrator_series.__iter__,
                 npt=plan.npt_1d, unit=plan.unit, method=plan.method,
                 radial_range=plan.radial_range,
                 mask=plan.mask, normalization=normalization,
-                frame_screen=frame_screen, preview=preview, gi=plan.stitch_gi, gi_angles=gi_angles, workers=workers,
+                frame_screen=frame_screen, preview=preview, gi=plan.stitch_gi, gi_angles=gi_angles,
+                gi_normals=gi_normals, workers=workers,
                 progress=merged, support=angular_support, **_chi_window(plan, "azimuth_range"), **corrections,
             )
         else:
@@ -1013,14 +1014,15 @@ def run_stitch(
     )
 
 
-def _stitch_gi_angles(plan, src, labels):
-    """Every frame's pyFAI incidence and tilt, from psic's circles (None without GI)."""
+def _stitch_gi_poses(plan, src, labels):
+    """Every frame's pyFAI incidence and tilt and its surface normal in psic's lab frame, from psic's circles
+    ((None, None) without GI); the normals drive a corrected Stitch's physical angles (GI-CORRECTIONS-1222 T2a)."""
     gi = plan.stitch_gi
     if gi is None:
-        return None
+        return None, None
     series = {name: _metadata_series(src, labels, name) for name in gi.metadata_names()}
-    return [gi.pyfai_angles(gi.normal({name: values[i] for name, values in series.items()}))
-            for i in range(len(labels))]
+    normals = [gi.normal({name: values[i] for name, values in series.items()}) for i in range(len(labels))]
+    return [gi.pyfai_angles(normal) for normal in normals], normals
 
 
 @dataclass(frozen=True, slots=True)
