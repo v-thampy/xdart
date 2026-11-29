@@ -118,3 +118,21 @@ def test_i14_the_gi_facts_never_become_frame_metadata(tmp_path):
         scan_data = handle["entry"].get("scan_data")
         names = () if scan_data is None else tuple(scan_data)
     assert not [name for name in names if str(name).startswith("GI ")]
+
+
+@pytest.mark.parametrize(("error", "code"), [(OSError("gone"), "SOURCE_REVISION_CHANGED"),
+                                             (KeyError("film_delta"), "METADATA_GI_RECORD_INVALID")])
+def test_i14_a_record_read_failure_refuses_the_table(tmp_path, monkeypatch, error, code):
+    """F: the record's read failing (the file gone or changed, or a broken record) refuses the table with a code,
+    never escaping the operation."""
+    from xrd_tools.analysis.scan_operations import AnalysisDisposition, MetadataTablePlan, run_metadata_table
+    from xrd_tools.core.scan import SourceKind, SourceSpec
+    from xrd_tools.sources.nexus import ProcessedNexusSource
+    path = tmp_path / "corrected.nexus"
+    assert not _write(path, _plan(_spec())).failed
+
+    def fail(_self):
+        raise error
+    monkeypatch.setattr(ProcessedNexusSource, "gi_record", fail)
+    table = run_metadata_table(MetadataTablePlan(SourceSpec(path, SourceKind.PROCESSED_NEXUS)))
+    assert table.disposition is AnalysisDisposition.REFUSED and table.code == code

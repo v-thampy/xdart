@@ -1261,7 +1261,9 @@ def _gi_record_catalog(snapshot: "_Snapshot", catalog) -> tuple[tuple[str, tuple
     from xrd_tools.io.gi_record import GIRecordError  # noqa: PLC0415
     try:
         record = reader()
-    except GIRecordError as error:
+    except OSError as error:  # the file the table just read no longer opens: it changed under the table
+        raise _Refusal("SOURCE_REVISION_CHANGED", (str(error),)) from error
+    except (GIRecordError, KeyError, ValueError, TypeError) as error:
         raise _Refusal("METADATA_GI_RECORD_INVALID", (str(error),)) from error
     if record is None:
         return ()
