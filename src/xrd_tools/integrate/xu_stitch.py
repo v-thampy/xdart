@@ -865,7 +865,8 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
     if excluded is not None and not low <= high:
         raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
                                      "no pixel of the corrected Stitch is admitted at any of its frames: check the "
-                                     "incidence, the masks and the windows")
+                                     "incidence, the masks, the windows and the calibration's camera (a detector "
+                                     "calibrated with another camera reads turned about the beam)")
     return low, high
 
 
@@ -1992,7 +1993,8 @@ def run_xu_hist_stitch_1d(
             # authored ranges skip the Auto scouts' refusal: a corrected Stitch nothing reached is named here too (T5)
             raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
                                          "no pixel of the corrected Stitch is admitted at any of its frames: check the "
-                                         "incidence, the masks and the windows")
+                                         "incidence, the masks, the windows and the calibration's camera (a "
+                                         "detector calibrated with another camera reads turned about the beam)")
         effective_projection = geometry.projection
     if runtime_owner.execution_record is None:
         raise XuStitchScienceRefused(

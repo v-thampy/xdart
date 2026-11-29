@@ -210,7 +210,8 @@ def _resolve_streaming_ranges(
     if excluded is not None and (radial_range is None and radial_min > radial_max
                                  or azimuth_range is None and azimuth_min > azimuth_max):
         raise ValueError("no pixel of the corrected Stitch is admitted at any of its frames: check the incidence, the "
-                         "masks and the windows")
+                         "masks, the windows and the calibration's camera (a detector calibrated with another camera "
+                         "reads turned about the beam)")
     if any(
         not math.isfinite(value)
         for value in (*resolved_radial, *resolved_azimuth)
@@ -928,7 +929,8 @@ def _streaming_multigeometry(
     if excluded is not None and not float(np.nansum(np.asarray(sums.result.count, dtype=np.float64))) > 0:
         # authored ranges skip the Auto scouts' refusal: a corrected Stitch nothing reached is named here too (T5)
         raise ValueError("no pixel of the corrected Stitch is admitted at any of its frames: check the incidence, the "
-                         "masks and the windows")
+                         "masks, the windows and the calibration's camera (a detector calibrated with another camera "
+                         "reads turned about the beam)")
     return sums.result, () if sums.gi is None else tuple(sums.gi), sums.profile
 
 

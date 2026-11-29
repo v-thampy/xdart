@@ -1930,5 +1930,41 @@ def test_t5_an_all_below_corrected_gi_stitch_with_every_range_authored_refuses_b
     terminal = run_stitch_operation(request).terminal
     assert terminal.disposition in (ModuleDisposition.FAILED, ModuleDisposition.REFUSED), terminal
     assert "no pixel of the corrected Stitch is admitted at any of its frames" in str(terminal.diagnostic)
+    assert "the calibration's camera" in str(terminal.diagnostic)  # his "Guard corrected runs": the camera named
     assert terminal.code != "STITCH_RESULT_STORAGE_PROJECTION_INVALID"
     assert not target.exists() and not any(target.parent.iterdir())
+
+
+def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_name(tmp_path):
+    """F (GI-NATIVE-PRE-FRAME-CALIBRATION, his ruling "Guard corrected runs"): a corrected native GI Stitch whose
+    pyFAI calibration has its xrayutilities half beside it in the frozen pre-frame frame (the canonical asset's camera
+    x-, z+) refuses at preparation by name, naming the camera to calibrate with; with today's camera beside it, or no
+    xrayutilities half, it prepares; an uncorrected GI Stitch beside the old half prepares (released behaviour)."""
+    import json
+    from dataclasses import replace
+
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused, prepare_stitch_tool
+    from xrd_tools.analysis.xu_stitch_calibration import canonical_surface_resource_bytes
+    from xrd_tools.integrate.stitch_gi import StitchGI
+
+    def form(root, corrections):
+        root.mkdir()
+        gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                      sample_orientation=2, corrections=corrections)  # the fixture's chi-90 header (preparation only)
+        return _gi_form(root, "multigeometry", gi)
+    spec = replace(_refraction_spec(), refraction=False)
+    old = canonical_surface_resource_bytes()
+    assert json.loads(old)["xrayutilities"]["camera"] == ["x-", "z+"]
+    refused = form(tmp_path / "old", spec)
+    Path(refused.geometry_path).with_suffix(".xu.json").write_bytes(old)
+    with pytest.raises(StitchToolPreflightRefused, match="GI_CALIBRATION_PRE_FRAME") as caught:
+        prepare_stitch_tool(refused)
+    assert "x−, z+" in str(caught.value) and "geometry.xu.json" in str(caught.value)
+    today = form(tmp_path / "today", spec)
+    Path(today.geometry_path).with_suffix(".xu.json").write_text(json.dumps({"xrayutilities": {"camera": ["x+", "z-"]}}))
+    assert prepare_stitch_tool(today).request is not None
+    assert prepare_stitch_tool(form(tmp_path / "alone", spec)).request is not None
+    plain = form(tmp_path / "plain", None)
+    Path(plain.geometry_path).with_suffix(".xu.json").write_bytes(old)
+    assert prepare_stitch_tool(plain).request is not None

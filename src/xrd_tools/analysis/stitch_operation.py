@@ -1734,6 +1734,39 @@ def _gi_field(plan):
 
 
 
+#: The xrayutilities camera a calibration pair saved before Stitch's camera frame records (its frozen frame,
+#: ``XuPowderQFrameLease.chi``); a pair saved since records ``STITCH_CAMERA`` ('x+', 'z-').
+_PRE_FRAME_XU_CAMERA = ("x-", "z+")
+
+
+def _refuse_pre_frame_gi_calibration(plan) -> None:
+    """GI-NATIVE-PRE-FRAME-CALIBRATION (his ruling 2026-11-29, "Guard corrected runs"): a corrected native GI Stitch
+    refuses a pyFAI calibration whose xrayutilities half saved beside it (``<name>.xu.json``) records the frame of a
+    pair fitted before Stitch's camera frame. That calibration's lab is turned 180 degrees about the beam from the one
+    the corrections read, so a frame across the horizon would correct its physically blocked half. A calibration
+    without its xrayutilities half is not judged; an uncorrected GI Stitch keeps its released behaviour."""
+    if plan.gi is None or getattr(plan.gi, "corrections", None) is None:
+        return
+    if plan.geometry.request.kind is not StitchGeometryKind.PYFAI_GONIOMETER_JSON:
+        return
+    calibration = Path(plan.geometry.resolved_path)
+    partner = calibration.with_suffix(".xu.json")
+    try:
+        if not partner.is_file() or partner.stat().st_size > _MAX_GEOMETRY_BYTES:
+            return
+        camera = tuple(json.loads(partner.read_text(encoding="utf-8"))["xrayutilities"]["camera"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return
+    if camera == _PRE_FRAME_XU_CAMERA:
+        raise StitchOperationRefused(
+            "GI_CALIBRATION_PRE_FRAME",
+            f"the calibration {calibration.name} was fitted before Stitch's camera frame (its xrayutilities half "
+            f"{partner.name} records the old frame), so GI corrections would read its detector turned 180° about the "
+            "beam: calibrate again with the detector's camera (17-2: x−, z+), or run the corrections with "
+            f"xrayutilities on {partner.name}",
+        )
+
+
 def _gi_identity(plan):
     """Only a GI plan changes its identity; every other plan keeps the one it had."""
     return () if plan.gi is None else (plan.gi.identity(),)
@@ -2574,6 +2607,7 @@ def prepare_stitch_operation(
     manifest = _capture_input_manifest(source, table, project_root, required)
     if type(plan) is StitchOperationPlan:
         _revalidate_geometry(plan.geometry)
+        _refuse_pre_frame_gi_calibration(plan)
         if plan.monitor_selector is not None:
             monitor_key = (
                 plan.monitor_selector.name,
