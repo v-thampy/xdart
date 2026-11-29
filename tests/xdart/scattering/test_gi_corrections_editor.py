@@ -140,6 +140,20 @@ def test_2c_an_edit_reaches_the_intent_and_its_identity():
     assert before != after
 
 
+def test_2c_the_editor_accepts_zero_typed_delta_and_beta():
+    from xdart.gui.tabs.scattering.controls_editing import advanced_settings_values, reduce_advanced_settings
+    from xdart.gui.tools.gi_correction_values import TYPED
+
+    snapshot = RunIntentStore(_intent()).snapshot()
+    values = advanced_settings_values(snapshot)
+    rows = (values.gi_corrections.with_value("film_kind", TYPED).with_value("film_delta", "0")
+            .with_value("film_beta", "0").with_value("refraction", True))
+    result = reduce_advanced_settings(snapshot, replace(values, gi_corrections=rows))
+    assert type(result) is RunIntent
+    assert result.gi_corrections.refraction
+    assert result.gi_corrections.film.delta == result.gi_corrections.film.beta == 0
+
+
 @pytest.mark.parametrize(("row", "value", "message"), [
     ("film_density", "", "Give the film's density in g/cm³."),
     ("film_formula", " ", "Give the film's chemical formula."),

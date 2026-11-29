@@ -226,7 +226,7 @@ def _material(values: Mapping[str, Any], role: str, base_material, energy, base_
         density = _number(values, f"{role}_density", f"{role}'s density in g/cm³")
         return OpticalMaterial(formula=formula, density_g_cm3=density)
     if kind == TYPED:
-        delta = _number(values, f"{role}_delta", f"{role}'s δ")
+        delta = _number(values, f"{role}_delta", f"{role}'s δ", positive=False)
         beta = _number(values, f"{role}_beta", f"{role}'s β", positive=False)
         if (base_material is not None and base_material.kind == "typed" and base_texts is not None
                 and values["typed_energy"] == base_texts["typed_energy"]):
