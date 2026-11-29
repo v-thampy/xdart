@@ -27,7 +27,7 @@ FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles
            "strain.html": ("sin2psi", "scatter"),
            # GI-CORRECTIONS-1222: his "detailed visual guide ... the formulae, the physics, and how they are applied"
            "gi_corrections.html": ("gi-depth", "gi-fresnel", "gi-absorption", "gi-field", "gi-film-g", "gi-footprint",
-                                   "gi-pose", "gi-cut", "gi-fringe")}
+                                   "gi-pose", "gi-refraction", "gi-cut", "gi-fringe")}
 
 
 def _figures():
@@ -205,7 +205,7 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
     figures = _figures()
     text = _gi_guide()
     fresnel, absorption, footprint = figures.gi_fresnel(), figures.gi_absorption(), figures.gi_footprint()
-    cut, fringe = figures.gi_cut(), figures.gi_fringe()
+    cut, fringe, refraction = figures.gi_cut(), figures.gi_fringe(), figures.gi_refraction()
     for quoted in (f"{fresnel.substrate_peak:.2f} for Si at {fresnel.substrate_peak_deg:.3f}°",
                    f"{fresnel.film_peak:.2f} for HfO2 at {fresnel.film_peak_deg:.3f}°",
                    f"αi = {absorption.incidence_deg:g}°", f"αf = {absorption.low_exit_deg:g}°",
@@ -218,6 +218,14 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
                    f"At {footprint.high_deg:g}° it is {footprint.unbounded_high:.1f}",
                    f"and {footprint.gaussian_high:.1f} Gaussian", f"zero-angle limit is {footprint.gaussian_limit:.1f}",
                    f"a {footprint.beam_um:g} µm beam on a {footprint.sample_mm:g} mm sample",
+                   f"q_oop at αi = {refraction.incidence_deg:g}°, below HfO2's critical angle "
+                   f"({refraction.film_critical_deg:.3f}°) and just above Si's ({refraction.substrate_critical_deg:.3f}°)",
+                   f"−{abs(refraction.substrate_shift_at_five) * 1e4:.2f} × 10⁻⁴ for Si",
+                   f"−{abs(refraction.film_shift_at_five) * 1e3:.2f} × 10⁻³ for HfO2",
+                   f"αf = {refraction.film_sign_change_deg:.4f}° for HfO2 and {refraction.substrate_sign_change_deg:.5f}° "
+                   "for Si",
+                   f"by −{abs(refraction.film_shift_at_one_percent):.1f} % for HfO2 and "
+                   f"−{abs(refraction.substrate_shift_at_one_percent):.1f} % for Si",
                    f"Rows 0 to {cut.horizon_row - 1}", f"row {cut.beam_row} among them", f"({cut.excluded_rows} rows here)",
                    f"Row {cut.horizon_row} is the first row above the horizon", f"nearest row {cut.specular_row}",
                    f"footprint factor is {cut.footprint:.1f}", f"departs from one by up to {fringe.rough_percent:.1f}%",

@@ -1099,7 +1099,8 @@ xrd_tools/corrections/grazing.py — penetration_depth_1e and scattering_depth.
     HelpTopic("gi_corrections.factors", "Grazing incidence: the corrections Int applies", """Purpose
 Set the grazing-incidence corrections Int divides out of each frame and pixel:
 the footprint, Fresnel transmission and absorption, from the film's optics and
-optionally a substrate. The illustrated guide explains the physics.
+optionally a substrate, and the refraction that moves each pixel's q. The
+illustrated guide explains the physics.
 
 Required inputs
 Grazing on. The film's optics: a formula with its density, or δ and β with the
@@ -1118,7 +1119,9 @@ Steps
    sample length along the beam (mm) and the profile. Turn on Fresnel
    transmission and Absorption as needed. With a substrate, Absorption
    follows Fresnel.
-5. Read the critical angle and depth rows, then press OK. The summary under
+5. Turn on Refraction to bin q_oop, |q| and χ_GI where the film refracts each
+   pixel; q_ip and the exit angles stay measured.
+6. Read the critical angle and depth rows, then press OK. The summary under
    Grazing names what is on.
 
 Units and conventions
@@ -1126,7 +1129,8 @@ Thickness in nm, beam height in µm and sample length in mm (each recorded in
 m), density in g/cm³, energy in eV, δ and β dimensionless. The footprint
 factor is per frame: 1/sin αi unbounded, min(1/sin αi, L/h) for a top-hat
 beam, erf(L sin αi √ln2 / h)/sin αi for a Gaussian. With absorption on, G is
-a length in nm.
+a length in nm. Refraction moves q_oop by k0 [Re q1(αi) − sin αi +
+Re q1(αf) − sin αf], q1 = √(sin²α − 2δ + 2iβ), k0 from the Run's wavelength.
 
 Assumptions
 Flat, sharp interfaces; a film and an optional substrate; the beam centred on
@@ -1136,13 +1140,14 @@ the beam height.
 Expected observations
 The corrected intensity changes absolute scale. With Fresnel or absorption on,
 pixels at or below the sample horizon are left out, and the record counts them
-for each frame.
+for each frame; with refraction, so are they in each refracted output. Peaks
+move to lower q_oop, most near the critical angles. A refracted total-q
+profile has no uncertainty and no angular coverage.
 
 Diagnostics
 OK names a missing input (a formula without its density, a substrate without a
 thickness) and keeps the dialog open. A formula needs xrayutilities. Int does
-not apply refraction or the specular check yet: a Run refuses until they are
-off.
+not run the specular check yet: a Run refuses until it is off.
 
 Common mistakes and corrective actions
 Correcting counts that hold much substrate or background scattering: subtract
@@ -1156,7 +1161,8 @@ angle, 0.315°.
 
 References
 xdart/gui/tools/gi_correction_values.py — the rows, their states and readouts.
-xrd_tools/corrections/grazing.py — the footprint and the film field factor.
+xrd_tools/corrections/grazing.py — the footprint, the film field factor and
+the refraction kernel.
 """),
 )
 

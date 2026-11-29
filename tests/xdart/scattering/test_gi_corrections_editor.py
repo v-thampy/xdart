@@ -521,3 +521,51 @@ def test_3_the_summary_names_the_finite_model_and_its_regime():
     assert text == "GI corrections: finite footprint (100 µm Gaussian beam, 10 mm sample)"
     assert "centred on a flat sample" in tip and "slit gap such as v1gap is not the beam height" in tip
     assert gi_summary(_specs()["inactive finite values"])[0] == "GI corrections: unbounded-sample footprint"
+
+
+# ---- stage 4 (C3): the Refraction row and the refracted total-q notice -----------------------------------------------
+
+def test_4_refraction_is_a_factor_row_that_names_the_missing_optics():
+    """F: Refraction shows beside Fresnel and Absorption, disabled without a film with the missing input named, enabled
+    with one; turning it on reaches the intent (Int applies it since stage 4)."""
+    from xdart.gui.tabs.scattering.controls_editing import reduce_advanced_settings
+    dialog, _store = _dialog(_specs()["footprint only"])
+    try:
+        dialog.show()
+        row = dialog._gi_rows["refraction"]
+        assert row.isVisible() and not row.editor.isEnabled()
+        assert "film's optics" in row.editor.toolTip() or "film's optics" in row.toolTip()
+    finally:
+        dialog.close()
+    dialog, store = _dialog(_specs()["typed film on substrate"])
+    try:
+        dialog.show()
+        row = dialog._gi_rows["refraction"]
+        assert row.isVisible() and row.editor.isEnabled()
+        _set(dialog, "refraction", True)
+        candidate = reduce_advanced_settings(store.snapshot(), dialog.values())
+        assert candidate.gi_corrections.refraction is True
+    finally:
+        dialog.close()
+
+
+def test_4_the_uncertainty_notice_shows_for_a_refracted_total_q_only():
+    """F: with refraction on, the uncertainty row says a refracted total-q profile has no uncertainty and no angular
+    coverage when the Run's 1-D output is total q, and stays hidden for q_oop."""
+    from xdart.gui.tools import gi_correction_values as gv
+    spec = replace(_specs()["typed film on substrate"], refraction=True)
+    values = gv.gi_values_from_spec(spec)
+    shown = gv.gi_readouts(values, energy_eV=10000.0, incidence_deg=0.2, mode_1d="q_total")["uncertainty"]
+    hidden = gv.gi_readouts(values, energy_eV=10000.0, incidence_deg=0.2, mode_1d="q_oop")["uncertainty"]
+    off = gv.gi_readouts(gv.gi_values_from_spec(_specs()["typed film on substrate"]), energy_eV=10000.0,
+                         incidence_deg=0.2, mode_1d="q_total")["uncertainty"]
+    assert shown == (gv.REFRACTED_TOTAL_Q_NOTICE, True) and hidden[1] is False and off[1] is False
+    dialog, _store = _dialog(spec)
+    try:
+        dialog.show()
+        dialog._gi_mode_1d = "q_total"
+        dialog._gi_refresh()
+        assert dialog._gi_readouts["uncertainty"].isVisible()
+        assert dialog._gi_readouts["uncertainty"].current_value() == gv.REFRACTED_TOTAL_Q_NOTICE
+    finally:
+        dialog.close()

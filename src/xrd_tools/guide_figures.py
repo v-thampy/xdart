@@ -987,6 +987,87 @@ def gi_footprint() -> GIFootprintFigure:
 
 
 @dataclass(frozen=True)
+class GIRefractionFigure:
+    energy_keV: float
+    incidence_deg: float
+    film_sign_change_deg: float
+    substrate_sign_change_deg: float
+    film_critical_deg: float
+    substrate_critical_deg: float
+    film_shift_at_one_percent: float
+    substrate_shift_at_one_percent: float
+    film_shift_at_five: float
+    substrate_shift_at_five: float
+    svg: str
+
+
+def gi_refraction() -> GIRefractionFigure:
+    """Refraction from the shared kernel, for 20 nm-independent HfO2 and Si optics at 10 keV (CXRO δ, β): q_oop'
+    against the measured q_oop at αi = 0.2° (left), and each film's exit-leg shift k0 [Re q1(αf) − sin αf] against
+    αf on a log axis (right), negative where β² < 2δ sin²αf and positive closer to the horizon."""
+    from xrd_tools.corrections.grazing import refracted_normal_sine
+    energy = 10000.0
+    k0 = 2.0 * np.pi / (1.239841984e-6 / energy * 1e10)  # per Angstrom
+    films = (("HfO2", 1.51052745e-05, 1.90960441e-06, "c3"), ("Si", 4.88892465e-06, 7.37899413e-08, "c2"))
+    incidence = 0.2
+    si = float(np.sin(np.radians(incidence)))
+    svg = _Svg(700, 300, "Refraction for HfO2 and Si at 10 keV. Left: the refracted out-of-plane q against the "
+                         "measured one at 0.2 degrees incidence, well below the diagonal for HfO2, whose critical "
+                         "angle is above the incidence. Right: the exit leg's shift against the exit angle on a log "
+                         "scale, most negative near each critical angle and turning positive just above the horizon")
+    left = _frame(svg, (70, 16, 240, 220), (0.0, 0.3), (0.0, 0.3), nx=3, ny=3, xlabel="measured q_oop (1/Å)",
+                  ylabel="refracted q_oop' (1/Å)")
+    svg.line(left.X(0.0), left.Y(0.0), left.X(0.3), left.Y(0.3), "zero")
+    exits = np.linspace(0.0005, 3.0, 600)
+    sf = np.sin(np.radians(exits))
+    for name, delta, beta, cls in films:
+        refracted = k0 * (float(refracted_normal_sine(si, delta, beta)) + refracted_normal_sine(sf, delta, beta))
+        svg.path(left.d(k0 * (si + sf), refracted), cls)
+    svg.text(left.X(0.01), left.Y(0.28), "dashed: q_oop' = q_oop", "lab")
+    right = _frame(svg, (430, 16, 250, 220), (-3.0, 0.5), (-25.0, 5.0), nx=4, ny=6, xlabels=False,
+                   xlabel="exit angle αf (°, log)")
+    for exponent, label in ((-3, "0.001"), (-2, "0.01"), (-1, "0.1"), (0, "1")):
+        svg.text(right.X(exponent), 236 + 17, label, anchor="middle")
+    cy = 16 + 110
+    svg.text(392, cy, "exit-leg shift (10⁻³ /Å)", "axis", "middle", transform=f"rotate(-90 392 {_f(cy)})")
+    svg.line(right.X(-3.0), right.Y(0.0), right.X(0.5), right.Y(0.0), "zero")
+    logs = np.linspace(-3.0, 0.5, 351)
+    sines = np.sin(np.radians(10.0 ** logs))
+    sign_changes, criticals = {}, {}
+    for row, (name, delta, beta, cls) in enumerate(films):
+        shift = 1e3 * k0 * (refracted_normal_sine(sines, delta, beta) - sines)
+        svg.path(right.d(logs, np.clip(shift, -25.0, 5.0)), cls)
+        sign_changes[name] = float(np.degrees(np.arcsin(beta / np.sqrt(2.0 * delta))))
+        criticals[name] = float(np.degrees(np.sqrt(2.0 * delta)))
+        y = 30 + 17 * row
+        svg.line(right.X(-2.9), y + 170, right.X(-2.5), y + 170, cls)
+        svg.text(right.X(-2.45), y + 174, name, "lab")
+    change = sign_changes["HfO2"]
+    svg.add("circle", {"cx": _f(right.X(np.log10(change))), "cy": _f(right.Y(0.0)), "r": "3.2", "class": "pt"})
+    svg.text(right.X(np.log10(change)) + 8, right.Y(3.0), f"sign change {change:.4f}°", "lab")
+    for name in ("HfO2", "Si"):
+        svg.line(right.X(np.log10(criticals[name])), right.Y(-25.0), right.X(np.log10(criticals[name])),
+                 right.Y(-20.0), "marker")
+    svg.text(right.X(np.log10(criticals["Si"])) - 5, right.Y(-22.5), "αc (Si, HfO2)", "lab", "end")
+
+    def relative(delta, beta, exit_deg):
+        sf_one = float(np.sin(np.radians(exit_deg)))
+        moved = (float(refracted_normal_sine(si, delta, beta)) - si) + (float(refracted_normal_sine(sf_one, delta, beta))
+                                                                         - sf_one)
+        return moved / (si + sf_one)
+
+    def both_at(delta, beta, angle):
+        s = float(np.sin(np.radians(angle)))
+        return 2.0 * (float(refracted_normal_sine(s, delta, beta)) - s) / (2.0 * s)
+    (_, d_film, b_film, _), (_, d_sub, b_sub, _) = films
+    return GIRefractionFigure(
+        energy / 1000.0, incidence, round(sign_changes["HfO2"], 4), round(sign_changes["Si"], 5),
+        round(criticals["HfO2"], 3), round(criticals["Si"], 3),
+        round(100.0 * relative(d_film, b_film, 1.0), 1), round(100.0 * relative(d_sub, b_sub, 1.0), 1),
+        both_at(d_film, b_film, 5.0), both_at(d_sub, b_sub, 5.0), svg.render())
+
+
+@dataclass(frozen=True)
 class GICutFigure:
     incidence_deg: float
     beam_row: int
@@ -1041,6 +1122,7 @@ FIGURES = {
     "gi-depth": lambda: gi_depth().svg, "gi-field": gi_field, "gi-pose": gi_pose,
     "gi-fresnel": lambda: gi_fresnel().svg, "gi-absorption": lambda: gi_absorption().svg, "gi-film-g": gi_film_g,
     "gi-fringe": lambda: gi_fringe().svg, "gi-footprint": lambda: gi_footprint().svg, "gi-cut": lambda: gi_cut().svg,
+    "gi-refraction": lambda: gi_refraction().svg,
     "measures": _measures, "williamson-hall": lambda: williamson_hall().svg, "anatomy": _anatomy,
     "profiles": _profiles, "template": lambda: template_fit().svg, "weights": _weights,
     "pattern": _pattern, "widths": _widths, "texture": _texture, "mixture": _mixture,

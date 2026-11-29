@@ -68,13 +68,16 @@ TIPS = {
                     "erf(L sin αi √ln2 / h)/sin αi.",
     "fresnel": "The Fresnel transmission of the surface on the way in and on the way out, |T(αi)|²·|T(αf)|².",
     "absorption": "Absorption on the way in and on the way out, summed over the film's depth (a length in nm).",
-    "refraction": "Int does not apply the refraction correction yet: turn it off to run.",
+    "refraction": "Moves each pixel's out-of-plane q to where the film refracts it, q_oop' = q_oop + "
+                  "k0 [Re q1(αi) − sin αi + Re q1(αf) − sin αf] with q1 = √(sin²α − 2δ + 2iβ); q_ip is kept and |q| and "
+                  "χ_GI come from both. Only pixels above the horizon enter a refracted output; q_ip and the exit "
+                  "angles stay measured. Needs the film's optics.",
     "specular_check": "Int does not run the specular check yet: turn it off to run.",
 }
 #: The read-only rows under the group's inputs.
-READOUT_KEYS = ("critical_angle", "depth", "incidence", "near_edge")
+READOUT_KEYS = ("critical_angle", "depth", "incidence", "near_edge", "uncertainty")
 READOUT_LABELS = {"critical_angle": "Critical angle αc", "depth": "1/e depth", "incidence": "Physical incidence",
-                  "near_edge": "Absorption edge"}
+                  "near_edge": "Absorption edge", "uncertainty": "Uncertainty"}
 READOUT_TIPS = {
     "critical_angle": "αc = √(2δ) of the film (and substrate), at the energy named; a formula is evaluated there.",
     "depth": "The film's 1/e intensity depth along the surface normal at the physical incidence, single interface; "
@@ -82,7 +85,11 @@ READOUT_TIPS = {
     "incidence": "The physical incidence asin(sin θ · cos t) of a tilted sample, which every correction uses.",
     "near_edge": "Within 100 eV of an element's absorption edge the tabulated δ and β are estimates: measured "
                  "values serve better there.",
+    "uncertainty": "A refracted total-q profile is binned by pyFAI's fiber path, which gives no uncertainty, and "
+                   "its angular coverage is not computed on the refracted projection.",
 }
+#: The uncertainty readout's text, when refraction is on and the 1-D output is total q.
+REFRACTED_TOTAL_Q_NOTICE = "refracted total q: no uncertainty and no angular coverage"
 
 
 class GIValueError(ValueError):
@@ -304,8 +311,8 @@ class GIRowState:
 
 def gi_row_states(values: GICorrectionValues) -> dict[str, GIRowState]:
     """Each row's state: a kind shows only its own inputs, the factors name the missing optics, and with a substrate
-    Absorption follows Fresnel (one linked calculation). Refraction and the specular check show only when on, to be
-    turned off (Int applies neither yet)."""
+    Absorption follows Fresnel (one linked calculation). The specular check shows only when on, to be turned off (Int
+    does not run it yet)."""
     rows = values.as_dict()
     film, substrate = rows["film_kind"], rows["substrate_kind"]
     has_film = film != NONE
@@ -325,8 +332,8 @@ def gi_row_states(values: GICorrectionValues) -> dict[str, GIRowState]:
         enabled=has_film and not linked,
         reason=missing if not has_film else ("With a substrate, absorption is computed with Fresnel transmission "
                                              "in one calculation: it follows Fresnel." if linked else ""))
-    for key in ("refraction", "specular_check"):
-        states[key] = GIRowState(visible=bool(rows[key]))
+    states["refraction"] = GIRowState(enabled=has_film, reason="" if has_film else missing)
+    states["specular_check"] = GIRowState(visible=bool(rows["specular_check"]))
     return states
 
 
@@ -335,8 +342,10 @@ def _fmt_angle(radians: float) -> str:
 
 
 def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_origin: str = "the PONI",
-                incidence_deg: float | None = None, tilt_deg: float = 0.0) -> dict[str, tuple[str, bool]]:
-    """The read-only rows' (text, shown): the critical angle, the 1/e depth and, with a tilt, the physical incidence.
+                incidence_deg: float | None = None, tilt_deg: float = 0.0,
+                mode_1d: str | None = None) -> dict[str, tuple[str, bool]]:
+    """The read-only rows' (text, shown): the critical angle, the 1/e depth and, with a tilt, the physical incidence;
+    the uncertainty notice when refraction is on and the Run's 1-D output (``mode_1d``) is total q.
 
     Evaluated on committed values only; a formula needs xrayutilities and an energy (named when missing).
     ``incidence_deg`` None means the incidence comes from a motor or varies (the depth is then per frame)."""
@@ -348,6 +357,8 @@ def gi_readouts(values: GICorrectionValues, *, energy_eV: float | None, energy_o
     except GIValueError as error:
         out["critical_angle"] = (str(error), True)
         return out
+    if spec is not None and spec.refraction and str(mode_1d or "") == "q_total":
+        out["uncertainty"] = (REFRACTED_TOTAL_Q_NOTICE, True)
     film = None if spec is None else spec.film
     if film is None:
         return out

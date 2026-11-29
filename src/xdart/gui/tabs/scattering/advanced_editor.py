@@ -206,6 +206,8 @@ class AdvancedSettingsDialog(AdvancedDialog):
         # GI-CORRECTIONS-1222 (2c): the corrections group, composed from the shared declaration with shared rows
         self._gi_energy = gi_energy
         self._gi_context: tuple[float | None, str, float | None, float] = (None, "the PONI", None, 0.0)
+        #: the Run's GI 1-D output (the refracted total-q notice reads it)
+        self._gi_mode_1d: str | None = None
         self._gi_loaded = None
         self.gi_corrections_card, self._gi_rows, self._gi_readouts = self._gi_corrections_group()
         self.poni_v3_group = QtWidgets.QGroupBox(
@@ -429,6 +431,7 @@ class AdvancedSettingsDialog(AdvancedDialog):
         manual = intent.gi.incidence_motor in {None, "Manual"}
         self._gi_context = (energy, origin, float(intent.gi.th_val) if manual else None,
                             float(intent.gi.tilt_angle or 0.0))
+        self._gi_mode_1d = str(intent.gi.mode_1d or "") or None
         self.load_values(advanced_settings_values(snapshot))
         result = self.exec()
         if result != QtWidgets.QDialog.DialogCode.Accepted:
@@ -662,7 +665,8 @@ class AdvancedSettingsDialog(AdvancedDialog):
             row.apply_field(self._gi_field(key, current[key], enabled=state.enabled, reason=state.reason))
         energy, origin, incidence, tilt = self._gi_context
         for key, (text, shown) in gv.gi_readouts(current, energy_eV=energy, energy_origin=origin,
-                                                 incidence_deg=incidence, tilt_deg=tilt).items():
+                                                 incidence_deg=incidence, tilt_deg=tilt,
+                                                 mode_1d=self._gi_mode_1d).items():
             row = self._gi_readouts[key]
             row.apply_field(self._gi_field(key, text, enabled=False, reason=gv.READOUT_TIPS[key]))
             row.setVisible(shown)
