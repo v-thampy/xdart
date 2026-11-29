@@ -367,7 +367,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       however bright the valid shoulder), a smoothed peak at least 10 times the window's background median, and a
       supported centroid. Each frame records the implied incidence and the offset (implied minus recorded physical
       incidence), or why no spot was accepted: off detector, an empty window, a zero background, below the threshold,
-      or an invalid, masked or saturated core. The check is advisory: it changes no reduction array or mask, and the
+      an invalid, masked or saturated core, or an unsupported centroid (fewer than two core pixels at the threshold,
+      so a lone hot pixel is never taken for the spot). The check is advisory: it changes no reduction array or mask, and the
       Run's status line sums it up. The direct beam need not be on the detector when its calibrated geometry is
       trusted.</p>
   </section>

@@ -1152,8 +1152,9 @@ Diagnostics
 OK names a missing input (a formula without its density, a substrate without a
 thickness) and keeps the dialog open. A formula needs xrayutilities. The
 specular check names why it accepted no spot: off detector, an empty window, a
-zero background, below the 10× threshold, or an invalid, masked or saturated
-core.
+zero background, below the 10× threshold, an invalid, masked or saturated core,
+or an unsupported centroid (fewer than two core pixels at the threshold: a lone
+hot pixel is not a spot).
 
 Common mistakes and corrective actions
 Correcting counts that hold much substrate or background scattering: subtract
