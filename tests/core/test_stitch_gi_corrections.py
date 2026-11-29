@@ -378,9 +378,9 @@ def test_t2b_the_headless_histogram_applies_int_s_terms_at_the_pose_projection_n
         assert np.array_equal(np.isnan(q), terms.horizon)
 
 
-def _xu_two_frames(tmp_path, transferred, spec, captured, radial_range=(0.1, 3.0), preview=None):
+def _xu_two_frames(tmp_path, transferred, spec, captured, radial_range=(0.1, 3.0), preview=None, **extra):
     """A two-frame XU GI Stitch 1D (unequal monitors, incidences and a tilted chi), each frame's histogram arrays and
-    its lease's lab q captured."""
+    its lease's lab q captured; ``extra`` passes on (a Stitch 2D's ``map_grid``, I(q)'s ``azimuth_range_1d``)."""
     import numpy as np
     from tests.core.test_xu_extended_arm import SHAPE, _receipt
     from xrd_tools.integrate import xu_stitch
@@ -401,7 +401,7 @@ def _xu_two_frames(tmp_path, transferred, spec, captured, radial_range=(0.1, 3.0
 
     def histogram(arrays, owned, **kwargs):
         captured.setdefault("arrays", []).append({name: None if arrays[name] is None else np.array(arrays[name])
-                                                  for name in ("image", "q", "valid", "weights")})
+                                                  for name in ("image", "q", "valid", "weights", "chi")})
         return histograms(arrays, owned, **kwargs)
 
     def lab_q(self):
@@ -414,7 +414,7 @@ def _xu_two_frames(tmp_path, transferred, spec, captured, radial_range=(0.1, 3.0
         return xu_stitch.run_xu_hist_stitch_1d(_receipt(tmp_path, transferred[0]), Source(), frame_indices=(1, 2),
                                                npt=48, radial_range=radial_range, monitor_key="mon", gi=gi,
                                                max_frame_bytes=8 * 1024 * 1024, allow_extrapolation=True,
-                                               preview=preview), poses
+                                               preview=preview, **extra), poses
     finally:
         xu_stitch._xu_frame_histograms, xu_stitch.XuPowderQFrameLease.q_magnitude = histograms, magnitude
 
@@ -1775,3 +1775,72 @@ def test_released_native_gi_coordinates_are_the_xu_partner_s_on_a_pair_made_toda
         np.testing.assert_allclose(native["qip_A^-1"], q_ip, rtol=0, atol=1e-6)
         np.testing.assert_allclose(native["qoop_A^-1"], q_oop, rtol=0, atol=1e-6)
         assert float(q_oop.min()) > 0.0
+
+
+def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_path):
+    """F (T3, T5; XU 2-D): a refracting XU Stitch 2D takes each pixel's chi from its moved lease, for the map and for
+    I(q)'s chi window: pyFAI's chi of the shared kernel's moved q in the asset's frame (computed here from the moved q,
+    1e-12), not the measured q's; the map's automatic chi range spans the moved chi of the admitted pixels of both
+    frames (the geometric mask and each frame's horizon out, the horizon from the measured q and an independently
+    built circle normal); and I(q)'s windowed coverage counts the valid pixels whose moved chi lies in the window."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import SHAPE, _receipt, _record
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.integrate.xu_stitch import resolve_xu_stitch_effective_geometry
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    with xu_runtime_session() as session:
+        geometry = resolve_xu_stitch_effective_geometry(_receipt(tmp_path / "asset", transferred[0]), session)
+        camera, geometric = tuple(geometry.projection.camera), np.array(geometry.mask, dtype=bool)
+    assert camera == ("x+", "z-")  # pyFAI's chi in this frame: atan2(q_x, -q_z)
+    plain = {}
+    _xu_two_frames(tmp_path / "plain", transferred, None, plain)
+    measured = [q for q in plain["q"] if q[0].shape == SHAPE]
+    chis = []
+    for frame in range(2):
+        q = measured[frame]
+        chis.append(np.degrees(np.arctan2(q[0], -q[2])))
+    window = (float(np.nanpercentile(chis[0], 35)), float(np.nanpercentile(chis[0], 65)))
+    runs = {}
+    for name, grid in (("map", (24, 16, None)), ("window", None)):
+        captured = {}
+        extra = {"map_grid": grid} if grid is not None else {"azimuth_range_1d": window}
+        result, poses = _xu_two_frames(tmp_path / name, transferred, _refraction_spec(), captured, **extra)
+        runs[name] = (result, captured)
+    admitted_chi, windowed, measured_windowed = [], 0, 0
+    _result, captured = runs["map"]
+    moved = [q for q in captured["q"] if q[0].shape == SHAPE]
+    arrays = [a for a in captured["arrays"] if a["chi"] is not None and a["chi"].shape == SHAPE]
+    assert len(moved) == len(arrays) == 2
+    for frame in range(2):
+        q, mine = moved[frame], arrays[frame]
+        expected = np.degrees(np.arctan2(q[0], -q[2]))
+        finite = np.isfinite(expected)
+        np.testing.assert_allclose(mine["chi"][finite], expected[finite], rtol=1e-12, atol=1e-12)
+        assert float(np.nanmax(np.abs(expected - chis[frame]))) > 1e-6  # the moved chi, not the measured
+        normal = _circle_normal(0.0, poses[frame + 1][2], 90.6, 0.0)
+        m = measured[frame]
+        magnitude = np.sqrt(m[0] ** 2 + m[1] ** 2 + m[2] ** 2)
+        ok = np.isfinite(magnitude) & (magnitude > 0)
+        k0 = float(np.median((magnitude[ok] ** 2) / (-2.0 * m[1][ok])))
+        up = (m[0] * normal[0] + m[1] * normal[1] + m[2] * normal[2]) / k0 + normal[1] > 0
+        admitted = up & ~geometric & finite
+        assert 0 < int(admitted.sum()) < admitted.size  # the frame straddles its horizon
+        admitted_chi.append(expected[admitted])
+    chi_map = np.asarray(runs["map"][0].map[0].azimuthal, dtype=float)
+    step = (chi_map[-1] - chi_map[0]) / (len(chi_map) - 1)
+    span = np.concatenate(admitted_chi)
+    np.testing.assert_allclose((chi_map[0] - step / 2, chi_map[-1] + step / 2), (span.min(), span.max()),
+                               rtol=1e-12, atol=1e-9)
+    result, captured = runs["window"]
+    arrays = [a for a in captured["arrays"] if a["chi"] is not None and a["chi"].shape == SHAPE]
+    assert len(arrays) == 2
+    edges = (0.1, 3.0)
+    for frame, mine in enumerate(arrays):
+        chi = mine["chi"]
+        inside = mine["valid"] & np.isfinite(chi) & (mine["q"] >= edges[0]) & (mine["q"] <= edges[1])
+        windowed += int(np.count_nonzero(inside & (chi >= window[0]) & (chi <= window[1])))
+        measured_windowed += int(np.count_nonzero(inside & (chis[frame] >= window[0]) & (chis[frame] <= window[1])))
+    assert windowed != measured_windowed  # the window cuts the moved chi differently from the measured
+    assert float(np.sum(result.diagnostics.coverage)) == windowed
