@@ -284,6 +284,22 @@ def refracted_stitch_q_chi(fi: Any, shape: tuple[int, int], q_oop_per_A: np.ndar
     return q_new, chi_new
 
 
+def refraction_shift(q_oop: np.ndarray, k0: float, *, sin_incidence: float, delta: float, beta: float) -> np.ndarray:
+    """Each pixel's refracted move of its normal q component, k0 [Re q1(ai) - sin ai + Re q1(af) - sin af] (the shared
+    kernel; ``q_oop`` and ``k0`` in one inverse length, sin af = q_oop / k0 - sin ai): the exit part only above the
+    horizon, both exactly zero for delta = beta = 0. The one owner native Stitch and XU move their q vectors by."""
+    from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
+    si = float(sin_incidence)
+    sf = np.asarray(q_oop, dtype=np.float64) / k0 - si
+    shift = np.zeros(np.shape(sf), dtype=np.float64)
+    up = sf > 0.0
+    if np.any(up):
+        shift[up] = refracted_normal_sine(sf[up], delta, beta) - sf[up]
+    shift += float(refracted_normal_sine(si, delta, beta)) - si
+    shift *= k0
+    return shift
+
+
 def moved_q_vector(x: np.ndarray, y: np.ndarray, z: np.ndarray, q_oop: np.ndarray, k0: float, *, theta_rad: float,
                    tilt_rad: float, sample_orientation: int, delta: float,
                    beta: float) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
@@ -292,16 +308,9 @@ def moved_q_vector(x: np.ndarray, y: np.ndarray, z: np.ndarray, q_oop: np.ndarra
     Re q1(af) - sin af] along the documented sample normal (the shared kernel; zero for delta = beta = 0). The one
     owner of the moved vector: Stitch's histogram provider and the native refracted detector chi
     (``refracted_detector_chi_unit``) use it."""
-    from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
     ct, st = float(np.cos(tilt_rad)), float(np.sin(tilt_rad))
     si = float(np.sin(theta_rad)) * ct
-    sf = np.asarray(q_oop, dtype=np.float64) / k0 - si
-    shift = np.zeros(np.shape(sf), dtype=np.float64)
-    up = sf > 0.0
-    if np.any(up):
-        shift[up] = refracted_normal_sine(sf[up], delta, beta) - sf[up]
-    shift += float(refracted_normal_sine(si, delta, beta)) - si
-    shift *= k0
+    shift = refraction_shift(q_oop, k0, sin_incidence=si, delta=delta, beta=beta)
     r = np.sqrt(x * x + y * y + z * z)
     qx, qy, qz = k0 * x / r, k0 * y / r, k0 * (z / r - 1.0)
     n_x, n_y = _UNORIENT[int(sample_orientation)](-st, float(np.cos(theta_rad)) * ct)  # the normal on the detector

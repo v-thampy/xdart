@@ -1004,12 +1004,12 @@ def test_t3_native_refracted_stitch_merges_fiber_sums_without_sigma_and_refuses_
     assert profile.reason is not None and profile.reason.value == "refracted_projection"
 
 
-def test_t3_refraction_reaches_a_native_stitch_2d_and_a_chi_window_and_only_xu_refuses():
-    """F (T3's scope): a native refracting Stitch 2D and a refracting I(q) chi window run (the refracted detector chi);
-    the refusal names only the xrayutilities Stitch."""
+def test_t3_refraction_reaches_a_native_stitch_2d_and_a_chi_window():
+    """F (T3's scope): a native refracting Stitch 2D and a refracting I(q) chi window run (the refracted detector
+    chi), by fiber passes."""
     import numpy as np
     from xrd_tools.integrate.multi import _FiberMap, _FiberProfile, _streaming_multigeometry
-    from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL, StitchGI
+    from xrd_tools.integrate.stitch_gi import StitchGI
     gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
                   corrections=_refraction_spec(), oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
     series = _arm_series((1.0,), (0.5,))
@@ -1024,15 +1024,14 @@ def test_t3_refraction_reaches_a_native_stitch_2d_and_a_chi_window_and_only_xu_r
                                                       azimuth_range=None, profile_npt=24, gi_map_npt=(24, 24),
                                                       **common)
     assert type(windowed) is _FiberProfile and type(mapped) is _FiberMap and type(profile) is _FiberProfile
-    assert REFRACTION_SCOPE_REFUSAL.endswith("an xrayutilities Stitch")
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_before_any_read(tmp_path, backend):
-    """F (T3's record): a refracted native GI Stitch 1D publishes I(q) and its q_oop cut on refracted coordinates
-    (producer fiber, no uncertainty, support refracted_projection) and its q_ip cut unchanged by refraction (with
-    optics, its horizon left out as every optical output's), holding refraction no longer (a 1-D Stitch over every chi);
-    an xrayutilities GI Stitch with refraction refuses at preflight, by name."""
+    """F (T3's record): a refracted GI Stitch 1D publishes I(q) and its q_oop cut on refracted coordinates (producer
+    fiber natively, XU's histogram on its moved q; no uncertainty; support refracted_projection) and its q_ip cut
+    unchanged by refraction (with optics, its horizon left out as every optical output's); a native one holds no GI
+    correction."""
     import json
     import re
 
@@ -1046,12 +1045,10 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
     gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
                   sample_orientation=3 if native else 2, corrections=_refraction_spec())
     form = _gi_form(tmp_path, backend, gi)
-    if not native:
-        with pytest.raises(Exception, match="an xrayutilities Stitch"):
-            prepare_stitch_tool(form)
-        return
-    header = Path(form.spec_path).read_text()
-    Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header, flags=re.M))
+    if native:  # the native fixture's detector lies below its surface: the sample surface down
+        header = Path(form.spec_path).read_text()
+        Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
+                                               flags=re.M))
     request = prepare_stitch_tool(form).request
     from xrd_tools.analysis.angular_support import AngularSupportPolicy  # "Record angular coverage" on
     result = run_stitch_operation(request, angular_support=AngularSupportPolicy(enabled=True))
@@ -1059,7 +1056,8 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
     with h5py.File(request.module.output.target, "r") as handle:
         recorded = json.loads(handle["entry/stitch/provenance_json"][()])
     applied = recorded["plan"]["gi"]["applied"]
-    assert applied["q_total"]["producer"] == "fiber" and applied["q_total"]["sigma"] == "unavailable"
+    assert applied["q_total"]["producer"] == ("fiber" if native else "xu_histogram")
+    assert applied["q_total"]["sigma"] == "unavailable"
     assert applied["q_total"]["support"] == "refracted_projection"
     for name in ("q_total", "q_oop"):
         assert (applied[name]["state"]["refraction"], applied[name]["state"]["coordinates"]) == ("applied", "refracted")
@@ -1069,7 +1067,8 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
     from xrd_tools.io.stitch_record import read_stitch_record  # T4's reopen: refused support stays refused
     reopened = read_stitch_record(request.module.output.target).angular_support
     assert reopened is not None and reopened.reason is not None and reopened.reason.value == "refracted_projection"
-    assert recorded["holds"] == ["2d-orientation-parity"]
+    if native:
+        assert recorded["holds"] == ["2d-orientation-parity"]
     assert result.payload is not None
 
 
@@ -1280,30 +1279,16 @@ def test_t3_with_refraction_alone_the_unrefracted_q_ip_cut_keeps_its_below_horiz
     assert state["q_ip"]["state"]["horizon"] == "disabled" and state["q_oop"]["state"]["horizon"] == "applied"
 
 
-def test_t3_xu_refraction_refuses_in_its_kernel_and_plan_and_the_native_plan_admits_two_d_and_chi_windows():
-    """F (T3's scope): the XU kernel itself refuses a refracting GI value before any read, as its operation plan does,
-    by name; the native operation plan admits refraction for a Stitch 2D and an I(q) chi window."""
+def test_t3_every_stitch_plan_admits_refraction():
+    """P (T3's scope, complete): the operation plan admits refraction for a native Stitch 2D, an I(q) chi window and
+    an xrayutilities Stitch alike."""
     from types import SimpleNamespace
 
     from xrd_tools.analysis.stitch_operation import _gi_field
-    from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL
-    from xrd_tools.integrate.xu_stitch import XuStitchScienceRefused, run_xu_hist_stitch_1d
-
-    class Unread:
-        frame_indices = (1,)
-
-        def metadata_for(self, label):
-            raise AssertionError("read before the refusal")
-    with pytest.raises(XuStitchScienceRefused, match="an xrayutilities Stitch"):
-        run_xu_hist_stitch_1d(None, Unread(), frame_indices=(1,), npt=16, monitor_key=None, max_frame_bytes=1 << 20,
-                              gi=_refracting_gi(_refraction_spec()))
     gi = _refracting_gi(_refraction_spec())
     native = dict(gi=gi, native_records=True, unit="q_A^-1", backend="multigeometry", mode="1d", azimuth_range_1d=None)
-    for changes in ({"mode": "2d"}, {"azimuth_range_1d": (-30.0, 30.0)}):  # the native plan applies them
+    for changes in ({"mode": "2d"}, {"azimuth_range_1d": (-30.0, 30.0)}, {"backend": "xu_hist"}):
         _gi_field(SimpleNamespace(**{**native, **changes}))
-    with pytest.raises(ValueError, match="an xrayutilities Stitch"):
-        _gi_field(SimpleNamespace(**{**native, "backend": "xu_hist"}))
-    assert "xrayutilities" in REFRACTION_SCOPE_REFUSAL
 
 
 def test_t3_a_refracted_auto_scout_on_two_workers_equals_one_worker_s_bytes():
@@ -1550,3 +1535,49 @@ def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_an
         assert (applied[name]["producer"], applied[name]["sigma"], applied[name]["support"]) == (
             "fiber", "unavailable", "refracted_projection")
     assert recorded["holds"] == ["2d-orientation-parity"]
+
+
+def test_t3_xu_moves_its_lease_s_q_by_the_shared_kernel_and_zero_optics_are_bit_exact(tmp_path):
+    """F (T3, XU): a refracting XU Stitch bins each frame's q vectors moved along an independently built circle normal
+    by the shared kernel (from its own lease's measured q; 1e-12 above the horizon), and a zero-optics move of a lease
+    returns its measured components bit for bit."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import SHAPE, _record
+    from xrd_tools.corrections.grazing import refracted_normal_sine
+    from xrd_tools.corrections.optics import optical_constants
+    from xrd_tools.integrate.xu_stitch import XuPowderQFrameLease, _xu_refracted_lease
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    plain_captured, refracted_captured = {}, {}
+    _xu_two_frames(tmp_path / "plain", transferred, None, plain_captured)
+    _refracted, poses = _xu_two_frames(tmp_path / "refracted", transferred, _refraction_spec(), refracted_captured)
+    measured = [q for q in plain_captured["q"] if q[0].shape == SHAPE]
+    moved = [q for q in refracted_captured["q"] if q[0].shape == SHAPE]
+    assert len(measured) == len(moved) == 2
+    energy = float(transferred[0]["acquisition"]["energy_eV"])
+    film = optical_constants(_refraction_spec().bound(energy).film, energy)
+    for frame, (q, mine) in enumerate(zip(measured, moved)):
+        normal = _circle_normal(0.0, poses[frame + 1][2], 90.6, 0.0)
+        magnitude = np.sqrt(q[0] ** 2 + q[1] ** 2 + q[2] ** 2)
+        ok = np.isfinite(magnitude) & (magnitude > 0)
+        k0 = float(np.median((magnitude[ok] ** 2) / (-2.0 * q[1][ok])))
+        q_oop = q[0] * normal[0] + q[1] * normal[1] + q[2] * normal[2]
+        si = float(-normal[1])
+        sf = q_oop / k0 - si
+        up = sf > 0
+        shift = np.full(q_oop.shape, refracted_normal_sine(si, film.delta, film.beta) - si)
+        shift[up] += refracted_normal_sine(sf[up], film.delta, film.beta) - sf[up]
+        for axis in range(3):
+            expected = q[axis] + k0 * shift * normal[axis]
+            np.testing.assert_allclose(mine[axis][up], expected[up], rtol=1e-12, atol=1e-15)
+        root = np.empty(SHAPE + (3,))
+        for axis in range(3):
+            root[..., axis] = q[axis]
+        lease = XuPowderQFrameLease((root[..., 0], root[..., 1], root[..., 2]), SHAPE)
+        del root  # the lease's release fence: nothing else holds its root
+        zero = _xu_refracted_lease(lease, normal, (0.0, 0.0), 2 * np.pi / k0)
+        for axis in range(3):
+            np.testing.assert_array_equal(zero._values[axis], q[axis])
+        zero.release()
+        lease.release()

@@ -810,7 +810,7 @@ def _radial_coordinates(q, unit, wavelength_A):
     return convert_radial_axis(q, "q_A^-1", "2th_deg", wavelength_A)
 
 
-def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None):
+def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None, moved=None):
     """A Stitch 2D's Auto χ range: every selected angle's χ extent, without image rereads (as
     ``_scout_radial_range``); a single value widens by half a degree each way. A corrected Stitch's
     ``excluded(index, lease)`` leaves each frame's static mask and horizon out (GI-CORRECTIONS-1222 T5)."""
@@ -819,20 +819,24 @@ def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None):
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
         lease = provider.frame(nu=nu_value, del_=del_value)
+        coordinates = None
         try:
-            chi = lease.chi()
+            coordinates = lease if moved is None else moved(index, lease)  # refracted (T3) or measured
+            chi = coordinates.chi()
             keep = np.isfinite(chi) if excluded is None else np.isfinite(chi) & ~excluded(index, lease)
             finite = chi[keep]
             if finite.size:
                 low, high = min(low, float(finite.min())), max(high, float(finite.max()))
         finally:
+            if coordinates is not None and coordinates is not lease:
+                coordinates.release()
             lease.release()
     if not low <= high:
         raise XuStitchScienceRefused("STITCH_Q_GRID_INVALID", "no finite χ on the detector")
     return (low, high) if low < high else (low - 0.5, high + 0.5)
 
 
-def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded=None):
+def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded=None, moved=None):
     """Full geometry extent over every selected angle, without image rereads; a corrected Stitch's
     ``excluded(index, lease)`` leaves each frame's static mask and horizon out (GI-CORRECTIONS-1222 T5: the Auto
     bounds span what its histograms admit, at every frame)."""
@@ -841,9 +845,10 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
         lease = provider.frame(nu=nu_value, del_=del_value)
-        values = None
+        values = coordinates = None
         try:
-            values = _radial_coordinates(lease.q_magnitude(), unit, wavelength_A)
+            coordinates = lease if moved is None else moved(index, lease)  # refracted (T3) or measured
+            values = _radial_coordinates(coordinates.q_magnitude(), unit, wavelength_A)
             if not np.isfinite(values).all():
                 raise XuStitchScienceRefused("STITCH_Q_GRID_INVALID", "nonfinite detector coordinates")
             if excluded is not None:
@@ -854,6 +859,8 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
             high = max(high, float(values.max()))
         finally:
             values = None
+            if coordinates is not None and coordinates is not lease:
+                coordinates.release()
             lease.release()
     if excluded is not None and not low <= high:
         raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
@@ -864,6 +871,30 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
 
 #: The incident beam of psic's SURFACE frame, the one frame GI takes (``incident_beam`` [0, 1, 0]).
 _SURFACE_BEAM = (0.0, 1.0, 0.0)
+
+
+def _xu_refracted_lease(lease, normal, refraction, wavelength_A):
+    """The frame's coordinates with refraction (GI-CORRECTIONS-1222 T3): a lease (its own root) whose q vectors moved
+    along the circles' surface normal by the shared kernel (``stitch_hist.refraction_shift``, from the measured lease's
+    elastic q at the XU mapping wavelength); its magnitude, chi and GI coordinates are the lease's own methods, so zero
+    optics give the measured coordinates bit for bit. The measured lease keeps the physical rays, polarization and
+    weights. The caller releases both."""
+    from xrd_tools.integrate.stitch_hist import refraction_shift
+    if lease._released:
+        raise RuntimeError("XU q-frame lease is released")
+    normal = np.asarray(normal, dtype=np.float64)
+    k0 = 2.0 * np.pi / float(wavelength_A)
+    qx, qy, qz = lease._values
+    q_oop = qx * normal[0] + qy * normal[1] + qz * normal[2]
+    shift = refraction_shift(q_oop, k0, sin_incidence=-float(np.dot(_SURFACE_BEAM, normal)),
+                             delta=refraction[0], beta=refraction[1])
+    del q_oop
+    moved = shift != 0.0
+    root = np.empty(qx.shape + (3,), dtype=np.float64)
+    for axis, component in enumerate((qx, qy, qz)):
+        root[..., axis] = component
+        np.add(component, shift * normal[axis], out=root[..., axis], where=moved)  # only what moves (signed zeros)
+    return XuPowderQFrameLease((root[..., 0], root[..., 1], root[..., 2]), qx.shape, camera=lease._camera)
 
 
 def _xu_corrected_weights(lease, normal, correction, weights, valid):
@@ -914,6 +945,7 @@ def _xu_frame_arrays(
     chi_window: tuple[float, float] | None = None,
     point_images: bool = False,
     gi_correction: tuple | None = None,
+    refraction: tuple[float, float] | None = None,
 ) -> tuple[dict, list]:
     """One frame's pixels and coordinates for its histograms (``_xu_frame_histograms``): every
     xrayutilities call of the frame, made on the thread its runtime session belongs to, whose lease is
@@ -930,6 +962,7 @@ def _xu_frame_arrays(
     raw_image = image = q = valid = weights = factor = solid = None
     q_ip = q_oop = chi = radial = magnitude = None
     lease: XuPowderQFrameLease | None = None
+    coordinates: XuPowderQFrameLease | None = None
     owned_refs: list[weakref.ReferenceType] = []
     pending: BaseException | None = None
     arrays = None
@@ -978,7 +1011,10 @@ def _xu_frame_arrays(
                 "monitor normalization overflowed a finite signal",
             ) from error
         lease = provider.frame(nu=nu_value, del_=del_value)
-        magnitude = lease.q_magnitude()
+        # the coordinates the histograms bin: refracted (T3) or measured; the measured lease keeps the physics
+        coordinates = (lease if refraction is None
+                       else _xu_refracted_lease(lease, gi_cuts[0], refraction, gi_correction[4]))
+        magnitude = coordinates.q_magnitude()
         owned_refs.append(weakref.ref(magnitude))
         q = _radial_coordinates(magnitude, unit, wavelength_A)
         owned_refs.append(weakref.ref(q))
@@ -1006,10 +1042,10 @@ def _xu_frame_arrays(
             horizon, _terms = _terms.horizon, None  # the frame's horizon: its angular support leaves it out (T4)
             owned_refs.extend((weakref.ref(weights), weakref.ref(valid)))
         if gi_cuts is not None:
-            q_ip, q_oop = lease.gi_coordinates(gi_cuts[0], gi_cuts[1])
+            q_ip, q_oop = coordinates.gi_coordinates(gi_cuts[0], gi_cuts[1])
             owned_refs.extend((weakref.ref(q_ip), weakref.ref(q_oop)))
         if map_edges is not None or chi_window is not None:
-            chi = lease.chi()
+            chi = coordinates.chi()
             owned_refs.append(weakref.ref(chi))
         arrays = dict(image=image, q=q, valid=valid, weights=weights, q_ip=q_ip, q_oop=q_oop, chi=chi,
                       radial=radial, horizon=horizon)
@@ -1021,6 +1057,12 @@ def _xu_frame_arrays(
         raw_image = image = q = valid = weights = factor = solid = None
         q_ip = q_oop = chi = radial = magnitude = None
         release_error: BaseException | None = None
+        if coordinates is not None and coordinates is not lease:
+            try:
+                coordinates.release()
+            except BaseException as error:
+                release_error = error.with_traceback(None)
+        coordinates = None
         if lease is not None:
             try:
                 lease.release()
@@ -1166,7 +1208,7 @@ def _xu_frame_histograms(
     return d_signal, d_normalization, d_count, d_total, gi_histograms, map_histograms
 
 
-def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excluded=None):
+def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excluded=None, moved=None):
     """Both GI coordinates' ranges, as the pyFAI kernel resolves them (``multi._gi_bins``): each its
     own range, else its full geometry extent inside the other's range over every selected frame (one
     pass); a cut is binned over its own and windowed by the other's."""
@@ -1180,8 +1222,10 @@ def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excl
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
         lease = provider.frame(nu=nu_value, del_=del_value)
+        coordinates = None
         try:
-            q_ip, q_oop = lease.gi_coordinates(normal, axis)
+            coordinates = lease if moved is None else moved(index, lease)  # q_oop' with refraction (T3)
+            q_ip, q_oop = coordinates.gi_coordinates(normal, axis)
             left_out = None if excluded is None else excluded(index, lease)
             for cut in scouted:
                 values, other = (q_ip, q_oop) if cut == "q_ip" else (q_oop, q_ip)
@@ -1194,6 +1238,8 @@ def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excl
                     high[cut] = max(high[cut], float(values[inside].max()))
         finally:
             q_ip = q_oop = values = other = inside = None
+            if coordinates is not None and coordinates is not lease:
+                coordinates.release()
             lease.release()
     for cut in scouted:
         if not low[cut] < high[cut]:
@@ -1498,10 +1544,6 @@ def run_xu_hist_stitch_1d(
             or any(type(v) not in {int, float} or not math.isfinite(v) for v in azimuth_range_1d)
             or azimuth_range_1d[0] >= azimuth_range_1d[1]):
         raise ValueError("I(q)'s χ window must be finite and increasing")
-    if gi is not None and getattr(gi, "corrections", None) is not None and gi.corrections.refraction:
-        # GI-CORRECTIONS-1222 T3 so far: XU does not yet move its q; refused before any read (as its operation plan)
-        from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL
-        raise XuStitchScienceRefused("GI_REFRACTION_UNAVAILABLE", REFRACTION_SCOPE_REFUSAL)
     if type(allow_extrapolation) is not bool:
         raise TypeError("allow_extrapolation must be an exact bool")
     if type(receipt) is not XuStitchCalibrationReceipt:
@@ -1740,7 +1782,19 @@ def run_xu_hist_stitch_1d(
             polarization = (float(polarization_factor), geometry.projection.runtime_xu_wavelength_A,
                             *_polarization_axes(asset))
         allocated = None if preview is None else preview.bounds
-        excluded = None
+        excluded = moved = refraction_of = None
+        if gi is not None and getattr(gi, "corrections", None) is not None and gi.corrections.refraction:
+            # T3: the film's (delta, beta) at the optics energy, and each frame's coordinates moved by refraction
+            from xrd_tools.corrections.optics import optical_constants
+            spec = gi.corrections
+            optics_energy = float(acquisition["energy_eV"] if metadata_energy_eV is None else metadata_energy_eV)
+            film = optical_constants((spec.bound(optics_energy) if spec.needs_reference_energy else spec).film,
+                                     optics_energy)
+            refraction_of = (float(film.delta), float(film.beta))
+            moving_wavelength = float(geometry.projection.runtime_xu_wavelength_A)
+
+            def moved(index, lease):
+                return _xu_refracted_lease(lease, normals[index], refraction_of, moving_wavelength)
         if gi is not None and getattr(gi, "corrections", None) is not None:
             from xrd_tools.corrections.grazing import exit_angles_from_rays, gi_horizon
             xu_wavelength = float(geometry.projection.runtime_xu_wavelength_A)
@@ -1758,7 +1812,7 @@ def run_xu_hist_stitch_1d(
         profile_axis = "radial" if map_grid is None else "profile_radial"
         bounds = (allocated[profile_axis] if allocated is not None else
                   radial_range if radial_range is not None else
-                  _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded))
+                  _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded, moved))
         footprint = {profile_axis: bounds}
         automatic = {profile_axis} if radial_range is None else set()
         q_edges = np.linspace(*bounds, npt + 1, dtype=np.float64)
@@ -1778,11 +1832,11 @@ def run_xu_hist_stitch_1d(
                 map_bounds, chi_range = allocated["radial"], allocated["azimuthal"]
             else:
                 chi_range = (map_grid[2] if map_grid[2] is not None else
-                             _scout_chi_range(provider, frame_inputs, cancel_token, excluded))
+                             _scout_chi_range(provider, frame_inputs, cancel_token, excluded, moved))
                 map_bounds = (bounds if map_shares_profile else
                               map_radial_range if map_radial_range is not None else
                               _scout_radial_range(provider, frame_inputs, map_unit, wavelength_A, cancel_token,
-                                                  excluded))
+                                                  excluded, moved))
             footprint.update(radial=map_bounds, azimuthal=chi_range)
             if (radial_range if map_shares_profile else map_radial_range) is None:
                 automatic.add("radial")
@@ -1792,6 +1846,7 @@ def run_xu_hist_stitch_1d(
                          np.linspace(*chi_range, map_grid[1] + 1, dtype=np.float64))
         gi_cuts = [None] * len(frame_inputs)
         gi_corrections = [None] * len(frame_inputs)
+        refractions = [None] * len(frame_inputs)
         gi_edges = {}
         gi_map_edges = ()
         if gi is not None:
@@ -1801,7 +1856,7 @@ def run_xu_hist_stitch_1d(
                 raise XuStitchScienceRefused("XU_GI_FRAME_UNSUPPORTED", "GI takes psic's SURFACE frame")
             axes = [gi.in_plane_axis(normal) for normal in normals]
             gi_bins = ({cut: allocated[cut] for cut in GI_CUTS} if allocated is not None else
-                       _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excluded))
+                       _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excluded, moved))
             footprint.update(gi_bins)
             automatic.update(cut for cut in gi_bins if gi.bins(cut) is None)
             gi_edges = {cut: np.linspace(*gi_bins[cut], npt + 1, dtype=np.float64) for cut in gi.cuts}
@@ -1816,6 +1871,8 @@ def run_xu_hist_stitch_1d(
                 optics_energy = float(acquisition["energy_eV"] if metadata_energy_eV is None else metadata_energy_eV)
                 gi_corrections = [(gi.corrections, *gi.pyfai_angles(normal), optics_energy,
                                    float(geometry.projection.runtime_xu_wavelength_A)) for normal in normals]
+                if refraction_of is not None:  # every frame's, at the optics energy
+                    refractions = [refraction_of] * len(normals)
         if preview is not None and allocated is None:
             revalidate_xu_stitch_calibration(receipt)
             preview.observe(footprint, automatic)
@@ -1855,8 +1912,12 @@ def run_xu_hist_stitch_1d(
                 chi_window=azimuth_range_1d,
                 point_images=point_images[index],
                 gi_correction=gi_corrections[index],
+                refraction=refractions[index],
             )
-            if support is not None:  # T4: a corrected frame's support is its admitted geometry, horizon left out
+            if support is not None and refractions[index] is not None:  # a refracted projection: never measured
+                from xrd_tools.core.angular_support import SupportReason
+                support.refuse(SupportReason.REFRACTED_PROJECTION, "the refracted q is binned on moved coordinates")
+            elif support is not None:  # T4: a corrected frame's support is its admitted geometry, horizon left out
                 horizon = framed[0].get("horizon")
                 members[index] = support.xu_pose(geometry, acquisition, nu=nu_value, del_=del_value,
                                                  mask=geometric_mask if horizon is None

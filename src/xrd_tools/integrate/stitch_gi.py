@@ -280,11 +280,6 @@ class StitchGI:
         return axis / length
 
 
-#: The refraction a Stitch does not yet apply (GI-CORRECTIONS-1222 T3 so far), refused by name before any read or output.
-REFRACTION_SCOPE_REFUSAL = ("refraction is available for a native (pyFAI) GI Stitch: turn Refraction off for an "
-                            "xrayutilities Stitch")
-
-
 def native_stitch_holds(gi, *, mode: str, chi_window) -> tuple[str, ...]:
     """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds no GI correction (GI-CORRECTIONS-1222 T3:
     every native output applies them, refraction included); every other keeps the holds it had. ``mode`` and
