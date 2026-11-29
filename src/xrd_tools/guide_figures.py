@@ -904,7 +904,11 @@ def gi_fringe() -> GIFringeFigure:
     rough = separate / linked
     share = 0.05
     bulk = float(np.mean(linked[exits >= 0.5]))
-    mixed = 1.0 + share * bulk / linked
+    # the substrate-share curve starts at a fixed exit angle, so no threshold on a sampled value picks its first point
+    start = 0.18
+    exits_mixed = np.linspace(start, 2.0, 365)
+    mixed = 1.0 + share * bulk / film_field_factor(incidence, np.radians(exits_mixed), film=film, thickness_m=20e-9,
+                                                   substrate=substrate, fresnel=True, absorption=True)
     svg = _Svg(680, 300, "Corrected over true intensity against the exit angle when the counts are not the model's: "
                          "a rough film shows the model's fringes inverted, and a small substrate share rises "
                          "steeply towards the horizon")
@@ -913,13 +917,11 @@ def gi_fringe() -> GIFringeFigure:
     svg.line(76, frame.Y(1.0), 660, frame.Y(1.0), "half")
     svg.text(654, frame.Y(1.27), "dashed: the model's own film, exactly 1", "note", "end")
     svg.path(frame.d(exits, rough), "fit")
-    keep = mixed <= 1.3
-    svg.path(frame.d(exits[keep], mixed[keep]), "c1")
-    low = float(exits[keep][0])
-    svg.text(frame.X(low) + 8, frame.Y(1.27), f"{share:.0%} substrate counts", "lab")
+    svg.path(frame.d(exits_mixed, mixed), "c1")
+    svg.text(frame.X(start) + 8, frame.Y(1.27), f"{share:.0%} substrate counts", "lab")
     amplitude = round(float(np.max(np.abs(rough - 1.0))) * 100.0, 1)
     svg.text(frame.X(1.98), frame.Y(0.94), f"rough film: fringes of ±{amplitude:.1f} %", "lab", "end")
-    return GIFringeFigure(amplitude, share, round(float(mixed[keep][0]), 2), round(low, 2), svg.render())
+    return GIFringeFigure(amplitude, share, round(float(mixed[0]), 2), start, svg.render())
 
 
 @dataclass(frozen=True)

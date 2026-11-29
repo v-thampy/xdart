@@ -196,7 +196,7 @@ def test_g6_the_gi_guide_s_numbers_are_its_figures():
                    f"Rows 0 to {cut.horizon_row - 1}", f"row {cut.beam_row} among them", f"({cut.excluded_rows} rows here)",
                    f"Row {cut.horizon_row} is the first row above the horizon", f"falls on row {cut.specular_row}",
                    f"footprint factor is {cut.footprint:.1f}", f"up to ±{fringe.rough_percent:.1f} %",
-                   f"{fringe.mixed_at_low:.2f} times the true value by αf = {fringe.low_exit_deg:.2f}°",
+                   f"{fringe.mixed_at_low:.2f} times the true value at αf = {fringe.low_exit_deg:.2f}°",
                    f"counts at {fringe.mixed_share:.0%}"):
         assert quoted in text, quoted
     assert cut.excluded_rows == cut.horizon_row  # rows 0 .. horizon - 1, all left out
@@ -212,7 +212,11 @@ def test_g6_the_gi_guide_s_record_table_is_the_record_schema():
     text = _gi_guide()
     rows = re.findall(r"<tr><td><code>([a-z0-9_]+)</code></td><td>([^<]+)</td>", text)
     assert rows == [(name, unit) for name, _dtype, unit in GI_RECORD_COLUMNS]
-    listed_1d = ("q_total", "q_ip", "q_oop", "exit angle", "χ_GI")
-    listed_2d = ("q_ip–q_oop", "q–χ", "exit angles")
-    assert len(listed_1d) == len(GI1DMode) and len(listed_2d) == len(GI2DMode)
+    listed_1d = {"q_total": GI1DMode.Q_TOTAL, "q_ip": GI1DMode.Q_IP, "q_oop": GI1DMode.Q_OOP,
+                 "exit angle": GI1DMode.EXIT_ANGLE, "χ_GI": GI1DMode.CHI_GI}
+    listed_2d = {"q_ip–q_oop": GI2DMode.QIP_QOOP, "q–χ": GI2DMode.Q_CHI, "exit angles": GI2DMode.EXIT_ANGLES}
+    assert set(listed_1d.values()) == set(GI1DMode) and set(listed_2d.values()) == set(GI2DMode)
     assert "q_total, q_ip, q_oop, exit angle and χ_GI in 1-D; q_ip–q_oop, q–χ and exit angles in 2-D" in text
+    # the horizon is left out only with an optical factor (stage-2a row I4); the footprint alone touches no pixel
+    assert "with Fresnel or absorption on the horizon joins the frame's mask" in text
+    assert "With the footprint alone G = 1: no exit angle is needed, no pixel is left out" in text
