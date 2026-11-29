@@ -314,3 +314,24 @@ def test_r5_strain_gives_no_second_refraction_to_a_refracted_map(tmp_path):
         assert (estimate.notice == REFRACTION_ALREADY_CORRECTED) is expected
         assert (estimate.slope is None) is expected  # the unmarked map keeps its estimate
         assert result.provenance["refracted_source"] is expected
+
+
+# ---------------------------------------------------------------------------- workers
+
+@pytest.mark.parametrize("mode_1d, mode_2d", [("q_total", "q_chi"), ("q_oop", "qip_qoop")])
+def test_a_refracted_theta_scan_reduces_alike_on_four_workers(mode_1d, mode_2d):
+    """F: the refracted units compile and evaluate pyFAI's numexpr stock units inside worker threads; a twelve-pose
+    scan on four workers gives exactly the one-worker result, frame by frame."""
+    from xrd_tools.reduction import run_reduction
+    angles = tuple(0.12 + 0.02 * k for k in range(12))
+    plan = _plan(mode_1d, mode_2d, gi_corrections=_refraction(*CXRO_HFO2))
+    results = {}
+    for workers in (1, 4):
+        result = run_reduction(plan, _scan(angles), executor=workers)
+        assert not result.failed, result.error
+        results[workers] = result.frames
+    assert sorted(results[1]) == sorted(results[4]) == list(range(len(angles)))  # frames by index
+    for index in results[1]:
+        one, four = results[1][index], results[4][index]
+        np.testing.assert_array_equal(one.result_1d.intensity, four.result_1d.intensity)
+        np.testing.assert_array_equal(one.result_2d.intensity, four.result_2d.intensity)

@@ -187,3 +187,34 @@ def test_i7_an_uncorrected_average_keeps_its_payloads(tmp_path):
         "invariant_metadata_keys", "envelope_bytes", "resource_requests", "resource_env"}
     science = module._science_payload(recipe, ("th",), ())
     assert "gi_corrections" not in science and "integrator_gi" in science
+
+
+def test_i7_a_refracted_average_reduces_the_mean_as_a_refracted_run_does(tmp_path):
+    """F (stage 4): with refraction on, the corrected Average equals the same refracted reduction of its frames'
+    finite mean (refraction once, from raw, at the one bound energy), and its output records refracted coordinates."""
+    from dataclasses import replace
+
+    from xrd_tools.core.containers import PONI
+    from xrd_tools.integrate.calibration import poni_to_integrator
+    from xrd_tools.io import get_1d
+    from xrd_tools.io.gi_record import read_applied_state
+    from xrd_tools.reduction import Frame, Scan, run_reduction
+    images = [_image(k) for k in range(3)]
+    assert max(float(np.max(image)) for image in images) < THRESHOLD  # every pixel contributes: the plain mean
+    source, images = _series(tmp_path / "raw", (0.2, 0.2, 0.2), (10.0, 10.0, 10.0), images)
+    spec = replace(_spec(), refraction=True)
+    result = _average(source, tmp_path / "sample.nexus", _plan(spec))
+    assert result.disposition == "COMMITTED", _said(result)
+    mean = np.mean(np.stack([np.asarray(image, dtype=float) for image in images]), axis=0)
+    wavelength = 1.239841984e-6 / ENERGY_EV
+    poni = PONI(dist=0.15, poni1=0.012, poni2=0.04, wavelength=wavelength, detector="Pilatus100k")
+    reference = run_reduction(replace(_plan(spec.bound(ENERGY_EV)), threshold_max=None),
+                              Scan("ref", [Frame(1, image=mean, metadata={"th": 0.2})], poni=poni,
+                                   integrator=poni_to_integrator(poni)), executor=1)
+    assert not reference.failed, reference.error
+    expected = np.asarray(reference.frames[1].result_1d.intensity)
+    actual = np.asarray(get_1d(result.target, frame=1).intensity)
+    assert np.array_equal(np.isnan(expected), np.isnan(actual))
+    np.testing.assert_allclose(actual[~np.isnan(actual)], expected[~np.isnan(expected)], rtol=1e-6, atol=0)
+    with h5py.File(result.target, "r") as handle:
+        assert read_applied_state(handle["entry/integrated_1d"])["coordinates"] == "refracted"

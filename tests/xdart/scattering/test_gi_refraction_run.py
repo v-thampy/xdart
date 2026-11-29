@@ -114,3 +114,63 @@ def test_i6_reintegrate_changes_measured_exit_angles_to_refracted_q(tmp_path, mo
     assert [after["record"].row(label) for label in before["labels"]] == [
         before["record"].row(label) for label in before["labels"]]
     assert after["axis_1d"] != before["axis_1d"]  # the selected output's axis is now q
+
+
+def test_i8_an_exported_notebook_replays_a_refracted_run(tmp_path):
+    """F: the exported notebook carries the refracting spec, and its replay's record columns, applied state and 1-D
+    numbers equal the GUI Run's."""
+    from tests.xdart.scattering.test_gi_corrections_replay import _exported_replay, _gui_run, _series
+    from tests.xdart.scattering.test_gi_corrections_replay import _intent as _replay_intent
+    from xrd_tools.corrections.grazing import GICorrections
+    from xrd_tools.io import open_scan
+    from xrd_tools.io.gi_record import read_applied_state, read_gi_record
+    raw = _series(tmp_path)
+    spec = _refracting_spec()
+    intent = _replay_intent(tmp_path, raw, spec, processing_mode="Int 1D")
+    _gui_run(tmp_path, raw, intent)
+    (gui,) = sorted((tmp_path / "processed").rglob("*.nexus"))
+    outputs, configuration = _exported_replay(intent, raw, "jupyter", tmp_path)
+    assert GICorrections.from_dict(configuration["intent"]["gi_corrections"]) == spec
+    (replay,) = outputs
+    with h5py.File(gui, "r") as a, h5py.File(replay, "r") as b:
+        first, second = read_gi_record(a["entry"]), read_gi_record(b["entry"])
+        assert first.spec == second.spec and first.header == second.header
+        for column in first.columns:
+            np.testing.assert_array_equal(first.columns[column], second.columns[column], err_msg=column)
+        assert read_applied_state(a["entry/integrated_1d"]) == read_applied_state(b["entry/integrated_1d"])
+    expected, actual = open_scan(gui), open_scan(replay)
+    for label in expected.frame_indices:
+        np.testing.assert_array_equal(expected.get_1d(label).intensity, actual.get_1d(label).intensity)
+
+
+def test_a_refracted_auto_run_appends_on_its_grid_without_sigma(tmp_path, monkeypatch):
+    """F: a refracted Int 1-D Run on an automatic q range with an error model writes no sigma; an Append of a frame at
+    the same incidence adopts its saved grid, grows the record, and still writes no sigma."""
+    from xrd_tools.io.gi_record import read_gi_record
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+
+    def run(mode, request):
+        intent = _intent(tmp_path, raw, _refracting_spec(), mode=mode)
+        intent.bai_1d_args = {key: value for key, value in intent.bai_1d_args.items() if key != "radial_range"}
+        intent.bai_1d_args["error_model"] = "poisson"
+        executor, identity, events = _run_to_terminal(intent, request_value=request)
+        executor.close(identity)
+        assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["FINISHED"], _said(events)
+        (path,) = sorted((tmp_path / "processed").rglob("scanA*.nexus"))
+        with h5py.File(path, "r") as handle:
+            entry = handle["entry"]
+            from xrd_tools.io.schema import SCHEMA_VERSION_ATTR, integrated_axis_names
+            axis_name = integrated_axis_names(int(entry.attrs[SCHEMA_VERSION_ATTR]))[0]
+            return (tuple(int(v) for v in entry["integrated_1d/frame_index"][()]), "sigma" in entry["integrated_1d"],
+                    np.asarray(entry[f"integrated_1d/{axis_name}"][()]), read_gi_record(entry))
+    labels, sigma, axis, record = run("Overwrite", 93)
+    assert len(labels) == 2 and sigma is False and axis is not None
+    _frame(raw, "scanA", 2, theta=0.2, energy_kev=10.0)
+    grown, sigma_after, axis_after, record_after = run("Append", 94)
+    assert len(grown) == 3 and sigma_after is False
+    np.testing.assert_array_equal(axis_after, axis)
+    assert record_after.header == record.header and len(record_after.labels) == 3
