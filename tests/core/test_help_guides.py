@@ -25,7 +25,9 @@ GUIDES = {"peak-fit.html": ("peak-fit.model", "peak-fit.background", "peak-fit.p
 FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles", "template", "weights"),
            "phase-analysis.html": ("pattern", "widths", "texture", "mixture"),
            "strain.html": ("sin2psi", "scatter"),
-           "gi_corrections.html": ("gi-depth", "gi-field", "gi-pose")}
+           # GI-CORRECTIONS-1222: his "detailed visual guide ... the formulae, the physics, and how they are applied"
+           "gi_corrections.html": ("gi-depth", "gi-fresnel", "gi-absorption", "gi-field", "gi-film-g", "gi-footprint",
+                                   "gi-pose", "gi-cut", "gi-fringe")}
 
 
 def _figures():
@@ -128,3 +130,89 @@ def test_g6_the_gi_figures_compute_with_the_correction_owner():
     text = (ROOT / "src" / "xrd_tools" / "assets" / "help" / "gi_corrections.html").read_text(encoding="utf-8")
     assert f"{np.degrees(physical_incidence(np.radians(1.0), np.radians(7.0))):.5f}" in figures.gi_pose()
     assert "0.99255" in text
+
+
+def _gi_guide() -> str:
+    """The GI guide's text with its line wrapping collapsed, as a reader sees it."""
+    return " ".join((ROOT / "src" / "xrd_tools" / "assets" / "help" / "gi_corrections.html").read_text(
+        encoding="utf-8").split())
+
+
+def test_g6_each_gi_formula_printed_is_the_correction_owner_s():
+    """His "the formulae, the physics, and how they are applied" (2026-11-28): every formula the GI guide prints,
+    evaluated as printed, equals xdart's owner of that quantity (the linked film field by direct quadrature)."""
+    import numpy as np
+    from scipy.integrate import quad
+    from xrd_tools.corrections.grazing import (Footprint, film_field, film_field_factor, fresnel_transmission,
+                                               passive_q, penetration_depth_1e, physical_exit_from_qoop)
+    figures = _figures()
+    film, substrate = figures._gi_constants(*figures._GI_HFO2), figures._gi_constants(*figures._GI_SI)
+    text = _gi_guide()
+    for printed in ("q(α) = √(sin²α − 2δ + 2iβ)", "T(α) = 2 sin α / (sin α + q(α))", "F = |T(αi)|²·|T(αf)|²",
+                    "1/Λ = 2k0·(Im q(αi) + Im q(αf))", "A = Λ for a thick film and A = Λ(1 − e^(−t/Λ))", "G = F·A",
+                    "G(αi, αf) = ∫ |E(z; αi)|² |E(z; αf)|² dz", "f = 1/sin αi", "asin(sin θ · cos t)",
+                    "asin(q_oop/k0 − sin θ · cos t)", "1/(2k0·Im q)", "I(bin) = Σ counts / Σ (flat · G · Ω · P · N · f)"):
+        assert printed in text, printed
+    k0, t = film.k0_per_m, 20e-9
+    for ai_deg, af_deg in ((0.12, 0.27), (0.4, 0.13), (0.5, 1.7), (0.31, 0.33)):
+        ai, af = np.radians(ai_deg), np.radians(af_deg)
+        q = lambda alpha: np.sqrt(np.sin(alpha) ** 2 - 2 * film.delta + 2j * film.beta)  # noqa: E731 (as printed)
+        assert np.allclose(q(ai), passive_q(ai, film.delta, film.beta), rtol=1e-13)
+        T = lambda alpha: 2 * np.sin(alpha) / (np.sin(alpha) + q(alpha))  # noqa: E731
+        assert np.allclose(T(ai), fresnel_transmission(ai, film), rtol=1e-13)
+        F = abs(T(ai)) ** 2 * abs(T(af)) ** 2
+        assert np.isclose(F, film_field_factor(ai, af, film=film, fresnel=True, absorption=False), rtol=1e-12)
+        lam = 1.0 / (2 * k0 * (q(ai).imag + q(af).imag))
+        assert np.isclose(lam * 1e9, film_field_factor(ai, af, film=film, fresnel=False, absorption=True), rtol=1e-12)
+        A = lam * (1 - np.exp(-t / lam))
+        assert np.isclose(A * 1e9, film_field_factor(ai, af, film=film, thickness_m=t, fresnel=False, absorption=True),
+                          rtol=1e-12)
+        assert np.isclose(F * A * 1e9, film_field_factor(ai, af, film=film, thickness_m=t), rtol=1e-12)
+        linked, _err = quad(lambda z: abs(film_field(z, ai, film, t, substrate)) ** 2
+                            * abs(film_field(z, af, film, t, substrate)) ** 2, 0.0, t, epsabs=0.0, epsrel=1e-12, limit=200)
+        assert np.isclose(linked * 1e9, film_field_factor(ai, af, film=film, thickness_m=t, substrate=substrate),
+                          rtol=1e-9)
+        assert np.isclose(1.0 / (2 * k0 * q(ai).imag), penetration_depth_1e(ai, film), rtol=1e-13)
+        assert np.isclose(1.0 / np.sin(ai), Footprint("unbounded").factor(ai), rtol=1e-15)
+    k0_per_A = 2 * np.pi / (film.wavelength_m * 1e10)
+    theta, tilt = np.radians(0.3), np.radians(4.0)
+    q_oop = np.array([0.01, 0.02, 0.05])
+    assert np.allclose(np.arcsin(q_oop / k0_per_A - np.sin(theta) * np.cos(tilt)),
+                       physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt, wavelength_m=film.wavelength_m),
+                       rtol=1e-14)
+
+
+def test_g6_the_gi_guide_s_numbers_are_its_figures():
+    """Every number the GI guide quotes beside a figure is the one that figure's builder computes."""
+    figures = _figures()
+    text = _gi_guide()
+    fresnel, absorption, footprint = figures.gi_fresnel(), figures.gi_absorption(), figures.gi_footprint()
+    cut, fringe = figures.gi_cut(), figures.gi_fringe()
+    for quoted in (f"{fresnel.substrate_peak:.2f} for Si at {fresnel.substrate_peak_deg:.3f}°",
+                   f"{fresnel.film_peak:.2f} for HfO2 at {fresnel.film_peak_deg:.3f}°",
+                   f"αi = {absorption.incidence_deg:g}°", f"top {absorption.floor_nm:.1f} nm",
+                   f"Λ is {absorption.thick_nm:.1f} nm", f"factor {absorption.finite_nm:.1f} nm",
+                   f"the factor is {footprint.factor:.1f}", f"a {footprint.beam_um:g} µm beam spans {footprint.length_mm:.1f} mm",
+                   f"Rows 0 to {cut.horizon_row - 1}", f"row {cut.beam_row} among them", f"({cut.excluded_rows} rows here)",
+                   f"Row {cut.horizon_row} is the first row above the horizon", f"falls on row {cut.specular_row}",
+                   f"footprint factor is {cut.footprint:.1f}", f"up to ±{fringe.rough_percent:.1f} %",
+                   f"{fringe.mixed_at_low:.2f} times the true value by αf = {fringe.low_exit_deg:.2f}°",
+                   f"counts at {fringe.mixed_share:.0%}"):
+        assert quoted in text, quoted
+    assert cut.excluded_rows == cut.horizon_row  # rows 0 .. horizon - 1, all left out
+    assert fresnel.substrate_peak < 4.0 and fresnel.film_peak < fresnel.substrate_peak  # absorption rounds the peak
+
+
+def test_g6_the_gi_guide_s_record_table_is_the_record_schema():
+    """The guide's table of recorded columns is the record's own columns and units, in order; its mode list is Int's
+    grazing-incidence output modes."""
+    import re
+    from xrd_tools.io.gi_record import GI_RECORD_COLUMNS
+    from xrd_tools.reduction.core import GI1DMode, GI2DMode
+    text = _gi_guide()
+    rows = re.findall(r"<tr><td><code>([a-z0-9_]+)</code></td><td>([^<]+)</td>", text)
+    assert rows == [(name, unit) for name, _dtype, unit in GI_RECORD_COLUMNS]
+    listed_1d = ("q_total", "q_ip", "q_oop", "exit angle", "χ_GI")
+    listed_2d = ("q_ip–q_oop", "q–χ", "exit angles")
+    assert len(listed_1d) == len(GI1DMode) and len(listed_2d) == len(GI2DMode)
+    assert "q_total, q_ip, q_oop, exit angle and χ_GI in 1-D; q_ip–q_oop, q–χ and exit angles in 2-D" in text

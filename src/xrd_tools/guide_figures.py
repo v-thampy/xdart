@@ -788,13 +788,226 @@ def gi_pose() -> str:
     svg.path(frame.d(tilts, physical), "fit")
     seven = float(np.degrees(physical_incidence(np.radians(1.0), np.radians(7.0))))
     svg.add("circle", {"cx": _f(frame.X(7.0)), "cy": _f(frame.Y(seven)), "r": "3.6", "class": "pt"})
-    svg.text(frame.X(7.0) + 8, frame.Y(seven) + 18, f"t = 7°: {seven:.5f}°", "lab")
+    svg.text(frame.X(7.0) - 8, frame.Y(seven) + 18, f"t = 7°: {seven:.5f}°", "lab", "end")
     return svg.render()
+
+
+@dataclass(frozen=True)
+class GIFresnelFigure:
+    film_peak: float
+    film_peak_deg: float
+    substrate_peak: float
+    substrate_peak_deg: float
+    svg: str
+
+
+def gi_fresnel() -> GIFresnelFigure:
+    """|T(α)|² of HfO2 and Si at 10 keV against the angle, from xdart's Fresnel owner."""
+    from xrd_tools.corrections.grazing import fresnel_transmission
+    film, substrate = _gi_constants(*_GI_HFO2), _gi_constants(*_GI_SI)
+    alphas = np.linspace(0.004, 0.8, 1991)
+    svg = _Svg(680, 300, "The Fresnel transmission intensity of hafnium oxide and silicon at 10 keV against the angle, "
+                         "rising from near zero to a peak at each critical angle and falling back towards one")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 0.8), (0.0, 4.0), nx=8, ny=4, xlabel="angle α (°)",
+                   ylabel="|T(α)|²")
+    peaks = []
+    for constants, cls, label in ((film, "fit", "HfO2"), (substrate, "c2", "Si")):
+        intensity = np.abs(fresnel_transmission(np.radians(alphas), constants)) ** 2
+        svg.path(frame.d(alphas, intensity), cls)
+        index = int(np.argmax(intensity))
+        peaks.append((round(float(intensity[index]), 2), round(float(alphas[index]), 3)))
+        critical = float(np.degrees(constants.alpha_c_rad))
+        svg.line(frame.X(critical), frame.Y(0.0), frame.X(critical), frame.Y(4.0), "marker")
+        svg.text(frame.X(critical) + 5, frame.Y(intensity[index]) - 8, f"{label}: {peaks[-1][0]:.2f} near αc",
+                 "lab")
+    svg.line(76, frame.Y(1.0), 660, frame.Y(1.0), "half")
+    svg.text(654, frame.Y(1.0) + 16, "far above αc: |T|² → 1", "note", "end")
+    return GIFresnelFigure(peaks[0][0], peaks[0][1], peaks[1][0], peaks[1][1], svg.render())
+
+
+@dataclass(frozen=True)
+class GIAbsorptionFigure:
+    incidence_deg: float
+    thick_nm: float
+    finite_nm: float
+    floor_nm: float
+    svg: str
+
+
+def gi_absorption() -> GIAbsorptionFigure:
+    """The absorption factor against the exit angle at one incidence, HfO2 at 10 keV: a thick film (Λ) and a 20 nm
+    film (Λ(1 − e^(−t/Λ))), from xdart's film-field factor."""
+    from xrd_tools.corrections.grazing import film_field_factor
+    film = _gi_constants(*_GI_HFO2)
+    incidence = 0.5
+    exits = np.linspace(0.011, 2.0, 400)
+    thick = film_field_factor(np.radians(incidence), np.radians(exits), film=film, fresnel=False, absorption=True)
+    finite = film_field_factor(np.radians(incidence), np.radians(exits), film=film, thickness_m=20e-9,
+                               fresnel=False, absorption=True)
+    svg = _Svg(680, 300, "The absorption factor of hafnium oxide at 10 keV against the exit angle at half a degree of "
+                         "incidence, for a thick film and a 20 nanometre film, both rising from about two nanometres")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (0.0, 40.0), nx=8, ny=4, xlabel="exit angle αf (°)",
+                   ylabel="absorption factor (nm)")
+    svg.path(frame.d(exits, thick), "fit")
+    svg.path(frame.d(exits, finite), "c1")
+    critical = float(np.degrees(film.alpha_c_rad))
+    svg.line(frame.X(critical), frame.Y(0.0), frame.X(critical), frame.Y(40.0), "marker")
+    svg.text(frame.X(critical) + 5, frame.Y(36.0), f"film αc = {critical:.3f}°", "lab")
+    svg.text(frame.X(1.98), frame.Y(float(thick[-1])) - 8, f"thick film: Λ = {thick[-1]:.1f} nm", "lab", "end")
+    svg.text(frame.X(1.98), frame.Y(float(finite[-1])) + 18, f"t = 20 nm: {finite[-1]:.1f} nm", "lab", "end")
+    svg.text(frame.X(0.36), frame.Y(4.5), "exit below αc: only the top nanometres", "note")
+    return GIAbsorptionFigure(incidence, round(float(thick[-1]), 1), round(float(finite[-1]), 1),
+                              round(float(thick[0]), 1), svg.render())
+
+
+def gi_film_g() -> str:
+    """G against the exit angle for 20 nm of HfO2 on Si at 10 keV, three incidences (xdart's linked film field)."""
+    from xrd_tools.corrections.grazing import film_field_factor
+    film, substrate = _gi_constants(*_GI_HFO2), _gi_constants(*_GI_SI)
+    exits = np.linspace(0.011, 2.0, 400)
+    svg = _Svg(680, 300, "The film factor G of 20 nanometres of hafnium oxide on silicon at 10 keV against the exit "
+                         "angle, for three incidences, each peaking near the film's critical angle")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (0.0, 25.0), nx=8, ny=5, xlabel="exit angle αf (°)",
+                   ylabel="G (nm)")
+    for incidence, cls in ((0.15, "c2"), (0.30, "c1"), (0.45, "c3")):  # the field figure's three incidences
+        g = film_field_factor(np.radians(incidence), np.radians(exits), film=film, thickness_m=20e-9,
+                              substrate=substrate, fresnel=True, absorption=True)
+        svg.path(frame.d(exits, g), cls)
+        svg.text(frame.X(1.98), frame.Y(float(g[-1])) - 7, f"αi = {incidence:.2f}°", "lab", "end")
+    critical = float(np.degrees(film.alpha_c_rad))
+    svg.line(frame.X(critical), frame.Y(0.0), frame.X(critical), frame.Y(25.0), "marker")
+    svg.text(frame.X(critical) + 5, frame.Y(15.0), "film αc", "lab")
+    return svg.render()
+
+
+@dataclass(frozen=True)
+class GIFringeFigure:
+    rough_percent: float
+    mixed_share: float
+    mixed_at_low: float
+    low_exit_deg: float
+    svg: str
+
+
+def gi_fringe() -> GIFringeFigure:
+    """What dividing by the flat-interface G does to counts it does not describe, 20 nm HfO2 on Si at 10 keV, αi =
+    0.45°: a rough film (its own field without the substrate's coherent reflection) and counts with a substrate
+    share, each as corrected over true."""
+    from xrd_tools.corrections.grazing import film_field_factor
+    film, substrate = _gi_constants(*_GI_HFO2), _gi_constants(*_GI_SI)
+    incidence = np.radians(0.45)
+    exits = np.linspace(0.111, 2.0, 380)
+    linked = film_field_factor(incidence, np.radians(exits), film=film, thickness_m=20e-9, substrate=substrate,
+                               fresnel=True, absorption=True)
+    separate = film_field_factor(incidence, np.radians(exits), film=film, thickness_m=20e-9, fresnel=True,
+                                 absorption=True)
+    rough = separate / linked
+    share = 0.05
+    bulk = float(np.mean(linked[exits >= 0.5]))
+    mixed = 1.0 + share * bulk / linked
+    svg = _Svg(680, 300, "Corrected over true intensity against the exit angle when the counts are not the model's: "
+                         "a rough film shows the model's fringes inverted, and a small substrate share rises "
+                         "steeply towards the horizon")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (0.9, 1.3), nx=8, ny=4, xlabel="exit angle αf (°)",
+                   ylabel="corrected / true")
+    svg.line(76, frame.Y(1.0), 660, frame.Y(1.0), "half")
+    svg.text(654, frame.Y(1.27), "dashed: the model's own film, exactly 1", "note", "end")
+    svg.path(frame.d(exits, rough), "fit")
+    keep = mixed <= 1.3
+    svg.path(frame.d(exits[keep], mixed[keep]), "c1")
+    low = float(exits[keep][0])
+    svg.text(frame.X(low) + 8, frame.Y(1.27), f"{share:.0%} substrate counts", "lab")
+    amplitude = round(float(np.max(np.abs(rough - 1.0))) * 100.0, 1)
+    svg.text(frame.X(1.98), frame.Y(0.94), f"rough film: fringes of ±{amplitude:.1f} %", "lab", "end")
+    return GIFringeFigure(amplitude, share, round(float(mixed[keep][0]), 2), round(low, 2), svg.render())
+
+
+@dataclass(frozen=True)
+class GIFootprintFigure:
+    factor: float
+    incidence_deg: float
+    beam_um: float
+    length_mm: float
+    svg: str
+
+
+def gi_footprint() -> GIFootprintFigure:
+    """The unbounded-sample footprint factor 1/sin αi against the incidence (log scale), xdart's footprint owner."""
+    from xrd_tools.corrections.grazing import Footprint
+    model = Footprint("unbounded")
+    alphas = np.linspace(0.05, 2.0, 391)
+    factor = np.array([model.factor(np.radians(a)) for a in alphas])
+    svg = _Svg(680, 300, "The footprint factor one over the sine of the incidence against the incidence on a log "
+                         "scale, falling from over a thousand at 0.05 degrees to under thirty at two degrees")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (1.0, 3.5), nx=8, ny=5, xlabel="incidence αi (°)",
+                   ylabel="footprint factor (log)", ylabels=False)
+    for exponent in (1, 2, 3):
+        svg.text(69, frame.Y(exponent) + 4, f"{10 ** exponent:g}", anchor="end")
+    svg.path(frame.d(alphas, np.log10(factor)), "fit")
+    incidence, beam = 0.2, 100.0
+    at = model.factor(np.radians(incidence))
+    length = beam * 1e-3 * at
+    svg.add("circle", {"cx": _f(frame.X(incidence)), "cy": _f(frame.Y(np.log10(at))), "r": "3.6", "class": "pt"})
+    svg.text(frame.X(incidence) + 9, frame.Y(np.log10(at)) - 8,
+             f"αi = {incidence:g}°: {at:.1f}, a {beam:g} µm beam spans {length:.1f} mm", "lab")
+    return GIFootprintFigure(round(float(at), 1), incidence, beam, round(float(length), 1), svg.render())
+
+
+@dataclass(frozen=True)
+class GICutFigure:
+    incidence_deg: float
+    beam_row: int
+    horizon_row: int
+    specular_row: int
+    excluded_rows: int
+    footprint: float
+    svg: str
+
+
+def gi_cut() -> GICutFigure:
+    """One frame's divisor f·G along the detector column through the direct beam: 20 nm HfO2 on Si at 10 keV,
+    αi = 0.2°, a 172 µm pixel 0.25 m away. Each row's exit angle comes from its q_oop by xdart's pose owner; rows at
+    or below the sample horizon are left out."""
+    from xrd_tools.corrections.grazing import Footprint, film_field_factor, physical_exit_from_qoop
+    film, substrate = _gi_constants(*_GI_HFO2), _gi_constants(*_GI_SI)
+    incidence, distance, pixel, beam_row = 0.2, 0.25, 172e-6, 20
+    rows = np.arange(0, 121)
+    elevation = np.arctan((rows - beam_row) * pixel / distance)  # above the direct beam, in the vertical plane
+    k0_per_A = 2.0 * np.pi / (film.wavelength_m * 1e10)
+    ai = np.radians(incidence)
+    q_oop = k0_per_A * (np.sin(elevation - ai) + np.sin(ai))  # the out-of-plane q of a ray at that elevation
+    exits = physical_exit_from_qoop(q_oop, theta_rad=ai, tilt_rad=0.0, wavelength_m=film.wavelength_m)
+    above = exits > 0.0
+    footprint = Footprint("unbounded").factor(ai)
+    divisor = np.full(rows.shape, np.nan)
+    divisor[above] = footprint * film_field_factor(ai, exits[above], film=film, thickness_m=20e-9,
+                                                   substrate=substrate, fresnel=True, absorption=True)
+    horizon_row = int(rows[above][0])
+    specular_row = int(beam_row + round(np.tan(2.0 * ai) * distance / pixel))
+    svg = _Svg(680, 300, "One frame's correction divisor along the detector column through the direct beam on a log "
+                         "scale: rows at or below the sample horizon are left out, and the divisor peaks a few rows "
+                         "above the specular row, where the exit angle passes the film's critical angle")
+    frame = _frame(svg, (76, 16, 584, 222), (0.0, 120.0), (0.0, 4.0), nx=6, ny=4, xlabel="detector row (172 µm)",
+                   ylabel="divisor f·G (nm, log)", ylabels=False)
+    for exponent in range(5):
+        svg.text(69, frame.Y(exponent) + 4, f"{10 ** exponent:g}", anchor="end")
+    svg.add("rect", {"x": _f(frame.X(0.0)), "y": _f(frame.Y(4.0)), "width": _f(frame.X(horizon_row - 0.5) - frame.X(0.0)),
+                     "height": _f(frame.Y(0.0) - frame.Y(4.0)), "class": "area"})
+    svg.text(frame.X(1.0), frame.Y(3.6), "left out", "note")
+    svg.path(frame.d(rows[above], np.log10(divisor[above])), "fit")
+    for row, label, y, anchor in ((beam_row, "direct beam", 0.35, "end"), (horizon_row, "first row above the horizon", 3.75, None),
+                                  (specular_row, "specular", 0.35, None)):
+        svg.line(frame.X(row), frame.Y(0.0), frame.X(row), frame.Y(4.0), "marker")
+        svg.text(frame.X(row) + (-4 if anchor else 4), frame.Y(y), f"{label} (row {row})", "lab", anchor)
+    return GICutFigure(incidence, beam_row, horizon_row, specular_row, int(np.count_nonzero(~above)),
+                       round(float(footprint), 1), svg.render())
 
 
 #: each figure's builder, by the name its marker carries
 FIGURES = {
     "gi-depth": lambda: gi_depth().svg, "gi-field": gi_field, "gi-pose": gi_pose,
+    "gi-fresnel": lambda: gi_fresnel().svg, "gi-absorption": lambda: gi_absorption().svg, "gi-film-g": gi_film_g,
+    "gi-fringe": lambda: gi_fringe().svg, "gi-footprint": lambda: gi_footprint().svg, "gi-cut": lambda: gi_cut().svg,
     "measures": _measures, "williamson-hall": lambda: williamson_hall().svg, "anatomy": _anatomy,
     "profiles": _profiles, "template": lambda: template_fit().svg, "weights": _weights,
     "pattern": _pattern, "widths": _widths, "texture": _texture, "mixture": _mixture,
