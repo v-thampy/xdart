@@ -7381,10 +7381,13 @@ def _reduce_frame(
         gi_terms = (None if gi_spec is None
                     else _frame_gi_terms(integrators, gi_spec, fi, incident_angle, plan.gi, image.shape,
                                          energy_eV=_frame_admitted_energy_eV(integrators, plan, frame.index)))
+        gi_flat = plan.flat
+        if gi_terms is not None and gi_spec.optical:
+            gi_flat, faults = _frame_gi_composed_flat(integrators, gi_terms, plan.flat)
+            _validate_gi_weight_faults(faults, gi_terms.horizon, fi, mask, image, plan.dark)
         gi_applied: dict[str, dict] = {}
         origins = (plan.extra or {}).get(GI_RANGE_ORIGINS) or {}
-        mask_1d, flat_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(
-            gi_terms, gi_spec, mask, plan.flat, integrators, mode=plan.gi.mode_1d)
+        mask_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(gi_terms, gi_spec, mask, mode=plan.gi.mode_1d)
         if gi_applied["1d"]:
             gi_applied["1d"]["range_origin"] = dict(origins.get("1d") or {})
         r1d = (
@@ -7397,7 +7400,7 @@ def _reduce_frame(
                 incident_angle=incident_angle,
                 normalization_factor=_normalization_for(
                     frame, plan.integration_1d, warned_monitor_keys, strict=strict),
-                flat=flat_1d,
+                flat=gi_flat,
                 dark=plan.dark,
                 footprint_factor=footprint_1d,
                 refraction=_gi_refraction(gi_terms, gi_spec, plan.gi.mode_1d),
@@ -7407,8 +7410,7 @@ def _reduce_frame(
         if support_capture is not None and r1d is not None:
             angular_support_1d = _gi_frame_support(
                 support_capture, fi, mask_1d, plan, p1_frame, incident_angle, r1d, grouped, cancel_token)
-        mask_2d, flat_2d, footprint_2d, gi_applied["2d"] = _gi_dispatch(
-            gi_terms, gi_spec, mask, plan.flat, integrators, mode=plan.gi.mode_2d)
+        mask_2d, footprint_2d, gi_applied["2d"] = _gi_dispatch(gi_terms, gi_spec, mask, mode=plan.gi.mode_2d)
         if gi_applied["2d"]:
             gi_applied["2d"]["range_origin"] = dict(origins.get("2d") or {})
         r2d = (
@@ -7421,7 +7423,7 @@ def _reduce_frame(
                 incident_angle=incident_angle,
                 normalization_factor=_normalization_for(
                     frame, plan.integration_2d, warned_monitor_keys, strict=strict),
-                flat=flat_2d,
+                flat=gi_flat,
                 dark=plan.dark,
                 footprint_factor=footprint_2d,
                 refraction=_gi_refraction(gi_terms, gi_spec, plan.gi.mode_2d),
@@ -7432,8 +7434,8 @@ def _reduce_frame(
             single = _companion_plan(plan, companion)
             if extra_results_2d is None:
                 extra_results_2d = {}
-            mask_c, flat_c, footprint_c, gi_applied[f"2d:{companion}"] = _gi_dispatch(
-                gi_terms, gi_spec, mask, plan.flat, integrators, mode=single.gi.mode_2d)
+            mask_c, footprint_c, gi_applied[f"2d:{companion}"] = _gi_dispatch(
+                gi_terms, gi_spec, mask, mode=single.gi.mode_2d)
             if gi_applied[f"2d:{companion}"]:
                 gi_applied[f"2d:{companion}"]["range_origin"] = dict(origins.get(f"2d:{companion}") or {})
             extra_results_2d[companion] = _run_gi_2d(
@@ -7445,7 +7447,7 @@ def _reduce_frame(
                 incident_angle=incident_angle,
                 normalization_factor=_normalization_for(
                     frame, single.integration_2d, warned_monitor_keys, strict=strict),
-                flat=flat_c,
+                flat=gi_flat,
                 dark=plan.dark,
                 footprint_factor=footprint_c,
                 refraction=_gi_refraction(gi_terms, gi_spec, single.gi.mode_2d),
@@ -8156,31 +8158,46 @@ def _gi_specular(raw: np.ndarray, fi: Any, plan: ReductionPlan, mask: np.ndarray
                           geometric_mask=geometric, invalid_mask=invalid, saturated_mask=saturated)
 
 
-def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, user_flat: np.ndarray | None,
-                 integrators: Any, *, mode: Any = None) -> tuple[np.ndarray | None, np.ndarray | None, float, dict]:
-    """One GI output's (mask, flat, footprint factor, applied state) under the Run's corrections.
+def _validate_gi_weight_faults(
+    faults: np.ndarray, horizon: np.ndarray, fi: Any, mask: np.ndarray | None, image: np.ndarray,
+    dark: np.ndarray | None,
+) -> None:
+    """Reject faults on still-eligible pixels, using the same image and masks as the producer."""
+    if not np.any(faults):
+        return
+    from xrd_tools.integrate.detector_mask import mask_with_detector  # noqa: PLC0415
 
-    With an optical factor the horizon joins this output's mask and G joins a transient flat (the user flat x G);
-    with refraction alone only a refracted output (``mode`` one refraction moves) takes the horizon. The footprint
-    scales the producer's normalization. The user flat, its cutoff mask and the monitor are never modified.
+    eligible_faults = faults & ~horizon
+    combined = mask_with_detector(fi, mask)
+    if combined is not None and np.shape(combined) == image.shape:
+        eligible_faults &= ~np.asarray(combined, dtype=bool)
+    eligible_faults &= np.isfinite(image)
+    if dark is not None:
+        eligible_faults &= np.isfinite(dark)
+    if np.any(eligible_faults):
+        raise ValueError("a GI correction weight is nonpositive or not finite on an admitted pixel")
+
+
+def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, *,
+                 mode: Any = None) -> tuple[np.ndarray | None, float, dict]:
+    """One GI output's (mask, footprint factor, applied state) under the Run's corrections.
+
+    The horizon joins every optical output's mask. With refraction alone, only a refracted output takes the horizon.
+    The footprint scales the producer's normalization.
     """
     if terms is None:
-        return base_mask, user_flat, 1.0, {}
+        return base_mask, 1.0, {}
     name = str(getattr(mode, "value", mode))
     refracted = bool(spec.refraction) and name in _REFRACTED_MODES
-    mask, flat = base_mask, user_flat
+    mask = base_mask
     horizon = spec.optical or (spec.refraction and refracted)
     if horizon and terms.horizon is not None:
         mask = terms.horizon if base_mask is None else (base_mask | terms.horizon)
-    if spec.optical:
-        flat, faults = _frame_gi_composed_flat(integrators, terms, user_flat)
-        if np.any(faults & ~mask):
-            raise ValueError("a GI correction weight is nonpositive or not finite on an admitted pixel")
     coordinates = ("refracted" if refracted else _UNREFRACTED_NOTES.get(name, "measured") if spec.refraction
                    else "measured")
     applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
                "refraction": refracted, "horizon_excluded": bool(horizon), "coordinates": coordinates}
-    return mask, flat, float(terms.footprint_factor), applied
+    return mask, float(terms.footprint_factor), applied
 
 
 def _resolve_gi_incident_angle(frame: Frame | None, gi: GIMode) -> float:

@@ -272,6 +272,36 @@ def test_i10_refusals():
     assert composed.shape == (3, 3)
 
 
+@pytest.mark.parametrize("excluded_by", ["image", "threshold", "dark", "detector"])
+def test_i10_faults_on_ineligible_pixels_do_not_refuse_an_optical_run(excluded_by):
+    theta = 0.25
+    pixel = (160, 220)
+    raw = _image(0)
+    flat = np.ones(SHAPE)
+    flat[pixel] = 0.0
+    plan = _plan("q_oop", "qip_qoop", gi_corrections=_spec(), flat=flat)
+    with pytest.raises(ValueError, match="correction weight"):
+        run_reduction(plan, _scan((theta,), images=[raw]), executor=1)
+
+    if excluded_by == "image":
+        raw[pixel] = np.nan
+    elif excluded_by == "threshold":
+        raw[pixel] = 1e6
+        plan = replace(plan, threshold_max=1e5)
+    elif excluded_by == "dark":
+        dark = np.zeros(SHAPE)
+        dark[pixel] = np.nan
+        plan = replace(plan, dark=dark)
+    scan = _scan((theta,), images=[raw])
+    if excluded_by == "detector":
+        detector_mask = np.zeros(SHAPE, dtype=bool)
+        detector_mask[pixel] = True
+        scan.integrator.detector.mask = detector_mask
+    corrected = _arrays(_reduced(plan, scan)[0])
+    reference = _arrays(_reduced(replace(plan, flat=np.ones(SHAPE)), scan)[0])
+    _assert_same(corrected, reference, rtol=0.0)
+
+
 # ---------------------------------------------------------------------------- I11: the headless adapter
 
 def test_i11_legacy_stack_uses_the_shared_model():
