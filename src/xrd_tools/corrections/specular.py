@@ -160,10 +160,12 @@ def _nearest_pixel(fi: Any, target: np.ndarray, shape: tuple[int, int]) -> tuple
 
 
 def _nearest_on_plane(fi: Any, target: np.ndarray, shape: tuple[int, int]):
+    if getattr(fi, "parallax", None) is not None:
+        return False  # sensor displacement makes the pixel coordinates nonaffine
     rows, cols = shape
     d1 = np.array([0.0, 1.0, 0.0, rows - 1.0, (rows - 1) / 2.0])
     d2 = np.array([0.0, 0.0, 1.0, cols - 1.0, (cols - 1) / 2.0])
-    z, y, x = fi.calc_pos_zyx(d0=None, d1=d1, d2=d2, corners=False)
+    z, y, x = _pixel_positions(fi, d1, d2)
     centres = np.stack([np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64),
                         np.asarray(z, dtype=np.float64)], axis=-1)
     origin, along_rows, along_cols = centres[0], centres[1] - centres[0], centres[2] - centres[0]
@@ -197,7 +199,7 @@ def _nearest_by_search(fi: Any, target: np.ndarray, shape: tuple[int, int]) -> t
     for start in range(0, shape[0], rows_per_block):
         block = np.arange(start, min(shape[0], start + rows_per_block), dtype=np.float64)
         d1, d2 = np.meshgrid(block, cols, indexing="ij")
-        z, y, x = fi.calc_pos_zyx(d0=None, d1=d1, d2=d2, corners=False)
+        z, y, x = _pixel_positions(fi, d1, d2)
         del d1, d2
         cosine = (np.asarray(x) * target[0] + np.asarray(y) * target[1] + np.asarray(z) * target[2]) / np.sqrt(
             np.asarray(x) ** 2 + np.asarray(y) ** 2 + np.asarray(z) ** 2)
@@ -209,10 +211,14 @@ def _nearest_by_search(fi: Any, target: np.ndarray, shape: tuple[int, int]) -> t
     return row, col, best
 
 
+def _pixel_positions(fi: Any, d1: np.ndarray, d2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Match pyFAI's integration positions, including sensor parallax when enabled."""
+    return fi.calc_pos_zyx(d0=None, d1=d1, d2=d2, corners=False, do_parallax=True)
+
+
 def _rays(fi: Any, d1: np.ndarray, d2: np.ndarray) -> np.ndarray:
-    """Unit rays from the sample to the pixel centres at (fractional) indices d1, d2 (pyFAI's own positions:
-    ``calc_pos_zyx``, as ``position_array`` uses), as (..., 3) in the (x, y, z = beam) frame."""
-    z, y, x = fi.calc_pos_zyx(d0=None, d1=d1, d2=d2, corners=False)
+    """Unit rays to the (fractional) pixel centres, in the (x, y, z = beam) frame."""
+    z, y, x = _pixel_positions(fi, d1, d2)
     rays = np.stack([np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64),
                      np.asarray(z, dtype=np.float64)], axis=-1)
     return rays / np.linalg.norm(rays, axis=-1, keepdims=True)

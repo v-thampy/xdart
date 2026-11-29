@@ -218,6 +218,36 @@ def test_s3_the_check_changes_no_reduction_array_and_adds_only_its_record():
         assert result["reason"] == "found" and abs(result["offset_deg"]) < 0.01, result
 
 
+def test_s1_the_run_uses_the_sensor_corrected_ray_for_specular_incidence():
+    from tests.core.test_gi_int_stack import _plan, _reduced
+    from xrd_tools.core.containers import PONI
+    from xrd_tools.corrections.grazing import GICorrections
+    from xrd_tools.reduction import Frame, Scan
+
+    row, col = 110, 233
+    ai = _integrator(dist=0.035, poni1=0.001, poni2=(col + 0.5) * 172e-6)
+    ai.enable_parallax(sensor_material="Si", sensor_thickness=0.001)
+    assert ai.parallax is not None
+    shape = tuple(ai.detector.shape)
+
+    def incidence(do_parallax):
+        z, y, x = ai.position_array(shape, do_parallax=do_parallax)[row, col]
+        return math.degrees(math.atan2(math.hypot(x, y), z)) / 2.0
+
+    theta = incidence(True)
+    assert abs(theta - incidence(False)) > 0.01
+    # Center the spot exactly on the chosen pixel.
+    rr, cc = np.mgrid[:shape[0], :shape[1]]
+    image = 20.0 + 5000.0 * np.exp(-((rr - row) ** 2 + (cc - col) ** 2) / 8.0)
+    poni = PONI(dist=ai.dist, poni1=ai.poni1, poni2=ai.poni2,
+                wavelength=ai.wavelength, detector="Pilatus100k")
+    scan = Scan("gi-parallax", [Frame(0, image=image, metadata={"th": theta})], poni=poni, integrator=ai)
+    spec = GICorrections(specular_check=True)
+    record = _reduced(_plan(gi_corrections=spec), scan)[0].gi_corrections["specular"]
+    assert record["reason"] == "found"
+    assert record["implied_incidence_deg"] == pytest.approx(theta, abs=1e-6)
+
+
 def test_s4_the_record_holds_each_frame_s_check():
     """F: a corrected result's record holds each frame's implied incidence, offset and reason code (found); a Run
     with the check off records -1 and NaN."""
@@ -277,8 +307,8 @@ def test_s1_a_distorted_detector_is_searched_whole():
     class Curved:
         detector = fi.detector
 
-        def calc_pos_zyx(self, d0=None, d1=None, d2=None, corners=False):
-            z, y, x = original(d0=d0, d1=d1, d2=d2, corners=corners)
+        def calc_pos_zyx(self, d0=None, d1=None, d2=None, corners=False, do_parallax=False):
+            z, y, x = original(d0=d0, d1=d1, d2=d2, corners=corners, do_parallax=do_parallax)
             return np.asarray(z) + 1e-6 * (np.asarray(d2, dtype=float) / 100.0) ** 2, y, x
     curved = Curved()
     target = specular.reflected_direction(theta, 0.0, 1)
