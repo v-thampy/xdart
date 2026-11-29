@@ -1053,3 +1053,91 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
         "inapplicable", "refraction does not change q_ip")
     assert recorded["holds"] == ["2d-orientation-parity", "gi-refraction"]
     assert result.payload is not None
+
+
+# ---- T4: a corrected measured output's support is its admitted geometry -------------------------------------------
+
+def test_t4_native_corrected_support_poses_take_the_operation_mask_with_each_frame_s_horizon(monkeypatch):
+    """F (T4, native): a corrected native Stitch's angular-support poses take the operation's mask with each frame's
+    horizon (the producer's admitted geometry, here the oracle's), its support stays available; an uncorrected one's
+    take the operation's mask alone (P)."""
+    import numpy as np
+    from xrd_tools.analysis.angular_support import StitchSupportAccumulator
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    frames = _T5_FRAMES
+    series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+    shape = tuple(next(iter(series)).detector.shape)
+    images = [np.random.default_rng(60 + i).uniform(20, 80, shape) for i in range(len(frames))]
+    operation_mask = np.zeros(shape, dtype=bool)
+    operation_mask[:, :40] = True
+    seen = []
+    pose = StitchSupportAccumulator.pose
+
+    def recorded(self, integrator, mask, **kwargs):
+        seen.append(None if mask is None else np.array(mask, dtype=bool))
+        return pose(self, integrator, mask, **kwargs)
+    monkeypatch.setattr(StitchSupportAccumulator, "pose", recorded)
+
+    def run(spec):
+        gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                      corrections=spec, oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+        normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in frames]
+        support = StitchSupportAccumulator()
+        result, _cuts, _ = _streaming_multigeometry(
+            images, len(frames), series.__iter__, mode="1d", npt_rad=48, npt_azim=1, unit="q_A^-1", method="full",
+            radial_range=(0.2, 3.0), azimuth_range=None, mask=operation_mask, normalization=None,
+            correct_solid_angle=True, error_model=None, polarization_factor=None, gi=gi,
+            gi_angles=[gi.pyfai_angles(n) for n in normals], gi_normals=normals, support=support)
+        return support.profile(radial=result.radial, unit="q_A^-1")
+    profile = run(_acquisition_spec())
+    assert profile.reason is None  # available: measured coordinates, admitted geometry
+    for mask, integrator, (_d, _n, eta) in zip(seen, list(series), frames):
+        horizon, *_ = _independent_terms(_acquisition_spec(), integrator, _circle_normal(0.0, eta, 90.6, 0.0), shape)
+        assert np.any(horizon & ~operation_mask)
+        np.testing.assert_array_equal(mask, operation_mask | horizon)
+    seen.clear()
+    run(None)
+    for mask in seen:
+        np.testing.assert_array_equal(mask, operation_mask)
+
+
+def test_t4_xu_corrected_support_poses_take_the_geometric_mask_with_each_frame_s_horizon(tmp_path, monkeypatch):
+    """F (T4, XU): a corrected XU Stitch's support poses take the geometric mask with each frame's horizon from its
+    lease's own rays (the oracle's from an independent normal); an uncorrected one's the geometric mask alone (P)."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import _record
+    from xrd_tools.analysis.angular_support import XuSupportAccumulator
+    from xrd_tools.integrate import xu_stitch
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    seen = []
+    xu_pose = XuSupportAccumulator.xu_pose
+
+    def recorded(self, geometry, acquisition, *, nu, del_, mask):
+        seen.append(np.array(mask, dtype=bool))
+        return xu_pose(self, geometry, acquisition, nu=nu, del_=del_, mask=mask)
+    monkeypatch.setattr(XuSupportAccumulator, "xu_pose", recorded)
+    run_xu = xu_stitch.run_xu_hist_stitch_1d
+
+    def with_support(*args, **kwargs):
+        return run_xu(*args, **kwargs, support=XuSupportAccumulator())
+    monkeypatch.setattr(xu_stitch, "run_xu_hist_stitch_1d", with_support)
+    plain_captured, captured = {}, {}
+    _xu_two_frames(tmp_path / "plain", transferred, None, plain_captured)
+    plain_masks, seen[:] = list(seen), []
+    _corrected, poses = _xu_two_frames(tmp_path / "corrected", transferred, _acquisition_spec(), captured)
+    centres = [q for q in captured["q"] if q[0].shape == plain_masks[0].shape]  # the frames' leases, not the corners
+    assert len(seen) == len(plain_masks) == len(centres) == 2
+    for frame, (mask, plain_mask) in enumerate(zip(seen, plain_masks)):
+        q = centres[frame]
+        magnitude = np.sqrt(q[0] ** 2 + q[1] ** 2 + q[2] ** 2)
+        ok = np.isfinite(magnitude) & (magnitude > 0)
+        k0 = float(np.median((magnitude[ok] ** 2) / (-2.0 * q[1][ok])))
+        rays = np.stack((q[0] / k0, 1.0 + q[1] / k0, q[2] / k0), axis=-1)
+        normal = _circle_normal(0.0, poses[frame + 1][2], 90.6, 0.0)
+        exit_angle = np.arcsin(np.clip((rays / np.linalg.norm(rays, axis=-1, keepdims=True)) @ normal, -1, 1))
+        horizon = (exit_angle <= 0) | (exit_angle >= np.pi / 2)
+        assert np.any(horizon & ~plain_mask)
+        np.testing.assert_array_equal(mask, plain_mask | horizon)

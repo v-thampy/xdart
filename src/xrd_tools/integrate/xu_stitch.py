@@ -1000,9 +1000,10 @@ def _xu_frame_arrays(
         if weights is not solid:
             owned_refs.append(weakref.ref(weights))
         factor = None
+        horizon = None
         if gi_correction is not None:  # f.G into the producer weight, the horizon out (the frame's normal: the cuts')
             weights, valid, _terms = _xu_corrected_weights(lease, gi_cuts[0], gi_correction, weights, valid)
-            _terms = None
+            horizon, _terms = _terms.horizon, None  # the frame's horizon: its angular support leaves it out (T4)
             owned_refs.extend((weakref.ref(weights), weakref.ref(valid)))
         if gi_cuts is not None:
             q_ip, q_oop = lease.gi_coordinates(gi_cuts[0], gi_cuts[1])
@@ -1011,7 +1012,8 @@ def _xu_frame_arrays(
             chi = lease.chi()
             owned_refs.append(weakref.ref(chi))
         arrays = dict(image=image, q=q, valid=valid, weights=weights, q_ip=q_ip, q_oop=q_oop, chi=chi,
-                      radial=radial)
+                      radial=radial, horizon=horizon)
+        horizon = None
     except BaseException as error:
         pending = error.with_traceback(None)
         arrays = None
@@ -1825,10 +1827,7 @@ def run_xu_hist_stitch_1d(
             if cancel_token is not None and cancel_token.is_set():
                 raise XuStitchCancelled("CANCELLED")
             label, del_value, nu_value, monitor = frame_inputs[index]
-            if support is not None:
-                members[index] = support.xu_pose(geometry, acquisition, nu=nu_value, del_=del_value,
-                                                 mask=geometric_mask)
-            return _xu_frame_arrays(
+            framed = _xu_frame_arrays(
                 source,
                 label,
                 provider=provider,
@@ -1853,6 +1852,13 @@ def run_xu_hist_stitch_1d(
                 point_images=point_images[index],
                 gi_correction=gi_corrections[index],
             )
+            if support is not None:  # T4: a corrected frame's support is its admitted geometry, horizon left out
+                horizon = framed[0].get("horizon")
+                members[index] = support.xu_pose(geometry, acquisition, nu=nu_value, del_=del_value,
+                                                 mask=geometric_mask if horizon is None
+                                                 else np.logical_or(geometric_mask, horizon))
+                horizon = None
+            return framed
 
         def compute(index, arrays, owned_refs):
             """The frame's histograms (NumPy only: a frame worker's share)."""

@@ -754,8 +754,11 @@ def _streaming_multigeometry(
                 total = (float('nan') if statistics is not None and not statistics.exposure_multiplier
                          else signal / monitor)
             # the geometric pose only (the operation's mask with the detector's), never value-invalid pixels
+            # T4: a corrected output's support is its admitted geometry, the operation's mask with the frame's horizon
+            horizon = None if terms is None else terms.horizon
             member = (None if support is None or refracting or (mode == "2d" and profile_npt is None)
-                      else support.pose(integrator, mask))
+                      else support.pose(integrator, mask if horizon is None else
+                                        horizon if mask is None else np.logical_or(mask, horizon)))
             return (result, profile, gi_part, total, np.asarray(result.radial, dtype=float),
                     np.asarray(result.azimuthal, dtype=float) if mode == "2d" else None, member)
         finally:
