@@ -116,7 +116,8 @@ def _target_gi_binding(configuration, output, item, decision):
     if configuration.effective_gi_corrections is None or item is None:
         return None
     if output is not None and output.owns_target(item.target) and output.session is not None:
-        return output.session.plan.gi_corrections
+        plan = output.session.reduction_plan
+        return None if plan is None else plan.gi_corrections
     if (configuration.output_mode == "Append" and decision is not None
             and decision.disposition is OutputDisposition.WRITE and Path(item.target).exists()):
         from xrd_tools.io.gi_record import saved_gi_binding

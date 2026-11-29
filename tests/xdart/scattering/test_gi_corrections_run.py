@@ -168,3 +168,89 @@ def test_l1_a_corrected_output_without_its_record_refuses_to_append(tmp_path):
     assert path_a.read_bytes() == damaged
     grown, labels, _path = _record(tmp_path, "scanB")
     assert len(labels) == 3 and grown.labels == labels
+
+
+def test_i6_reintegrate_replays_a_corrected_run_and_keeps_its_record(tmp_path, monkeypatch):
+    """I6 (its stage-2 half; the refracted mode change is stage 4): Reintegrate replays a corrected constant-energy
+    Run's 1-D dimension from raw under the output's saved binding: equal to the Run's own 1-D result, its applied state
+    recreated with the dimension, the common GI record and the 2-D dimension preserved."""
+    from xdart.gui.tabs.scattering.page import ScatteringWorkspace
+    from xrd_tools.io.gi_record import GI_APPLIED_ATTR, GI_RECORD_GROUP, read_gi_record
+    from xrd_tools.io.output_transaction import capture_target_snapshot
+    from xrd_tools.reduction import ReintegrateSuccessorPlan, run_reintegrate_successor
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2, 0.25)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+    intent = _intent(tmp_path, raw, _spec(), mode="Overwrite")
+    intent.processing_mode = "Int 2D"
+    # a Manual incidence: Reintegrate refuses a TIFF series whose angle is a sidecar motor (pre-existing on 0b3cd71a,
+    # corrections or not: REPLACEMENT_SOURCE_LINEAGE_UNQUALIFIED)
+    from dataclasses import replace
+    intent.gi = replace(intent.gi, incidence_motor="Manual", th_val=0.2)
+    executor, identity, events = _run_to_terminal(intent, request_value=61)
+    executor.close(identity)
+    assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["FINISHED"], _said(events)
+    artifact = sorted((tmp_path / "processed").rglob("scanA*int2d*.nexus"))[0]
+    with h5py.File(artifact, "r") as handle:
+        entry = handle["entry"]
+        labels = tuple(int(v) for v in entry["integrated_1d/frame_index"][()])
+        before = {name: np.asarray(entry[f"integrated_{name}/intensity"][()]) for name in ("1d", "2d")}
+        applied = {name: entry[f"integrated_{name}"].attrs[GI_APPLIED_ATTR] for name in ("1d", "2d")}
+        record = read_gi_record(entry)
+    plan = ReintegrateSuccessorPlan.from_artifact(
+        artifact, entry="entry", dimension="1d", source_root=str(raw),
+        expected_target_snapshot=capture_target_snapshot(artifact), expected_labels=labels,
+        preparation=ScatteringWorkspace._reintegrate_preparation(intent, "1d"))
+    result = run_reintegrate_successor(plan)
+    assert result.disposition == "COMMITTED", result
+    with h5py.File(result.output_artifact, "r") as handle:
+        entry = handle["entry"]
+        np.testing.assert_allclose(np.asarray(entry["integrated_1d/intensity"][()]), before["1d"], rtol=1e-6,
+                                   equal_nan=True)
+        np.testing.assert_array_equal(np.asarray(entry["integrated_2d/intensity"][()]), before["2d"])
+        assert {name: entry[f"integrated_{name}"].attrs[GI_APPLIED_ATTR] for name in ("1d", "2d")} == applied
+        replayed = read_gi_record(entry)
+        assert GI_RECORD_GROUP in entry
+    assert replayed.header == record.header and replayed.labels == record.labels
+    assert [replayed.row(label) for label in labels] == [record.row(label) for label in labels]
+    # the output's own record binds the replay: without it, Reintegrate refuses (never an uncorrected or unbound replay)
+    with h5py.File(artifact, "r+") as handle:
+        del handle["entry"][GI_RECORD_GROUP]
+    with pytest.raises(ValueError, match="GI correction record"):
+        run_reintegrate_successor(ReintegrateSuccessorPlan.from_artifact(
+            artifact, entry="entry", dimension="1d", source_root=str(raw),
+            expected_target_snapshot=capture_target_snapshot(artifact), expected_labels=labels,
+            preparation=ScatteringWorkspace._reintegrate_preparation(intent, "1d")))
+
+
+def test_l2_live_publishes_each_corrected_frame_with_its_record(tmp_path):
+    """L2: a Live Run applies the corrections as frames arrive and records each one with the frame's data rows; the
+    output's applied state is the published output's, and the binding is the session's own."""
+    from xdart.gui.tabs.scattering.adapters.run_executor import StandardRunExecutor
+    from tests.xdart.scattering.test_live_qualify_refusal_run import _labels, _stop, _terminal, _wait
+    from tests.xdart.scattering.test_p1b_output_graph import _start
+    from xrd_tools.io.gi_record import read_applied_state
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    _frame(raw, "scanA", 1, theta=0.15, energy_kev=10.0)
+    intent = _intent(tmp_path, raw, _spec(), mode="Overwrite")
+    intent.live_mode = True
+    executor = StandardRunExecutor(join_timeout=2.0)
+    identity = _start(executor, intent, request_value=81)
+    events: list = []
+    try:
+        _wait(executor, events, lambda values: 1 in _labels(values, "scanA_gi") or _terminal(values))
+        _frame(raw, "scanA", 2, theta=0.2, energy_kev=10.0)
+        _wait(executor, events, lambda values: 2 in _labels(values, "scanA_gi") or _terminal(values))
+    finally:
+        terminal = _stop(executor, identity, events)
+    assert [kind for kind, _detail in terminal] == ["STOPPED"], terminal
+    record, labels, path = _record(tmp_path, "scanA")
+    assert labels == record.labels == (1, 2)
+    assert record.spec.film.reference_energy_eV == pytest.approx(10000.0)
+    assert [record.row(label)["theta"] for label in labels] == [0.15, 0.2]
+    with h5py.File(path, "r") as handle:
+        state = read_applied_state(handle["entry"]["integrated_1d"])
+    assert state["spec_digest"] == record.spec.digest() and state["fresnel"] == "applied"

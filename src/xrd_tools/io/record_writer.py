@@ -5516,6 +5516,9 @@ class NexusRecordWriter:
             elif stored != applied:
                 raise WriterStateError(
                     f"{name} holds rows of another GI correction state; choose Overwrite to reduce it again")
+        if self._replacement_configuration is not None:
+            self._verify_replayed_gi_facts(records)
+            return
         facts = [record for record in records if record.write_frame_record and record.gi_corrections is not None]
         if not facts:
             return
@@ -5535,6 +5538,38 @@ class NexusRecordWriter:
         for label, row in zip(labels, rows):
             self._dirty_indexed[(GI_RECORD_GROUP, label)] = _ExpectedIndexedRow(
                 GI_RECORD_GROUP, label, tuple((name, row[name]) for name in sorted(row)))
+
+    def _verify_replayed_gi_facts(self, records: tuple[RecordWrite, ...]) -> None:
+        """Reintegrate preserves the common GI record: each replayed frame's facts (the same spec, pose and admitted
+        energy) must equal the row it saved, and its settings the record's header; anything else refuses."""
+        from xrd_tools.io.gi_record import GI_RECORD_COLUMNS, GIRecordError, read_gi_record
+        replayed = [record for record in records if record.gi_corrections is not None]
+        saved = getattr(self, "_replayed_gi_record", None)
+        if saved is None:
+            try:
+                saved = read_gi_record(self._entry_group())
+            except GIRecordError as error:
+                raise WriterStateError(f"the output's GI correction record is malformed: {error}") from error
+            self._replayed_gi_record = saved
+        if saved is None:
+            if replayed:
+                raise WriterStateError("Reintegrate cannot apply GI corrections to an output reduced without them")
+            return
+        if not replayed and records:
+            raise WriterStateError("Reintegrate must replay this output's GI corrections")
+        for record in replayed:
+            label = int(record.label)
+            if dict(saved.header) != dict(record.gi_corrections.header):
+                raise WriterStateError("the replayed GI correction settings differ from the output's record")
+            if label not in saved.labels:
+                raise WriterStateError(f"frame {label} has no row in the output's GI correction record")
+            expected, observed = saved.row(label), record.gi_corrections.row
+            for name, dtype, _units in GI_RECORD_COLUMNS:
+                same = (observed[name] == expected[name] if dtype == "int64" else
+                        bool(np.isclose(observed[name], expected[name], rtol=1e-12, atol=0.0, equal_nan=True)))
+                if not same:
+                    raise WriterStateError(
+                        f"frame {label}'s replayed GI correction {name} differs from the output's record")
 
     def _write_batch_preserving_average_counts(self, records: Iterable[RecordWrite]) -> None:
         self._require_active(); batch = tuple(records)

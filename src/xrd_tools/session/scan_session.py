@@ -858,6 +858,12 @@ class ScanSession:
         return self._record_store
 
     @property
+    def reduction_plan(self):
+        """The plan this session reduces with (GI-CORRECTIONS-1222: a continuing Live output keeps its binding)."""
+        session = getattr(self, "_session", None)
+        return None if session is None else session.plan
+
+    @property
     def accounting(self) -> StageLedger:
         """The composed stage-accounting authority (H10-C1).  Flush-boundary
         owners deliver persisted/durable :class:`StageReceipt`\\ s here."""

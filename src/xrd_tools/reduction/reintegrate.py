@@ -2048,7 +2048,7 @@ def _calibration(shared, incidence=None):
         sample_orientation=gi["sample_orientation"],
     )
     return calibration, ai, fi
-def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, Any] | None = None, *, geometry=None, energy_selection=None):
+def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, Any] | None = None, *, geometry=None, energy_selection=None, gi_binding=None):
     outer = dict(run); signed = outer.pop("scientific_signature", None); _reject(type(signed) is not dict, "persisted scientific signature is missing"); signed = dict(signed); assets = signed.pop("accepted_scientific_assets", None); _reject(signed != outer, "persisted duplicated scientific signature differs"); expected = {"schema_version", "generation", "fingerprint", "source", "processing_mode", "output_mode", "live_mode", "batch_mode", "max_cores", "gi", "threshold", "poni_file", "poni_values", "mask_file", "project_root", "save_path", "bai_1d_args", "bai_2d_args", "run_options"}; optional = ({"background"} if "background" in outer else set()) | ({"poni_v3_override"} if "poni_v3_override" in outer else set()) | ({"gi_corrections"} if "gi_corrections" in outer else set()) | {key for key in ("flat_file", "flat_min_fraction", "dark_file", "background_dark", "point_images") if key in outer}; _reject(set(outer) != expected | optional, "persisted run configuration has a noncanonical keyset")
     background = outer.get("background", {"version": 1, "mode": "None"}); both = type(background) is dict and background.get("mode") != "None" and "dark_file" in outer
     _reject("background_dark" in outer and (not both or outer["background_dark"] not in ("subtracted", "as_is") or (outer["background_dark"] == "as_is") != (background.get("dark_corrected") is True)), "persisted Background dark rule is malformed")
@@ -2062,12 +2062,14 @@ def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, An
         try: override = __import__("xrd_tools.session.run_configuration", fromlist=["PoniV3OverrideIntent"]).PoniV3OverrideIntent.from_mapping(outer["poni_v3_override"])
         except (TypeError, ValueError) as error: raise ValueError("persisted PONI v3 override is malformed") from error
         _reject(type(assets) is not dict or type(assets.get("poni_values")) is not dict or assets["poni_values"].get("parallax") is not override.parallax or assets["poni_values"].get("detector_config", {}).get("sensor") != {"material": override.material, "thickness": override.thickness_m}, "persisted PONI v3 override differs from effective calibration")
+    bound_gi = None
     if "gi_corrections" in outer:
+        # GI-CORRECTIONS-1222: the persisted authored spec, replayed under the binding the output's own GI record saved
         from xrd_tools.corrections.grazing import GICorrections
-        try: GICorrections.from_dict(outer["gi_corrections"])
+        try: authored = GICorrections.from_dict(outer["gi_corrections"])
         except (TypeError, ValueError) as error: raise ValueError("persisted GI corrections are malformed") from error
-        # GI-CORRECTIONS-1222 stage 2b-1: the corrected replay arrives with its label-indexed record (stage 2b-2).
-        raise ValueError("Reintegrate cannot yet replay an output reduced with GI corrections; run it again instead")
+        _reject(type(gi_binding) is not GICorrections or gi_binding.needs_reference_energy or gi_binding.unbound() != authored, "this output's GI correction record does not bind its settings; run it again instead")
+        bound_gi = gi_binding.to_dict()
     persisted_gi = outer.get("gi")
     from xrd_tools.session.run_configuration import FrozenGIConfiguration
     try: decoded_gi = FrozenGIConfiguration.from_dict(persisted_gi)
@@ -2083,11 +2085,23 @@ def _validated_shared_science(run: Mapping[str, Any], requested: Mapping[str, An
         _reject(point != outer["source"]["options"].get("point_images"), "persisted point image policy differs from the source")
         projection["point_images"] = point
     if energy_selection is not None: projection["energy_selection"] = energy_selection
+    if bound_gi is not None: projection["gi_corrections"] = bound_gi
     _reject(requested is not None and projection != _plain(requested), "requested shared science differs from acquisition"); return projection
+def _saved_gi_spec(entry):
+    """The bound spec of the output's verified GI correction record (GI-CORRECTIONS-1222), or None without one."""
+    from xrd_tools.io.gi_record import GIRecordError, read_gi_record
+    try: record = read_gi_record(entry)
+    except GIRecordError as error: raise ValueError(f"this output's GI correction record is malformed: {error}") from error
+    return None if record is None else record.spec
 def _validate_science(selected, shared, dimension):
-    from xrd_tools.reduction.background import FrameBackgroundPlan; _keys(selected, {"version", "dimension", "bai_args", "gi_mode"}, "selected_plan"); _keys(shared, {"version", "gi", "threshold", "poni_values", "accepted_scientific_assets", "geometry", "background"} | ({"background_dark"} if "background_dark" in shared else set()) | ({"energy_selection"} if "energy_selection" in shared else set()) | ({"point_images"} if "point_images" in shared else set()), "requested_shared_science"); _reject("background_dark" in shared and shared["background_dark"] not in ("subtracted", "as_is"), "Background dark rule is malformed")
+    from xrd_tools.reduction.background import FrameBackgroundPlan; _keys(selected, {"version", "dimension", "bai_args", "gi_mode"}, "selected_plan"); _keys(shared, {"version", "gi", "threshold", "poni_values", "accepted_scientific_assets", "geometry", "background"} | ({"background_dark"} if "background_dark" in shared else set()) | ({"energy_selection"} if "energy_selection" in shared else set()) | ({"point_images"} if "point_images" in shared else set()) | ({"gi_corrections"} if "gi_corrections" in shared else set()), "requested_shared_science"); _reject("background_dark" in shared and shared["background_dark"] not in ("subtracted", "as_is"), "Background dark rule is malformed")
     _reject(type(dimension) is not str or dimension not in {"1d", "2d"} or type(selected["version"]) is not int or selected["version"] != 1 or type(selected["dimension"]) is not str or selected["dimension"] != dimension or type(selected["bai_args"]) is not dict or {"gi_mode_1d", "gi_mode_2d"} & set(selected["bai_args"]) or type(shared["version"]) is not int or shared["version"] != 1, "preparation version/dimension")
     gi, threshold, assets = shared["gi"], shared["threshold"], shared["accepted_scientific_assets"]; geometry = shared["geometry"]
+    if "gi_corrections" in shared:
+        from xrd_tools.corrections.grazing import GICorrections
+        try: bound = GICorrections.from_dict(shared["gi_corrections"])
+        except (TypeError, ValueError) as error: raise ValueError("GI correction science is malformed") from error
+        _reject(not gi.get("enabled") or bound.needs_reference_energy or not bound.active, "GI correction science is malformed")
     if geometry is not None:
         _reject(type(geometry) is not dict or set(geometry) != {"convention", "mapping_json", "motor_sources"} or type(geometry["convention"]) is not str or type(geometry["mapping_json"]) is not str or type(geometry["motor_sources"]) is not dict or any(type(k) is not str or type(v) is not str for k, v in geometry["motor_sources"].items()), "geometry science is malformed")
         try: mapping_json = geometry["mapping_json"]; payload = json.loads(mapping_json); module = __import__("xrd_tools.core.geometry", fromlist=["Diffractometer", "DiffractometerGeometry"]); kind = "Diffractometer" if type(payload) is dict and "preset" in payload and "convention" not in payload else "DiffractometerGeometry" if type(payload) is dict and "convention" in payload and "preset" not in payload else None; _reject(kind is None, "geometry science is malformed"); parsed_geometry = getattr(module, kind).from_json(mapping_json)
@@ -2410,7 +2424,7 @@ def _inspect_artifact(target: Path, entry: str, dimension: str,
         _reject(geom_node is not None and len(geom_node) != 3, "selected BAI/GI/geometry is malformed")
         geom_leaves = () if geom_node is None else tuple(_replacement_hard_group(geom_node, name, h5py.Dataset) for name in ("convention", "mapping_json", "motor_sources")); _reject(geom_node is not None and (set(geom_node) != geom_keys or any(node is None for node in geom_leaves)), "selected BAI/GI/geometry is malformed"); geometry = None if geom_node is None else {"convention": _replacement_utf8_scalar(geom_leaves[0], "geometry convention"), "mapping_json": _replacement_utf8_scalar(geom_leaves[1], "geometry mapping"), "motor_sources": _replacement_json_node(geom_node, "motor_sources", "geometry motors")}
         energy_selection = _replacement_json_node(config, "energy_selection", "acquisition energy", required=False)
-        shared = _validated_shared_science(run, geometry=geometry, energy_selection=energy_selection); gi_node = _replacement_hard_group(config, "gi_config", h5py.Dataset); gi_raw = _replacement_json_node(config, "gi_config", "selected GI config", required=False); _reject((gi_raw is None) == shared["gi"]["enabled"] or gi_raw is not None and type(gi_raw) is not dict, "selected GI config is malformed"); gi_cfg = {} if gi_raw is None else gi_raw; source = run.get("source"); _reject(source is not None and type(source) is not dict, "REPLACEMENT_RAW_DECODER_UNRECORDED"); options_missing = source is None or "options" not in source; options = {} if options_missing else source["options"]; _reject(type(options) is not dict, "REPLACEMENT_RAW_DECODER_UNRECORDED"); raw_keys = {"raw_dtype", "raw_header_skip", "detector_shape"}; present_raw_keys = set(options) & raw_keys; _reject(bool(present_raw_keys) and present_raw_keys != raw_keys, "REPLACEMENT_RAW_DECODER_UNRECORDED"); raw = {key: options[key] for key in raw_keys} if present_raw_keys else {}
+        shared = _validated_shared_science(run, geometry=geometry, energy_selection=energy_selection, gi_binding=_saved_gi_spec(group) if "gi_corrections" in run else None); gi_node = _replacement_hard_group(config, "gi_config", h5py.Dataset); gi_raw = _replacement_json_node(config, "gi_config", "selected GI config", required=False); _reject((gi_raw is None) == shared["gi"]["enabled"] or gi_raw is not None and type(gi_raw) is not dict, "selected GI config is malformed"); gi_cfg = {} if gi_raw is None else gi_raw; source = run.get("source"); _reject(source is not None and type(source) is not dict, "REPLACEMENT_RAW_DECODER_UNRECORDED"); options_missing = source is None or "options" not in source; options = {} if options_missing else source["options"]; _reject(type(options) is not dict, "REPLACEMENT_RAW_DECODER_UNRECORDED"); raw_keys = {"raw_dtype", "raw_header_skip", "detector_shape"}; present_raw_keys = set(options) & raw_keys; _reject(bool(present_raw_keys) and present_raw_keys != raw_keys, "REPLACEMENT_RAW_DECODER_UNRECORDED"); raw = {key: options[key] for key in raw_keys} if present_raw_keys else {}
         if raw: _reject(type(raw["raw_dtype"]) is not str or type(raw["raw_header_skip"]) is not int or raw["raw_header_skip"] < 0 or type(raw["detector_shape"]) is not list or len(raw["detector_shape"]) != 2 or any(type(v) is not int or v <= 0 for v in raw["detector_shape"]), "REPLACEMENT_RAW_DECODER_UNRECORDED")
         raw = None if not raw else MappingProxyType({**raw, "detector_shape": tuple(raw["detector_shape"])})
         mode_key = f"gi_mode_{dimension}"
@@ -2558,6 +2572,10 @@ def _core_plan(selected: Mapping[str, Any], shared: Mapping[str, Any], mask=None
     if "energy_selection" in shared:
         from dataclasses import replace
         plan = replace(plan, extra={**plan.extra, "energy_selection": _plain(shared["energy_selection"])})
+    if "gi_corrections" in shared:
+        from dataclasses import replace
+        from xrd_tools.corrections.grazing import GICorrections
+        plan = replace(plan, gi_corrections=GICorrections.from_dict(_plain(shared["gi_corrections"])))
     return plan
 def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, target_revision, *, cancel_token=None):
     _event(cancel_token); gi = shared["gi"]
