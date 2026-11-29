@@ -285,6 +285,7 @@ def test_compact_tiff_recipe_is_constant_size_and_reenumerates_exact_members(tmp
         "integrator_gi", "threshold_min", "threshold_max", "mask_saturation",
         "reduction_extra", "calibration", "background", "numeric_metadata_keys",
         "invariant_metadata_keys", "envelope_bytes", "resource_requests", "resource_env",
+        "gi_corrections",  # GI-CORRECTIONS-1222 I7: one frozen spec or None, constant-size like the rest
     )
     def retained_cardinality(value):
         if hasattr(type(value), "__dataclass_fields__"):

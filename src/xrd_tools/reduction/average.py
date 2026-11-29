@@ -185,17 +185,18 @@ class AverageScanRecipe:
     numeric_metadata_keys: tuple[str, ...] | None; invariant_metadata_keys: tuple[str, ...]
     envelope_bytes: int | None; resource_requests: tuple[tuple[str, int], ...]
     resource_env: tuple[tuple[str, str], ...]
+    #: GI-CORRECTIONS-1222 (I7): the effective GI correction spec as authored (frozen JSON), or None; bound once at the
+    #: Average's one effective energy before reduction (``_bound_reduction``)
+    gi_corrections: tuple | None
     def __init__(self, source, target, reduction=None, *, entry='entry', source_base=None, output_mode='Overwrite', live_mode=False, save_xye=False, batch_mode=False, calibration=CalibrationState(), background=None, numeric_metadata_keys=None, invariant_metadata_keys=(), envelope_bytes=None, resource_requests=None, resource_env=None, **canonical) -> None:
         if type(source) is FrozenSourceSpec and reduction is None:
-            required = {'api_version', 'integration_1d', 'integration_2d', 'integrator_gi', 'threshold_min', 'threshold_max', 'mask_saturation', 'reduction_extra'}
+            required = {'api_version', 'integration_1d', 'integration_2d', 'integrator_gi', 'threshold_min', 'threshold_max', 'mask_saturation', 'reduction_extra', 'gi_corrections'}
             _reject(set(canonical) != required or canonical['api_version'] != _COUNT_POLICY, 'Average canonical recipe reconstruction is invalid', TypeError)
             values = {'api_version': _COUNT_POLICY, 'source': source, 'target': _average_target(target), 'entry': entry, 'source_base': source_base, 'output_mode': output_mode, 'live_mode': live_mode, 'save_xye': save_xye, 'batch_mode': batch_mode, **{key: canonical[key] for key in required - {'api_version'}}, 'calibration': _copy_calibration(calibration), 'background': _copy_background(background), 'numeric_metadata_keys': numeric_metadata_keys, 'invariant_metadata_keys': invariant_metadata_keys, 'envelope_bytes': envelope_bytes, 'resource_requests': tuple(resource_requests), 'resource_env': tuple(resource_env)}
             for name, item in values.items():
                 object.__setattr__(self, name, item)
             return
         _reject(canonical or type(reduction) is not ReductionPlan or reduction.mask is not None or reduction.flat is not None or reduction.dark is not None, 'Average recipe requires one exact mask-, flat- and dark-free ReductionPlan', TypeError)
-        # GI-CORRECTIONS-1222 stage 2b-1: the corrected Average (I7) arrives in stage 2b-3; until then it refuses, never averaging uncorrected
-        _reject(reduction.gi_corrections is not None, 'Average Scan cannot yet apply GI corrections; turn them off in Advanced to average, or reduce the frames with Run', ValueError)
         _reject(type(entry) is not str or not entry or '/' in entry or (entry in {'.', '..'}), 'Average entry must be one nonempty component')
         mode = str(output_mode).strip().casefold()
         _reject(mode not in {'append', 'overwrite'}, 'Average output mode is invalid')
@@ -213,7 +214,7 @@ class AverageScanRecipe:
         one = _integration_1d(reduction.integration_1d, count)
         two = _integration_2d(reduction.integration_2d, count)
         extra = _freeze_pairs(reduction.extra, count)
-        values = {'api_version': _COUNT_POLICY, 'source': _compact_source(source), 'target': _average_target(target), 'entry': entry, 'source_base': _absolute(source_base, optional=True), 'output_mode': mode.title(), 'live_mode': live_mode, 'save_xye': save_xye, 'batch_mode': batch_mode, 'integration_1d': one, 'integration_2d': two, 'integrator_gi': _gi(reduction.gi), 'threshold_min': reduction.threshold_min, 'threshold_max': reduction.threshold_max, 'mask_saturation': reduction.mask_saturation, 'reduction_extra': extra, 'calibration': _copy_calibration(calibration), 'background': _copy_background(background), 'numeric_metadata_keys': numeric, 'invariant_metadata_keys': invariant, 'envelope_bytes': envelope_bytes, 'resource_requests': tuple(sorted(requests.items())), 'resource_env': tuple(sorted(env.items()))}
+        values = {'api_version': _COUNT_POLICY, 'source': _compact_source(source), 'target': _average_target(target), 'entry': entry, 'source_base': _absolute(source_base, optional=True), 'output_mode': mode.title(), 'live_mode': live_mode, 'save_xye': save_xye, 'batch_mode': batch_mode, 'integration_1d': one, 'integration_2d': two, 'integrator_gi': _gi(reduction.gi), 'threshold_min': reduction.threshold_min, 'threshold_max': reduction.threshold_max, 'mask_saturation': reduction.mask_saturation, 'reduction_extra': extra, 'gi_corrections': None if reduction.gi_corrections is None else _freeze_pairs(reduction.gi_corrections.to_dict(), count), 'calibration': _copy_calibration(calibration), 'background': _copy_background(background), 'numeric_metadata_keys': numeric, 'invariant_metadata_keys': invariant, 'envelope_bytes': envelope_bytes, 'resource_requests': tuple(sorted(requests.items())), 'resource_env': tuple(sorted(env.items()))}
         _reject(len(_canonical(_recipe_payload_values(values))) > _JSON_MAX_BYTES, 'Average recipe JSON projection exceeds 64 KiB')
         for name, item in values.items():
             object.__setattr__(self, name, item)
@@ -221,7 +222,11 @@ def _thaw_reduction(recipe: AverageScanRecipe) -> ReductionPlan:
     one = recipe.integration_1d
     two = recipe.integration_2d
     gi = recipe.integrator_gi
-    return ReductionPlan(integration_1d=None if one is None else Integration1DPlan(npt=one[0], unit=one[1], method=one[2], radial_range=one[3], azimuth_range=one[4], monitor_key=one[5], error_model=one[6], polarization_factor=one[7], npt_rad=one[8], azimuth_offset=one[9], extra=_semantic_pairs(one[10])), integration_2d=None if two is None else Integration2DPlan(npt_rad=two[0], npt_azim=two[1], unit=two[2], method=two[3], radial_range=two[4], azimuth_range=two[5], azimuth_offset=two[6], monitor_key=two[7], error_model=two[8], polarization_factor=two[9], extra=_semantic_pairs(two[10])), gi=None if gi is None else GIMode(incident_angle=gi[0], incidence_motor=gi[1], tilt_angle=gi[2], sample_orientation=gi[3], method=gi[4], mode_1d=gi[5], mode_2d=gi[6], npt_oop=gi[7], gi_exit_angle_convention=_gi_convention(gi)), mask=None, threshold_min=recipe.threshold_min, threshold_max=recipe.threshold_max, mask_saturation=recipe.mask_saturation, extra=_semantic_pairs(recipe.reduction_extra))
+    plan = ReductionPlan(integration_1d=None if one is None else Integration1DPlan(npt=one[0], unit=one[1], method=one[2], radial_range=one[3], azimuth_range=one[4], monitor_key=one[5], error_model=one[6], polarization_factor=one[7], npt_rad=one[8], azimuth_offset=one[9], extra=_semantic_pairs(one[10])), integration_2d=None if two is None else Integration2DPlan(npt_rad=two[0], npt_azim=two[1], unit=two[2], method=two[3], radial_range=two[4], azimuth_range=two[5], azimuth_offset=two[6], monitor_key=two[7], error_model=two[8], polarization_factor=two[9], extra=_semantic_pairs(two[10])), gi=None if gi is None else GIMode(incident_angle=gi[0], incidence_motor=gi[1], tilt_angle=gi[2], sample_orientation=gi[3], method=gi[4], mode_1d=gi[5], mode_2d=gi[6], npt_oop=gi[7], gi_exit_angle_convention=_gi_convention(gi)), mask=None, threshold_min=recipe.threshold_min, threshold_max=recipe.threshold_max, mask_saturation=recipe.mask_saturation, extra=_semantic_pairs(recipe.reduction_extra))
+    if recipe.gi_corrections is not None:
+        from xrd_tools.corrections.grazing import GICorrections
+        plan = replace(plan, gi_corrections=GICorrections.from_dict(_semantic_pairs(recipe.gi_corrections)))
+    return plan
 def _calibration_payload(value: CalibrationState) -> dict[str, Any]:
     poni = value.values
     payload = {'values': None if poni is None else {item.name: getattr(poni, item.name) for item in fields(PoniValues)}, 'detector_id': value.detector_id, 'detector_config': _plain_json(value.detector_config), 'value_fingerprint': value.value_fingerprint, 'source_sha256': value.source_sha256, 'source_uri': value.source_uri, 'mask': {item.name: getattr(value.mask, item.name).value if item.name == 'status' else getattr(value.mask, item.name) for item in fields(MaskState)}, 'status': value.status.value}
@@ -242,7 +247,10 @@ def _plain_json(value: Any) -> Any:
 def _recipe_payload_values(values: Mapping[str, Any]) -> dict[str, Any]:
     semantic = lambda value: None if value is None else [*value[:-1], _semantic_pairs(value[-1])]
     background = values['background']
-    return {'api_version': values['api_version'], 'source': values['source'].as_dict(), 'target': values['target'], 'entry': values['entry'], 'source_base': values['source_base'], 'output_mode': values['output_mode'], 'live_mode': values['live_mode'], 'save_xye': values['save_xye'], 'batch_mode': values['batch_mode'], 'integration_1d': semantic(values['integration_1d']), 'integration_2d': semantic(values['integration_2d']), 'integrator_gi': values['integrator_gi'], 'threshold_min': values['threshold_min'], 'threshold_max': values['threshold_max'], 'mask_saturation': values['mask_saturation'], 'reduction_extra': _semantic_pairs(values['reduction_extra']), 'calibration': _calibration_payload(values['calibration']), 'background': None if background is None else background.to_mapping(), 'numeric_metadata_keys': values['numeric_metadata_keys'], 'invariant_metadata_keys': values['invariant_metadata_keys'], 'envelope_bytes': values['envelope_bytes'], 'resource_requests': values['resource_requests'], 'resource_env': values['resource_env']}
+    payload = {'api_version': values['api_version'], 'source': values['source'].as_dict(), 'target': values['target'], 'entry': values['entry'], 'source_base': values['source_base'], 'output_mode': values['output_mode'], 'live_mode': values['live_mode'], 'save_xye': values['save_xye'], 'batch_mode': values['batch_mode'], 'integration_1d': semantic(values['integration_1d']), 'integration_2d': semantic(values['integration_2d']), 'integrator_gi': values['integrator_gi'], 'threshold_min': values['threshold_min'], 'threshold_max': values['threshold_max'], 'mask_saturation': values['mask_saturation'], 'reduction_extra': _semantic_pairs(values['reduction_extra']), 'calibration': _calibration_payload(values['calibration']), 'background': None if background is None else background.to_mapping(), 'numeric_metadata_keys': values['numeric_metadata_keys'], 'invariant_metadata_keys': values['invariant_metadata_keys'], 'envelope_bytes': values['envelope_bytes'], 'resource_requests': values['resource_requests'], 'resource_env': values['resource_env']}
+    if values.get('gi_corrections') is not None:
+        payload['gi_corrections'] = _semantic_pairs(values['gi_corrections'])
+    return payload
 def _recipe_payload(recipe: AverageScanRecipe) -> dict[str, Any]:
     return _recipe_payload_values({item.name: getattr(recipe, item.name) for item in fields(recipe)})
 @dataclass(frozen=True, slots=True)
@@ -509,6 +517,8 @@ def _science_payload(
         value['point_images'] = point.to_dict()
         value['point_variance_policy'] = 'independent_native_counts_over_point_coefficients_squared_v1'
         value['positive_total_screening'] = point.operation != 'difference'
+    if 'gi_corrections' in payload:
+        value['gi_corrections'] = payload['gi_corrections']
     return value
 def _allocation_payload(value: SessionResourceAllocation) -> dict[str, Any]:
     return {'requirements': {item.name: getattr(value.requirements, item.name) for item in fields(value.requirements)
@@ -595,6 +605,24 @@ def _derived_reduction(recipe: AverageScanRecipe) -> ReductionPlan:
     value.threshold_min = value.threshold_max = None
     value.mask_saturation = False
     return value
+def _bound_reduction(recipe: AverageScanRecipe) -> ReductionPlan:
+    """The derived plan with its GI corrections bound once at the Average's one effective energy (I7, V2-5): the
+    first-valid representative of its contributors, the same value the averaged frame's mapping wavelength takes.
+    Typed optics at the acquisition energy refuse without one; literal or formula optics need none."""
+    value = _derived_reduction(recipe)
+    if value.gi_corrections is not None:
+        from xrd_tools.corrections.grazing import bind_gi_corrections_for_target
+        selection = _semantic_pairs(recipe.reduction_extra).get('energy_selection')
+        energy = None if not isinstance(selection, Mapping) else selection.get('energy_eV')
+        value = replace(value, gi_corrections=bind_gi_corrections_for_target(value.gi_corrections, energy))
+    return value
+def _corrected_incidence_motor(recipe: AverageScanRecipe) -> str | None:
+    """The incidence motor whose value a corrected Average's contributors must share exactly (I7), or None (no
+    correction spec, or a Manual incidence that every contributor shares by construction)."""
+    gi = recipe.integrator_gi
+    if recipe.gi_corrections is None or gi is None or gi[0] is not None or gi[1] in {None, 'Manual'}:
+        return None
+    return gi[1]
 def _cancelled(token: threading.Event | None) -> bool:
     _reject(token is not None and type(token) is not threading.Event, 'Average cancellation token must be an exact Event or None', TypeError)
     return bool(token is not None and token.is_set())
@@ -932,6 +960,8 @@ def _qualify_static_mask_snapshot(path: Path, shape: tuple[int, int]) -> None:
 def _decode_static_mask_snapshot(path: Path) -> np.ndarray:
     """Decode only the immutable file snapshot whose digest was accepted."""
     return load_mask(path)
+#: Where _accumulate_metadata keeps a corrected Average's shared incidence (never an output metadata key)
+_GI_INCIDENCE = '\x00gi_incidence'
 def _row_value(row: Mapping[str, Any], key: str, configured: frozenset[str]) -> Any:
     return _metadata_value(row, key) if key in configured else row.get(key)
 def _canonical_scalar(value: Any) -> bytes:
@@ -964,6 +994,21 @@ def _accumulate_metadata(row: Mapping[str, Any], plan: AverageScanPlan, configur
             invariants[key] = (encoded, value.item() if isinstance(value, np.generic) else value)
         else:
             _reject(key not in invariants or invariants[key][0] != encoded, 'AVERAGE_INVARIANT_METADATA_CHANGED')
+    motor = _corrected_incidence_motor(plan.recipe)
+    if motor is not None:
+        # GI-CORRECTIONS-1222 (I7): corrected contributors must share the applied incidence; compared value by value,
+        # since the averaged metadata would hide a mismatch
+        value = _row_value(row, motor, configured)
+        value = value.item() if isinstance(value, np.generic) else value
+        angle = float(value) if type(value) in {int, float} and type(value) is not bool else math.nan
+        _reject(not math.isfinite(angle), f'AVERAGE_GI_INCIDENCE_MISSING: a corrected Average needs every frame\'s {motor}')
+        if first:
+            invariants[_GI_INCIDENCE] = (_canonical(angle), angle)
+        else:
+            shared = invariants[_GI_INCIDENCE][1]
+            _reject(angle != shared, f'AVERAGE_GI_INCIDENCE_DIFFERS: a corrected Average needs one incidence, but the '
+                                     f'frames\' {motor} differs ({shared:g} and {angle:g}); average frames taken at one '
+                                     'angle, or turn the GI corrections off to average')
 
 
 def _increment_finite_counts(counts: np.ndarray, valid: np.ndarray) -> None:
@@ -1170,6 +1215,9 @@ def _average_contributors(plan: AverageScanPlan, graph: PreparedSourceExecutionG
         output_metadata[key] = value
         denominators.append((key, int(denominator)))
     output_metadata.update(((key, invariants[key][1]) for key in plan.invariant_metadata_keys))
+    motor = _corrected_incidence_motor(plan.recipe)
+    if motor is not None and _GI_INCIDENCE in invariants:
+        output_metadata[motor] = invariants[_GI_INCIDENCE][1]
     metered_metadata = {key: None if type(value) is float and not math.isfinite(value) else value for key, value in output_metadata.items()}
     _reject(len(_canonical({'metadata': metered_metadata, 'denominators': denominators})) > _JSON_MAX_BYTES, 'AVERAGE_METADATA_STATE_TOO_LARGE')
     chunks = _average_count_chunks(shape)
@@ -1222,7 +1270,7 @@ def _reduce_average(plan: AverageScanPlan, science: dict[str, Any], token: threa
     progress('reduce', 0, 1)
     flat, dark = (_load_static_correction(plan.recipe, plan.detector_shape, token, role)
                   for role in ('flat', 'dark'))
-    reduction = _derived_reduction(plan.recipe)
+    reduction = _bound_reduction(plan.recipe)
     if flat is not None:
         reduction = replace(reduction, flat=flat)
         scan.extra = {**scan.extra, 'flatfield': flat}
@@ -1859,7 +1907,7 @@ class AverageScanRunner:
                 )
             )
             self._sink = _average_sink(self.plan, self._graph, document)
-            self._sink.begin(scan, _derived_reduction(self.plan.recipe))
+            self._sink.begin(scan, _bound_reduction(self.plan.recipe))
             self._progress('write', 0, 1)
             self._sink.write(frame, reduced)
             self._sink._apply_pending_extension()

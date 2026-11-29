@@ -367,3 +367,41 @@ def test_a_corrected_run_s_memory_plan_funds_its_terms_per_worker(tmp_path, monk
             assert requirements.gi_correction_bytes == spec.worker_memory_bytes(*SHAPE) > 0
         else:
             assert spec is None and requirements.gi_correction_bytes == 0
+
+
+def test_i7_the_gui_average_applies_and_records_the_corrections(tmp_path):
+    """I7 through the GUI's Average entry (OperationSlot.begin_average, what the page dispatches): an effective spec
+    now averages corrected and records its binding, where stage 2b refused."""
+    from tests.xdart.scattering.test_p36_average_operation import _join
+    from xdart.gui.tabs.scattering.adapters.external_operation import OperationSlot
+    from xdart.gui.tabs.scattering.operation_values import OperationContextStamp
+    from xrd_tools.io.gi_record import read_gi_record
+    from xrd_tools.session.intent_store import IntentFreezeAccepted, RunIntentStore
+    from xrd_tools.sources.selection import image_series_spec
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k in range(2):
+        _frame(raw, "scan", k, theta=0.2, energy_kev=10.0)
+    intent = RunIntent(
+        source_spec=image_series_spec(raw / "scan_0000.tif", metadata_format="txt"),
+        poni_file=str(_poni(tmp_path)), project_root=str(tmp_path), save_path=str(tmp_path / "processed"),
+        output_mode="Overwrite", processing_mode="Int 1D", max_cores=1,
+        bai_1d_args={"npt": 40, "method": "numpy", "unit": "q_A^-1", "radial_range": (0.5, 3.0)},
+        bai_2d_args={"npt_rad": 30, "npt_azim": 24, "method": "numpy"},
+        gi=GIIntent(enabled=True, incidence_motor="th", mode_1d="q_total", mode_2d="qip_qoop"),
+        gi_corrections=_spec(), run_options={"series_average": True})
+    frozen = RunIntentStore(intent).freeze(expected_revision=0)
+    assert type(frozen) is IntentFreezeAccepted
+    target = tmp_path / "processed" / "scan.nexus"
+    target.parent.mkdir()
+    slot = OperationSlot()
+    try:
+        identity = slot.begin_average(frozen.configuration, str(target), stamp=OperationContextStamp(0))
+        terminal = _join(slot, identity).terminal
+        assert terminal.payload is not None and terminal.payload.disposition == "COMMITTED", terminal
+        with h5py.File(terminal.payload.target, "r") as handle:
+            record = read_gi_record(handle["entry"])
+        assert record.labels == (1,) and record.spec.unbound() == _spec()
+        assert record.spec.film.reference_energy_eV == pytest.approx(10000.0) and record.row(1)["theta"] == 0.2
+    finally:
+        slot.close()
