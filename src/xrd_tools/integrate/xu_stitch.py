@@ -1988,6 +1988,11 @@ def run_xu_hist_stitch_1d(
                 )
         revalidate_xu_stitch_calibration(receipt)
         (payload, diagnostics), gi_results, map_result, gi_map_result = sums.projected()
+        if excluded is not None and not float(np.sum(diagnostics.coverage)) > 0:
+            # authored ranges skip the Auto scouts' refusal: a corrected Stitch nothing reached is named here too (T5)
+            raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
+                                         "no pixel of the corrected Stitch is admitted at any of its frames: check the "
+                                         "incidence, the masks and the windows")
         effective_projection = geometry.projection
     if runtime_owner.execution_record is None:
         raise XuStitchScienceRefused(

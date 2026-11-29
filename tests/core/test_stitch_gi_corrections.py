@@ -1900,3 +1900,35 @@ def test_t3_a_refracted_native_gi_stitch_with_poisson_errors_commits_without_sig
         assert view.sigma_2d is None or not np.isfinite(view.sigma_2d).any()
         assert np.isfinite(view.intensity_2d).any()
         assert plain.sigma_2d is not None and np.isfinite(plain.sigma_2d).any()
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t5_an_all_below_corrected_gi_stitch_with_every_range_authored_refuses_by_name(tmp_path, backend):
+    """F (T5): with I(q)'s q range and chi window and both GI cut ranges authored (no Auto scout runs), a corrected
+    GI Stitch whose detector lies wholly below its sample surface at every frame ends with the named reason (no pixel
+    admitted: the incidence, the masks and the windows) and leaves no target, on both backends; not a storage
+    failure."""
+    import re
+    from dataclasses import replace
+
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import run_stitch_operation
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    native = backend == "multigeometry"
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  sample_orientation=2 if native else 3, corrections=replace(_refraction_spec(), refraction=False),
+                  ip_range=(-4.0, 4.0), oop_range=(-4.0, 4.0))
+    form = replace(_gi_form(tmp_path, backend, gi), q_range=(1.0, 5.2), chi_range_1d=(-180.0, 180.0))
+    if not native:  # the XU fixture's detector lies above a chi-90 surface: the surface down puts it below
+        header = Path(form.spec_path).read_text()
+        Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
+                                               flags=re.M))
+    request = prepare_stitch_tool(form).request
+    target = Path(request.module.output.target)
+    terminal = run_stitch_operation(request).terminal
+    assert terminal.disposition in (ModuleDisposition.FAILED, ModuleDisposition.REFUSED), terminal
+    assert "no pixel of the corrected Stitch is admitted at any of its frames" in str(terminal.diagnostic)
+    assert terminal.code != "STITCH_RESULT_STORAGE_PROJECTION_INVALID"
+    assert not target.exists() and not any(target.parent.iterdir())

@@ -925,6 +925,10 @@ def _streaming_multigeometry(
             raise ValueError("every Stitch frame was excluded as a dropped frame")
     if sums.result is None or radial is None:
         raise ValueError("streaming Stitch produced no result")
+    if excluded is not None and not float(np.nansum(np.asarray(sums.result.count, dtype=np.float64))) > 0:
+        # authored ranges skip the Auto scouts' refusal: a corrected Stitch nothing reached is named here too (T5)
+        raise ValueError("no pixel of the corrected Stitch is admitted at any of its frames: check the incidence, the "
+                         "masks and the windows")
     return sums.result, () if sums.gi is None else tuple(sums.gi), sums.profile
 
 
