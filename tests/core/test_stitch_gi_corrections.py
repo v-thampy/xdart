@@ -468,3 +468,113 @@ def test_t2a_t2b_xu_multiplies_its_weight_by_f_g_from_its_own_lab_rays(tmp_path)
         np.testing.assert_allclose(after["weights"][keep], before["weights"][keep] * factor[keep], rtol=1e-12, atol=0)
         expected_weight_sum += np.histogram(after["q"][keep], edges, weights=after["weights"][keep])[0]
     np.testing.assert_allclose(corrected.diagnostics.normalization, expected_weight_sum, rtol=1e-12, atol=0)
+
+
+# ---- 6b closure (the advisor's checks): the 2-D passes, a user flat, and run_stitch's own wiring ----------------------
+
+def _per_frame_oracle(spec, frames, *, flat=None, npt_rad=40, npt_azim=24, npt_1d=48):
+    """The per-frame pyFAI passes a corrected 2-D native Stitch makes, given the oracle's flat (user flat x G), monitor
+    x f and mask (the horizon, the detector's and the dead flat pixels): the q-chi map's, the profile's and the GI
+    map's summed denominators, and the producer's own raw sums for the same frames."""
+    import numpy as np
+    from pyFAI.multi_geometry import MultiGeometry
+    from xrd_tools.corrections.frame_preparation import correction_image
+    from xrd_tools.integrate.detector_mask import mask_with_detector
+    from xrd_tools.integrate.multi import _gi_frame_sums, _streaming_multigeometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+    gi = StitchGI(cuts=("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                  corrections=spec, oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+    normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in frames]
+    angles = [gi.pyfai_angles(normal) for normal in normals]
+    monitors = [1.0 + 1.5 * i for i in range(len(frames))]
+    rng = np.random.default_rng(23)
+    shape = tuple(next(iter(series)).detector.shape)
+    images = [rng.uniform(20.0, 80.0, shape) for _ in frames]
+    common = dict(unit="q_A^-1", method="full", radial_range=(0.2, 3.0), azimuth_range=(-60.0, 60.0),
+                  correct_solid_angle=True, polarization_factor=0.99)
+    raw = _streaming_multigeometry(images, len(frames), series.__iter__, mode="2d", npt_rad=npt_rad,
+                                   npt_azim=npt_azim, mask=None, normalization=monitors, error_model=None,
+                                   flat=flat, gi=gi, gi_angles=angles, gi_normals=normals, profile_npt=npt_1d,
+                                   gi_map_npt=(npt_rad, npt_azim), profile_radial_range=(0.2, 3.0),
+                                   profile_azimuth_range=(-60.0, 60.0), **common)
+    user, dead = correction_image(flat, "flat", min_fraction=0.1) if flat is not None else (None, None)
+    totals = {"map": 0.0, "profile": 0.0, "gi_map": 0.0}
+    for image, integrator, monitor, angle, normal in zip(images, list(series), monitors, angles, normals):
+        horizon, optical, footprint, _rays, _incidence = _independent_terms(spec, integrator, normal, shape)
+        excluded = horizon if dead is None else horizon | dead
+        mask = np.asarray(mask_with_detector(integrator, excluded), dtype=bool)
+        weight = optical if user is None else (np.asarray(user, dtype=np.float64) * optical)
+        options = dict(correctSolidAngle=True, polarization_factor=0.99, normalization_factor=[monitor * footprint],
+                       lst_mask=[mask], lst_flat=[weight], method="full")
+        geometry = MultiGeometry([integrator], unit="q_A^-1", radial_range=(0.2, 3.0), azimuth_range=(-60.0, 60.0),
+                                 threadpoolsize=0)
+        totals["map"] = totals["map"] + np.asarray(geometry.integrate2d([image], npt_rad, npt_azim,
+                                                                        **options).sum_normalization)
+        totals["profile"] = totals["profile"] + np.asarray(geometry.integrate1d([image], npt_1d,
+                                                                                **options).sum_normalization)
+        totals["gi_map"] = totals["gi_map"] + _gi_frame_sums(
+            integrator, image, angle, gi, {"q_ip": gi.ip_range, "q_oop": gi.oop_range}, npt_1d, mask=mask,
+            correct_solid_angle=True, polarization_factor=0.99, dark=None, flat=weight, monitor=monitor * footprint,
+            map_npt=(npt_rad, npt_azim))[-1][1]
+        integrator.reset(collect_garbage=False)
+    return raw, totals
+
+
+@pytest.mark.parametrize("user_flat", [False, True], ids=["G-alone", "user-flat-with-a-dead-pixel"])
+def test_t2b_native_2d_map_profile_and_gi_map_each_take_f_g_once(user_flat):
+    """F (T2b, the 2-D passes): a corrected native Stitch 2D's q-chi map, the I(q) profile beside it and its
+    q_ip-q_oop map each sum the denominators of per-frame pyFAI passes given flat G (the user flat times G, its dead
+    pixel left out), the monitor times f and the horizon left out, at rtol 1e-12."""
+    import numpy as np
+    frames = ((1.0, 0.5, 0.3), (1.6, 0.9, 0.5))
+    flat = None
+    if user_flat:
+        shape = tuple(next(iter(_arm_series((1.0,), (0.5,)))).detector.shape)
+        flat = np.random.default_rng(5).uniform(0.9, 1.1, shape).astype(np.float32)
+        flat[100, 700] = 0.0  # a dead flat pixel: excluded, never a refused weight
+    (result, gi_totals, profile), totals = _per_frame_oracle(_acquisition_spec(), frames, flat=flat)
+    np.testing.assert_allclose(np.asarray(result.sum_normalization), totals["map"], rtol=1e-12, atol=0)
+    np.testing.assert_allclose(np.asarray(profile.sum_normalization), totals["profile"], rtol=1e-12, atol=0)
+    np.testing.assert_allclose(gi_totals[-1][1], totals["gi_map"], rtol=1e-12, atol=0)
+
+
+def test_t2b_run_stitch_applies_the_corrections_through_its_own_circle_poses():
+    """F (T2b at the owning entry point): ``run_stitch`` on a corrected native GI plan reads each frame's circles,
+    and its I(q) equals the streaming producer's given those frames' own normals and pyFAI angles; the uncorrected
+    plan's I(q) differs."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import _calibration
+    from xrd_tools.analysis.plans import StitchPlan, run_stitch
+    from xrd_tools.core.geometry import Diffractometer
+    from xrd_tools.core.geometry.stacked_arm import StackedDetectorArm
+    from xrd_tools.core.scan import ScanFrame
+    from xrd_tools.integrate.multi import stitch_1d_streaming
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.sources import MemoryFrameSource
+    poses = ((1.0, 0.5, 0.3), (1.6, 0.9, 0.5))
+    arm = StackedDetectorArm(nu_motor="nu", del_motor="del", nu_offset=.01, del_offset=-.02)
+    diff = Diffractometer.from_pyfai_goniometer(arm.to_pyfai_goniometer(_calibration()),
+                                                source_motors={"del_angle": "del", "nu_angle": "nu"})
+    shape = tuple(next(iter(_arm_series((1.0,), (0.5,)))).detector.shape)
+    images = [np.random.default_rng(31 + i).uniform(20.0, 80.0, shape) for i in range(len(poses))]
+
+    def plan(spec):
+        gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                      corrections=spec, oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+        source = MemoryFrameSource([ScanFrame(i, image=images[i], metadata={"del": d, "nu": n, "eta": e, "chi": 90.6})
+                                    for i, (d, n, e) in enumerate(poses)], name="gi-stitch")
+        return gi, run_stitch(StitchPlan(diffractometer=diff, streaming_multigeometry=True, stitch_gi=gi, mode="1d",
+                                         npt_1d=48, radial_range=(0.2, 3.0), method="full", max_eager_bytes=None),
+                              source)
+    gi, corrected = plan(_acquisition_spec())
+    _gi_plain, plain = plan(None)
+    normals = [gi.normal({"eta": e, "chi": 90.6}) for _d, _n, e in poses]
+    direct, _diagnostics, _cuts = stitch_1d_streaming(
+        images, len(poses), _arm_series([p[0] for p in poses], [p[1] for p in poses]).__iter__, npt=48,
+        radial_range=(0.2, 3.0), correct_solid_angle=True, gi=gi, gi_angles=[gi.pyfai_angles(n) for n in normals],
+        gi_normals=normals, method="full")
+    mine = np.asarray(corrected.payload.intensity if hasattr(corrected, "payload") else corrected.result.intensity)
+    np.testing.assert_allclose(mine, np.asarray(direct.intensity), rtol=1e-12, atol=0, equal_nan=True)
+    theirs = np.asarray(plain.payload.intensity if hasattr(plain, "payload") else plain.result.intensity)
+    assert not np.allclose(mine, theirs, equal_nan=True)
