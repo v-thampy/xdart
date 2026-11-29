@@ -33,7 +33,10 @@ def guard_fiber_worker_formulas():
         from pyFAI.geometry import core
         from pyFAI.integrator import fiber
 
-        if fiber.numexpr is not numexpr:
+        # pyFAI's range admits 2026.9 patch releases: guard each module that still holds NumExpr and skip any that no
+        # longer does, so a changed pyFAI never fails this import (numexpr itself is pinned at 2.14.2)
+        modules = tuple(module for module in (core, units, fiber) if getattr(module, "numexpr", None) is numexpr)
+        if not modules:
             return
         depth = inspect.signature(numexpr.necompiler.evaluate).parameters["_frame_depth"].default
 
@@ -46,7 +49,7 @@ def guard_fiber_worker_formulas():
                 return numexpr.NumExpr(*args, **kwargs)
 
         guarded = SimpleNamespace(evaluate=evaluate, NumExpr=compile_formula, necompiler=numexpr.necompiler)
-        for module in (core, units, fiber):
+        for module in modules:
             module.numexpr = guarded
 
 
