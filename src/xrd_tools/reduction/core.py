@@ -3473,7 +3473,8 @@ class ReductionSession:
     gi_freeze_mode: str | None = None
     #: A caller's Stop while the GI freeze runs (GI-CORRECTIONS-1222 choice 8): asked between the freeze's native
     #: calculations and once after it, before any worker or writer starts; when it is true the session raises
-    #: ``GIFreezeCancelled`` and nothing was started or opened. ``cancel_token`` is asked as well.
+    #: ``GIFreezeCancelled`` and nothing was started or opened. Only this callable is asked: a ``cancel_token``
+    #: keeps its caller's own cancelled outcome.
     gi_freeze_cancelled: Callable[[], bool] | None = None
     # Execution policy.  "chunked" (default) keeps the existing
     # ``process(chunk)`` submit-then-drain-in-order loop.  "streaming" exposes
@@ -4715,9 +4716,10 @@ class ReductionSession:
         self._gi_freeze_applied = True
 
     def _freeze_stop(self) -> bool:
-        """Whether a Stop arrived while the GI freeze runs (the caller's freeze callable or the cancel token)."""
+        """Whether the caller's freeze Stop says the GI freeze should end (never the cancel token, whose callers
+        translate their own cancelled outcome)."""
         stop = self.gi_freeze_cancelled
-        return (stop is not None and bool(stop())) or _cancel_requested(self.cancel_token)
+        return stop is not None and bool(stop())
 
     def _normalize_process_input(
         self,

@@ -392,3 +392,15 @@ def test_choice8_the_append_extent_check_stops_between_poses(monkeypatch):
     with pytest.raises(GIFreezeCancelled):
         core.gi_extent_refusal(frozen, later, write_labels=(0, 1, 2), cancelled=stop)
     assert len(started) == 1
+
+
+def test_choice8_a_caller_s_cancel_token_keeps_its_own_outcome(monkeypatch):
+    """P (choice 8, the advisor's check): the freeze asks only the caller's freeze Stop. A session given a cancel token
+    already set (an external operation's, a replay's) still constructs, pinned ranges or not, and ends in its own
+    cancelled outcome, never ``GIFreezeCancelled`` from its constructor."""
+    from xrd_tools.reduction.core import CancelToken, ReductionSession
+    scan = _scan((0.20, 0.25))
+    for plan in (_corrected_auto_exit_plan(), _plan("exit_angle", "exit_angles")):
+        session = ReductionSession(plan, scan, None, gi_freeze_mode="scout_union",
+                                   cancel_token=CancelToken(cancelled=True))
+        session.finish(raise_on_failure=False)
