@@ -1348,12 +1348,21 @@ class DynamicOutputAdapter:
 
         xye = None
         nexus = None
+        adopted_grid = False
         try:
             if cancelled():
                 raise RuntimeError("admission cancelled")
             write_labels = labels if preflight is None else tuple(
                 preflight.snapshot.write_labels
             )
+            if (self.configuration.gi.enabled and preflight is not None and persisted_prefix_labels
+                    and preflight.snapshot.disposition is AppendDisposition.WRITE):
+                # GI-APPEND-AXIS (codex/DESIGN-GI-APPEND-AXES.md, signed off 2026-11-28): the output's saved grid,
+                # verified, instead of re-scouting the grown scan, whose endpoints can move its automatic ranges
+                from xrd_tools.io.gi_grid import read_saved_gi_grid
+                from xrd_tools.reduction.core import bind_saved_gi_grid
+                plan = bind_saved_gi_grid(plan, read_saved_gi_grid(target))
+                adopted_grid = True
             if coordinated:
                 choice, _prepared_heavy_request = heavy_residency_choice(
                     self.configuration.run_options
@@ -1428,11 +1437,12 @@ class DynamicOutputAdapter:
                                               else frame_count),
                     )
                     display_state.stage_light_1d(display_owner, lease)
-            # GI scouts must use the original scan extent on Append as well.
-            # The submission ledger independently admits only write_labels.
-            session_scan = scan if not coordinated or self.configuration.gi.enabled else replace(
-                scan, frames=[frame for frame in scan.frames if int(frame.index) in write_labels])
-            if self.configuration.gi.enabled and session_scan.frames[0].image is None:
+            # GI scouts must use the original scan extent on Append as well (unless the output's own grid was
+            # adopted: then nothing is scouted). The submission ledger independently admits only write_labels.
+            session_scan = (scan if not coordinated or (self.configuration.gi.enabled and not adopted_grid)
+                            else replace(scan, frames=[frame for frame in scan.frames
+                                                       if int(frame.index) in write_labels]))
+            if self.configuration.gi.enabled and not adopted_grid and session_scan.frames[0].image is None:
                 loaded_scout_frame = session_scan.frames[0]
                 loaded_scout_frame.load_image()
             integration_1d = getattr(plan, "integration_1d", None)

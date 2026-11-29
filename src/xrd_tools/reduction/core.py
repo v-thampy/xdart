@@ -5428,6 +5428,150 @@ def _gi_2d_freeze_keys(plan: ReductionPlan) -> set[str]:
     return out
 
 
+class SavedGIGridRefused(ValueError):
+    """An Append cannot verify the saved GI grid it must reuse (GI-APPEND-AXIS); Overwrite rebuilds the output."""
+
+
+def _grid_refusal(mode: str) -> SavedGIGridRefused:
+    return SavedGIGridRefused(f"Append could not verify the saved grazing-incidence grid for {mode}. Choose "
+                              "Overwrite to rebuild this output.")
+
+
+def _bin_centers(bounds: tuple[float, float], count: int) -> np.ndarray:
+    """The output centers a histogram over ``bounds`` with ``count`` bins gives (each bin's midpoint)."""
+    low, high = float(bounds[0]), float(bounds[1])
+    return low + (high - low) * (np.arange(count, dtype=np.float64) + 0.5) / count
+
+
+#: How far (in bins) the centers a range gives may sit from the saved float32 centers and still be that grid. The
+#: centers this midpoint form gives and pyFAI's own differ by float32 rounding (about 6e-8 near a q_oop zero, over 1e-8
+#: of the writer's absolute term); a refrozen grid moves them by about 2e-3 of a bin. The stack writer's own exact
+#: check of the produced axis stays the final word.
+_GRID_TOLERANCE_BINS = 1e-4
+
+
+def _grid_reproduces(bounds: Any, centers: np.ndarray) -> bool:
+    """Whether ``bounds`` gives the saved (float32) centers: each within ``_GRID_TOLERANCE_BINS`` of a bin."""
+    try:
+        low, high = (float(value) for value in bounds)
+    except (TypeError, ValueError):
+        return False
+    if not (np.isfinite(low) and np.isfinite(high) and high > low) or centers.size < 1:
+        return False
+    step = (high - low) / centers.size
+    return bool(np.all(np.abs(_bin_centers((low, high), centers.size) - centers) <= _GRID_TOLERANCE_BINS * step))
+
+
+#: pyFAI's histogram engines widen an upper bound by float32 epsilon so its last edge is included.
+_EPS32 = 1.0 + float(np.finfo(np.float32).eps)
+
+
+def _cython_histogram_centers(bounds: tuple[float, float], count: int) -> np.ndarray:
+    """The float32 output centers pyFAI's Cython histogram engine gives for ``bounds`` (its default GI method):
+    ``low + (i + 1/2) (upper(high) - low) / n``, ``upper`` widening by float32 epsilon. Reproduces saved q_oop, qip and
+    qoop axes bit for bit from their recorded ranges."""
+    low, high = float(bounds[0]), float(bounds[1])
+    upper = high * _EPS32 if high > 0.0 else high / _EPS32
+    return np.asarray(low + (np.arange(count, dtype=np.float64) + 0.5) * ((upper - low) / count), np.float32)
+
+
+def _bounds_from_centers(centers: np.ndarray, method: Any) -> tuple[float, float] | None:
+    """The histogram bounds that give exactly the saved float32 centers on pyFAI's Cython engine, or None when they
+    cannot be fixed with certainty (another engine, a single bin, or no bounds inside every center's rounding).
+
+    Each stored center confines its exact value to its float32 rounding interval; a small linear program finds the
+    offset and bin width strictly inside all of them, and the result is kept only if it reproduces every saved center
+    bit for bit (the stack writer's durability readback compares axes exactly)."""
+    if str(method or "cython").lower() != "cython":
+        return None
+    saved = np.asarray(centers, dtype=np.float32)
+    count = int(saved.size)
+    if count < 2 or not np.all(np.isfinite(saved)):
+        return None
+    from scipy.optimize import linprog  # noqa: PLC0415
+    value = saved.astype(np.float64)
+    below = (np.nextafter(saved, np.float32(-np.inf)).astype(np.float64) + value) / 2.0
+    above = (value + np.nextafter(saved, np.float32(np.inf)).astype(np.float64)) / 2.0
+    index = np.arange(count, dtype=np.float64) + 0.5
+    # a least-squares line first, then small corrections in units far below a float32 step, so the solver's own
+    # feasibility tolerance (about 1e-7) sits far inside every rounding interval
+    width0, low0 = np.polyfit(index, value, 1)
+    fitted = low0 + width0 * index
+    scale = 1e-10 * max(1.0, float(np.max(np.abs(value))))
+    rows = np.concatenate([np.column_stack([-np.ones(count), -index, np.ones(count)]),
+                           np.column_stack([np.ones(count), index, np.ones(count)])])
+    limits = np.concatenate([(fitted - below) / scale, (above - fitted) / scale])
+    try:
+        found = linprog([0.0, 0.0, -1.0], A_ub=rows, b_ub=limits,
+                        bounds=[(None, None), (None, None), (0.0, None)], method="highs")
+    except ValueError:
+        return None
+    if not found.success or not found.x[2] > 0.0:
+        return None
+    low, width = float(low0 + scale * found.x[0]), float(width0 + scale * found.x[1])
+    if not width > 0.0:
+        return None
+    upper = low + count * width
+    bounds = (low, upper / _EPS32 if upper > 0.0 else upper * _EPS32)
+    return bounds if np.array_equal(_cython_histogram_centers(bounds, count), saved) else None
+
+
+def bind_saved_gi_grid(plan: ReductionPlan, saved: Any) -> ReductionPlan:
+    """The plan with every automatic GI output range an Append would freeze taken from the output's saved grid
+    (GI-APPEND-AXIS; codex/DESIGN-GI-APPEND-AXES.md, signed off 2026-11-28).
+
+    The primary's ranges are the effective ones its Run recorded (``bai_1d_args`` / ``bai_2d_args``) and must reproduce
+    the saved axis centers; a companion's are rebuilt from its own saved axes and verified the same way. Ranges the
+    plan already sets (an authored window) are kept. Anything that cannot be verified refuses before any writer opens.
+    The returned plan has nothing left to freeze, so the Append reads no scout frame.
+    """
+    if plan.gi is None:
+        return plan
+    groups = saved.groups
+    one_key = _gi_1d_freeze_key(plan)
+    if one_key is not None:
+        group = groups.get("integrated_1d")
+        bounds = saved.bai_1d_args.get(one_key)
+        if group is None or not _grid_reproduces(bounds, group.axes[0]):
+            raise _grid_refusal(str(plan.gi.mode_1d.value))
+        plan = _replace_integration_1d_range(plan, one_key, tuple(map(float, bounds)))
+    two_keys = _gi_2d_freeze_keys(plan)
+    if two_keys:
+        group = groups.get("integrated_2d")
+        if group is None:
+            raise _grid_refusal(str(plan.gi.mode_2d.value))
+        axis_of = {"x_range": 0, "radial_range": 0, "y_range": 1, "azimuth_range": 1}
+        ranges = {}
+        for key in sorted(two_keys):
+            bounds = saved.bai_2d_args.get(key)
+            if not _grid_reproduces(bounds, group.axes[axis_of[key]]):
+                raise _grid_refusal(str(plan.gi.mode_2d.value))
+            ranges[key] = tuple(map(float, bounds))
+        plan = _replace_integration_2d_ranges(plan, ranges)
+    companions = companion_modes_2d(plan)
+    if companions:
+        from xrd_tools.io.schema import mode_subgroup_name  # noqa: PLC0415
+        frozen = {mode: dict(values) for mode, values in (plan.extra.get(COMPANION_RANGES_2D) or {}).items()}
+        for mode in companions:
+            keys = ("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value else ("radial_range", "azimuth_range")
+            own = frozen.setdefault(mode, {})
+            missing = [key for key in keys if own.get(key) is None]
+            if not missing:
+                continue
+            group = groups.get(f"integrated_2d/{mode_subgroup_name(mode)}")
+            if group is None:
+                raise _grid_refusal(mode)
+            for key in missing:
+                # GIMode.method is the GI integrations' own engine (default "cython"), as each companion uses
+                bounds = _bounds_from_centers(group.axes[0 if key in ("x_range", "radial_range") else 1],
+                                              plan.gi.method)
+                if bounds is None:
+                    raise _grid_refusal(mode)
+                own[key] = bounds
+        plan = replace(plan, extra={**plan.extra, COMPANION_RANGES_2D: frozen})
+    return plan
+
+
 def _replace_integration_1d_range(
     plan: ReductionPlan,
     key: str,

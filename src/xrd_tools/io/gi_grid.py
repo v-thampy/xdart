@@ -1,0 +1,77 @@
+"""GI-APPEND-AXIS: the grid a GI output's saved results stand on, read for an Append that adopts it.
+
+codex/DESIGN-GI-APPEND-AXES.md (signed off 2026-11-28): an Append to an existing GI output reuses that output's saved
+axes instead of re-scouting the grown scan. This reads, without touching any intensity row or detector image, each
+output group's axis centers and units and the effective ranges its Run saved (``reduction/config/bai_1d_args`` and
+``bai_2d_args``); the plan binding verifies them (``xrd_tools.reduction.core.bind_saved_gi_grid``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from typing import Any, Mapping
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class SavedAxisGroup:
+    """One saved output group's axes: centers (float64 copies of the stored float32) and their units."""
+
+    name: str
+    axes: tuple[np.ndarray, ...]
+    units: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SavedGIGrid:
+    """The saved grid of a GI output: its groups' axes and the effective ranges its Run recorded."""
+
+    groups: Mapping[str, SavedAxisGroup]
+    bai_1d_args: Mapping[str, Any]
+    bai_2d_args: Mapping[str, Any]
+
+
+def _text(value: Any) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _json_node(config: Any, name: str) -> dict[str, Any]:
+    node = None if config is None else config.get(name)
+    if node is None:
+        return {}
+    value = json.loads(_text(node[()]))
+    return value if type(value) is dict else {}
+
+
+def read_saved_gi_grid(target: Any, *, entry: str = "entry") -> SavedGIGrid:
+    """``target``'s saved GI grid (axes of every output group and its mode subgroups, and the recorded ranges)."""
+    import h5py  # noqa: PLC0415
+    from xrd_tools.io.schema import local_hard_dataset, local_hard_group_path  # noqa: PLC0415
+    groups: dict[str, SavedAxisGroup] = {}
+    with h5py.File(target, "r") as handle:
+        root = handle.get(entry)
+        if root is None:
+            return SavedGIGrid(groups={}, bai_1d_args={}, bai_2d_args={})
+        for top, count in (("integrated_1d", 1), ("integrated_2d", 2)):
+            group = local_hard_group_path(root, top, role=top)
+            if group is None:
+                continue
+            members = [(top, group)] + [(f"{top}/{name}", child) for name, child in group.items()
+                                       if isinstance(child, h5py.Group)]
+            for name, node in members:
+                axes, units = [], []
+                for index in range(1, count + 1):
+                    axis = local_hard_dataset(node, f"axis_{index}", role=f"{name}/axis_{index}")
+                    if axis is None:
+                        break
+                    axes.append(np.asarray(axis[()], dtype=np.float64).copy())
+                    units.append(_text(axis.attrs.get("units", "")))
+                if len(axes) == count:
+                    groups[name] = SavedAxisGroup(name=name, axes=tuple(axes), units=tuple(units))
+        config = local_hard_group_path(root, "reduction/config", role="reduction/config")
+        return SavedGIGrid(groups=groups, bai_1d_args=_json_node(config, "bai_1d_args"),
+                           bai_2d_args=_json_node(config, "bai_2d_args"))
+
+
+__all__ = ["SavedAxisGroup", "SavedGIGrid", "read_saved_gi_grid"]
