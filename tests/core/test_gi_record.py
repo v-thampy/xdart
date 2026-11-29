@@ -199,13 +199,16 @@ def test_i4_each_output_group_carries_its_own_applied_state(tmp_path):
 
 
 def test_i4_one_output_group_never_holds_rows_of_two_states(tmp_path):
+    def authored(spec):  # one authored q_oop grid for every plan (a corrected Auto grid is frozen differently, L4)
+        plan = _plan(spec)
+        return replace(plan, integration_1d=replace(plan.integration_1d, azimuth_range=(0.0, 3.0)))
     path = tmp_path / "corrected.nexus"
-    assert not _write(path, _plan(_spec()), _scan(THETAS[:2])).failed
+    assert not _write(path, authored(_spec()), _scan(THETAS[:2])).failed
     other = _spec(footprint=_spec().footprint.__class__("off"))
-    # the same angles, relabelled: the frozen axes match, so only the GI state differs
+    # the same angles, relabelled, on the same authored grid: only the GI state differs
     later = Scan("gi", [replace(frame, index=frame.index + 2) for frame in _scan(THETAS[:2]).frames],
                  poni=_scan().poni, integrator=_scan().integrator)
-    for plan in (_plan(other), _plan(None)):
+    for plan in (authored(other), authored(None)):
         with pytest.raises(Exception, match="holds rows of another GI correction state"):
             result = _write(path, plan, later, overwrite=False)
             if result.failed:

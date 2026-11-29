@@ -5244,12 +5244,16 @@ def _apply_gi_freeze_policy(
             warned_monitor_keys=warned_monitor_keys, reuse=reuse,
         )
         frozen = dict(plan.extra.get(COMPANION_RANGES_2D) or {})
+        origins = {key: dict(value) for key, value in (primary.extra.get(GI_RANGE_ORIGINS) or {}).items()}
         for mode in companions:
-            single = _apply_gi_freeze_policy(
+            single_plan = _apply_gi_freeze_policy(
                 _companion_plan(plan, mode), scan, freeze_policy=freeze_policy,
                 fi=fi, initial_incident_angle=initial_incident_angle,
                 warned_monitor_keys=warned_monitor_keys, reuse=reuse,
-            ).integration_2d
+            )
+            single = single_plan.integration_2d
+            if (single_plan.extra.get(GI_RANGE_ORIGINS) or {}).get("2d"):
+                origins[f"2d:{mode}"] = dict(single_plan.extra[GI_RANGE_ORIGINS]["2d"])
             keys = (("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value
                     else ("radial_range", "azimuth_range"))
             frozen[mode] = {
@@ -5261,12 +5265,51 @@ def _apply_gi_freeze_policy(
             **primary.extra,
             "enabled_modes_2d": plan.extra["enabled_modes_2d"],
             COMPANION_RANGES_2D: frozen,
+            **({GI_RANGE_ORIGINS: origins} if origins else {}),
         })
 
     needs_1d = _gi_1d_freeze_key(plan)
     needs_2d = _gi_2d_freeze_keys(plan)
     if needs_1d is None and not needs_2d:
         return plan
+
+    # GI-CORRECTIONS-1222 L4: a corrected output's Auto grid spans its admitted pixels at every pose (geometry only);
+    # the uncorrected outputs keep their scouts
+    spec = plan.gi_corrections
+    extent_1d = (needs_1d if needs_1d is not None and plan.gi.mode_1d is not GI1DMode.CHI_GI
+                 and _gi_output_corrected(spec, plan.gi.mode_1d) else None)
+    extent_2d = set(needs_2d) if needs_2d and _gi_output_corrected(spec, plan.gi.mode_2d) else set()
+    if extent_1d is not None or extent_2d:
+        poses = _gi_extent_poses(plan, scan, freeze_policy)
+        origins = {key: dict(value) for key, value in (plan.extra.get(GI_RANGE_ORIGINS) or {}).items()}
+        if extent_1d is not None:
+            p1d = plan.integration_1d
+            other = "radial_range" if extent_1d == "azimuth_range" else "azimuth_range"
+            authored = {other: getattr(p1d, other)} if getattr(p1d, other) is not None else {}
+            mode = plan.gi.mode_1d.value
+            bounds = gi_admitted_extents(plan, scan.integrator, mode=mode, keys=(extent_1d,), poses=poses,
+                                         authored=authored, suffix=_gi_suffix(p1d.unit))
+            plan = _replace_integration_1d_range(plan, extent_1d, bounds[extent_1d])
+            origins.setdefault("1d", {})[extent_1d] = "admitted_support"
+            needs_1d = None
+        if extent_2d:
+            p2d = plan.integration_2d
+            mode = plan.gi.mode_2d.value
+            pairs = (("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value else ("radial_range", "azimuth_range"))
+            authored = {}
+            for key in pairs:
+                value = (p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key))
+                if key not in extent_2d and value is not None:
+                    authored[key] = value
+            suffix = _gi_suffix(_qip_qoop_unit(p2d.unit) if mode == GI2DMode.QIP_QOOP.value else p2d.unit)
+            bounds = gi_admitted_extents(plan, scan.integrator, mode=mode, keys=sorted(extent_2d), poses=poses,
+                                         authored=authored, suffix=suffix)
+            plan = _replace_integration_2d_ranges(plan, bounds)
+            origins.setdefault("2d", {}).update({key: "admitted_support" for key in bounds})
+            needs_2d = set(needs_2d) - extent_2d
+        plan = replace(plan, extra={**plan.extra, GI_RANGE_ORIGINS: origins})
+        if needs_1d is None and not needs_2d:
+            return plan
 
     scout_indices = _gi_freeze_scout_indices(plan, scan, freeze_policy)
     if not scout_indices:
@@ -5657,6 +5700,131 @@ def gi_grid_clipping(auto_plan: ReductionPlan, bound_plan: ReductionPlan, scan: 
             if new_low < low - half or new_high > high + half:
                 clipped.setdefault(output, set()).update(label for label, value in new.items() if value == angle)
     return {output: tuple(sorted(labels)) for output, labels in clipped.items()}
+
+
+#: Where an automatic GI output range came from, by output and axis key, in ``plan.extra`` (GI-CORRECTIONS-1222 L4):
+#: "admitted_support" for a corrected output frozen from its admitted pixels' extents.
+GI_RANGE_ORIGINS = "gi_range_origins"
+
+
+def _gi_output_corrected(spec: Any, mode: Any) -> bool:
+    """Whether a GI output's admitted pixels or coordinates differ from the measured ones: the horizon is excluded
+    (an optical factor) or refraction moves it (``_gi_dispatch``'s own rule)."""
+    if spec is None:
+        return False
+    return bool(spec.optical or (spec.refraction and str(getattr(mode, "value", mode)) in _REFRACTED_MODES))
+
+
+def _gi_sampled_poses(angles: Iterable[float]) -> list[float]:
+    """Every distinct pose up to ``_CLIPPING_POSES``, else that many spread evenly, the smallest and largest kept."""
+    distinct = sorted({float(angle) for angle in angles if np.isfinite(float(angle))})
+    if len(distinct) > _CLIPPING_POSES:
+        picks = np.unique(np.linspace(0, len(distinct) - 1, _CLIPPING_POSES).round().astype(int))
+        distinct = [distinct[int(index)] for index in picks]
+    return distinct
+
+
+def _gi_extent_poses(plan: ReductionPlan, scan: Any, freeze_policy: str | None) -> list[float]:
+    """The poses a corrected Auto grid is computed at: explicit scout frames when given, the first frame for a Live
+    freeze, otherwise every frame's pose (an interior extremum included), sampled as ``_gi_sampled_poses``."""
+    extra = getattr(plan, "extra", None) or {}
+    explicit = extra.get("gi_freeze_scout_indices") if isinstance(extra, dict) else None
+    if explicit is not None:
+        frames = [scan._frame_by_index[int(value)] for value in explicit]
+    elif freeze_policy == "first_frame":
+        frames = [scan.frames[0]]
+    else:
+        frames = list(scan.frames)
+    return _gi_sampled_poses(_resolve_gi_incident_angle(frame, plan.gi) for frame in frames)
+
+
+def _gi_axis_unit(mode: str, key: str, *, suffix: str, refraction: tuple[float, float] | None, exit_units: Any) -> Any:
+    """The unit a GI producer bins one output axis on (its own refracted unit when refraction moves this mode)."""
+    from xrd_tools.integrate.gid import refracted_fiber_units  # noqa: PLC0415
+    units = None if refraction is None else refracted_fiber_units(*refraction, radial_unit=suffix)
+    q_oop = units.q_oop if units is not None else f"qoop_{suffix}"
+    q_total = units.q_total if units is not None else f"qtot_{suffix}"
+    chi = units.chi_gi if units is not None else "chigi_deg"
+    table = {
+        "q_oop": {"azimuth_range": q_oop, "radial_range": f"qip_{suffix}"},
+        "q_ip": {"radial_range": f"qip_{suffix}", "azimuth_range": f"qoop_{suffix}"},
+        "q_total": {"radial_range": q_total, "azimuth_range": chi},
+        "chi_gi": {"azimuth_range": chi, "radial_range": q_total},
+        "exit_angle": {"azimuth_range": exit_units[1], "radial_range": exit_units[0]},
+        "qip_qoop": {"x_range": f"qip_{suffix}", "y_range": q_oop},
+        "q_chi": {"radial_range": q_total, "azimuth_range": chi},
+        "exit_angles": {"radial_range": exit_units[0], "azimuth_range": exit_units[1]},
+    }
+    return table[mode][key]
+
+
+def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys: Iterable[str],
+                        poses: Iterable[float], authored: Mapping[str, tuple[float, float]] | None = None,
+                        suffix: str = "A^-1") -> dict[str, tuple[float, float]]:
+    """Each named axis's min and max over the pixels a corrected GI output admits, across ``poses`` (DESIGN §5's frozen
+    grid, L4): the producer's own unit (refracted where refraction moves ``mode``), the detector and plan masks, the
+    horizon, and the ``authored`` orthogonal windows, from geometry alone (no image is read; the GI histogram engines
+    split no pixel, so centres are the support). A pose with no admitted pixel is skipped; none at all refuses."""
+    from xrd_tools.corrections.grazing import physical_exit_from_qoop  # noqa: PLC0415
+    from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
+    from xrd_tools.integrate.detector_mask import mask_with_detector  # noqa: PLC0415
+    from xrd_tools.integrate.gid import _fiber_from_integrator, _posed, _xdart_exit_angle_units  # noqa: PLC0415
+    import pyFAI.units as U  # noqa: PLC0415
+    gi, spec = plan.gi, plan.gi_corrections
+    keys = tuple(keys)
+    shape = tuple(int(n) for n in integrator.detector.shape)
+    wavelength = float(integrator.wavelength)
+    refraction = None
+    if spec is not None and spec.refraction and mode in _REFRACTED_MODES:
+        film = optical_constants(spec.film, 1.239841984e-6 / wavelength)
+        refraction = (float(film.delta), float(film.beta))
+    plan_mask = _cached_mask_for_shape(plan.mask, shape, "ReductionPlan.mask", {})
+    tilt, orientation = float(gi.tilt_angle), int(gi.sample_orientation)
+    found: dict[str, list[float]] = {}
+    for angle in poses:
+        theta, tilt_rad = float(np.radians(angle)), float(np.radians(tilt))
+        with _PYFAI_COLD_GEOMETRY_LOCK:  # per pose: pyFAI compiles unit formulas when the pose changes
+            fi = _fiber_from_integrator(integrator, incident_angle=float(angle), tilt_angle=tilt,
+                                        sample_orientation=orientation)
+            fi.reset_integrator(theta, tilt_rad, orientation)
+            q_oop = np.asarray(fi.array_from_unit(shape, "center", U.get_unit_fiber(
+                "qoop_A^-1", incident_angle=theta, tilt_angle=tilt_rad, sample_orientation=orientation),
+                scale=True), dtype=np.float64)
+            excluded = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt_rad,
+                                               wavelength_m=wavelength) <= 0.0
+            del q_oop
+            base = mask_with_detector(fi, plan_mask)
+            if base is not None:
+                excluded |= np.asarray(base, dtype=bool)
+            exit_units = (_xdart_exit_angle_units(incident_angle=theta, tilt_angle=tilt_rad,
+                                                  sample_orientation=orientation, degrees=True)
+                          if mode in ("exit_angle", "exit_angles") else (None, None))
+
+            def values(key):
+                unit = _gi_axis_unit(mode, key, suffix=suffix, refraction=refraction, exit_units=exit_units)
+                unit = (U.get_unit_fiber(unit, incident_angle=theta, tilt_angle=tilt_rad,
+                                         sample_orientation=orientation) if isinstance(unit, str)
+                        else _posed(unit, theta, tilt_rad, orientation))
+                return np.asarray(fi.array_from_unit(shape, "center", unit, scale=True), dtype=np.float64)
+            for key, (low, high) in (authored or {}).items():  # an authored window clips as it will
+                window = values(key)
+                excluded |= ~((window >= float(low)) & (window <= float(high)))
+            if not np.any(~excluded):
+                continue  # nothing admitted at this pose
+            for key in keys:
+                admitted = values(key)[~excluded]
+                admitted = admitted[np.isfinite(admitted)]
+                if admitted.size:
+                    found.setdefault(key, []).extend((float(admitted.min()), float(admitted.max())))
+    missing = [key for key in keys if key not in found]
+    if missing:
+        raise GIFreezeError(f"no pixel of the corrected {mode} output is admitted at any of its poses "
+                            f"({', '.join(missing)}); check the incidence, the masks and the authored windows")
+    return {key: (min(found[key]), max(found[key])) for key in keys}
+
+
+def _gi_suffix(unit: Any) -> str:
+    return "nm^-1" if "nm^-1" in str(unit or "") else "A^-1"
 
 
 def _replace_integration_1d_range(

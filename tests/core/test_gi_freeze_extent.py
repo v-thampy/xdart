@@ -1,0 +1,154 @@
+"""GI-CORRECTIONS-1222 stage 4, L4: a corrected output's automatic grid spans every pixel it admits at every pose.
+
+The DESIGN's frozen-grid rule: corrected automatic bounds come from admitted pixel-coordinate extents over the accepted
+poses (the producer's own unit, its detector, plan and horizon exclusions, authored windows), not from padded scout bin
+centres at the first and last frames. Each row counts, with pyFAI, the admitted pixels the frozen bounds hold against a
+generous range at every pose of the scan; the uncorrected outputs keep their scout freeze bit for bit.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from tests.core.test_gi_int_stack import CXRO_HFO2, _fiber, _image, _plan, _scan
+
+GENEROUS = {"q": (-20.0, 20.0), "angle": (-180.0, 180.0)}
+
+
+def _optical():
+    from tests.core.test_gi_int_stack import _spec
+    return _spec()
+
+
+def _refraction():
+    from tests.core.test_gi_refraction import _refraction as refraction
+    return refraction(*CXRO_HFO2)
+
+
+def _freeze(plan, scan, policy="scout_union"):
+    from xrd_tools.reduction.core import _apply_gi_freeze_policy
+    return _apply_gi_freeze_policy(plan, scan, freeze_policy=policy, fi=None, initial_incident_angle=None)
+
+
+def _pose(theta):
+    return dict(incident_angle=math.radians(theta), tilt_angle=0.0, sample_orientation=1)
+
+
+def _units(theta, refracted):
+    """The producers' units at a pose: the refracted q_oop', |q|' and chi' when refracted, the measured ones else."""
+    from xrd_tools.integrate.gid import _xdart_exit_angle_units, refracted_fiber_units
+    pose = _pose(theta)
+    horizontal, vertical = _xdart_exit_angle_units(incident_angle=pose["incident_angle"], tilt_angle=0.0,
+                                                   sample_orientation=1, degrees=True)
+    units = {"qip": "qip_A^-1", "qoop": "qoop_A^-1", "qtot": "qtot_A^-1", "chi": "chigi_deg",
+             "exit_h": horizontal, "exit_v": vertical}
+    if refracted:
+        r = refracted_fiber_units(*CXRO_HFO2)
+        units.update(qoop=r.q_oop, qtot=r.q_total, chi=r.chi_gi)
+    return units
+
+
+def _horizon(fi, theta):
+    from tests.core.test_gi_refraction import _horizon as horizon
+    return horizon(fi, _pose(theta))
+
+
+def _count(scan, theta, ip, oop, ip_range, oop_range, *, refracted, npt=40):
+    """Admitted pixels pyFAI bins inside both ranges at one pose (the horizon masked, as a corrected output's is)."""
+    fi = _fiber(scan, theta)
+    units = _units(theta, refracted)
+    result = fi.integrate2d_fiber(_image(0), npt_ip=npt, unit_ip=units[ip], ip_range=ip_range, npt_oop=npt,
+                                  unit_oop=units[oop], oop_range=oop_range, mask=_horizon(fi, theta),
+                                  method=("no", "histogram", "cython"), **_pose(theta))
+    return int(np.sum(result.count))
+
+
+@pytest.mark.parametrize("bins", [10, 40, 2000])
+def test_l4_a_refracted_q_oop_grid_holds_every_admitted_pixel_at_any_bin_count(bins):
+    """F: a refracted q_oop profile's automatic range holds every admitted pixel at its pose: padded scout centres
+    clip the outer half-bins of a coarse grid, the admitted extent clips nothing at 10, 40 or 2000 bins."""
+    scan = _scan((0.25,))
+    plan = replace(_plan("q_oop", "qip_qoop", gi_corrections=_refraction()), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, npt=bins, radial_range=None,
+                                                azimuth_range=None))
+    frozen = _freeze(plan, scan).integration_1d.azimuth_range
+    assert frozen is not None
+    held = _count(scan, 0.25, "qip", "qoop", GENEROUS["q"], frozen, refracted=True, npt=bins)
+    every = _count(scan, 0.25, "qip", "qoop", GENEROUS["q"], GENEROUS["q"], refracted=True, npt=bins)
+    assert held == every
+
+
+def test_l4_an_interior_pose_extremum_is_inside_the_corrected_grid():
+    """F: frames at 0.50, 0.25 and 0.50 degrees (the first and last alike): the corrected exit-angle map's vertical
+    range covers the 0.25 degree frame's admitted pixels, which reach higher exit angles than either endpoint's."""
+    scan = _scan((0.50, 0.25, 0.50))
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_1d=None)
+    p2d = replace(plan.integration_2d, radial_range=None, azimuth_range=None)
+    frozen = _freeze(replace(plan, integration_2d=p2d), scan).integration_2d
+    for theta in (0.50, 0.25):
+        held = _count(scan, theta, "exit_h", "exit_v", frozen.radial_range, frozen.azimuth_range, refracted=False)
+        every = _count(scan, theta, "exit_h", "exit_v", GENEROUS["angle"], GENEROUS["angle"], refracted=False)
+        assert held == every, theta
+
+
+def test_l4_a_measured_q_ip_keeps_its_scout_grid_beside_a_corrected_primary_and_companion():
+    """F/P: under refraction alone the measured q_ip profile keeps exactly the scout freeze an uncorrected Run gives
+    (P), while the refracted q_ip-q_oop primary and q-chi companion hold every admitted pixel at each pose of a
+    0.25, 0.50, 0.25 degree scan on coarse grids (F); each corrected axis records its origin."""
+    from xrd_tools.reduction.core import COMPANION_RANGES_2D
+    scan = _scan((0.25, 0.50, 0.25))
+    base = _plan("q_ip", "qip_qoop")
+    base = replace(base, integration_1d=replace(base.integration_1d, npt=12, radial_range=None),
+                   integration_2d=replace(base.integration_2d, npt_rad=8, npt_azim=8, radial_range=None,
+                                          azimuth_range=None),
+                   extra={**base.extra, "enabled_modes_2d": ("qip_qoop", "q_chi")})
+    measured = _freeze(base, _scan((0.25, 0.50, 0.25)))
+    corrected = _freeze(replace(base, gi_corrections=_refraction()), scan)
+    assert corrected.integration_1d.radial_range == measured.integration_1d.radial_range
+    primary = corrected.integration_2d
+    companion = corrected.extra[COMPANION_RANGES_2D]["q_chi"]
+    for theta in (0.25, 0.50):
+        assert _count(scan, theta, "qip", "qoop", primary.extra["x_range"], primary.extra["y_range"],
+                      refracted=True, npt=8) == _count(scan, theta, "qip", "qoop", GENEROUS["q"], GENEROUS["q"],
+                                                       refracted=True, npt=8), theta
+        assert _count(scan, theta, "qtot", "chi", companion["radial_range"], companion["azimuth_range"],
+                      refracted=True, npt=8) == _count(scan, theta, "qtot", "chi", GENEROUS["q"],
+                                                       GENEROUS["angle"], refracted=True, npt=8), theta
+
+
+def test_l4_the_corrected_axes_record_their_origin():
+    """F: the frozen plan names each corrected axis's origin (admitted support), the companion's under its mode, and
+    leaves the measured output's unnamed."""
+    from xrd_tools.reduction.core import GI_RANGE_ORIGINS
+    base = _plan("q_ip", "qip_qoop")
+    base = replace(base, integration_1d=replace(base.integration_1d, radial_range=None),
+                   integration_2d=replace(base.integration_2d, radial_range=None, azimuth_range=None),
+                   extra={**base.extra, "enabled_modes_2d": ("qip_qoop", "q_chi")})
+    origins = _freeze(replace(base, gi_corrections=_refraction()), _scan((0.25,))).extra[GI_RANGE_ORIGINS]
+    assert origins == {"2d": {"x_range": "admitted_support", "y_range": "admitted_support"},
+                       "2d:q_chi": {"radial_range": "admitted_support", "azimuth_range": "admitted_support"}}
+
+
+def test_l4_no_admitted_pixel_at_any_pose_refuses_the_freeze_by_name():
+    """F: at 20 degrees the whole detector is below the horizon: the corrected freeze refuses, naming the output."""
+    from xrd_tools.reduction.core import GIFreezeError
+    plan = replace(_plan("q_oop", "qip_qoop", gi_corrections=_refraction()), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, azimuth_range=None))
+    with pytest.raises(GIFreezeError, match="no pixel of the corrected q_oop output is admitted"):
+        _freeze(plan, _scan((20.0,)))
+
+
+def test_l4_an_authored_window_clips_as_requested_and_never_refuses():
+    """F: an authored q_ip window on a refracted q_oop profile: the automatic q_oop range holds every admitted pixel
+    inside the window (and only that support)."""
+    scan = _scan((0.25,))
+    plan = replace(_plan("q_oop", "qip_qoop", gi_corrections=_refraction()), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, npt=10, radial_range=(-0.3, 0.3),
+                                                azimuth_range=None))
+    frozen = _freeze(plan, scan).integration_1d.azimuth_range
+    window = (-0.3, 0.3)
+    assert _count(scan, 0.25, "qip", "qoop", window, frozen, refracted=True, npt=10) == _count(
+        scan, 0.25, "qip", "qoop", window, GENEROUS["q"], refracted=True, npt=10)
