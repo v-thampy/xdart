@@ -1441,6 +1441,8 @@ def test_source_science_and_operation_identity_domains_vary_independently(tmp_pa
     assert allocation["requirements"] == {
         item.name: getattr(base.allocation.requirements, item.name)
         for item in fields(base.allocation.requirements)
+        # GI-CORRECTIONS-1222: the GI correction term is absent at zero, so this payload stays the parent's
+        if item.name != "gi_correction_bytes"
     }
     assert allocation["counts"] == dict(base.allocation.counts)
     assert allocation["categories"] == dict(base.allocation.categories)

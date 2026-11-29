@@ -94,12 +94,14 @@ class SessionResourceRequirements:
     worker_background_bytes: int = 0
     background_binding_bytes: int = 0
     source_auxiliary_bytes: int = 0
+    #: GI-CORRECTIONS-1222: one worker's GI correction terms (``GICorrections.worker_memory_bytes``); 0 without them
+    gi_correction_bytes: int = 0
     def __post_init__(self) -> None:
         for n in ("height", "width", "native_itemsize"):
             _int(n, getattr(self, n), low=1)
         for n in ("background_bytes", "resolver_background_bytes",
                   "worker_background_bytes", "background_binding_bytes",
-                  "source_auxiliary_bytes",
+                  "source_auxiliary_bytes", "gi_correction_bytes",
                   "npt_1d", "npt_rad", "npt_azim"):
             _int(n, getattr(self, n))
         _int("modes_1d", self.modes_1d, high=MAX_MODES_1D)
@@ -125,8 +127,10 @@ class SessionResourceRequirements:
             + self.npt_rad + self.npt_azim)
     @property
     def fingerprint(self) -> tuple:
-        values = tuple(getattr(self, name) for name in self.__slots__)
-        return values if self.source_auxiliary_bytes else values[:-1]
+        # each optional trailing term joins only when nonzero, so a Run without it keeps its earlier identity
+        values = tuple(getattr(self, name) for name in self.__slots__ if name != "gi_correction_bytes")
+        values = values if self.source_auxiliary_bytes else values[:-1]
+        return values + ((("gi_correction_bytes", self.gi_correction_bytes),) if self.gi_correction_bytes else ())
 @dataclass(frozen=True, slots=True)
 class SessionResourceAllocation:
     """One immutable grant: requirements, counts, categories, ``M``/``F``."""
@@ -202,6 +206,9 @@ def requirements_from(descriptor, plan, *, background_bytes: int = 0,
     one_d = getattr(plan, "integration_1d", None)
     two_d = getattr(plan, "integration_2d", None)
     modes_1d, modes_2d = _mode_counts(plan, one_d, two_d)
+    # the plan's effective GI correction spec prices its own terms (a plan carries only an active one)
+    corrections = getattr(plan, "gi_corrections", None)
+    gi_bytes = 0 if corrections is None else int(corrections.worker_memory_bytes(int(shape[-2]), int(shape[-1])))
     return SessionResourceRequirements(
         height=int(shape[-2]), width=int(shape[-1]),
         native_itemsize=int(dtype.itemsize),
@@ -210,6 +217,7 @@ def requirements_from(descriptor, plan, *, background_bytes: int = 0,
         worker_background_bytes=worker_background_bytes,
         background_binding_bytes=background_binding_bytes,
         source_auxiliary_bytes=source_auxiliary_bytes,
+        gi_correction_bytes=gi_bytes,
         modes_1d=modes_1d, modes_2d=modes_2d,
         npt_1d=int(getattr(one_d, "npt", 0) or 0),
         npt_rad=int(getattr(two_d, "npt_rad", 0) or 0),
@@ -225,7 +233,7 @@ def _categories(req: SessionResourceRequirements, counts: dict, *,
     R = req.resolver_background_bytes if detector else 0
     Bmap = req.background_binding_bytes if detector else 0
     T = req.thumbnail_bytes if detector else 0
-    per_worker = (8 * req.pixels + 4 * req.pixels + req.worker_background_bytes
+    per_worker = (8 * req.pixels + 4 * req.pixels + req.worker_background_bytes + req.gi_correction_bytes
                   if detector else 0)
     owner = counts["owner_block_bytes"] if detector else 0
     A1, A2 = req.result_1d_bytes, req.result_2d_bytes
@@ -257,7 +265,7 @@ def _tunables(req: SessionResourceRequirements) -> dict:
     A1, A2 = req.result_1d_bytes, req.result_2d_bytes
     return {
         "workers": (1, INTEGRATOR_RESERVE_BYTES + 12 * req.pixels
-                    + req.worker_background_bytes + P + G + A1 + A2),
+                    + req.worker_background_bytes + req.gi_correction_bytes + P + G + A1 + A2),
         "reduction_inflight": (1, P + G + A1 + A2),
         "queue_depth": (1, P),
         "owner_block_bytes": (P, P),

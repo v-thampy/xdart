@@ -865,6 +865,18 @@ class _BuildCounter:
 GI_TERMS_BUILDS = _BuildCounter()
 #: How many exit pixels one block of a frame's field evaluation takes (its transients stay near 0.2 GiB).
 _TERMS_BLOCK_PIXELS = 1 << 18
+# The per-worker memory of one terms build and what a worker then holds, measured at a pose the integrator had not
+# seen on three detectors (1.0, 4.5 and 9.4 Mpixel; probes/s2b3/terms_memory_v2.py): the exit-angle phase holds pyFAI's
+# float64 q_oop with the exit angles and their temporaries (32 B per pixel); the field phase the exit angles, horizon
+# and G (13 B per pixel) and one block's transients (about 600 B per evaluated pixel with a substrate, 100 B without;
+# rounded up here); between builds the held entry (horizon and G) and the composed flat with its faults hold 14 B per
+# pixel with a float64 user flat. A build drops the previous entry first, so the peak is the larger phase. pyFAI's own
+# pose read is serialised by the cold-geometry lock, and its cached arrays count against the warm-integrator allowance.
+_EXIT_PHASE_BYTES_PER_PIXEL = 32
+_FIELD_PHASE_BYTES_PER_PIXEL = 13
+_HELD_BYTES_PER_PIXEL = 14
+_BLOCK_BYTES_PER_PIXEL_SUBSTRATE = 640
+_BLOCK_BYTES_PER_PIXEL_SINGLE = 128
 
 
 @dataclass(frozen=True)
@@ -965,6 +977,21 @@ class GICorrections:
         """Whether typed optics take the acquisition energy as their reference and none is bound yet."""
         return any(material is not None and material.kind == "typed" and material.energy_policy == "acquisition"
                    and material.reference_energy_eV is None for material in (self.film, self.substrate))
+
+    def worker_memory_bytes(self, height: int, width: int) -> int:
+        """The bytes one worker needs for this spec's terms on a ``height`` x ``width`` frame, beyond its frame and
+        integrator: the larger of a build's two phases and what it holds between builds (0 with no exit angles: the
+        footprint factor is one number per frame). The session's memory plan funds it per worker."""
+        if not self.needs_exit_angles:
+            return 0
+        height, width = int(height), int(width)
+        pixels = height * width
+        peak = _EXIT_PHASE_BYTES_PER_PIXEL * pixels
+        if self.optical:
+            block = min(height, max(1, _TERMS_BLOCK_PIXELS // max(1, width))) * width
+            per = _BLOCK_BYTES_PER_PIXEL_SUBSTRATE if self.substrate is not None else _BLOCK_BYTES_PER_PIXEL_SINGLE
+            peak = max(peak, _FIELD_PHASE_BYTES_PER_PIXEL * pixels + per * block, _HELD_BYTES_PER_PIXEL * pixels)
+        return int(peak)
 
     def unbound(self) -> "GICorrections":
         """The authored spec of a bound one: every acquisition-default reference energy cleared (``bound``'s

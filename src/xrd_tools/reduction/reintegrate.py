@@ -2688,7 +2688,10 @@ def _requirements(shape, dtype, selected, shared):
         background_binding_bytes=terms[3],
         source_auxiliary_bytes=(8 * int(shape[0]) * int(shape[1]) if 'point_images' in shared else 0),
     )
-def _allocation_recipe(allocation: SessionResourceAllocation) -> dict[str, Any]: return {"requirements": {f.name: getattr(allocation.requirements, f.name) for f in fields(SessionResourceRequirements) if f.name != 'source_auxiliary_bytes' or allocation.requirements.source_auxiliary_bytes}, "envelope_bytes": allocation.envelope_bytes, "counts": dict(allocation.counts), "categories": dict(allocation.categories), "minimum_bytes": allocation.minimum_bytes, "floor_bytes": allocation.floor_bytes, "assigned_bytes": allocation.assigned_bytes, "origin": allocation.origin, "oversize_excess_bytes": allocation.oversize_excess_bytes}
+#: Requirement terms a persisted allocation carries only when nonzero (an allocation saved before a term existed has
+#: none): point-image variance, GI correction terms.
+_OPTIONAL_REQUIREMENT_TERMS = ('source_auxiliary_bytes', 'gi_correction_bytes')
+def _allocation_recipe(allocation: SessionResourceAllocation) -> dict[str, Any]: return {"requirements": {f.name: getattr(allocation.requirements, f.name) for f in fields(SessionResourceRequirements) if f.name not in _OPTIONAL_REQUIREMENT_TERMS or getattr(allocation.requirements, f.name)}, "envelope_bytes": allocation.envelope_bytes, "counts": dict(allocation.counts), "categories": dict(allocation.categories), "minimum_bytes": allocation.minimum_bytes, "floor_bytes": allocation.floor_bytes, "assigned_bytes": allocation.assigned_bytes, "origin": allocation.origin, "oversize_excess_bytes": allocation.oversize_excess_bytes}
 def _persisted_correction_bytes(shared, shape) -> int:
     """The retained bytes of the persisted float32 flat field and dark current."""
     assets = shared.get("accepted_scientific_assets") if isinstance(shared, Mapping) else None
@@ -2728,8 +2731,7 @@ def _policy(req, spec: Mapping[str, Any], mask_spec=None, correction_bytes=0) ->
     _reject(spec["kind"] != "explicit", "resource policy kind")
     value = spec["allocation"]; _keys(value, {"requirements", "envelope_bytes", "counts", "categories", "minimum_bytes", "floor_bytes", "assigned_bytes", "origin", "oversize_excess_bytes"}, "allocation")
     requirement_names = {f.name for f in fields(SessionResourceRequirements)}
-    if 'source_auxiliary_bytes' not in value['requirements']:
-        requirement_names.remove('source_auxiliary_bytes')
+    requirement_names -= {name for name in _OPTIONAL_REQUIREMENT_TERMS if name not in value['requirements']}
     _keys(value["requirements"], requirement_names, "requirements"); _keys(value["counts"], _REQUESTS, "counts"); _keys(value["categories"], {"source_native", "staging", "records", "publication", "worker"}, "categories")
     _reject(any(type(v) is not int or v < 0 for v in (*value["requirements"].values(), *value["counts"].values(), *value["categories"].values(), value["envelope_bytes"], value["minimum_bytes"], value["floor_bytes"], value["assigned_bytes"], value["oversize_excess_bytes"])) or value["origin"] not in {"automatic", "explicit"}, "allocation leaves are malformed"); req2 = SessionResourceRequirements(**value["requirements"]); _reject(req2.fingerprint != req.fingerprint, "RESOURCE_REQUIREMENTS_IDENTITY"); alloc = SessionResourceAllocation(requirements=req2, **{k: value[k] for k in value if k != "requirements"}); _reject(alloc.origin not in {"automatic", "explicit"}, "allocation origin"); policy = resolve_session_policy(req, allocation=alloc, flush=FlushPolicy()); _reject(owner is not None and policy.allocation.owner_block_bytes != owner, "REINTEGRATE_MASK_OWNER_BLOCK_GRANT_CHANGED"); return policy
 def _snapshot_mapping(value: TargetSnapshot) -> dict[str, Any]: return {f.name: getattr(value, f.name) for f in fields(TargetSnapshot)}

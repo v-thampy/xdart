@@ -339,3 +339,31 @@ def test_l1_live_coverage_needs_the_target_s_own_binding(tmp_path, monkeypatch):
     uncovered = live(97)
     assert not any("scanA" in name for name in covered), covered
     assert any("scanA" in name for name in uncovered), uncovered
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_a_corrected_run_s_memory_plan_funds_its_terms_per_worker(tmp_path, monkeypatch, corrected):
+    """2b-3, DESIGN "Memory": the Run's memory plan (the GUI's own policy layout) carries the bound spec's per-worker
+    bytes for the detector, and an uncorrected Run carries none."""
+    from xdart.gui.tabs.scattering.adapters import dynamic_output
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.2)):
+        _frame(raw, "scan", k, theta=theta, energy_kev=10.0)
+    seen = []
+    real = dynamic_output.requirements_from
+
+    def spy(descriptor, plan, **kwargs):
+        value = real(descriptor, plan, **kwargs)
+        seen.append((value, plan.gi_corrections))
+        return value
+    monkeypatch.setattr(dynamic_output, "requirements_from", spy)
+    terminal, events = _run(tmp_path, raw, _spec() if corrected else None, mode="Overwrite", request=1)
+    assert terminal.kind.name == "FINISHED", [getattr(event, "detail", None) for event in events][-6:]
+    assert seen
+    for requirements, spec in seen:
+        if corrected:
+            assert spec is not None and spec.film.reference_energy_eV == pytest.approx(10000.0)  # the bound spec
+            assert requirements.gi_correction_bytes == spec.worker_memory_bytes(*SHAPE) > 0
+        else:
+            assert spec is None and requirements.gi_correction_bytes == 0
