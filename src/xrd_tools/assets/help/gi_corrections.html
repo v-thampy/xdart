@@ -111,8 +111,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
     <h1>What a grazing beam sees in a thin film, and how xdart accounts for it</h1>
     <p class="lead">At a grazing angle a film's refractive index, a hair below one, decides how far the X-rays get in,
       how strongly the field inside is enhanced or suppressed, and which rays can leave towards the detector. This
-      guide starts with that physics, then shows how Int divides it out of each pixel and what every corrected result
-      records.</p>
+      guide starts with that physics, then shows how Int uses pixel weights to form each bin and what it records
+      in a corrected NeXus result.</p>
     <div class="facts">
       <div class="fact"><b>Optics</b>from a formula and density (xrayutilities), or δ and β typed with their energy</div>
       <div class="fact"><b>Three factors</b>the footprint, Fresnel transmission and absorption; with a substrate, one film-field calculation</div>
@@ -156,22 +156,22 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
           <text x="476" y="213">z</text>
           <text x="632" y="36" text-anchor="end">detector</text>
           <text class="lab" x="632" y="190" text-anchor="end">horizon: αf = 0</text>
-          <text x="632" y="216" text-anchor="end">below it: left out</text>
+          <text x="632" y="216" text-anchor="end">outside reflection geometry</text>
           <text class="note" x="48" y="40">angles exaggerated</text>
         </svg>
       </div>
       <figcaption>A beam of height h meets the sample at the incidence αi and lights a strip h/sin αi long, the
         footprint. For a propagating ray in the lossless limit, cos αi = n cos α′ with n just below one, so the ray
         bends towards the surface. With absorption the field weakens with depth z. A ray scattered at depth z
-        leaves through the same surface at the exit angle αf, which
-        differs from pixel to pixel. Rays leaving at αf ≤ 0 would have to pass through the sample, so the extended
-        surface plane is a horizon on the detector: pixels at or below it carry no film scattering. Angles are measured
-        from the surface, not from the beam.</figcaption>
+        leaves through the same surface at the exit angle αf, which differs from pixel to pixel. The extended
+        surface plane marks the horizon. Rays at or below it lie outside the model for scattering out of the
+        top surface, although those detector pixels can still register counts. Angles are measured from the
+        sample surface.</figcaption>
     </figure>
     <p>What the detector counts from the film is then, pixel by pixel, the film's own scattering times a footprint
       factor f(αi) for the lit area, times an optical factor G(αi, αf) for how much field reaches each depth and how
-      much of the scattered ray gets back out. The sections below build f and G from the refractive index, and the
-      second half shows how Int divides them out.</p>
+      much of the scattered ray gets back out. Geometry determines f and the refractive index determines the
+      optical response used in G.</p>
   </section>
 
   <section>
@@ -295,29 +295,32 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       <div class="plot"><!-- figure:gi-pose -->
 <svg viewBox="0 0 680 260" role="img" aria-label="The physical incidence of a sample pitched by one degree against its tilt, falling below the pitch as the tilt grows"><line x1="76.0" y1="16.0" x2="76.0" y2="198.0" class="grid"></line><line x1="76.0" y1="198.0" x2="76.0" y2="202.0" class="tick"></line><text x="76.0" y="215.0" text-anchor="middle">0</text><line x1="173.3" y1="16.0" x2="173.3" y2="198.0" class="grid"></line><line x1="173.3" y1="198.0" x2="173.3" y2="202.0" class="tick"></line><text x="173.3" y="215.0" text-anchor="middle">5</text><line x1="270.7" y1="16.0" x2="270.7" y2="198.0" class="grid"></line><line x1="270.7" y1="198.0" x2="270.7" y2="202.0" class="tick"></line><text x="270.7" y="215.0" text-anchor="middle">10</text><line x1="368.0" y1="16.0" x2="368.0" y2="198.0" class="grid"></line><line x1="368.0" y1="198.0" x2="368.0" y2="202.0" class="tick"></line><text x="368.0" y="215.0" text-anchor="middle">15</text><line x1="465.3" y1="16.0" x2="465.3" y2="198.0" class="grid"></line><line x1="465.3" y1="198.0" x2="465.3" y2="202.0" class="tick"></line><text x="465.3" y="215.0" text-anchor="middle">20</text><line x1="562.7" y1="16.0" x2="562.7" y2="198.0" class="grid"></line><line x1="562.7" y1="198.0" x2="562.7" y2="202.0" class="tick"></line><text x="562.7" y="215.0" text-anchor="middle">25</text><line x1="660.0" y1="16.0" x2="660.0" y2="198.0" class="grid"></line><line x1="660.0" y1="198.0" x2="660.0" y2="202.0" class="tick"></line><text x="660.0" y="215.0" text-anchor="middle">30</text><line x1="76.0" y1="198.0" x2="660.0" y2="198.0" class="grid"></line><line x1="72.0" y1="198.0" x2="76.0" y2="198.0" class="tick"></line><text x="69.0" y="202.0" text-anchor="end">0.85</text><line x1="76.0" y1="137.3" x2="660.0" y2="137.3" class="grid"></line><line x1="72.0" y1="137.3" x2="76.0" y2="137.3" class="tick"></line><text x="69.0" y="141.3" text-anchor="end">0.9</text><line x1="76.0" y1="76.7" x2="660.0" y2="76.7" class="grid"></line><line x1="72.0" y1="76.7" x2="76.0" y2="76.7" class="tick"></line><text x="69.0" y="80.7" text-anchor="end">0.95</text><line x1="76.0" y1="16.0" x2="660.0" y2="16.0" class="grid"></line><line x1="72.0" y1="16.0" x2="76.0" y2="16.0" class="tick"></line><text x="69.0" y="20.0" text-anchor="end">1</text><rect x="76.0" y="16.0" width="584.0" height="182.0" class="plotbox"></rect><text x="368.0" y="233.0" class="axis" text-anchor="middle">tilt t (°)</text><text x="15.0" y="107.0" transform="rotate(-90 15 107.0)" class="axis" text-anchor="middle">incidence (°)</text><line x1="76.0" y1="16.0" x2="660.0" y2="16.0" class="half"></line><text x="654.0" y="32.0" class="note" text-anchor="end">θ = 1° (the pose's pitch)</text><path d="M76.0 16.0 L80.9 16.0 L85.7 16.0 L90.6 16.1 L95.5 16.2 L100.3 16.3 L105.2 16.4 L110.1 16.6 L114.9 16.7 L119.8 16.9 L124.7 17.2 L129.5 17.4 L134.4 17.7 L139.3 18.0 L144.1 18.3 L149.0 18.6 L153.9 19.0 L158.7 19.3 L163.6 19.7 L168.5 20.2 L173.3 20.6 L178.2 21.1 L183.1 21.6 L187.9 22.1 L192.8 22.6 L197.7 23.2 L202.5 23.8 L207.4 24.4 L212.3 25.0 L217.1 25.7 L222.0 26.4 L226.9 27.1 L231.7 27.8 L236.6 28.6 L241.5 29.3 L246.3 30.1 L251.2 30.9 L256.1 31.8 L260.9 32.6 L265.8 33.5 L270.7 34.4 L275.5 35.4 L280.4 36.3 L285.3 37.3 L290.1 38.3 L295.0 39.3 L299.9 40.4 L304.7 41.4 L309.6 42.5 L314.5 43.6 L319.3 44.8 L324.2 45.9 L329.1 47.1 L333.9 48.3 L338.8 49.5 L343.7 50.8 L348.5 52.0 L353.4 53.3 L358.3 54.7 L363.1 56.0 L368.0 57.3 L372.9 58.7 L377.7 60.1 L382.6 61.6 L387.5 63.0 L392.3 64.5 L397.2 66.0 L402.1 67.5 L406.9 69.0 L411.8 70.6 L416.7 72.2 L421.5 73.8 L426.4 75.4 L431.3 77.0 L436.1 78.7 L441.0 80.4 L445.9 82.1 L450.7 83.8 L455.6 85.6 L460.5 87.4 L465.3 89.2 L470.2 91.0 L475.1 92.8 L479.9 94.7 L484.8 96.6 L489.7 98.5 L494.5 100.4 L499.4 102.4 L504.3 104.4 L509.1 106.4 L514.0 108.4 L518.9 110.4 L523.7 112.5 L528.6 114.5 L533.5 116.6 L538.3 118.8 L543.2 120.9 L548.1 123.1 L552.9 125.3 L557.8 127.5 L562.7 129.7 L567.5 131.9 L572.4 134.2 L577.3 136.5 L582.1 138.8 L587.0 141.1 L591.9 143.5 L596.7 145.9 L601.6 148.3 L606.5 150.7 L611.3 153.1 L616.2 155.6 L621.1 158.0 L625.9 160.5 L630.8 163.0 L635.7 165.6 L640.5 168.1 L645.4 170.7 L650.3 173.3 L655.1 175.9 L660.0 178.6" class="fit"></path><circle cx="212.3" cy="25.0" r="3.6" class="pt"></circle><text x="204.3" y="43.0" class="lab" text-anchor="end">t = 7°: 0.99255°</text></svg>
 <!-- /figure --></div>
-      <figcaption>Int sets the sample pose with an incidence θ (a pitch) and a tilt t (a roll), as pyFAI's fiber
-        geometry does. The sample normal is then n = (−sin θ cos t, −sin t, cos θ cos t) in the (beam, horizontal,
-        vertical) frame, so the beam meets the surface at the physical incidence asin(sin θ · cos t), and a scattered
-        ray leaves at the physical exit angle asin(q_oop/k0 − sin θ · cos t). Every correction uses these physical
-        angles. At zero tilt they equal θ and the exit-angle axis Int shows; at 7° of tilt a 1° pitch is a
-        0.99255° incidence.</figcaption>
+      <figcaption>Int sets the sample pose with a pitch θ and a roll t, as pyFAI's fiber geometry does.
+        After applying the chosen sample orientation, the sample normal is n = (−sin θ cos t, −sin t, cos θ cos t)
+        in the (beam, horizontal, vertical) basis. The beam meets the surface at the physical incidence
+        asin(sin θ · cos t), and a scattered ray leaves at the physical exit angle
+        asin(q_oop/k0 − sin θ · cos t). Use the frame's mapping wavelength for k0, in the same inverse-length
+        units as q_oop. At 7° of tilt a 1° pitch gives 0.99255° incidence. The corrections use the physical
+        angles wherever needed. Int's displayed exit angle can differ from the physical exit angle when the
+        sample is tilted.</figcaption>
     </figure>
   </section>
 
   <div class="group">How xdart uses it</div>
 
   <section>
-    <h2>One divisor per pixel</h2>
-    <p>For each frame Int works out the physical incidence, the frame's optics at its own energy and the footprint
-      factor f; with Fresnel or absorption on, also every pixel's exit angle from its q_oop and G at each pixel above
-      the horizon. Each output bin then holds</p>
+    <h2>From pixel weights to bin intensity</h2>
+    <p>For each frame Int works out the physical incidence, resolves any configured optics at the frame's energy
+      and evaluates the footprint factor f. With Fresnel or absorption on, it computes the physical exit angle
+      from each pixel's q_oop and evaluates G for 0° &lt; αf &lt; 90°. Each output bin then holds</p>
     <p class="mono">I(bin) = Σ counts / Σ (flat · G · Ω · P · N · f)</p>
-    <p>over the bin's admitted pixels, where the counts are dark- and background-corrected, Ω is the solid angle
-      (with the solid-angle correction on, the default), P the polarization factor (when one is set) and N the monitor
-      normalization. G joins a temporary copy of the flat for that frame's integration, f joins the normalization, and
+    <p>over the bin's admitted pixels. The counts have any configured dark and reduction Background subtracted.
+      Ω is the relative solid-angle factor when enabled (the default), P is the polarization factor when set, and
+      N is the effective frame normalization, typically the monitor or 1 when absent. Each unused factor is 1.
+      G joins the temporary flat used for that frame's integration, f joins the normalization, and
       with Fresnel or absorption on the horizon joins the frame's mask; the saved flat field and monitor stay as they
-      are. With the footprint alone G = 1: no exit angle is needed, no pixel is left out, and only the normalization
-      changes. Every grazing-incidence output takes the same divisor: q_total, q_ip, q_oop,
+      are. Footprint alone uses G = 1 and adds no horizon mask. Existing masks and bin windows still apply.
+      Every grazing-incidence output takes the same divisor: q_total, q_ip, q_oop,
       exit angle and χ_GI in 1-D; q_ip–q_oop, q–χ and exit angles in 2-D. A worker reuses a frame's terms while
       consecutive frames share the pose, energy and settings, and builds them afresh when any of these changes.</p>
     <figure>
@@ -332,9 +335,10 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
         30, and the divisor peaks a few rows above it where αf passes the film's critical angle. The
         footprint factor is 286.5 for the whole frame.</figcaption>
     </figure>
-    <p>Because G is a length whenever absorption is on (and always with a substrate), corrected intensities are counts
-      per nanometre of effective scattering thickness, and their absolute scale differs from an uncorrected Run's.
-      With Fresnel alone G is a pure number. Compare corrected results with corrected results.</p>
+    <p>With absorption on, including the linked substrate model, G supplies an inverse-length scale per
+      nanometre of effective scattering thickness. Monitor and detector normalization still apply. Fresnel alone
+      uses a dimensionless G, and the footprint is dimensionless too. The absolute intensity scale can change
+      whenever a correction is applied. Compare results reduced with compatible corrections and normalization.</p>
   </section>
 
   <section>
@@ -367,13 +371,14 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
 
   <section>
     <h2>Optical inputs</h2>
-    <p>Describe the film, and optionally a substrate under a film of given thickness, either by a chemical formula and
+    <p>Use a Run profile that already contains GI correction settings. The settings describe the film, and
+      optionally a substrate under a film of given thickness, either by a chemical formula and
       a density or by δ and β typed with the energy they hold at. A formula is evaluated at each frame's energy with
       xrayutilities' tables (Kissel's), which the conda install includes and pip installs with
       <span class="mono">xdart[rsm]</span>; without it, typed δ and β still work. Typed values hold for frames within
-      1 eV of their energy, which defaults once to the Run's acquisition energy. Within 100 eV of an element's
-      absorption edge xdart says the tabulated values are estimates: HfO2 at 11.27 keV sits on hafnium's L1 edge, so a
-      measured δ and β serve better there.</p>
+      1 eV of their reference energy. When the profile selects the acquisition-energy default, it binds once for
+      that output. Treat tabulated values near absorption edges as estimates. HfO2 at 11.27 keV is near hafnium's
+      L1 edge, where measured δ and β can be more informative.</p>
   </section>
 
   <section>
@@ -399,15 +404,17 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
           <tr><td><code>substrate_critical_angle</code></td><td>deg</td><td>the substrate's αc</td></tr>
           <tr><td><code>depth_1e</code></td><td>m</td><td>the film's 1/e intensity depth at the physical incidence</td></tr>
           <tr><td><code>footprint</code></td><td>1</td><td>the footprint factor f</td></tr>
-          <tr><td><code>below_horizon</code></td><td>pixels</td><td>pixels left out at or below the horizon</td></tr>
+          <tr><td><code>below_horizon</code></td><td>pixels</td><td>geometric pixel count outside the optical exit-angle interval (0°, 90°)</td></tr>
         </tbody>
       </table>
     </div>
-    <p>NaN marks a value that does not apply (no film or no substrate), and −1 in below_horizon means the exit angles
-      were not needed. Append adds rows under the result's saved settings and energy; Reintegrate replays the frames
-      from raw and checks each frame's angles and energy against its row; notebook and marimo exports replay the
-      Run's authored settings, each scan bound to its own energy. Int's 1-D XYE output holds corrected numbers with no
-      record.</p>
+    <p>NaN marks an unavailable value. An infinite depth means the model has no finite 1/e intensity depth.
+      A value of −1 in below_horizon means the exit angles were not needed. Append retains the result's saved
+      correction settings and any bound typed reference energy. Each row records the frame's admitted energy.
+      Reintegrate replays supported constant-energy GI runs from raw data and checks each frame's pose and energy
+      against the record. Notebook and marimo exports replay finite runs with the authored settings, binding each
+      scan to its own energy. Int's 1-D XYE output contains the corrected numbers. Its output format has no
+      correction record. Average Scan currently refuses active GI correction settings.</p>
   </section>
 
   <footer>Help topics: <span class="mono">gi_corrections.optics</span>, <span class="mono">gi_corrections.depth</span>.

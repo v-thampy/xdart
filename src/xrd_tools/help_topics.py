@@ -1002,7 +1002,7 @@ xrd_tools/notebooks/inputs.py — the int_1d notebook source.
     HelpTopic("gi_corrections.optics", "Grazing incidence: the film's optics and critical angle", """Purpose
 Describe the film (and, optionally, its substrate) by its refractive index
 n = 1 − δ + iβ, which sets the critical angle, the depth the beam reaches and
-every grazing-incidence correction. The illustrated guide explains the physics.
+the optical intensity corrections. The illustrated guide explains the physics.
 
 Required inputs
 Either a chemical formula with a density (δ and β then come from
@@ -1010,21 +1010,22 @@ xrayutilities' tables at each frame's energy), or δ and β typed with the
 energy they hold at. A thickness is optional; a substrate needs one.
 
 Steps
-1. Enter the film's formula and density (g/cm³), or type δ and β.
-2. For typed values, keep the reference energy at the Run's energy (the
-   default) or type the energy the values hold at.
-3. Optionally give the film thickness, and the substrate's formula and
-   density or typed δ and β.
-4. Read the critical angle αc = √(2δ) and any near-edge notice before
-   turning on a correction.
+1. Load a Run profile that contains the film optics and correction settings.
+2. For typed values, use their reference energy or the profile's
+   acquisition-energy policy, which binds once per output.
+3. If the settings include a substrate, specify the film thickness and the
+   substrate's optics in the profile.
+4. In a corrected NeXus result, check the recorded film_critical_angle and
+   the admitted frame energy with its optical constants.
 
 Units and conventions
-Density in g/cm³; energy in eV; δ and β dimensionless; αc in degrees. The
-linear absorption coefficient is μ = 4πβ/λ.
+Density in g/cm³, energy in eV, δ and β dimensionless. The small-angle
+critical angle √(2δ) is in radians and is recorded in degrees. The linear
+absorption coefficient is μ = 4πβ/λ.
 
 Assumptions
-Flat, sharp interfaces; a homogeneous film. Tabulated values ignore edge fine
-structure, so within 100 eV of an absorption edge they are estimates.
+Flat, sharp interfaces and a homogeneous film. Treat tabulated values near
+absorption edges as estimates.
 
 Expected observations
 αc of a few tenths of a degree at 10 keV (Si 0.18°, HfO2 0.31°), shrinking as
@@ -1058,22 +1059,22 @@ The film's optics (formula and density, or typed δ and β) and the incidence.
 With a tilted sample the physical incidence asin(sin θ · cos tilt) is used.
 
 Steps
-1. Give the film's optics.
-2. Read the depth at the incidence; for a scan over incidence or a tilted
-   sample, it is reported per frame.
+1. Use a Run profile with the film optics and correction settings.
+2. Read the depth_1e column of the corrected NeXus result. Its frame_index
+   and incidence columns identify the frame and its physical incidence.
 
 Units and conventions
 Depth in nm (recorded in m). Single interface, the film's own material.
 
 Assumptions
-A flat, sharp, semi-infinite surface. Near and below the critical angle the
-value is a model-dependent estimate. With a thickness, a depth at least as
-large as the film means the beam reaches the substrate; it does not certify
-the substrate's contribution.
+A flat, sharp, single interface in the film material. Near and below the
+critical angle the value is a model-dependent estimate. Comparing it with the
+film thickness only compares a 1/e depth with the position of the substrate.
 
 Expected observations
-Below αc the wave is evanescent: a floor λ/(4παc) of a few nm (Si at 10 keV:
-3.2 nm). A sharp rise at αc, and the straight-path depth sin αi/μ well above it.
+Far below αc, the evanescent depth approaches λ/(4παc) for weak absorption
+(Si at 10 keV: 3.2 nm). The depth rises rapidly near αc and approaches
+sin αi/μ well above it.
 
 Diagnostics
 A lossless leg above αc has no 1/e depth in this model: it is reported as

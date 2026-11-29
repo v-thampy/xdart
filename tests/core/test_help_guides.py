@@ -253,4 +253,20 @@ def test_g6_the_gi_guide_s_record_table_is_the_record_schema():
     assert "q_total, q_ip, q_oop, exit angle and χ_GI in 1-D; q_ip–q_oop, q–χ and exit angles in 2-D" in text
     # the horizon is left out only with an optical factor (stage-2a row I4); the footprint alone touches no pixel
     assert "with Fresnel or absorption on the horizon joins the frame's mask" in text
-    assert "With the footprint alone G = 1: no exit angle is needed, no pixel is left out" in text
+    assert "Footprint alone uses G = 1 and adds no horizon mask" in text
+    assert "Existing masks and bin windows still apply" in text
+    assert "<td>geometric pixel count outside the optical exit-angle interval (0°, 90°)</td>" in text
+
+
+def test_g1_the_gi_guide_and_topics_describe_current_int_scope():
+    from xrd_tools.help_topics import get_topic
+
+    text = _gi_guide()
+    assert "a Run profile that already contains GI correction settings" in text
+    assert "Reintegrate replays supported constant-energy GI runs from raw data" in text
+    assert "G supplies an inverse-length scale per nanometre of effective scattering thickness" in text
+    assert "xdart says the tabulated values are estimates" not in text
+    optics = get_topic("gi_corrections.optics").text
+    depth = get_topic("gi_corrections.depth").text
+    assert "Run profile" in optics
+    assert "depth_1e column of the corrected NeXus result" in depth
