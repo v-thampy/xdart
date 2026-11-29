@@ -398,6 +398,24 @@ def test_2c_an_unrelated_edit_keeps_what_the_rows_cannot_show():
     assert edited.footprint.model == "unbounded"
 
 
+def test_2c_editing_typed_constants_preserves_an_unchanged_layer_energy_policy():
+    from dataclasses import replace
+
+    from xdart.gui.tools.gi_correction_values import gi_spec_from_values, gi_values_from_spec
+
+    spec = _specs()["mixed energy policies"]
+    for layers in (spec, replace(spec, film=spec.substrate, substrate=spec.film)):
+        values = gi_values_from_spec(layers).with_value("substrate_beta", "2e-6")
+        edited = gi_spec_from_values(values)
+        assert edited.film == layers.film
+        assert edited.substrate == replace(layers.substrate, beta=2e-6)
+
+    values = gi_values_from_spec(spec).with_value("typed_energy", "12000")
+    edited = gi_spec_from_values(values)
+    assert edited.film.reference_energy_eV == edited.substrate.reference_energy_eV == 12000
+    assert edited.film.energy_policy == edited.substrate.energy_policy == "literal"
+
+
 def test_2c_the_summary_row_follows_a_new_spec_and_keeps_its_tooltip_during_a_run():
     """F: reconciling the panel with another spec changes the summary row's text in place; while a Run locks the
     controls the read-only summary keeps its own tooltip."""

@@ -228,6 +228,9 @@ def _material(values: Mapping[str, Any], role: str, base_material, energy, base_
     if kind == TYPED:
         delta = _number(values, f"{role}_delta", f"{role}'s δ")
         beta = _number(values, f"{role}_beta", f"{role}'s β", positive=False)
+        if (base_material is not None and base_material.kind == "typed" and base_texts is not None
+                and values["typed_energy"] == base_texts["typed_energy"]):
+            return replace(base_material, delta=delta, beta=beta)
         if energy is None:
             return OpticalMaterial(delta=delta, beta=beta, energy_policy="acquisition")
         return OpticalMaterial(delta=delta, beta=beta, reference_energy_eV=energy, energy_policy="literal")
