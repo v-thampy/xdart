@@ -424,6 +424,79 @@ def test_i3_refracted_units_lock_their_numexpr_and_shift_outside_it(monkeypatch)
     assert shift_owned and not any(shift_owned), shift_owned
 
 
+@pytest.mark.parametrize("refracted", [False, True])
+def test_i3_gi_workers_hold_the_numexpr_lock_outside_center_geometry(monkeypatch, refracted):
+    import inspect
+    import numexpr
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+
+    evaluate, compile_ = numexpr.evaluate, numexpr.NumExpr
+    depth = inspect.signature(evaluate).parameters["_frame_depth"].default
+    calls = []
+
+    def checked_evaluate(expression, *args, **kwargs):
+        if "sum_normalization <= 0" in expression:
+            calls.append(("profile", PYFAI_NUMEXPR_LOCK._is_owned()))
+        if "cos(tth)" in expression:
+            calls.append(("polarization", PYFAI_NUMEXPR_LOCK._is_owned()))
+        kwargs["_frame_depth"] = kwargs.get("_frame_depth", depth) + 1
+        return evaluate(expression, *args, **kwargs)
+
+    def checked_compile(expression, *args, **kwargs):
+        if "η" in expression or "χ" in expression:
+            calls.append(("stock unit", PYFAI_NUMEXPR_LOCK._is_owned()))
+        return compile_(expression, *args, **kwargs)
+
+    monkeypatch.setattr(numexpr, "evaluate", checked_evaluate)
+    monkeypatch.setattr(numexpr, "NumExpr", checked_compile)
+    plan = _plan("q_total", gi_corrections=_spec(refraction=refracted), chi_window=(-80.0, 80.0))
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, polarization_factor=0.7),
+                   integration_2d=None)
+    reduced = run_reduction(plan, _scan((0.25, 0.35)), executor=2)
+    assert not reduced.failed and len(reduced.frames) == 2
+    assert {site for site, _ in calls} == {"profile", "polarization", "stock unit"}
+    assert [site for site, locked in calls if not locked] == []
+
+
+def test_i3_fiber_promotion_initializes_the_sensor_under_the_shared_lock(monkeypatch):
+    from pyFAI.parallax import ThinSensor
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+
+    ai = _scan().integrator
+    ai.enable_parallax(sensor_material="Si", sensor_thickness=0.001)
+    original, owned = ThinSensor.__init__, []
+
+    def checked(sensor, *args, **kwargs):
+        owned.append(PYFAI_NUMEXPR_LOCK._is_owned())
+        return original(sensor, *args, **kwargs)
+
+    monkeypatch.setattr(ThinSensor, "__init__", checked)
+    fi = _fiber_from_integrator(ai, incident_angle=0.25)
+    assert fi.parallax is not None
+    assert owned and all(owned)
+
+
+def test_i3_fiber_split_fallback_evaluates_its_corner_unit_under_the_shared_lock(monkeypatch):
+    from pyFAI.units import get_unit_fiber
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+
+    ai = _scan().integrator
+    fi = _fiber_from_integrator(ai, incident_angle=0.25)
+    shape = tuple(fi.detector.shape)
+    unit = get_unit_fiber("qoop_A^-1", incident_angle=np.radians(0.25))
+    equation, owned = unit.equation, []
+
+    def checked(*args):
+        owned.append(PYFAI_NUMEXPR_LOCK._is_owned())
+        return equation(*args)
+
+    monkeypatch.setattr(unit, "equation", checked)
+    assert fi.corner_array(shape, unit, use_cython=False).shape == (*shape, 4, 2)
+    assert owned and all(owned)
+
+
 # ---------------------------------------------------------------------------- I11: the headless adapter
 
 def test_i11_legacy_stack_uses_the_shared_model():

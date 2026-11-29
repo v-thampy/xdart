@@ -14,9 +14,40 @@ passes (``xrd_tools.integrate.multi``).
 from __future__ import annotations
 
 import functools
+import inspect
 import threading
+from types import SimpleNamespace
 
 PYFAI_NUMEXPR_LOCK = threading.RLock()
+
+
+def guard_fiber_worker_formulas():
+    """Guard the pinned pyFAI call sites that run outside the fiber center method.
+
+    Keep pyFAI's formula and caller variables, and leave the histogram outside
+    the lock. Install only in the affected pyFAI modules.
+    """
+    with PYFAI_NUMEXPR_LOCK:
+        import numexpr
+        from pyFAI import units
+        from pyFAI.geometry import core
+        from pyFAI.integrator import fiber
+
+        if fiber.numexpr is not numexpr:
+            return
+        depth = inspect.signature(numexpr.necompiler.evaluate).parameters["_frame_depth"].default
+
+        def evaluate(*args, _frame_depth=depth, **kwargs):
+            with PYFAI_NUMEXPR_LOCK:
+                return numexpr.evaluate(*args, _frame_depth=_frame_depth + 1, **kwargs)
+
+        def compile_formula(*args, **kwargs):
+            with PYFAI_NUMEXPR_LOCK:
+                return numexpr.NumExpr(*args, **kwargs)
+
+        guarded = SimpleNamespace(evaluate=evaluate, NumExpr=compile_formula, necompiler=numexpr.necompiler)
+        for module in (core, units, fiber):
+            module.numexpr = guarded
 
 
 def guard_result_means():
@@ -43,4 +74,4 @@ def guard_result_means():
         IntegrateResult.__recalculate_means__ = guarded
 
 
-__all__ = ["PYFAI_NUMEXPR_LOCK", "guard_result_means"]
+__all__ = ["PYFAI_NUMEXPR_LOCK", "guard_fiber_worker_formulas", "guard_result_means"]

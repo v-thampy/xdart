@@ -10,7 +10,9 @@ import numpy
 from pyFAI.integrator.fiber import FiberIntegrator
 from pyFAI.units import UnitFiber, to_unit
 
-from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK, guard_fiber_worker_formulas
+
+guard_fiber_worker_formulas()
 
 
 #: pyFAI's centre arrays that depend on the detector geometry and wavelength alone, never on the sample pose (its own
@@ -58,6 +60,16 @@ class _XrdToolsFiberIntegrator(FiberIntegrator):
                 numpy.mod(ary, 2.0 * numpy.pi, out=ary)
             self._cached_array[key] = ary
         return ary * unit.scale if scale and unit else ary
+
+    def corner_array(self, shape=None, unit=None, use_cython=True, scale=True):
+        # pyFAI's fallback calls the unit's compiled formula directly.
+        with PYFAI_NUMEXPR_LOCK:
+            return super().corner_array(shape, unit, use_cython, scale)
+
+    def enable_parallax(self, activate=True, sensor_material=None, sensor_thickness=None):
+        # Constructing the sensor and its lookup table uses NumExpr as well.
+        with PYFAI_NUMEXPR_LOCK:
+            return super().enable_parallax(activate, sensor_material, sensor_thickness)
 
     def reset(self, collect_garbage: bool = True) -> None:
         # ``collect_garbage`` is intentionally ignored for this project-owned
