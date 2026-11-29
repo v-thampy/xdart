@@ -405,3 +405,29 @@ def test_i7_the_gui_average_applies_and_records_the_corrections(tmp_path):
         assert record.spec.film.reference_energy_eV == pytest.approx(10000.0) and record.row(1)["theta"] == 0.2
     finally:
         slot.close()
+
+
+def test_i14_the_metadata_window_and_scan_plot_show_the_gi_facts(tmp_path):
+    """I14 through the shared Metadata window and its detached Scan Plot (rule 14: no page-owned widget): a corrected
+    result's GI columns are table columns there, and depth can be plotted against θ."""
+    from tests.core.test_gi_metadata import GI_NAMES, _table
+    from tests.core.test_gi_record import _plan as record_plan, _spec as record_spec, _write as record_write
+    from xdart.gui.analysis.scan_plot_dialog import ScanPlotDialog
+    from xdart.gui.tabs.scattering.analysis_mount import MetadataResultDialog, MetadataSource
+    from PySide6 import QtWidgets
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    path = tmp_path / "corrected.nexus"
+    assert not record_write(path, record_plan(record_spec())).failed
+    table = _table(path)
+    dialog, plot = MetadataResultDialog(), ScanPlotDialog()
+    try:
+        dialog.adopt_result(table)
+        headers = [dialog.table.horizontalHeaderItem(index).text() for index in range(dialog.table.columnCount())]
+        assert all(name in headers for name in GI_NAMES), headers
+        plot.set_metadata_rows(MetadataSource("corrected", table))
+        x_choices = [plot.x_combo.itemText(index) for index in range(plot.x_combo.count())]
+        y_choices = [plot.y_list.item(index).text() for index in range(plot.y_list.count())]
+        assert "GI θ (deg)" in x_choices and "GI depth 1/e (nm)" in y_choices
+    finally:
+        dialog.close()
+        plot.close()

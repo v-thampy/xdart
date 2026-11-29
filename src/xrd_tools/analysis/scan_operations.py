@@ -1240,6 +1240,49 @@ def _receipt_fence(receipt: AnalysisSourceReceipt) -> bool:
                for index, dependency in enumerate(_receipt_dependencies(receipt)))
 def _metadata_table_storage_value(result: MetadataTableResult) -> tuple[Any, ...]:
     return _table_storage_value(result)
+#: GI-CORRECTIONS-1222 (I14): the reserved metadata-table names of a corrected result's per-frame GI facts, units in
+#: the name, each with the record column it shows and that column's scale. Display only: they join the table, never a
+#: frame's metadata, so no operation reads them back or writes them into another result.
+_GI_TABLE_COLUMNS = (
+    ("GI θ (deg)", "theta", 1.0), ("GI incidence (deg)", "incidence", 1.0), ("GI energy (eV)", "energy", 1.0),
+    ("GI film αc (deg)", "film_critical_angle", 1.0), ("GI depth 1/e (nm)", "depth_1e", 1.0e9),
+    ("GI footprint", "footprint", 1.0), ("GI pixels below horizon", "below_horizon", 1.0),
+)
+
+
+def _gi_record_catalog(snapshot: "_Snapshot", catalog) -> tuple[tuple[str, tuple[Any, ...]], ...]:
+    """A processed result's verified GI correction facts as table columns, joined by frame label (a label the record
+    does not hold, and a fact that does not apply, are missing, never zero); () without a record. The table's own
+    processed source reads them (``gi_record``), inside the table's revision fence (the record is in the same file)."""
+    receipt = snapshot.receipt
+    reader = getattr(snapshot.source, "gi_record", None)
+    if receipt.resolved_kind is not SourceKind.PROCESSED_NEXUS or not callable(reader):
+        return ()
+    from xrd_tools.io.gi_record import GIRecordError  # noqa: PLC0415
+    try:
+        record = reader()
+    except GIRecordError as error:
+        raise _Refusal("METADATA_GI_RECORD_INVALID", (str(error),)) from error
+    if record is None:
+        return ()
+    taken = {name.casefold() for name, _values in catalog}
+    if any(name.casefold() in taken for name, _key, _scale in _GI_TABLE_COLUMNS):
+        raise _Refusal("METADATA_GI_COLUMN_COLLISION")
+    rows = {int(label): index for index, label in enumerate(record.labels)}
+    out = []
+    for name, key, scale in _GI_TABLE_COLUMNS:
+        column = record.columns[key]
+        values = []
+        for label in receipt.labels:
+            index = rows.get(int(label))
+            value = None if index is None else column[index].item()
+            if value is not None and (value != value or (key == "below_horizon" and value < 0)):
+                value = None  # NaN: not applicable; -1: exit angles not evaluated
+            values.append(None if value is None else (int(value) if key == "below_horizon" else float(value) * scale))
+        out.append((name, tuple(values)))
+    return tuple(out)
+
+
 def _columns(
     catalog: tuple[tuple[str, tuple[Any, ...]], ...], labels: tuple[int, ...],
     *, cancel_token: threading.Event | None = None,
@@ -1392,7 +1435,8 @@ def _run_metadata_table(
         if cancel_token is not None and cancel_token.is_set():
             return MetadataTableResult(AnalysisDisposition.CANCELLED, "CANCELLED")
         columns = _columns(
-            snapshot.catalog, snapshot.receipt.labels, cancel_token=cancel_token,
+            snapshot.catalog + _gi_record_catalog(snapshot, snapshot.catalog),
+            snapshot.receipt.labels, cancel_token=cancel_token,
         )
         declared = snapshot.scanned[0] if snapshot.scanned else None
         numeric = {column.name: column.numeric for column in columns

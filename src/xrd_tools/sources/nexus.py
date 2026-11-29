@@ -338,6 +338,15 @@ class ProcessedNexusSource(BaseFrameSource):
     def metadata_for(self, index: int) -> Mapping[str, Any]:
         return self.read_view(index, include_thumbnail=False).metadata_raw
 
+    def gi_record(self):
+        """This processed result's verified GI correction record (GI-CORRECTIONS-1222), or None without one: the
+        per-frame facts the metadata table shows beside, never inside, each frame's metadata."""
+        import h5py  # noqa: PLC0415
+        from xrd_tools.io.gi_record import read_gi_record  # noqa: PLC0415
+        with h5py.File(self.path, "r") as handle:
+            entry = handle.get(self.entry or "entry")
+            return None if entry is None else read_gi_record(entry)
+
     def frame_for(self, index: int) -> ScanFrame:
         """Attach the ORIGINAL raw-master pointer (carried by the FrameView's
         ``source_path``/``source_frame_index``) so a stitch/RSM built from a
