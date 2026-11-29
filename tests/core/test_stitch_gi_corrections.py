@@ -1629,3 +1629,47 @@ def test_t5_an_authored_orthogonal_window_clips_the_corrected_auto_gi_bins():
     windowed, open_ = run(window), run(None)
     np.testing.assert_allclose(windowed, (admitted.min(), admitted.max()), rtol=1e-6, atol=1e-9)
     assert windowed[0] >= open_[0] and windowed[1] <= open_[1] and windowed != open_
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t1_a_corrected_gi_stitch_round_trips_through_the_notebook_replay_to_a_fresh_output(tmp_path, backend):
+    """F (T1's replay): a corrected (refracting) GI Stitch form captured for the notebook/marimo operation replay runs
+    again to a fresh output; reopened, the replayed record's GI value has the same effective spec digest and
+    per-output applied state, and its I(q) the same numbers."""
+    import json
+    import re
+
+    import h5py
+    import numpy as np
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import run_stitch_operation
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.io.frame_view import read_frame_view
+    from xrd_tools.notebooks.operation_replay import capture_stitch_form, run_operation_replay
+    native = backend == "multigeometry"
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  sample_orientation=3 if native else 2, corrections=_refraction_spec())
+    form = _gi_form(tmp_path, backend, gi)
+    if native:  # the native fixture's detector lies below its surface: the sample surface down
+        header = Path(form.spec_path).read_text()
+        Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
+                                               flags=re.M))
+    original = run_stitch_operation(prepare_stitch_tool(form).requests[0])
+    assert original.terminal.disposition is ModuleDisposition.COMMITTED, original.terminal
+    replayed, = run_operation_replay("stitch", capture_stitch_form(form), data_root=tmp_path,
+                                     output_root=tmp_path / "replayed")
+    assert replayed.terminal.disposition is ModuleDisposition.COMMITTED, replayed.terminal
+
+    def reopened(result):
+        target = result.request.module.output.target
+        with h5py.File(target, "r") as handle:
+            recorded = json.loads(handle["entry/stitch/provenance_json"][()])["plan"]["gi"]
+        return target, recorded
+    (first, mine), (second, theirs) = reopened(original), reopened(replayed)
+    assert Path(second).is_relative_to(tmp_path / "replayed") and first != second
+    assert mine["corrections_digest"] == theirs["corrections_digest"] == _refraction_spec().digest()
+    assert mine["applied"] == theirs["applied"]
+    np.testing.assert_array_equal(read_frame_view(first, 1, mode_1d="q_total").intensity_1d,
+                                  read_frame_view(second, 1, mode_1d="q_total").intensity_1d)
