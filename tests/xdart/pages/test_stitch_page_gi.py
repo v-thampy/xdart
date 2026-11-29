@@ -506,8 +506,8 @@ def test_t1_stitch_mounts_int_s_gi_corrections_group_in_grazing_and_its_spec_rea
     """F (GI-CORRECTIONS-1222 T1, the GUI half): Stitch's Advanced mounts Int's GI corrections group (the shared
     owner and its declaration's rows, each with its tooltip; Int's specular check is not offered), shown only in
     Grazing; real edits commit as they are made: the page's GI value, the form and the prepared plan carry the spec,
-    and the Grazing row's summary says it; an incomplete row keeps the spec last applied and names itself in the
-    group's status; reopening the form restores the rows."""
+    and the Grazing row's summary says it; an incomplete row makes Run wait with its reason (the readiness line, the
+    form refused), never a stale spec; reopening the form restores the rows."""
     from xdart.gui.tabs.scattering.advanced_editor import GICorrectionsGroup
     from xdart.gui.tools import gi_correction_values as gv
     from xdart.gui.tools.stitch_values import prepare_stitch_tool
@@ -531,10 +531,14 @@ def test_t1_stitch_mounts_int_s_gi_corrections_group_in_grazing_and_its_spec_rea
         assert request.plan.gi.corrections == expected.effective()
         summary = _row(page, ("GI", "corrections_summary"))
         assert summary is not None and summary.current_value() == gv.gi_summary(expected.effective())[0]
-        # an incomplete row: the spec last applied stands, and the group's status names the row
+        # an incomplete row: Run waits with the row's reason (readiness and the form), never on a stale spec
         _set_row(group.rows["film_kind"], gv.FORMULA)
-        assert group.card.status.text() and page._gi_value().corrections == expected.effective()
+        reason = group.card.status.text()
+        assert reason and reason in page._readiness[0] and not page._run_ready
+        with pytest.raises(ValueError, match="Complete the GI corrections"):
+            page.build_form()
         _set_row(group.rows["film_kind"], gv.TYPED)
+        assert not page._gi_corrections_error and page._gi_value().corrections == expected.effective()
         # reopening the form restores the rows
         page.load_form(form)
         restored = gv.gi_spec_from_values(page._gi_corrections.current())
@@ -544,4 +548,35 @@ def test_t1_stitch_mounts_int_s_gi_corrections_group_in_grazing_and_its_spec_rea
     finally:
         page.shutdown()
         page.deleteLater()
+        qapp.processEvents()
+
+
+def test_t1_stitch_settings_keep_the_gi_corrections_and_the_page_shuts_down_with_them_on(tmp_path, qapp):
+    """F (T1): with a corrections spec applied, Stitch's settings document is JSON and keeps the spec in its own
+    schema; a fresh page restored from it shows the same spec in the shared group and its GI value; both pages shut
+    down cleanly with Grazing and the corrections on."""
+    import json
+    from xdart.gui.tools import gi_correction_values as gv
+    page = _page(tmp_path, "multigeometry")
+    other = None
+    try:
+        _click(page, "Grazing")
+        group = page._gi_corrections
+        for key, value in (("film_kind", gv.TYPED), ("film_delta", "15.1052745"), ("film_beta", "1.90960441"),
+                           ("footprint", "Unbounded"), ("absorption", True)):
+            _set_row(group.rows[key], value)
+        spec = page._gi_corrections_spec
+        assert spec is not None and spec.absorption
+        document = json.loads(json.dumps(page_settings(page)))
+        assert document["gi_corrections"] == spec.to_dict()
+        other = StitchPage(empty_host_services(_Status()))
+        apply_page_settings(other, document)
+        assert other._gi_corrections_spec == spec
+        assert gv.gi_spec_from_values(other._gi_corrections.current()).effective() == spec.effective()
+        assert other._gi["enabled"] and other._gi_value().corrections == spec.effective()
+    finally:
+        for value in (page, other):
+            if value is not None:
+                assert value.shutdown().status is PageCleanup.CLEAN
+                value.deleteLater()
         qapp.processEvents()

@@ -795,6 +795,7 @@ class StitchPage(QtWidgets.QWidget):
         # tilt_motor None: the default (chi, gonchi, else Manual) once the scan's motors are known
         self._gi = dict(enabled=False, motor=None, angle="0.1", orientation="2", tilt_motor=None, tilt_angle="0")
         self._gi_corrections_spec = None  # the GI corrections group's applied spec (GI-CORRECTIONS-1222 T1)
+        self._gi_corrections_error = None  # an incomplete row's reason: Run waits for it (never a stale spec)
         self._gi_catalog = None
         self._gi_host = QtWidgets.QWidget()
         QtWidgets.QVBoxLayout(self._gi_host).setContentsMargins(0, 0, 0, 0)
@@ -1205,10 +1206,12 @@ class StitchPage(QtWidgets.QWidget):
 
     def _gi_value(self):
         """The form's grazing incidence in Grazing (I(q) and both cuts, whichever axis it opens on, as Int's
-        Grazing is a GI run), else None."""
+        Grazing is a GI run), else None; refused while a GI corrections row is incomplete (never a stale spec)."""
         value = self._value
         if not self._gi["enabled"]:
             return None
+        if self._gi_corrections_error:
+            raise ValueError(f"Complete the GI corrections: {self._gi_corrections_error}")
         from xrd_tools.integrate.stitch_gi import GI_CUTS, StitchGI
         motor, tilt = self._gi["motor"] or "Manual", self._gi["tilt_motor"] or "Manual"
         ip, oop = ((None if value(f"{prefix}_auto") else (float(value(f"{prefix}_min")), float(value(f"{prefix}_max"))))
@@ -1230,16 +1233,31 @@ class StitchPage(QtWidgets.QWidget):
             ip_range=ip, oop_range=oop, motor_zeros=zeros, reversed_motors=flipped,
             corrections=self._gi_corrections_spec)
 
+    def _apply_gi_corrections(self, spec):
+        """A form's or settings' GI corrections onto the page and the shared group (None: none, its defaults); Int's
+        specular check is not a Stitch option, so a spec carrying it keeps the rest."""
+        from dataclasses import replace as _replace
+
+        from xdart.gui.tools.gi_correction_values import gi_values_from_spec
+        if spec is not None and spec.specular_check:
+            spec = _replace(spec, specular_check=False)
+        if spec is not None and not spec.active:
+            spec = None
+        self._gi_corrections_spec, self._gi_corrections_error = spec, None
+        if getattr(self, "_gi_corrections", None) is not None:
+            self._gi_corrections.load(gi_values_from_spec(spec))
+
     def _gi_corrections_edited(self):
         """The corrections group's rows commit as they are edited (Stitch's Advanced path): a complete spec joins the
         page's GI value and the Grazing row's summary; an incomplete one keeps the spec last applied, and the group's
         status names the row."""
         spec = self._gi_corrections.validate(focus=False)
-        if spec is None:
-            return
-        self._gi_corrections_spec = spec
-        self._render_gi()
-        self._edited()
+        self._gi_corrections_error = None if spec is not None else self._gi_corrections.card.status.text() or (
+            "a row is incomplete")
+        if spec is not None:
+            self._gi_corrections_spec = spec
+            self._render_gi()
+        self._edited()  # the readiness line: Run waits for an incomplete row, with its reason
 
     def _load_gi(self, gi):
         """A form's (or settings') grazing incidence onto the page. A GI form writes both cuts; the cut a
@@ -1247,10 +1265,7 @@ class StitchPage(QtWidgets.QWidget):
         form's."""
         self._gi["enabled"] = gi is not None
         # the GI value's corrections onto the shared group (none: its defaults)
-        self._gi_corrections_spec = None if gi is None else gi.corrections
-        if getattr(self, "_gi_corrections", None) is not None:
-            from xdart.gui.tools.gi_correction_values import gi_values_from_spec
-            self._gi_corrections.load(gi_values_from_spec(self._gi_corrections_spec))
+        self._apply_gi_corrections(None if gi is None else gi.corrections)
         if gi is not None:
             self._gi.update(motor=gi.incidence_motor or "Manual", tilt_motor=gi.tilt_motor or "Manual",
                             orientation=str(gi.sample_orientation))
@@ -1898,6 +1913,9 @@ class StitchPage(QtWidgets.QWidget):
                                    f"the calibration {Path(calibration).name} (not found)"
                                    if not calibration_found
                                    else f"the mask {Path(mask).name} (not found)")
+        if self._gi["enabled"] and self._gi_corrections_error:  # an incomplete corrections row, named
+            needs["experiment"] = ", ".join(filter(None, (needs.get("experiment"),
+                                                          f"complete GI corrections ({self._gi_corrections_error})")))
         if not source_ready:
             needs["source"] = source_problem or ({"Spec": "SPEC files", "NeXus": "NeXus files", "Directory": "a source folder"}
                                .get(kind, "a source") if not sources else f"{gone[0]} (not found)" if gone

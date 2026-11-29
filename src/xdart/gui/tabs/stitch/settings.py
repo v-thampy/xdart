@@ -22,7 +22,7 @@ from xdart.gui.tools.page_settings import (
 
 #: The document's kind and version, its key in the session file, and its own object section.
 STITCH_SETTINGS = SettingsKind("xdart-stitch-settings", 1, "stitch_settings", "Stitch",
-                               sections=("gi", "point_images", "phase_references"))
+                               sections=("gi", "gi_corrections", "point_images", "phase_references"))
 SETTINGS_KIND = STITCH_SETTINGS.kind
 SETTINGS_VERSION = STITCH_SETTINGS.version
 #: Where the last session's settings live in the session file.
@@ -43,6 +43,8 @@ def page_settings(page) -> dict[str, Any]:
         page, (key for key in page._fields if key not in _DERIVED),
         # grazing incidence as Int sets it (its axis and ranges are fields above)
         gi=dict(page._gi),
+        # GI-CORRECTIONS-1222 T1: the corrections group's applied spec, in its own schema ({}: none)
+        gi_corrections={} if page._gi_corrections_spec is None else page._gi_corrections_spec.to_dict(),
         point_images=page.point_images.document(),
         live_preview=page._live_preview.settings(),
         phase_references=phase_reference_document(options),
@@ -110,6 +112,14 @@ def apply_page_settings(page, document: Any) -> None:
     gi = document.get("gi", {})
     page._gi.update({key: bool(value) if key == "enabled" else None if value is None else str(value)
                      for key, value in gi.items() if key in page._gi})
+    corrections, spec = document.get("gi_corrections") or {}, None
+    if corrections:
+        from xrd_tools.corrections.grazing import GICorrections
+        try:
+            spec = GICorrections.from_dict(corrections)
+        except (TypeError, ValueError, KeyError):
+            spec = None  # an unreadable one: none (the group shows its defaults)
+    page._apply_gi_corrections(spec)
     if "tilt_chi" in gi and "tilt_angle" not in gi:  # older settings: a Manual χ, now Int's tilt angle
         from xrd_tools.integrate.stitch_gi import tilt_angle_from_chi
         try:
