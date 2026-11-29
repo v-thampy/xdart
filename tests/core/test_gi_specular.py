@@ -96,6 +96,45 @@ def test_s1_the_direct_beam_need_not_be_on_the_detector():
     assert result.reason == "found" and abs(result.offset_deg) <= 0.002
 
 
+@pytest.mark.parametrize("edge", ["detector", "window"])
+def test_s1_a_spot_at_the_positive_edge_has_a_supported_centroid(edge):
+    pixel = 172e-6
+    theta = 1.2
+    base = _integrator()
+    if edge == "detector":
+        row = base.detector.shape[0] - 1.2
+        ai = _integrator(poni1=(row + 0.5) * pixel - base.dist * math.tan(math.radians(2 * theta)))
+        true_theta = theta
+    else:
+        ai = base
+        elevation = math.tan(math.radians(2 * theta)) + 14 * pixel / ai.dist
+        true_theta = math.degrees(math.atan(elevation)) / 2
+        row = (ai.poni1 + ai.dist * elevation) / pixel - 0.5
+    image = _spot_image(ai, _reflected(true_theta, 0.0, 1))
+    result = _check(ai, image, theta, 0.0, 1)
+    assert result.reason == "found"
+    assert result.pixel[0] == pytest.approx(row, abs=1.4)
+    assert np.isfinite(result.offset_deg)
+
+
+def test_s2_a_predicted_ray_just_outside_the_detector_is_off_detector():
+    base = _integrator()
+    theta = 1.2
+    # The row centres start at 0 and the active detector starts at -0.5.
+    poni1 = -0.25 * 172e-6 - base.dist * math.tan(math.radians(2 * theta))
+    ai = _integrator(poni1=poni1)
+    image = _spot_image(ai, _reflected(theta, 0.0, 1))
+    assert _check(ai, image, theta, 0.0, 1).reason == "off_detector"
+
+
+@pytest.mark.parametrize("angle", [0.0, 1e-9])
+def test_s1_implied_incidence_on_or_very_near_the_beam(angle):
+    from xrd_tools.corrections.specular import implied_incidence_deg
+    scattering = math.radians(2 * angle)
+    direction = np.array([math.sin(scattering), 0.0, math.cos(scattering)])
+    assert implied_incidence_deg(direction) == pytest.approx(angle, abs=1e-14)
+
+
 def test_s2_an_invalid_core_is_vetoed_though_its_shoulder_would_pass():
     """F: a NaN at the spot's peak, its bright shoulder still above the threshold: vetoed (invalid core); a masked core
     and a natively saturated core likewise, each named."""

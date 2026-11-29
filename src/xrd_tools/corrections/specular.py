@@ -54,11 +54,9 @@ def reflected_direction(theta_deg: float, tilt_deg: float, sample_orientation: i
 
 
 def implied_incidence_deg(direction: np.ndarray) -> float:
-    """The physical incidence a specular spot in this direction implies: asin(-k_in . n_s), n_s along k_s - k_in."""
-    k = np.asarray(direction, dtype=np.float64)
-    k = k / np.linalg.norm(k)
-    chord = k - np.array([0.0, 0.0, 1.0])
-    return math.degrees(math.asin(float(-chord[2] / np.linalg.norm(chord))))
+    """Half the scattering angle, including the zero-angle limit on the direct beam."""
+    x, y, z = direction
+    return 0.5 * math.degrees(math.atan2(math.hypot(x, y), z))
 
 
 def specular_check(image: np.ndarray, fi: Any, *, theta_deg: float, tilt_deg: float, sample_orientation: int,
@@ -74,16 +72,7 @@ def specular_check(image: np.ndarray, fi: Any, *, theta_deg: float, tilt_deg: fl
     nearest_pixel = _nearest_pixel(fi, target, shape)
     if nearest_pixel is None:
         return SpecularResult("off_detector")
-    row, col, best = nearest_pixel
-    # off the detector when the nearest pixel is farther from the ray than that pixel is from its neighbours
-    nearest = math.acos(min(1.0, best))
-    here = _rays(fi, np.array([float(row)]), np.array([float(col)]))[0]
-    around = [(r, c) for r, c in ((row - 1, col), (row + 1, col), (row, col - 1), (row, col + 1))
-              if 0 <= r < shape[0] and 0 <= c < shape[1]]
-    neighbours = _rays(fi, np.array([float(r) for r, _ in around]), np.array([float(c) for _, c in around]))
-    step = max((math.acos(float(np.clip(ray @ here, -1.0, 1.0))) for ray in neighbours), default=0.0)
-    if nearest > step:
-        return SpecularResult("off_detector")
+    row, col, _ = nearest_pixel
     r0, r1 = max(0, row - window_px), min(shape[0], row + window_px + 1)
     c0, c1 = max(0, col - window_px), min(shape[1], col + window_px + 1)
     rows_slice, cols_slice = slice(r0, r1), slice(c0, c1)
@@ -124,8 +113,8 @@ def specular_check(image: np.ndarray, fi: Any, *, theta_deg: float, tilt_deg: fl
         return SpecularResult("unsupported_centroid")
     # the background-subtracted centroid over the 7 x 7 around the peak, on valid samples above the background (a
     # 5 x 5 truncates a spot of 1.6 pixels' sigma enough to pull its centroid toward the peak pixel)
-    rr = slice(max(0, pr - 3), pr + 4)
-    cc = slice(max(0, pc - 3), pc + 4)
+    rr = slice(max(0, pr - 3), min(window.shape[0], pr + 4))
+    cc = slice(max(0, pc - 3), min(window.shape[1], pc + 4))
     weights = np.where(valid[rr, cc], window[rr, cc] - background, 0.0)
     weights = np.clip(weights, 0.0, None)
     if np.count_nonzero(weights) < 5 or not float(weights.sum()) > 0.0:
@@ -153,11 +142,21 @@ def _window_mask(mask: Any, rows: slice, cols: slice, shape: tuple[int, int]) ->
 
 def _nearest_pixel(fi: Any, target: np.ndarray, shape: tuple[int, int]) -> tuple[int, int, float] | None:
     """The pixel whose centre's ray is nearest the ``target`` ray, with their cosine, or None when the ray meets a
-    flat detector's plane behind the sample, never, or well beyond its edge. A flat detector (its centres affine in the
+    flat detector's plane behind the sample, never, or outside its edge. A flat detector (its centres affine in the
     pixel indices, checked at its far corner and centre) is solved directly: the ray's intersection with its plane,
     then the nearest centre by angle within a few pixels of it; any other is searched whole, in row blocks."""
     found = _nearest_on_plane(fi, target, shape)
-    return _nearest_by_search(fi, target, shape) if found is False else found
+    if found is not False:
+        return found
+    row, col, best = _nearest_by_search(fi, target, shape)
+    # Without an affine intersection, use the local angular pixel step to bound the search result.
+    nearest = math.acos(float(np.clip(best, -1.0, 1.0)))
+    here = _rays(fi, np.array([float(row)]), np.array([float(col)]))[0]
+    around = [(r, c) for r, c in ((row - 1, col), (row + 1, col), (row, col - 1), (row, col + 1))
+              if 0 <= r < shape[0] and 0 <= c < shape[1]]
+    neighbours = _rays(fi, np.array([float(r) for r, _ in around]), np.array([float(c) for _, c in around]))
+    step = max((math.acos(float(np.clip(ray @ here, -1.0, 1.0))) for ray in neighbours), default=0.0)
+    return (row, col, best) if nearest <= step else None
 
 
 def _nearest_on_plane(fi: Any, target: np.ndarray, shape: tuple[int, int]):
@@ -176,8 +175,9 @@ def _nearest_on_plane(fi: Any, target: np.ndarray, shape: tuple[int, int]):
         distance, u, v = np.linalg.solve(np.column_stack([target, -along_rows, -along_cols]), origin)
     except np.linalg.LinAlgError:
         return None  # the ray runs parallel to the detector's plane
-    if not distance > 0.0 or not (-2.0 <= u <= rows + 1.0 and -2.0 <= v <= cols + 1.0):
-        return None  # behind the sample, or well beyond the edge: no centre is near the ray
+    # Pixel centres use integer indices. The detector's outer edges are half a pixel farther out.
+    if not distance > 0.0 or not (-0.5 <= u <= rows - 0.5 and -0.5 <= v <= cols - 0.5):
+        return None
     r_lo, r_hi = max(0, int(np.floor(u)) - 2), min(rows, int(np.floor(u)) + 4)
     c_lo, c_hi = max(0, int(np.floor(v)) - 2), min(cols, int(np.floor(v)) + 4)
     if r_lo >= r_hi or c_lo >= c_hi:
