@@ -902,17 +902,11 @@ def _specular_summary(run: Any) -> str:
 def _specular_summary_text(run: Any) -> str:
     import math  # noqa: PLC0415
 
-    import h5py  # noqa: PLC0415
-
     from xrd_tools.corrections.specular import SPECULAR_REASONS  # noqa: PLC0415
-    from xrd_tools.io.gi_record import read_gi_record  # noqa: PLC0415
+    from xrd_tools.io.gi_record import read_saved_gi_record  # noqa: PLC0415
     offsets, reasons, checked = [], {}, 0
     for artifact in run.artifacts:
-        try:
-            with h5py.File(str(artifact), "r") as handle:
-                record = read_gi_record(handle["entry"]) if "entry" in handle else None
-        except Exception:  # noqa: BLE001 - a summary, not a gate
-            return "Specular check: the outputs' records could not be read for its summary."
+        record = read_saved_gi_record(artifact)
         if record is None:
             continue
         for label in record.labels:

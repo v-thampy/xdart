@@ -339,6 +339,14 @@ def read_gi_record(entry: Any) -> GIRecord | None:
     return GIRecord(header=header, spec=spec, labels=labels, columns=columns)
 
 
+def read_saved_gi_record(target: Any, *, entry: str = "entry") -> GIRecord | None:
+    """Read the verified GI correction record from a processed artifact, if present."""
+    import h5py  # noqa: PLC0415
+    with h5py.File(target, "r") as handle:
+        group = handle.get(entry)
+        return None if group is None else read_gi_record(group)
+
+
 def saved_gi_binding(target: Any, *, entry: str = "entry") -> Any:
     """The bound spec ``target``'s verified GI correction record names, or None when it has none (V2-5: an equal-policy
     Append reuses its target's binding). Refuses a malformed record, and an output whose results carry an applied GI
@@ -372,6 +380,7 @@ __all__ = [
     "gi_record_row",
     "read_applied_state",
     "read_gi_record",
+    "read_saved_gi_record",
     "saved_gi_binding",
     "write_gi_record_rows",
 ]
