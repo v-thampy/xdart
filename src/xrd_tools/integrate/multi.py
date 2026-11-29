@@ -168,6 +168,8 @@ def _resolve_streaming_ranges(
             ) from error
 
     def scout(index, integrator):
+        if check_cancelled is not None:  # a frame read ahead does not start after a Stop (the running ones finish)
+            check_cancelled()
         return _scout_extents(integrator, radial_unit, radial_range is None, azimuth_range is None,
                               None if excluded is None else excluded(index, integrator))
 

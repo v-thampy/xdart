@@ -633,6 +633,9 @@ def test_t1_a_corrected_gi_stitch_records_its_spec_applied_state_and_holds_and_t
         assert (state["footprint"], state["fresnel"], state["absorption"], state["refraction"], state["horizon"],
                 state["coordinates"], state["spec_digest"]) == ("applied", "applied", "applied", "disabled", "applied",
                                                                 "measured", spec.digest())
+    # each Auto range spans the admitted pixels (T5): the form leaves I(q)'s range and the cut's bins Auto
+    assert {name: value["state"]["range_origin"] for name, value in record["applied"].items()} == {
+        "q_total": {"radial_range": "admitted_support"}, "q_ip": {"radial_range": "admitted_support"}}
     if native:
         assert recorded["holds"] == ["2d-orientation-parity", "gi-refraction"]
         assert plain_recorded["holds"] == ["2d-orientation-parity", "gi-corrections"]
@@ -809,3 +812,45 @@ def test_t1_native_optics_take_the_frozen_acquisition_energy_not_the_projection_
                              correct_solid_angle=True, error_model=None, polarization_factor=None, gi=gi,
                              gi_angles=[gi.pyfai_angles(normals[0])], gi_normals=normals, optics_energy_eV=16990.0)
     assert seen == [16990.0]
+
+
+def test_t5_run_stitch_stops_between_scouted_frames_with_two_frame_workers():
+    """F (T5 with choice 8's ruling, at the owning entry point): a Stop raised while ``run_stitch`` scouts a corrected
+    native Stitch's Auto range on two frame workers ends it with ``StitchCancelled`` before every frame is scouted."""
+    import threading
+
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import _calibration
+    from xrd_tools.analysis.plans import StitchCancelled, StitchPlan, run_stitch
+    from xrd_tools.core.geometry import Diffractometer
+    from xrd_tools.core.geometry.stacked_arm import StackedDetectorArm
+    from xrd_tools.core.scan import ScanFrame
+    from xrd_tools.integrate import multi
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.sources import MemoryFrameSource
+    arm = StackedDetectorArm(nu_motor="nu", del_motor="del", nu_offset=.01, del_offset=-.02)
+    diff = Diffractometer.from_pyfai_goniometer(arm.to_pyfai_goniometer(_calibration()),
+                                                source_motors={"del_angle": "del", "nu_angle": "nu"})
+    shape = tuple(next(iter(_arm_series((1.0,), (0.5,)))).detector.shape)
+    poses = ((1.0, 0.5, 0.3), (1.6, 0.9, 0.5), (2.2, 1.3, 0.4), (2.8, 1.7, 0.35))
+    source = MemoryFrameSource([ScanFrame(i, image=np.random.default_rng(i).uniform(20, 80, shape),
+                                          metadata={"del": d, "nu": n, "eta": e, "chi": 90.6})
+                                for i, (d, n, e) in enumerate(poses)], name="gi-stitch")
+    gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                  corrections=_acquisition_spec(), oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+    token, scouted = threading.Event(), []
+    original = multi._scout_extents
+
+    def stopping(*args, **kwargs):
+        scouted.append(1)
+        token.set()  # Stop pressed while the first frame is scouted
+        return original(*args, **kwargs)
+    multi._scout_extents = stopping
+    try:
+        with pytest.raises(StitchCancelled):
+            run_stitch(StitchPlan(diffractometer=diff, streaming_multigeometry=True, stitch_gi=gi, mode="1d",
+                                  npt_1d=48, radial_range=None, method="full", max_eager_bytes=None),
+                       source, cancel_token=token, workers=2)
+    finally:
+        multi._scout_extents = original
+    assert 1 <= len(scouted) < len(poses)

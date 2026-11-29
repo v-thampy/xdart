@@ -292,18 +292,21 @@ def native_stitch_holds(gi) -> tuple[str, ...]:
 
 def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
     """A corrected GI Stitch's applied state per output (GI-CORRECTIONS-1222 T1): Int's applied-state record of the
-    spec for each output ``outputs`` names, with the producer that binned it (``outputs``: output mode -> producer).
-    The intensity factors apply to every output, on measured coordinates, with the horizon left out when they need
-    exit angles; refraction is not a Stitch option yet."""
+    spec for each output ``outputs`` names, with the producer that binned it (``outputs``: output mode -> (producer,
+    its Auto range keys)). The intensity factors apply to every output, on measured coordinates, with the horizon left
+    out when they need exit angles; each Auto range spans the admitted pixels (T5: "admitted_support", as Int's L4);
+    refraction is not a Stitch option yet."""
     import json  # noqa: PLC0415
 
     from xrd_tools.io.gi_record import applied_state_text  # noqa: PLC0415
     spec = gi.corrections
-    applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
-               "refraction": False, "horizon_excluded": spec.needs_exit_angles, "coordinates": "measured",
-               "range_origin": {}}
-    state = json.loads(applied_state_text(applied, spec))
-    return {name: {"state": dict(state), "producer": producer} for name, producer in outputs.items()}
+    out = {}
+    for name, (producer, automatic) in outputs.items():
+        applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
+                   "refraction": False, "horizon_excluded": spec.needs_exit_angles, "coordinates": "measured",
+                   "range_origin": {key: "admitted_support" for key in automatic}}
+        out[name] = {"state": json.loads(applied_state_text(applied, spec)), "producer": producer}
+    return out
 
 
 def _level_chi(sample_orientation: int) -> float:

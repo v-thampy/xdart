@@ -522,9 +522,16 @@ def native_provenance(value, source, output, plan, manifest, *, preparation=None
         if plan.gi.corrections is not None:  # GI-CORRECTIONS-1222 T1: each output's applied state and producer
             from xrd_tools.integrate.stitch_gi import stitch_gi_applied
             histogram, fiber = ("multigeometry", "fiber") if pyfai else ("xu_histogram", "xu_histogram")
-            outputs = {"q_total": histogram, **{cut: fiber for cut in plan.gi.cuts}}
+
+            def automatic(*pairs):  # the range keys left Auto: they span the admitted pixels (T5)
+                return tuple(key for key, value in pairs if value is None)
+            outputs = {"q_total": (histogram, automatic(("radial_range", plan.radial_range))),
+                       **{cut: (fiber, automatic(("radial_range", plan.gi.bins(cut)))) for cut in plan.gi.cuts}}
             if plan.mode == "2d":  # the map, I(q) beside it (q_total) and the q_ip-q_oop map
-                outputs.update(q_chi=histogram, qip_qoop=fiber)
+                outputs.update(
+                    q_chi=(histogram, automatic(("radial_range", plan.map_radial_range),
+                                                ("azimuth_range", plan.azimuth_range))),
+                    qip_qoop=(fiber, automatic(("x_range", plan.gi.bins("q_ip")), ("y_range", plan.gi.bins("q_oop")))))
             value["plan"]["gi"]["applied"] = stitch_gi_applied(plan.gi, outputs)
     value["wavelength_A"] = wavelength
     if pyfai or plan.metadata_energy_eV is not None:
