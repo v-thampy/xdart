@@ -1673,3 +1673,105 @@ def test_t1_a_corrected_gi_stitch_round_trips_through_the_notebook_replay_to_a_f
     assert mine["applied"] == theirs["applied"]
     np.testing.assert_array_equal(read_frame_view(first, 1, mode_1d="q_total").intensity_1d,
                                   read_frame_view(second, 1, mode_1d="q_total").intensity_1d)
+
+
+@pytest.fixture(scope="module")
+def _today_pair(tmp_path_factory):
+    """A calibration pair as today's calibration window makes it (`calibration_seed.rough_arm_record`, then
+    `xu_transfer.transfer_arm_to_xu`, as `tests/core/test_turned_detector._pair`): Pilatus300k, a camera keeping the
+    axes; its pyFAI record and its captured xrayutilities receipt."""
+    import json
+
+    from xrd_tools.analysis.xu_stitch_calibration import (
+        XuStitchCalibrationInput, _canonical_bytes, capture_xu_stitch_calibration,
+    )
+    from xrd_tools.integrate.calibration_seed import rough_arm_record
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu
+    root = tmp_path_factory.mktemp("today_pair")
+    record = rough_arm_record(distance_m=1.0147173, detector="Pilatus300k", beam_px=(97.0, 243.0),
+                              wavelength_m=0.953724089788569e-10, camera=None)
+    asset, _transfer = transfer_arm_to_xu(record, validation_angles=[(0.0, 0.0), (12.0, 0.0), (25.0, 4.0)])
+    (root / "cal.json").write_text(json.dumps(record), encoding="utf-8")
+    (root / "cal.xu.json").write_bytes(_canonical_bytes(asset))
+    return record, capture_xu_stitch_calibration(XuStitchCalibrationInput(root / "cal.xu.json"), project_root=root)
+
+
+def _today_pair_frames(pair, poses):
+    """Per pose: the native integrator (as the operation builds it) and the XU partner's lease values: its lab rays,
+    and its GI coordinates for psic circles eta 0.3, chi 90, phi -1.7 (orientation 2)."""
+    import numpy as np
+    from xrd_tools.core.energy import energy_eV_to_wavelength_m
+    from xrd_tools.core.geometry import Diffractometer
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.integrate.multi import create_multigeometry_integrators_from_geometry
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.integrate.xu_stitch import XuPowderQProvider, resolve_xu_stitch_effective_geometry
+    record, receipt = pair
+    diff = Diffractometer.from_pyfai_goniometer(record, source_motors={"del_angle": "del", "nu_angle": "nu"},
+                                                base=Diffractometer.psic())
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                  sample_motors=(("mu", "mu"), ("phi", "phi")))
+    normal = gi.normal({"eta": 0.3, "chi": 90.0, "mu": 0.0, "phi": -1.7})
+    frames = []
+    with xu_runtime_session() as session:
+        geometry = resolve_xu_stitch_effective_geometry(receipt, session)
+        provider = XuPowderQProvider(geometry, receipt.projection.value["acquisition"])
+        wavelength_A = energy_eV_to_wavelength_m(geometry.projection.energy_eV) * 1e10
+        for delta, nu in poses:
+            integrator, = create_multigeometry_integrators_from_geometry(
+                diff, {"del": np.array([delta]), "nu": np.array([nu])})
+            lease = provider.frame(nu=nu, del_=delta)
+            try:
+                rays = (np.array(lease.scattered_rays(wavelength_A, (0.0, 1.0, 0.0)))
+                        if hasattr(lease, "scattered_rays") else None)
+                q_ip, q_oop = (np.array(value) for value in lease.gi_coordinates(normal, gi.in_plane_axis(normal)))
+            finally:
+                lease.release()
+            frames.append((integrator, rays, q_ip, q_oop))
+    return gi, normal, frames
+
+
+def test_t2a_native_rays_are_the_xu_partner_s_on_a_pair_made_today(_today_pair):
+    """F (T2a; F-FRAME's guard): on a pair today's calibration window makes, Stitch's native rays (`multi._psic_rays`
+    of the operation's integrators) are its xrayutilities partner's lab rays per pixel within 1e-5 degrees, at a
+    del-only and a del-and-nu pose; a turn about the beam, which the transfer's |q| and polarization gates cannot see,
+    is tens of degrees off."""
+    import threading
+
+    import numpy as np
+    from xrd_tools.integrate.multi import _psic_rays
+    _gi, _normal, frames = _today_pair_frames(_today_pair, ((30.0, 0.0), (12.0, 4.0)))
+
+    def degrees_apart(a, b):
+        a = a / np.linalg.norm(a, axis=-1, keepdims=True)
+        b = b / np.linalg.norm(b, axis=-1, keepdims=True)
+        return np.degrees(np.arccos(np.clip(np.sum(a * b, axis=-1), -1.0, 1.0)))
+    for integrator, rays, _q_ip, _q_oop in frames:
+        native = _psic_rays(integrator, tuple(integrator.detector.shape), threading.Lock())
+        assert native.shape == rays.shape
+        assert float(degrees_apart(native, rays).max()) < 1e-5
+        assert float(degrees_apart(native * np.array((-1.0, 1.0, -1.0)), rays).max()) > 30.0
+
+
+def test_released_native_gi_coordinates_are_the_xu_partner_s_on_a_pair_made_today(_today_pair):
+    """P (F-FRAME): on such a pair the native GI coordinates every native GI pass bins (pyFAI's fiber q_ip and q_oop at
+    `StitchGI.pyfai_angles` and the sample orientation as given) are the xrayutilities partner's `gi_coordinates` for
+    the same circles, per pixel within 1e-6 A^-1, and the detector lies above the chi-90 surface (q_oop > 0)."""
+    import math
+
+    import numpy as np
+    import pyFAI.units as units
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    gi, normal, frames = _today_pair_frames(_today_pair, ((30.0, 0.0), (12.0, 4.0)))
+    incidence, tilt = gi.pyfai_angles(normal)
+    for integrator, _rays, q_ip, q_oop in frames:
+        shape = tuple(integrator.detector.shape)
+        fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
+                                       sample_orientation=gi.sample_orientation)
+        native = {name: np.asarray(fiber.array_from_unit(shape, "center", units.get_unit_fiber(
+            name, incident_angle=math.radians(incidence), tilt_angle=math.radians(tilt),
+            sample_orientation=gi.sample_orientation), scale=True), dtype=np.float64)
+            for name in ("qip_A^-1", "qoop_A^-1")}
+        np.testing.assert_allclose(native["qip_A^-1"], q_ip, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(native["qoop_A^-1"], q_oop, rtol=0, atol=1e-6)
+        assert float(q_oop.min()) > 0.0
