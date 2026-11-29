@@ -212,7 +212,7 @@ def project_controls(
         )
     if not unlocked:
         gi_fields = tuple(
-            replace(
+            candidate if candidate.path == GI_CORRECTIONS_SUMMARY else replace(  # read-only: keeps its own tooltip
                 candidate,
                 enabled=False,
                 reason="Controls are locked during the active run.",

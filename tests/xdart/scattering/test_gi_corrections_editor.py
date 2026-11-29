@@ -35,7 +35,7 @@ def _typed(delta, beta, *, energy=None):
 
 #: The specs the round trips use, by name (resolved inside each row, so this file collects on the parent too)
 SPEC_NAMES = ("typed film on substrate", "literal typed, thick", "formula, finite", "footprint only", "inactive optics",
-              "refraction on", "saved crystal")
+              "refraction on", "saved crystal", "mixed energy policies")
 
 
 def _specs():
@@ -52,6 +52,10 @@ def _specs():
         "inactive optics": GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=1.234567e-8),
         "refraction on": GICorrections(film=_typed(*CXRO_HFO2), refraction=True),
         "saved crystal": GICorrections(film=OpticalMaterial(crystal="Si"), fresnel=True),
+        # one typed-energy row cannot show a film on the acquisition default over a substrate at a literal energy
+        "mixed energy policies": GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
+                                               substrate=_typed(*CXRO_SI, energy=10000.0), fresnel=True,
+                                               absorption=True),
     }
 
 
@@ -350,3 +354,44 @@ def test_2c_a_formula_near_an_absorption_edge_says_so():
 def test_2c_the_spec_names_are_the_specs():
     """The parametrized names cover every spec the rows build."""
     assert tuple(_specs()) == SPEC_NAMES
+
+
+
+def test_2c_an_unrelated_edit_keeps_what_the_rows_cannot_show():
+    """F: turning the footprint on keeps a substrate at its literal energy beside a film on the acquisition default,
+    though one typed-energy row cannot show both."""
+    from xdart.gui.tools.gi_correction_values import gi_spec_from_values, gi_values_from_spec
+    spec = _specs()["mixed energy policies"]
+    edited = gi_spec_from_values(gi_values_from_spec(spec).with_value("footprint", "Unbounded"))
+    assert edited.substrate == spec.substrate and edited.film == spec.film
+    assert edited.footprint.model == "unbounded"
+
+
+def test_2c_the_summary_row_follows_a_new_spec_and_keeps_its_tooltip_during_a_run():
+    """F: reconciling the panel with another spec changes the summary row's text in place; while a Run locks the
+    controls the read-only summary keeps its own tooltip."""
+    from pyqtgraph.Qt import QtWidgets
+    from xdart.gui.tabs.scattering.controls_inventory import GI_CORRECTIONS_SUMMARY
+    from xdart.gui.tabs.scattering.controls_projection import project_controls
+    from xdart.gui.tabs.scattering.state_machine import RunPhase
+    from xdart.gui.widgets.controls_panel import ControlsPanel, FormRow
+    from xdart.gui.tools.gi_correction_values import gi_summary
+    _app()
+    panel = ControlsPanel()
+    try:
+        def summary_row():
+            rows = [row for row in panel.findChildren(FormRow) if row.path == GI_CORRECTIONS_SUMMARY]
+            return rows[-1]
+        panel.reconcile(_projection(_intent(_specs()["typed film on substrate"])))
+        first = summary_row().current_value()
+        panel.reconcile(_projection(_intent(_specs()["footprint only"])))
+        assert summary_row().current_value() != first
+        assert summary_row().current_value() == gi_summary(_specs()["footprint only"])[0]
+        running = project_controls(RunIntentStore(_intent(_specs()["footprint only"])).snapshot(), None,
+                                   RunPhase.RUNNING)
+        (line,) = [field for field in running.fields if field.path == GI_CORRECTIONS_SUMMARY]
+        assert line.reason == gi_summary(_specs()["footprint only"])[1]
+    finally:
+        panel.close()
+        panel.deleteLater()
+        QtWidgets.QApplication.instance().processEvents()

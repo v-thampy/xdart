@@ -157,8 +157,15 @@ def _number(values: Mapping[str, Any], key: str, what: str, *, positive: bool = 
     return number
 
 
-def _material(values: Mapping[str, Any], role: str, base_material, energy):
+#: The rows each material is shown in (the typed energy row is shared by both materials).
+_MATERIAL_ROWS = ("kind", "formula", "density", "delta", "beta")
+
+
+def _material(values: Mapping[str, Any], role: str, base_material, energy, base_texts=None):
     from xrd_tools.corrections.optics import OpticalMaterial  # noqa: PLC0415
+    if base_material is not None and base_texts is not None and all(
+            values[key] == base_texts[key] for key in (*(f"{role}_{row}" for row in _MATERIAL_ROWS), "typed_energy")):
+        return base_material  # its own rows untouched: the material itself, whatever one shared row cannot show
     kind = values[f"{role}_kind"]
     if kind == NONE:
         return None
@@ -190,15 +197,20 @@ def gi_spec_from_values(values: GICorrectionValues):
     from xrd_tools.corrections.optics import OpticalInputError  # noqa: PLC0415
     rows = values.as_dict()
     base = values.base
+    base_texts = None if base is None else gi_values_from_spec(base).as_dict()
+    if base_texts is not None and rows == base_texts:
+        return base  # an unedited group is the spec it was made from
     typed = TYPED in (rows["film_kind"], rows["substrate_kind"])
     energy = None
     if typed and str(rows["typed_energy"]).strip():
         energy = _number(rows, "typed_energy", "energy typed δ and β hold at, in eV")
-    film = _material(rows, "film", None if base is None else base.film, energy)
+    film = _material(rows, "film", None if base is None else base.film, energy, base_texts)
     substrate = None if film is None else _material(rows, "substrate", None if base is None else base.substrate,
-                                                    energy)
+                                                    energy, base_texts)
     thickness = None
-    if film is not None and str(rows["film_thickness"]).strip():
+    if base_texts is not None and film is not None and rows["film_thickness"] == base_texts["film_thickness"]:
+        thickness = base.film_thickness_m
+    elif film is not None and str(rows["film_thickness"]).strip():
         text = str(rows["film_thickness"]).strip()
         try:
             nm = Decimal(text)
@@ -210,8 +222,6 @@ def gi_spec_from_values(values: GICorrectionValues):
     if substrate is not None and thickness is None:
         raise GIValueError("film_thickness", "A substrate needs the film's thickness.")
     footprint = Footprint("unbounded") if rows["footprint"] == "Unbounded" else Footprint("off")
-    if base is not None and base.footprint.model == footprint.model:
-        footprint = base.footprint
     fresnel, absorption = bool(rows["fresnel"]), bool(rows["absorption"])
     refraction, specular = bool(rows["refraction"]), bool(rows["specular_check"])
     if film is None and (fresnel or absorption or refraction):

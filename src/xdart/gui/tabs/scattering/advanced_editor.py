@@ -607,6 +607,10 @@ class AdvancedSettingsDialog(AdvancedDialog):
             row.set_purpose_tooltip(gv.READOUT_TIPS[key])
             card.add_row(row)
             readouts[key] = row
+        # one label width, so the editors line up as the dialog's form groups do
+        width = max(row.label.sizeHint().width() for row in (*rows.values(), *readouts.values()))
+        for row in (*rows.values(), *readouts.values()):
+            row.label.setMinimumWidth(width)
         card.setVisible(False)
         return card, rows, readouts
 
