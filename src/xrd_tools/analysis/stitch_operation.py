@@ -2990,15 +2990,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         common["foil_normalization"] = StitchFoilNormalization(selector(foil["foil_selector"]),
             tuple(foil["absorption_lengths"]), selector(foil["exposure_selector"]))
     if saved.get("gi") is not None:
-        gi = dict(saved["gi"])
-        gi.pop("units", None)
-        for name in ("cuts", "ip_range", "oop_range", "reversed_motors"):
-            if gi.get(name) is not None:
-                gi[name] = tuple(gi[name])
-        for name in ("sample_motors", "motor_zeros"):
-            if name in gi:
-                gi[name] = tuple(sorted(gi[name].items()))
-        common["gi"] = StitchGI(**gi)
+        common["gi"] = StitchGI.from_provenance(saved["gi"])
     if backend == "multigeometry":
         geometry = provenance["geometry"]
         orientation = geometry["image_orientation"]

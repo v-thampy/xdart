@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Any
 
 import numpy as np
 
@@ -105,6 +106,9 @@ class StitchGI:
     a circle's angle is its motor's reading minus its zero (a Manual angle is already one).
     ``reversed_motors`` are the motors read here whose circles turn opposite to psic's (the
     Diffractometer panel's senses): their angles are negated, a turn about the reversed axis.
+    ``corrections`` (GI-CORRECTIONS-1222 stage 6) are Int's ``GICorrections`` this Stitch applies to every output
+    (footprint, Fresnel, absorption, refraction), held as effective science: an inactive spec is None, the identity,
+    record and replay payload a GI Stitch had. Int's specular check is not a Stitch option.
     """
 
     cuts: tuple[str, ...]
@@ -118,6 +122,7 @@ class StitchGI:
     oop_range: tuple[float, float] | None = None
     motor_zeros: tuple[tuple[str, float], ...] = ()
     reversed_motors: tuple[str, ...] = ()
+    corrections: Any = None
 
     def __post_init__(self) -> None:
         cuts = self.cuts
@@ -158,6 +163,14 @@ class StitchGI:
             raise ValueError("GI reversed motors must name motors this GI reads")
         object.__setattr__(self, "reversed_motors", tuple(
             motor for motor in self.metadata_names() if motor in flipped))
+        if self.corrections is not None:
+            from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
+            if type(self.corrections) is not GICorrections:
+                raise TypeError("Stitch GI corrections must be an exact GICorrections")
+            if self.corrections.specular_check:
+                raise ValueError("the specular incidence check is Int's: a Stitch has no specular check")
+            effective = self.corrections.effective()
+            object.__setattr__(self, "corrections", effective if effective.active else None)
 
     def bins(self, cut: str) -> tuple[float, float] | None:
         """The range ``cut`` is binned over (None: the data's span)."""
@@ -178,7 +191,8 @@ class StitchGI:
         return ("stitch-gi-v3", self.cuts, self.incidence_motor, self.incident_angle_deg, self.tilt_motor,
                 self.tilt_angle_deg, self.sample_orientation, self.sample_motors, self.ip_range, self.oop_range) + (
             (("motor-zeros", self.motor_zeros),) if self.motor_zeros else ()) + (
-            (("reversed-motors", self.reversed_motors),) if self.reversed_motors else ())
+            (("reversed-motors", self.reversed_motors),) if self.reversed_motors else ()) + (
+            (("gi-corrections-v1", self.corrections.digest()),) if self.corrections is not None else ())
 
     def to_provenance(self) -> dict[str, object]:
         return {"cuts": list(self.cuts), "units": {cut: GI_UNITS[cut] for cut in self.cuts},
@@ -190,7 +204,32 @@ class StitchGI:
                 "oop_range": None if self.oop_range is None else list(self.oop_range),
                 # the motor zeros read here, only when there are some (older records have none)
                 **({"motor_zeros": dict(self.motor_zeros)} if self.motor_zeros else {}),
-                **({"reversed_motors": list(self.reversed_motors)} if self.reversed_motors else {})}
+                **({"reversed_motors": list(self.reversed_motors)} if self.reversed_motors else {}),
+                # the corrections this Stitch applied, only when it applied some (the spec and its digest)
+                **({} if self.corrections is None else {"corrections": self.corrections.to_dict(),
+                                                        "corrections_digest": self.corrections.digest()})}
+
+    @classmethod
+    def from_provenance(cls, value) -> "StitchGI":
+        """The GI value a record's ``to_provenance`` wrote (its units are derived; a recorded spec must match its
+        digest)."""
+        gi = dict(value)
+        gi.pop("units", None)
+        for name in ("cuts", "ip_range", "oop_range", "reversed_motors"):
+            if gi.get(name) is not None:
+                gi[name] = tuple(gi[name])
+        for name in ("sample_motors", "motor_zeros"):
+            if name in gi:
+                gi[name] = tuple(sorted(gi[name].items()))
+        digest = gi.pop("corrections_digest", None)
+        if gi.get("corrections") is not None:
+            from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
+            gi["corrections"] = GICorrections.from_dict(gi["corrections"])
+            if gi["corrections"].digest() != digest:
+                raise ValueError("the recorded Stitch GI corrections do not match their digest")
+        elif digest is not None:
+            raise ValueError("a recorded Stitch GI corrections digest has no spec")
+        return cls(**gi)
 
     def circles(self, metadata) -> tuple[float, float, float, float]:
         """This frame's psic sample circles (mu, eta, chi, phi) in degrees; with a Manual tilt chi is the

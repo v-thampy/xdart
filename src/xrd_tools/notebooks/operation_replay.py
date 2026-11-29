@@ -27,6 +27,7 @@ from xrd_tools.analysis.rsm_geometry_asset import (
 from xrd_tools.core.scan import SourceSpec, SourceKind
 from xrd_tools.integrate.stitch_conditioning import StitchConditioning
 from xrd_tools.sources.point_images import PointImagePolicy
+from xrd_tools.corrections.grazing import GICorrections
 from xrd_tools.integrate.stitch_gi import StitchGI
 from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
@@ -85,6 +86,8 @@ def _encode(value, project):
         return value
     if kind in _ENUMS.values():
         return {"$enum": kind.__name__, "value": value.value}
+    if kind is GICorrections:  # its own versioned schema (GI-CORRECTIONS-1222)
+        return {"$gi_corrections": value.to_dict()}
     if kind in _TYPES.values():
         settings = {}
         for field in fields(value):
@@ -95,6 +98,8 @@ def _encode(value, project):
                 continue  # Preserve default replay payloads; old notebooks restore the strict default.
             if field.name in {"point_images", "point_image_choices"} and not item:
                 continue  # Additive grouping options leave legacy replay payloads unchanged.
+            if kind is StitchGI and field.name == "corrections" and item is None:
+                continue  # an uncorrected GI Stitch keeps the payload it had
             if kind is StitchSourceSelection and field.name == "point_image_choices":
                 settings[field.name] = {"$tuple": [{"$tuple": [
                     _path(uri, project), scan, _encode(policy, project)]} for uri, scan, policy in item]}
@@ -135,6 +140,8 @@ def _decode(value, data_root, output_root):
         return {key: _decode(item, data_root, output_root) for key, item in value["$mapping"].items()}
     if set(value) == {"$enum", "value"} and value["$enum"] in _ENUMS:
         return _ENUMS[value["$enum"]](value["value"])
+    if set(value) == {"$gi_corrections"} and type(value["$gi_corrections"]) is dict:
+        return GICorrections.from_dict(value["$gi_corrections"])
     if set(value) == {"$type", "fields"} and value["$type"] in _TYPES and type(value["fields"]) is dict:
         cls = _TYPES[value["$type"]]
         allowed = {field.name for field in fields(cls) if field.init}
@@ -143,6 +150,8 @@ def _decode(value, data_root, output_root):
         for name in ("point_images", "point_image_choices"):
             if name in allowed and name not in value["fields"]:
                 allowed.remove(name)
+        if cls is StitchGI and "corrections" not in value["fields"]:
+            allowed.remove("corrections")
         if set(value["fields"]) != allowed:
             raise ValueError("WORKFLOW_FIELDS_INVALID: operator fields must be exact")
         settings = {key: _decode(item, data_root, output_root) for key, item in value["fields"].items()}
