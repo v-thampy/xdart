@@ -766,13 +766,17 @@ def _companion_plan(plan: ReductionPlan, mode: str) -> ReductionPlan:
         else:
             extra_2d[key] = tuple(map(float, value))
     unit = "q_A^-1" if mode == GI2DMode.Q_CHI.value else _qip_qoop_unit(p2d.unit)
+    extra = {k: v for k, v in plan.extra.items() if k not in ("enabled_modes_2d", COMPANION_RANGES_2D, GI_RANGE_ORIGINS)}
+    # its own range origins (an Append's saved grid binds them) are this single-mode plan's "2d", never the primary's
+    own = (plan.extra.get(GI_RANGE_ORIGINS) or {}).get(f"2d:{mode}")
+    if own:
+        extra[GI_RANGE_ORIGINS] = {"2d": dict(own)}
     return replace(
         plan,
         integration_1d=None,
         integration_2d=replace(p2d, unit=unit, extra=extra_2d, **fields),
         gi=replace(plan.gi, mode_2d=mode),
-        extra={k: v for k, v in plan.extra.items()
-               if k not in ("enabled_modes_2d", COMPANION_RANGES_2D)},
+        extra=extra,
     )
 
 

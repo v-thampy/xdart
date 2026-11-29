@@ -2104,7 +2104,7 @@ def _saved_gi_spec(entry):
     record = _saved_gi_record(entry)
     return None if record is None else record.spec
 def _validate_science(selected, shared, dimension):
-    from xrd_tools.reduction.background import FrameBackgroundPlan; _keys(selected, {"version", "dimension", "bai_args", "gi_mode"}, "selected_plan"); _keys(shared, {"version", "gi", "threshold", "poni_values", "accepted_scientific_assets", "geometry", "background"} | ({"background_dark"} if "background_dark" in shared else set()) | ({"energy_selection"} if "energy_selection" in shared else set()) | ({"point_images"} if "point_images" in shared else set()) | ({"gi_corrections"} if "gi_corrections" in shared else set()), "requested_shared_science"); _reject("background_dark" in shared and shared["background_dark"] not in ("subtracted", "as_is"), "Background dark rule is malformed")
+    from xrd_tools.reduction.background import FrameBackgroundPlan; _keys(selected, {"version", "dimension", "bai_args", "gi_mode"} | ({"gi_range_origins"} if "gi_range_origins" in selected else set()), "selected_plan"); _keys(shared, {"version", "gi", "threshold", "poni_values", "accepted_scientific_assets", "geometry", "background"} | ({"background_dark"} if "background_dark" in shared else set()) | ({"energy_selection"} if "energy_selection" in shared else set()) | ({"point_images"} if "point_images" in shared else set()) | ({"gi_corrections"} if "gi_corrections" in shared else set()), "requested_shared_science"); _reject("background_dark" in shared and shared["background_dark"] not in ("subtracted", "as_is"), "Background dark rule is malformed")
     _reject(type(dimension) is not str or dimension not in {"1d", "2d"} or type(selected["version"]) is not int or selected["version"] != 1 or type(selected["dimension"]) is not str or selected["dimension"] != dimension or type(selected["bai_args"]) is not dict or {"gi_mode_1d", "gi_mode_2d"} & set(selected["bai_args"]) or type(shared["version"]) is not int or shared["version"] != 1, "preparation version/dimension")
     gi, threshold, assets = shared["gi"], shared["threshold"], shared["accepted_scientific_assets"]; geometry = shared["geometry"]
     if "gi_corrections" in shared:
@@ -2112,6 +2112,12 @@ def _validate_science(selected, shared, dimension):
         try: bound = GICorrections.from_dict(shared["gi_corrections"])
         except (TypeError, ValueError) as error: raise ValueError("GI correction science is malformed") from error
         _reject(not gi.get("enabled") or bound.needs_reference_energy or not bound.active, "GI correction science is malformed")
+    if "gi_range_origins" in selected:
+        origins = selected["gi_range_origins"]
+        _reject("gi_corrections" not in shared or type(origins) is not dict or set(origins) != {dimension}
+                or type(origins[dimension]) is not dict or not origins[dimension]
+                or any(key not in {"radial_range", "azimuth_range", "x_range", "y_range"} or value != "admitted_support"
+                       for key, value in origins[dimension].items()), "GI range origins are malformed")
     if geometry is not None:
         _reject(type(geometry) is not dict or set(geometry) != {"convention", "mapping_json", "motor_sources"} or type(geometry["convention"]) is not str or type(geometry["mapping_json"]) is not str or type(geometry["motor_sources"]) is not dict or any(type(k) is not str or type(v) is not str for k, v in geometry["motor_sources"].items()), "geometry science is malformed")
         try: mapping_json = geometry["mapping_json"]; payload = json.loads(mapping_json); module = __import__("xrd_tools.core.geometry", fromlist=["Diffractometer", "DiffractometerGeometry"]); kind = "Diffractometer" if type(payload) is dict and "preset" in payload and "convention" not in payload else "DiffractometerGeometry" if type(payload) is dict and "convention" in payload and "preset" not in payload else None; _reject(kind is None, "geometry science is malformed"); parsed_geometry = getattr(module, kind).from_json(mapping_json)
@@ -2586,6 +2592,10 @@ def _core_plan(selected: Mapping[str, Any], shared: Mapping[str, Any], mask=None
         from dataclasses import replace
         from xrd_tools.corrections.grazing import GICorrections
         plan = replace(plan, gi_corrections=GICorrections.from_dict(_plain(shared["gi_corrections"])))
+    if "gi_range_origins" in selected:  # the replay's applied state records where its automatic ranges came from
+        from dataclasses import replace
+        from xrd_tools.reduction.core import GI_RANGE_ORIGINS
+        plan = replace(plan, extra={**plan.extra, GI_RANGE_ORIGINS: _plain(selected["gi_range_origins"])})
     return plan
 def _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot=None, target_revision=None):
     """The plan with the output's saved grid when the replay asks for the same projection of its dimension (the saved
@@ -2628,7 +2638,19 @@ def _bind_saved_grid_for_replay(target, entry, plan, selected, snapshot=None, ta
         return bind_saved_gi_grid(plan, saved)
     except SavedGIGridRefused:
         return plan
+def _with_range_origins(selected, plan):
+    """The selected plan with its dimension's automatic-range origins from the frozen or bound ``plan`` (L4:
+    "admitted_support" for a corrected output's frozen extent), so the replay's applied state records them as its Run's
+    did; unchanged with none (GI-CORRECTIONS-1222)."""
+    from xrd_tools.reduction.core import GI_RANGE_ORIGINS
+    dimension = selected["dimension"]
+    own = ((plan.extra or {}).get(GI_RANGE_ORIGINS) or {}).get(dimension)
+    return {**selected, "gi_range_origins": {dimension: dict(own)}} if own else selected
+
+
 def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, target_revision, *, cancel_token=None):
+    # the range origins are derived here from the grid the replay freezes or binds, never taken from a preparation
+    selected = {key: value for key, value in selected.items() if key != "gi_range_origins"}
     _event(cancel_token); gi = shared["gi"]
     # A GI energy scan's common grid comes from its Run's scouts; Reintegrate does not repeat them yet.
     _reject(gi["enabled"] and "frame_energies_eV" in (shared.get("energy_selection") or {}),
@@ -2652,7 +2674,7 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
         if bound is not plan:
             from xrd_tools.reduction import provenance_config
             args = (provenance_config._integration_1d_args(bound.integration_1d, bound.gi) if selected["dimension"] == "1d" else provenance_config._integration_2d_args(bound.integration_2d, bound.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
-            return {**selected, "bai_args": json.loads(json.dumps(args))}, bootstrap
+            return _with_range_origins({**selected, "bai_args": json.loads(json.dumps(args))}, bound), bootstrap
     if not missing: return selected, bootstrap
     scouts = diagnostic.scout_indices if diagnostic.status == "frozen" else tuple(dict.fromkeys((observed.labels[0], observed.labels[-1]))) if manual else (observed.labels[0],); plan = plan if diagnostic.status == "frozen" else __import__("dataclasses").replace(plan, extra={**plan.extra, "gi_freeze_scout_indices": list(scouts)})
     holder = {"frame": None}; frames = []
@@ -2677,7 +2699,7 @@ def _prepare_gi_scouts(target, entry, observed, selected, shared, snapshot, targ
     finally: [_scrub_frame(frame) for frame in frames]
     from xrd_tools.reduction.provenance_config import _integration_1d_args, _integration_2d_args
     _reject(_gi_1d_freeze_key(frozen) is not None or _gi_2d_freeze_keys(frozen), "GI range freeze is incomplete"); args = (_integration_1d_args(frozen.integration_1d, frozen.gi) if selected["dimension"] == "1d" else _integration_2d_args(frozen.integration_2d, frozen.gi)); args.pop(f"gi_mode_{selected['dimension']}", None)
-    return {**selected, "bai_args": json.loads(json.dumps(args))}, bootstrap  # JSON values: a 2-D freeze's x/y ranges are tuples
+    return _with_range_origins({**selected, "bai_args": json.loads(json.dumps(args))}, frozen), bootstrap  # JSON values: a 2-D freeze's x/y ranges are tuples
 def _requirements(shape, dtype, selected, shared):
     terms = _background_resource_terms(shared["background"]["mode"], shape)
     descriptor = SimpleNamespace(frame_shape=shape, dtype=_native_dtype('<f8' if 'point_images' in shared else dtype))
