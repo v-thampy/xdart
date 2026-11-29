@@ -5281,14 +5281,18 @@ def _apply_gi_freeze_policy(
     extent_2d = set(needs_2d) if needs_2d and _gi_output_corrected(spec, plan.gi.mode_2d) else set()
     if extent_1d is not None or extent_2d:
         poses = _gi_extent_poses(plan, scan, freeze_policy)
+        if not poses:
+            raise GIFreezeError("no frame of this scan has a grazing-incidence angle (check the incidence motor "
+                                f"{plan.gi.incidence_motor!r}): the corrected output's grid cannot be computed")
         origins = {key: dict(value) for key, value in (plan.extra.get(GI_RANGE_ORIGINS) or {}).items()}
         if extent_1d is not None:
             p1d = plan.integration_1d
             other = "radial_range" if extent_1d == "azimuth_range" else "azimuth_range"
             authored = {other: getattr(p1d, other)} if getattr(p1d, other) is not None else {}
             mode = plan.gi.mode_1d.value
-            bounds = gi_admitted_extents(plan, scan.integrator, mode=mode, keys=(extent_1d,), poses=poses,
-                                         authored=authored, suffix=_gi_suffix(p1d.unit))
+            bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=(extent_1d,),
+                                                           poses=poses, authored=authored,
+                                                           suffix=_gi_suffix(p1d.unit)))
             plan = _replace_integration_1d_range(plan, extent_1d, bounds[extent_1d])
             origins.setdefault("1d", {})[extent_1d] = "admitted_support"
             needs_1d = None
@@ -5302,8 +5306,8 @@ def _apply_gi_freeze_policy(
                 if key not in extent_2d and value is not None:
                     authored[key] = value
             suffix = _gi_suffix(_qip_qoop_unit(p2d.unit) if mode == GI2DMode.QIP_QOOP.value else p2d.unit)
-            bounds = gi_admitted_extents(plan, scan.integrator, mode=mode, keys=sorted(extent_2d), poses=poses,
-                                         authored=authored, suffix=suffix)
+            bounds = _gi_clamped(mode, gi_admitted_extents(plan, scan.integrator, mode=mode, keys=sorted(extent_2d),
+                                                           poses=poses, authored=authored, suffix=suffix))
             plan = _replace_integration_2d_ranges(plan, bounds)
             origins.setdefault("2d", {}).update({key: "admitted_support" for key in bounds})
             needs_2d = set(needs_2d) - extent_2d
@@ -5680,7 +5684,9 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
     by_pose: dict[float, list[int]] = {}
     for label in labels:
         if int(label) in frames:
-            by_pose.setdefault(float(_resolve_gi_incident_angle(frames[int(label)], plan.gi)), []).append(int(label))
+            pose = _gi_resolvable_poses((frames[int(label)],), plan.gi)
+            if pose:  # a frame without its incidence is left to its own reduction
+                by_pose.setdefault(pose[0], []).append(int(label))
     beyond: dict[str, set[int]] = {}
     for pose in _gi_sampled_poses(by_pose):
         for mode, plan_of_mode, keys, authored, suffix, bounds in checks:
@@ -5833,7 +5839,38 @@ def _gi_extent_poses(plan: ReductionPlan, scan: Any, freeze_policy: str | None) 
         frames = [scan.frames[0]]
     else:
         frames = list(scan.frames)
-    return _gi_sampled_poses(_resolve_gi_incident_angle(frame, plan.gi) for frame in frames)
+    return _gi_sampled_poses(_gi_resolvable_poses(frames, plan.gi))
+
+
+def _gi_resolvable_poses(frames: Iterable[Any], gi: GIMode) -> list[float]:
+    """The poses of the frames whose incidence resolves; a frame without one is left to its own reduction (where the
+    Run's strictness decides), so one bad frame does not refuse the whole grid (L4's "valid continuation")."""
+    poses = []
+    for frame in frames:
+        try:
+            poses.append(float(_resolve_gi_incident_angle(frame, gi)))
+        except ValueError:
+            continue
+    return poses
+
+
+#: The axes whose values cannot leave a range: |q| is not negative, angles stay within one turn (the scout freeze's
+#: own clamps, ``freeze_common_axis`` and ``freeze_common_axes_2d``).
+_GI_MAGNITUDE_AXES = {("q_total", "radial_range"), ("q_chi", "radial_range")}
+_GI_ANGLE_AXES = {("exit_angle", "azimuth_range"), ("exit_angle", "radial_range"), ("exit_angles", "radial_range"),
+                  ("exit_angles", "azimuth_range"), ("q_chi", "azimuth_range"), ("q_total", "azimuth_range")}
+
+
+def _gi_clamped(mode: str, bounds: Mapping[str, tuple[float, float]]) -> dict[str, tuple[float, float]]:
+    """Each frozen range within its axis's domain (the pixel margin may step past it)."""
+    out = {}
+    for key, (low, high) in bounds.items():
+        if (mode, key) in _GI_MAGNITUDE_AXES:
+            low = max(0.0, low)
+        elif (mode, key) in _GI_ANGLE_AXES:
+            low, high = max(low, -180.0), min(high, 180.0)
+        out[key] = (low, high)
+    return out
 
 
 def _gi_axis_unit(mode: str, key: str, *, suffix: str, refraction: tuple[float, float] | None, exit_units: Any) -> Any:

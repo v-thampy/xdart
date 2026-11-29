@@ -175,3 +175,47 @@ def test_l4_the_corrected_grid_holds_the_next_pose_s_boundary_pixels():
     later = _scan((0.2501, 0.40, 0.10))
     assert gi_extent_overreach(frozen, later, labels=(0, 1)) == {}
     assert gi_extent_overreach(frozen, later, labels=(0, 1, 2)) == {"exit_angle": (2,)}
+
+
+def _scan_with_unknown_middle(angles):
+    """A scan whose middle frame has no incidence motor value."""
+    from tests.core.test_gi_int_stack import _image
+    from xrd_tools.reduction import Frame, Scan
+    base = _scan(angles)
+    frames = [Frame(index, image=_image(index), metadata={} if index == 1 else {"th": angle})
+              for index, angle in enumerate(angles)]
+    return Scan("gi", frames, poni=base.poni, integrator=base.integrator)
+
+
+def test_l4_a_frame_without_its_incidence_is_left_to_its_reduction():
+    """F (L4's invalid-scout clause, valid continuation): a frame whose incidence motor has no value does not refuse
+    the corrected grid, which is the one its valid frames give; that frame is left to its own reduction."""
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_1d=None)
+    plan = replace(plan, integration_2d=replace(plan.integration_2d, radial_range=None, azimuth_range=None))
+    with_gap = _freeze(plan, _scan_with_unknown_middle((0.25, 0.30, 0.50))).integration_2d
+    valid = _freeze(plan, _scan((0.25, 0.50))).integration_2d
+    assert (with_gap.radial_range, with_gap.azimuth_range) == (valid.radial_range, valid.azimuth_range)
+
+
+def test_l4_no_frame_with_an_incidence_refuses_the_freeze_by_name():
+    """F: when no frame has an incidence the corrected grid refuses, naming the motor."""
+    from xrd_tools.reduction import Frame, Scan
+    from xrd_tools.reduction.core import GIFreezeError
+    from tests.core.test_gi_int_stack import _image
+    base = _scan((0.25,))
+    scan = Scan("gi", [Frame(0, image=_image(0), metadata={})], poni=base.poni, integrator=base.integrator)
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_1d=None)
+    plan = replace(plan, integration_2d=replace(plan.integration_2d, radial_range=None, azimuth_range=None))
+    with pytest.raises(GIFreezeError, match="no frame of this scan has a grazing-incidence angle.*'th'"):
+        _freeze(plan, scan)
+
+
+def test_l4_each_frozen_range_stays_in_its_axis_domain():
+    """F: the pixel margin may step past an axis's domain; a magnitude starts at zero at most and an angle stays within
+    one turn, as the scout freeze clamps them; signed q axes are left alone."""
+    from xrd_tools.reduction.core import _gi_clamped
+    assert _gi_clamped("q_total", {"radial_range": (-0.001, 2.0)}) == {"radial_range": (0.0, 2.0)}
+    assert _gi_clamped("q_chi", {"radial_range": (-0.002, 1.5), "azimuth_range": (-181.0, 95.0)}) == {
+        "radial_range": (0.0, 1.5), "azimuth_range": (-180.0, 95.0)}
+    assert _gi_clamped("exit_angles", {"radial_range": (-190.0, 190.0)}) == {"radial_range": (-180.0, 180.0)}
+    assert _gi_clamped("q_oop", {"azimuth_range": (-0.01, 0.5)}) == {"azimuth_range": (-0.01, 0.5)}

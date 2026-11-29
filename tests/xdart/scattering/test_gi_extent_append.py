@@ -81,3 +81,36 @@ def test_l4_an_append_beyond_a_corrected_extent_refuses_before_writing(tmp_path)
     assert ("New grazing-incidence data extend beyond the saved exit_angle grid. Choose Overwrite to rebuild this "
             "output with all frames.") in said, said
     assert output.read_bytes() == before
+
+
+def test_l4_a_refracted_auto_grid_is_frozen_at_the_run_s_energy(tmp_path):
+    """F: frames at 10 keV against a 12.398 keV PONI: the refracted q_oop profile's automatic grid is the admitted
+    extent at the Run's mapping wavelength (the record's 10 keV): some frame fills its first bin and some its last, so
+    the grid is neither wider (empty edge bins) nor narrower than the data. (At the PONI's energy the typed optics bound
+    at 10 keV would refuse, more than 1 eV away.)"""
+    from dataclasses import replace
+    from xrd_tools.corrections.grazing import GICorrections
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for k, theta in enumerate((0.15, 0.25)):
+        _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
+    base = _optical()
+    spec = GICorrections(film=base.film, film_thickness_m=base.film_thickness_m, substrate=base.substrate,
+                         footprint=base.footprint, fresnel=base.fresnel, absorption=base.absorption, refraction=True)
+    intent = _intent(tmp_path, raw, spec, mode="Overwrite")
+    intent.gi = replace(intent.gi, mode_1d="q_oop")
+    intent.bai_1d_args = {key: value for key, value in intent.bai_1d_args.items()
+                          if key not in {"radial_range", "azimuth_range"}}
+    executor, identity, events = _run_to_terminal(intent, request_value=135)
+    executor.close(identity)
+    assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["FINISHED"], _said(events)
+    (path,) = sorted((tmp_path / "processed").rglob("scanA*.nexus"))
+    from xrd_tools.io.gi_record import read_applied_state
+    with h5py.File(path, "r") as handle:
+        entry = handle["entry"]
+        intensity = np.asarray(entry["integrated_1d/intensity"][()])
+        wavelength = float(entry["instrument/monochromator/wavelength"][()])
+        applied = read_applied_state(entry["integrated_1d"])
+    assert abs(wavelength - 1.239841984) < 1e-9
+    assert applied["coordinates"] == "refracted" and applied["range_origin"] == {"azimuth_range": "admitted_support"}
+    assert np.isfinite(intensity[:, 0]).any() and np.isfinite(intensity[:, -1]).any()
