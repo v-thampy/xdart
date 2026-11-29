@@ -1844,3 +1844,52 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
         measured_windowed += int(np.count_nonzero(inside & (chis[frame] >= window[0]) & (chis[frame] <= window[1])))
     assert windowed != measured_windowed  # the window cuts the moved chi differently from the measured
     assert float(np.sum(result.diagnostics.coverage)) == windowed
+
+
+@pytest.mark.parametrize("mode", ("1d", "2d"))
+def test_t3_a_refracted_native_gi_stitch_with_poisson_errors_commits_without_sigma_on_its_refracted_outputs(
+        tmp_path, mode):
+    """F (T3 with pyFAI's error model): with Poisson errors a refracted native GI Stitch 1D or 2D commits; its
+    refracted I(q) (and a Stitch 2D's q-chi map) read back without an uncertainty, as the applied state records
+    (sigma unavailable), while the same Stitch with the same optics and refraction off keeps pyFAI's finite sigma
+    there."""
+    import json
+    import re
+    from dataclasses import replace
+
+    import h5py
+    import numpy as np
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import run_stitch_operation
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.io.frame_view import read_frame_view
+
+    def run(root, spec):
+        root.mkdir()
+        gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                      sample_orientation=3, corrections=spec)
+        form = replace(_gi_form(root, "multigeometry", gi), error_model="poisson",
+                       **({"mode": "2d", "npt_rad_2d": 48, "npt_azim_2d": 32} if mode == "2d" else {}))
+        header = Path(form.spec_path).read_text()  # the native fixture's detector lies below a chi-90 surface
+        Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
+                                               flags=re.M))
+        request = prepare_stitch_tool(form).request
+        result = run_stitch_operation(request)
+        assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+        target = request.module.output.target
+        with h5py.File(target, "r") as handle:
+            applied = json.loads(handle["entry/stitch/provenance_json"][()])["plan"]["gi"]["applied"]
+        return applied, read_frame_view(target, 1, mode_1d="q_total")
+    refracted, view = run(tmp_path / "refracted", _refraction_spec())
+    optics, plain = run(tmp_path / "optics", replace(_refraction_spec(), refraction=False))
+    assert refracted["q_total"]["sigma"] == "unavailable" and "sigma" not in optics["q_total"]
+    assert view.sigma_1d is None or not np.isfinite(view.sigma_1d).any()
+    assert np.isfinite(view.intensity_1d).any()
+    assert plain.sigma_1d is not None and np.isfinite(plain.sigma_1d).any()
+    if mode == "2d":
+        assert refracted["q_chi"]["sigma"] == "unavailable" and "sigma" not in optics["q_chi"]
+        assert view.sigma_2d is None or not np.isfinite(view.sigma_2d).any()
+        assert np.isfinite(view.intensity_2d).any()
+        assert plain.sigma_2d is not None and np.isfinite(plain.sigma_2d).any()
