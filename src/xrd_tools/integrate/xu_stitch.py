@@ -810,17 +810,19 @@ def _radial_coordinates(q, unit, wavelength_A):
     return convert_radial_axis(q, "q_A^-1", "2th_deg", wavelength_A)
 
 
-def _scout_chi_range(provider, frame_inputs, cancel_token):
+def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None):
     """A Stitch 2D's Auto χ range: every selected angle's χ extent, without image rereads (as
-    ``_scout_radial_range``); a single value widens by half a degree each way."""
+    ``_scout_radial_range``); a single value widens by half a degree each way. A corrected Stitch's
+    ``excluded(index, lease)`` leaves each frame's static mask and horizon out (GI-CORRECTIONS-1222 T5)."""
     low, high = math.inf, -math.inf
-    for _label, del_value, nu_value, _monitor in frame_inputs:
+    for index, (_label, del_value, nu_value, _monitor) in enumerate(frame_inputs):
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
         lease = provider.frame(nu=nu_value, del_=del_value)
         try:
             chi = lease.chi()
-            finite = chi[np.isfinite(chi)]
+            keep = np.isfinite(chi) if excluded is None else np.isfinite(chi) & ~excluded(index, lease)
+            finite = chi[keep]
             if finite.size:
                 low, high = min(low, float(finite.min())), max(high, float(finite.max()))
         finally:
@@ -830,10 +832,12 @@ def _scout_chi_range(provider, frame_inputs, cancel_token):
     return (low, high) if low < high else (low - 0.5, high + 0.5)
 
 
-def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token):
-    """Full geometry extent over every selected angle, without image rereads."""
+def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded=None):
+    """Full geometry extent over every selected angle, without image rereads; a corrected Stitch's
+    ``excluded(index, lease)`` leaves each frame's static mask and horizon out (GI-CORRECTIONS-1222 T5: the Auto
+    bounds span what its histograms admit, at every frame)."""
     low, high = math.inf, -math.inf
-    for _label, del_value, nu_value, _monitor in frame_inputs:
+    for index, (_label, del_value, nu_value, _monitor) in enumerate(frame_inputs):
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
         lease = provider.frame(nu=nu_value, del_=del_value)
@@ -842,11 +846,19 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
             values = _radial_coordinates(lease.q_magnitude(), unit, wavelength_A)
             if not np.isfinite(values).all():
                 raise XuStitchScienceRefused("STITCH_Q_GRID_INVALID", "nonfinite detector coordinates")
+            if excluded is not None:
+                values = values[~excluded(index, lease)]
+                if not values.size:
+                    continue
             low = min(low, float(values.min()))
             high = max(high, float(values.max()))
         finally:
             values = None
             lease.release()
+    if excluded is not None and not low <= high:
+        raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
+                                     "no pixel of the corrected Stitch is admitted at any of its frames: check the "
+                                     "incidence, the masks and the windows")
     return low, high
 
 
@@ -1152,7 +1164,7 @@ def _xu_frame_histograms(
     return d_signal, d_normalization, d_count, d_total, gi_histograms, map_histograms
 
 
-def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token):
+def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excluded=None):
     """Both GI coordinates' ranges, as the pyFAI kernel resolves them (``multi._gi_bins``): each its
     own range, else its full geometry extent inside the other's range over every selected frame (one
     pass); a cut is binned over its own and windowed by the other's."""
@@ -1162,15 +1174,16 @@ def _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token):
     if not scouted:
         return bins
     low, high = dict.fromkeys(scouted, math.inf), dict.fromkeys(scouted, -math.inf)
-    for (_label, del_value, nu_value, _monitor), normal, axis in zip(frame_inputs, normals, axes):
+    for index, ((_label, del_value, nu_value, _monitor), normal, axis) in enumerate(zip(frame_inputs, normals, axes)):
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
         lease = provider.frame(nu=nu_value, del_=del_value)
         try:
             q_ip, q_oop = lease.gi_coordinates(normal, axis)
+            left_out = None if excluded is None else excluded(index, lease)
             for cut in scouted:
                 values, other = (q_ip, q_oop) if cut == "q_ip" else (q_oop, q_ip)
-                inside = np.isfinite(values)
+                inside = np.isfinite(values) if left_out is None else np.isfinite(values) & ~left_out
                 window = gi.window(cut)
                 if window is not None:
                     inside &= (other >= window[0]) & (other <= window[1])
@@ -1721,10 +1734,22 @@ def run_xu_hist_stitch_1d(
             polarization = (float(polarization_factor), geometry.projection.runtime_xu_wavelength_A,
                             *_polarization_axes(asset))
         allocated = None if preview is None else preview.bounds
+        excluded = None
+        if gi is not None and getattr(gi, "corrections", None) is not None:
+            from xrd_tools.corrections.grazing import exit_angles_from_rays, gi_horizon
+            xu_wavelength = float(geometry.projection.runtime_xu_wavelength_A)
+
+            def excluded(index, lease):
+                """A corrected frame's pixels its histograms leave out (T5): the geometric mask and its horizon."""
+                out = np.array(geometric_mask, dtype=bool)
+                if gi.corrections.needs_exit_angles:
+                    out |= gi_horizon(exit_angles_from_rays(lease.scattered_rays(xu_wavelength, _SURFACE_BEAM),
+                                                            normals[index]))
+                return out
         profile_axis = "radial" if map_grid is None else "profile_radial"
         bounds = (allocated[profile_axis] if allocated is not None else
                   radial_range if radial_range is not None else
-                  _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token))
+                  _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded))
         footprint = {profile_axis: bounds}
         automatic = {profile_axis} if radial_range is None else set()
         q_edges = np.linspace(*bounds, npt + 1, dtype=np.float64)
@@ -1744,10 +1769,11 @@ def run_xu_hist_stitch_1d(
                 map_bounds, chi_range = allocated["radial"], allocated["azimuthal"]
             else:
                 chi_range = (map_grid[2] if map_grid[2] is not None else
-                             _scout_chi_range(provider, frame_inputs, cancel_token))
+                             _scout_chi_range(provider, frame_inputs, cancel_token, excluded))
                 map_bounds = (bounds if map_shares_profile else
                               map_radial_range if map_radial_range is not None else
-                              _scout_radial_range(provider, frame_inputs, map_unit, wavelength_A, cancel_token))
+                              _scout_radial_range(provider, frame_inputs, map_unit, wavelength_A, cancel_token,
+                                                  excluded))
             footprint.update(radial=map_bounds, azimuthal=chi_range)
             if (radial_range if map_shares_profile else map_radial_range) is None:
                 automatic.add("radial")
@@ -1766,7 +1792,7 @@ def run_xu_hist_stitch_1d(
                 raise XuStitchScienceRefused("XU_GI_FRAME_UNSUPPORTED", "GI takes psic's SURFACE frame")
             axes = [gi.in_plane_axis(normal) for normal in normals]
             gi_bins = ({cut: allocated[cut] for cut in GI_CUTS} if allocated is not None else
-                       _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token))
+                       _scout_gi_bins(provider, frame_inputs, normals, axes, gi, cancel_token, excluded))
             footprint.update(gi_bins)
             automatic.update(cut for cut in gi_bins if gi.bins(cut) is None)
             gi_edges = {cut: np.linspace(*gi_bins[cut], npt + 1, dtype=np.float64) for cut in gi.cuts}

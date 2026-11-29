@@ -378,7 +378,7 @@ def test_t2b_the_headless_histogram_applies_int_s_terms_at_the_pose_projection_n
         assert np.array_equal(np.isnan(q), terms.horizon)
 
 
-def _xu_two_frames(tmp_path, transferred, spec, captured):
+def _xu_two_frames(tmp_path, transferred, spec, captured, radial_range=(0.1, 3.0)):
     """A two-frame XU GI Stitch 1D (unequal monitors, incidences and a tilted chi), each frame's histogram arrays and
     its lease's lab q captured."""
     import numpy as np
@@ -412,7 +412,7 @@ def _xu_two_frames(tmp_path, transferred, spec, captured):
         gi = StitchGI(("q_oop",), incidence_motor="eta", tilt_motor="chi", corrections=spec, oop_range=(0.0, 1.5),
                       ip_range=(-4.0, 4.0))
         return xu_stitch.run_xu_hist_stitch_1d(_receipt(tmp_path, transferred[0]), Source(), frame_indices=(1, 2),
-                                               npt=48, radial_range=(0.1, 3.0), monitor_key="mon", gi=gi,
+                                               npt=48, radial_range=radial_range, monitor_key="mon", gi=gi,
                                                max_frame_bytes=8 * 1024 * 1024, allow_extrapolation=True), poses
     finally:
         xu_stitch._xu_frame_histograms, xu_stitch.XuPowderQFrameLease.q_magnitude = histograms, magnitude
@@ -741,3 +741,39 @@ def test_t5_native_stop_between_scouted_frames_and_a_named_refusal_when_nothing_
     with pytest.raises(ValueError, match="no pixel of the corrected Stitch is admitted"):
         _resolve_streaming_ranges(series.__iter__, 3, unit="q_A^-1", radial_range=None, azimuth_range=(-60, 60),
                                   excluded=lambda index, integrator: np.ones(integrator.detector.shape, dtype=bool))
+
+
+def test_t5_xu_corrected_auto_bounds_span_the_admitted_pixels_of_every_frame(tmp_path):
+    """F (T5, XU's radial scout): a corrected XU Stitch's Auto I(q) range is the extent of |q| over each frame's
+    admitted pixels (its valid pixels above the horizon from the lease's own rays and an independent circle normal),
+    where the uncorrected one spans every valid pixel (P)."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import _record
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    plain_captured, corrected_captured = {}, {}
+    plain, _ = _xu_two_frames(tmp_path / "plain", transferred, None, plain_captured, radial_range=None)
+    corrected, poses = _xu_two_frames(tmp_path / "corrected", transferred, _acquisition_spec(), corrected_captured,
+                                      radial_range=None)
+    admitted, every = [], []
+    for frame, before in enumerate(plain_captured["arrays"]):
+        q = corrected_captured["q"][-2 + frame]  # the frames' own leases (the scouts' come first)
+        magnitude = np.sqrt(q[0] ** 2 + q[1] ** 2 + q[2] ** 2)
+        ok = np.isfinite(magnitude) & (magnitude > 0)
+        k0 = float(np.median((magnitude[ok] ** 2) / (-2.0 * q[1][ok])))
+        rays = np.stack((q[0] / k0, 1.0 + q[1] / k0, q[2] / k0), axis=-1)
+        normal = _circle_normal(0.0, poses[frame + 1][2], 90.6, 0.0)
+        exit_angle = np.arcsin(np.clip((rays / np.linalg.norm(rays, axis=-1, keepdims=True)) @ normal, -1, 1))
+        keep = before["valid"] & (exit_angle > 0) & (exit_angle < np.pi / 2)
+        admitted.append(before["q"][keep])
+        every.append(before["q"][before["valid"]])
+
+    def edges(result):
+        radial = np.asarray(result.payload.radial, dtype=float)
+        step = (radial[-1] - radial[0]) / (len(radial) - 1)
+        return radial[0] - step / 2, radial[-1] + step / 2
+    admitted, every = np.concatenate(admitted), np.concatenate(every)
+    np.testing.assert_allclose(edges(corrected), (admitted.min(), admitted.max()), rtol=1e-9, atol=0)
+    np.testing.assert_allclose(edges(plain), (every.min(), every.max()), rtol=1e-9, atol=0)
+    assert edges(plain)[0] < edges(corrected)[0] or edges(plain)[1] > edges(corrected)[1]
