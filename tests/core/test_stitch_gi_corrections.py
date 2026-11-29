@@ -1675,11 +1675,12 @@ def test_t1_a_corrected_gi_stitch_round_trips_through_the_notebook_replay_to_a_f
                                   read_frame_view(second, 1, mode_1d="q_total").intensity_1d)
 
 
-@pytest.fixture(scope="module")
-def _today_pair(tmp_path_factory):
-    """A calibration pair as today's calibration window makes it (`calibration_seed.rough_arm_record`, then
-    `xu_transfer.transfer_arm_to_xu`, as `tests/core/test_turned_detector._pair`): Pilatus300k, a camera keeping the
-    axes; its pyFAI record and its captured xrayutilities receipt."""
+@pytest.fixture(scope="module", params=("rough", "extended"))
+def _today_pair(tmp_path_factory, request):
+    """A calibration pair as today's calibration window makes it (`xu_transfer.transfer_arm_to_xu` of its arm, as
+    `tests/core/test_turned_detector._pair`): the rough arm (`calibration_seed.rough_arm_record`, Pilatus300k, a camera
+    keeping the axes) or a refined extended arm (`tests/core/test_xu_extended_arm._record`, its validation angles);
+    its pyFAI record and its captured xrayutilities receipt."""
     import json
 
     from xrd_tools.analysis.xu_stitch_calibration import (
@@ -1687,10 +1688,16 @@ def _today_pair(tmp_path_factory):
     )
     from xrd_tools.integrate.calibration_seed import rough_arm_record
     from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu
-    root = tmp_path_factory.mktemp("today_pair")
-    record = rough_arm_record(distance_m=1.0147173, detector="Pilatus300k", beam_px=(97.0, 243.0),
-                              wavelength_m=0.953724089788569e-10, camera=None)
-    asset, _transfer = transfer_arm_to_xu(record, validation_angles=[(0.0, 0.0), (12.0, 0.0), (25.0, 4.0)])
+    root = tmp_path_factory.mktemp(f"today_pair_{request.param}")
+    if request.param == "rough":
+        record = rough_arm_record(distance_m=1.0147173, detector="Pilatus300k", beam_px=(97.0, 243.0),
+                                  wavelength_m=0.953724089788569e-10, camera=None)
+        angles = [(0.0, 0.0), (12.0, 0.0), (25.0, 4.0)]
+    else:
+        from tests.core.test_stacked_arm_extension import ANGLES
+        from tests.core.test_xu_extended_arm import _record
+        record, angles = _record(), ANGLES
+    asset, _transfer = transfer_arm_to_xu(record, validation_angles=angles)
     (root / "cal.json").write_text(json.dumps(record), encoding="utf-8")
     (root / "cal.xu.json").write_bytes(_canonical_bytes(asset))
     return record, capture_xu_stitch_calibration(XuStitchCalibrationInput(root / "cal.xu.json"), project_root=root)
