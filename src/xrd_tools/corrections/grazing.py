@@ -1257,9 +1257,15 @@ def gi_frame_terms(
                         energy=energy, film=film, substrate=substrate, shape=tuple(shape), role=role)
 
 
+#: A physical incidence at or below this (radians) is zero for the factors that need it positive: a mounting whose
+#: Manual incidence its normal cannot carry reads a rounding residue (3e-19 rad measured), not an incidence.
+_ZERO_INCIDENCE_RAD = 1e-9
+
+
 def _check_incidence(spec: GICorrections, incidence: float) -> None:
-    """Refuse a physical incidence the spec's factors do not hold at."""
-    if (spec.needs_exit_angles or spec.footprint.model == "unbounded") and not (0.0 < incidence < np.pi / 2.0):
+    """Refuse a physical incidence the spec's factors do not hold at (a rounding residue of zero is zero)."""
+    if (spec.needs_exit_angles or spec.footprint.model == "unbounded") and not (
+            _ZERO_INCIDENCE_RAD < incidence < np.pi / 2.0):
         raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie strictly between 0 and "
                             "90 degrees for a GI correction")
     if spec.footprint.model == "finite" and not (0.0 <= incidence < np.pi / 2.0):

@@ -1968,3 +1968,29 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     plain = form(tmp_path / "plain", None)
     Path(plain.geometry_path).with_suffix(".xu.json").write_bytes(old)
     assert prepare_stitch_tool(plain).request is not None
+
+
+@pytest.mark.parametrize("orientation", (6, 7))
+def test_a_corrected_gi_frame_refuses_an_incidence_that_is_a_rounding_residue_of_zero(orientation):
+    """F: Stitch's Manual incidence is eta's turn, which a vertical-surface mounting's normal cannot carry: in sample
+    orientations 6 and 7 the physical incidence is a rounding residue (about 3e-19 rad) where 0.145 deg was typed. A
+    factor that needs a positive incidence (Fresnel with the unbounded footprint here) refuses it by name, as at zero,
+    instead of dividing by a footprint factor of order 1e18."""
+    import threading
+
+    import numpy as np
+    from xrd_tools.corrections.grazing import Footprint, GICorrections, gi_frame_terms_from_rays
+    from xrd_tools.corrections.optics import OpticalInputError, OpticalMaterial
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    beam = np.array((0.0, 1.0, 0.0))
+    gi = StitchGI(("q_ip", "q_oop"), incident_angle_deg=0.145, tilt_angle_deg=0.0, sample_orientation=orientation)
+    normal = gi.normal({})
+    residue = float(np.arcsin(-beam @ normal))
+    assert 0.0 < residue < 1e-15  # not zero, not an incidence
+    spec = GICorrections(film=OpticalMaterial(delta=7.0e-6, beta=4.0e-7, reference_energy_eV=12400.0),
+                         footprint=Footprint("unbounded"), fresnel=True)
+    rays = np.zeros((2, 2, 3))
+    rays[..., 1], rays[..., 2] = 1.0, 0.3
+    with pytest.raises(OpticalInputError, match="must lie strictly between 0 and 90 degrees"):
+        gi_frame_terms_from_rays(spec, rays, normal, beam, theta_deg=gi.pyfai_angles(normal)[0], tilt_deg=0.0,
+                                 energy_eV=12400.0, shape=(2, 2), geometry_lock=threading.Lock())
