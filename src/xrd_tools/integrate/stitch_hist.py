@@ -247,6 +247,54 @@ def pyfai_q_frames(
         yield q, chi, signal, w
 
 
+#: The inverse of pyFAI's EXIF sample-orientation map of detector (x, y) (``gid._oriented_detector_xy``).
+_UNORIENT = {
+    1: lambda a, b: (a, b), 2: lambda a, b: (-a, b), 3: lambda a, b: (-a, -b), 4: lambda a, b: (a, -b),
+    5: lambda a, b: (-b, -a), 6: lambda a, b: (b, -a), 7: lambda a, b: (b, a), 8: lambda a, b: (-b, a),
+}
+
+#: How Stitch's refracted pixels are placed, as its provenance records it (GI-CORRECTIONS-1222, R1).
+STITCH_REFRACTION_CONVENTION = (
+    "transmitted-transmitted refraction as Int's (grazing.GI_REFRACTION_CONVENTION); the measured q vector moved "
+    "along the sample normal by the change of its normal component; |q| and the detector chi from the moved vector "
+    "(pyFAI's own values at delta = beta = 0); pixels above the horizon only, in the scout and the accumulation")
+
+
+def refracted_stitch_q_chi(fi: Any, shape: tuple[int, int], q_oop_per_A: np.ndarray, q_per_A: np.ndarray,
+                           chi_deg: np.ndarray, *, theta_rad: float, tilt_rad: float, sample_orientation: int,
+                           delta: float, beta: float) -> tuple[np.ndarray, np.ndarray]:
+    """Stitch's refracted (|q|, detector chi) of each pixel above the horizon (DESIGN §3.5; R-a..R-d qualified).
+
+    The normal component of q moves by k0 [Re q1(ai) - sin ai + Re q1(af) - sin af] (the shared kernel; k0 from the
+    mapping wavelength, R-a; physical angles in sines, no floor, R-b; the exact passive root, R-d); the measured q
+    vector moves along the sample normal by that much, in pyFAI's lab frame, and |q| and the detector chi (R-c: the
+    existing convention, projected) are pyFAI's own values plus their change, so delta = beta = 0 returns them exactly.
+    Pixels at or below the horizon are the caller's to exclude."""
+    from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
+    k0 = 2.0 * np.pi / (float(fi.wavelength) * 1.0e10)  # per Angstrom, from the mapping wavelength
+    ct, st = float(np.cos(tilt_rad)), float(np.sin(tilt_rad))
+    si = float(np.sin(theta_rad)) * ct
+    sf = np.asarray(q_oop_per_A, dtype=np.float64) / k0 - si
+    shift = np.zeros(np.shape(sf), dtype=np.float64)
+    up = sf > 0.0
+    if np.any(up):
+        shift[up] = refracted_normal_sine(sf[up], delta, beta) - sf[up]
+    shift += float(refracted_normal_sine(si, delta, beta)) - si
+    shift *= k0
+    pos = fi.position_array(shape, corners=False)
+    x, y, z = pos[..., 2], pos[..., 1], pos[..., 0]
+    r = np.sqrt(x * x + y * y + z * z)
+    qx, qy, qz = k0 * x / r, k0 * y / r, k0 * (z / r - 1.0)
+    n_x, n_y = _UNORIENT[int(sample_orientation)](-st, float(np.cos(theta_rad)) * ct)  # the normal on the detector
+    n_z = -float(np.sin(theta_rad)) * ct
+    mx, my, mz = qx + shift * n_x, qy + shift * n_y, qz + shift * n_z
+    q_new = np.asarray(q_per_A, dtype=np.float64) + (np.sqrt(mx * mx + my * my + mz * mz)
+                                                       - np.sqrt(qx * qx + qy * qy + qz * qz))
+    turn = np.arctan2(qx * my - qy * mx, qx * mx + qy * my)  # the azimuth's change, never wrapped
+    chi_new = np.asarray(chi_deg, dtype=np.float64) + np.degrees(turn)
+    return q_new, chi_new
+
+
 def _as_fiber(ai: Any) -> Any:
     """Promote a pyFAI integrator to a ``FiberIntegrator`` with the same geometry.
 
@@ -353,9 +401,18 @@ def pyfai_gi_q_frames(
         w = w * gi.gi_normalization(incident_angle_deg=float(inc[i]), alpha_f_rad=af)
         if mask is not None:
             w = np.where(np.asarray(mask, dtype=bool), 0.0, w)
-        if getattr(gi, "refraction", False):
-            q = gi.refract_q(incident_angle_deg=float(inc[i]), alpha_f_rad=af,
-                             q_total=q, q_z=q_oop)
+        refraction = bool(getattr(gi, "refraction", False))
+        if refraction or getattr(gi, "fresnel", False) or getattr(gi, "absorption", False):
+            # GI-CORRECTIONS-1222 (R1): a pixel at or below the horizon (its physical exit sine) enters neither the
+            # accumulation nor the automatic range scout
+            horizon = ~(np.asarray(q_oop, dtype=float) / (2.0 * np.pi / (float(fi.wavelength) * 1.0e10))
+                        - np.sin(air) * np.cos(tilt_rad) > 0.0)
+            if refraction:
+                film = gi.optical_constants_at(gi.energy_eV)
+                q, chi = refracted_stitch_q_chi(fi, shape, q_oop, q, chi, theta_rad=air, tilt_rad=tilt_rad,
+                                                sample_orientation=so, delta=float(film.delta),
+                                                beta=float(film.beta))
+            q, chi, w = (np.where(horizon, np.nan, value) for value in (q, chi, w))
         signal = np.asarray(img, dtype=float)
         if mon is not None:
             signal = signal / mon

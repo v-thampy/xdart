@@ -169,10 +169,13 @@ class TestGIProvider:
             [_ring(0)], [_ai()], gi=gi, incident_angles_deg=[0.3],
         ))
         q, chi, signal, weight = frame
-        assert all(np.all(np.isfinite(value)) for value in (q, chi, signal))
-        # GI-CORRECTIONS-1222: pixels at or below the horizon are left out (NaN weight), never floored
-        assert np.all(np.isfinite(weight) | np.isnan(weight)) and np.all(weight[np.isfinite(weight)] > 0)
-        assert np.isfinite(weight).any()
+        # GI-CORRECTIONS-1222: pixels at or below the horizon are left out, never floored: no weight, and (R1) no q or
+        # chi, so they enter neither the accumulation nor the automatic range scout
+        kept = np.isfinite(weight)
+        assert np.all(np.isfinite(signal)) and np.all(np.isnan(weight[~kept])) and np.all(weight[kept] > 0)
+        assert np.all(np.isfinite(q[kept])) and np.all(np.isfinite(chi[kept]))
+        assert np.all(np.isnan(q[~kept])) and np.all(np.isnan(chi[~kept]))
+        assert kept.any() and not kept.all()
         assert "qoop_A^-1" in requested
     def test_gi_all_off_equals_plain_provider(self):
         """A GICorrectionStack with every factor off (incl. refraction) must yield a
@@ -223,9 +226,11 @@ class TestGIProvider:
                                           incident_angles_deg=[0.3]))   # physical αi
         q_off, *_ = next(pyfai_gi_q_frames([img], [ai], gi=off,
                                            incident_angles_deg=[0.3]))
-        assert not np.allclose(q_on, q_plain)              # refraction is applied
+        admitted = np.isfinite(q_on)  # GI-CORRECTIONS-1222 (R1): pixels at or below the horizon carry no q
+        assert admitted.any() and not admitted.all()
+        assert not np.allclose(q_on[admitted], np.asarray(q_plain)[admitted])  # refraction is applied
         np.testing.assert_allclose(q_off, q_plain)         # off ⇒ untouched
-        assert np.all(np.isfinite(q_on)) and np.all(q_on >= 0.0)
+        assert np.all(q_on[admitted] >= 0.0)
 
     def test_bad_incident_angle_count_raises(self):
         pytest.importorskip("xrayutilities")

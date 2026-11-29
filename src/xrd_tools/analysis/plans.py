@@ -252,6 +252,11 @@ class StitchPlan:
                 wavelength_m=_stitch_plan_wavelength_m(self),
             ),
         }
+        if self.gi is not None and getattr(self.gi.corrections, "refraction", False):
+            # GI-CORRECTIONS-1222: how this Stitch placed refracted pixels (a result before it used refract_q's
+            # approximate form, R-a..R-d)
+            from xrd_tools.integrate.stitch_hist import STITCH_REFRACTION_CONVENTION  # noqa: PLC0415
+            prov["gi_refraction_convention"] = STITCH_REFRACTION_CONVENTION
         diff = self.diffractometer
         if self.conditioning is not None:
             prov["conditioning"] = self.conditioning.to_dict()
