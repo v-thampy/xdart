@@ -6,9 +6,18 @@ headless module does not select a Qt binding through pyFAI.
 
 from pyFAI.integrator.fiber import FiberIntegrator
 
+from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+
 
 class _XrdToolsFiberIntegrator(FiberIntegrator):
-    """Preserve full geometry reset without forced process-wide GC."""
+    """Apply the shared pyFAI geometry and reset policies to the GI producer."""
+
+    def center_array(self, shape=None, unit="2th_deg", scale=True):
+        # The full-χ radial fast path asks for centers inside integrate1d.
+        # A cold center evaluates a shared NumExpr expression; the subsequent
+        # histogram engine stays outside the lock.
+        with PYFAI_NUMEXPR_LOCK:
+            return super().center_array(shape, unit, scale)
 
     def reset(self, collect_garbage: bool = True) -> None:
         # ``collect_garbage`` is intentionally ignored for this project-owned

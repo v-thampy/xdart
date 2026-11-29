@@ -302,6 +302,25 @@ def test_i10_faults_on_ineligible_pixels_do_not_refuse_an_optical_run(excluded_b
     _assert_same(corrected, reference, rtol=0.0)
 
 
+def test_i3_cold_radial_gi_geometry_uses_the_shared_numexpr_lock(monkeypatch):
+    from pyFAI.units import to_unit
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+
+    unit = to_unit("q_A^-1")
+    equation = unit.equation
+    entered = []
+
+    def checked_equation(*args):
+        assert PYFAI_NUMEXPR_LOCK._is_owned()
+        entered.append(True)
+        return equation(*args)
+
+    monkeypatch.setattr(unit, "equation", checked_equation)
+    plan = replace(_plan("q_total", gi_corrections=_spec()), integration_2d=None)
+    assert _reduced(plan, _scan((0.25,)))[0].result_1d is not None
+    assert entered
+
+
 # ---------------------------------------------------------------------------- I11: the headless adapter
 
 def test_i11_legacy_stack_uses_the_shared_model():
