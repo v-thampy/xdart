@@ -237,10 +237,10 @@ def test_the_facts_land_with_their_data_rows_when_a_run_is_cancelled(tmp_path):
 
 # ---------------------------------------------------------------------------- not yet in Int: refused, never silent
 
-def test_int_refuses_refraction_and_the_specular_check_until_their_stages():
-    for spec, word in ((_spec(refraction=True), "refraction"), (_spec(specular_check=True), "specular")):
-        with pytest.raises(ValueError, match=word):
-            run_reduction(_plan(spec), _scan(THETAS[:1]), executor=1)
+def test_int_refuses_the_specular_check_until_its_stage():
+    """Refraction is Int's since stage 4 (``test_gi_refraction``); the specular check refuses until stage 5."""
+    with pytest.raises(ValueError, match="specular"):
+        run_reduction(_plan(_spec(specular_check=True)), _scan(THETAS[:1]), executor=1)
 
 
 # ---------------------------------------------------------------------------- I6's dropped-mode half (no refraction)

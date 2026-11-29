@@ -446,6 +446,29 @@ def sample_normal(theta_rad: float, tilt_rad: float) -> np.ndarray:
     return np.array((-np.sin(theta) * np.cos(tilt), -np.sin(tilt), np.cos(theta) * np.cos(tilt)))
 
 
+#: The refracted coordinates (DESIGN §3.5), as the record states them.
+GI_REFRACTION_CONVENTION = (
+    "transmitted-transmitted: q_oop' = q_oop + k0 [Re q1(ai) - sin ai + Re q1(af) - sin af], "
+    "q1(a) = sqrt(sin^2 a - 2 delta + 2i beta) of the film, k0 from the frame's mapping wavelength, physical angles; "
+    "q_ip kept; |q|' and chi_GI' from q_ip and q_oop'; only pixels above the horizon")
+
+
+def refracted_normal_sine(s: np.ndarray | float, delta: float, beta: float) -> np.ndarray:
+    """Re q1 for sin(alpha) = s in a film of index 1 - delta + i beta: the real part of the passive root
+    sqrt(s^2 - 2 delta + 2i beta) (the field core's q), in real arithmetic. With a = s^2 - 2 delta and b = 2 beta it is
+    sqrt((|a + ib| + a) / 2), or b / sqrt(2 (|a + ib| - a)) when a < 0 (no cancellation); for delta = beta = 0 and
+    s >= 0 it returns s exactly. It is below s exactly when beta^2 < 2 delta s^2."""
+    s = np.asarray(s, dtype=np.float64)
+    a = s * s - 2.0 * float(delta)
+    b = 2.0 * float(beta)
+    h = np.hypot(a, b)
+    out = np.sqrt((h + a) * 0.5)
+    below = a < 0.0
+    if np.any(below):
+        out = np.where(below, b / np.sqrt(2.0 * np.where(below, h - a, 1.0)), out)
+    return out
+
+
 def physical_incidence(theta_rad: float, tilt_rad: float) -> float:
     """The physical incidence asin(sin theta cos tilt) of a fiber pose (theta and tilt in radians)."""
     return float(np.arcsin(np.sin(float(theta_rad)) * np.cos(float(tilt_rad))))
@@ -1175,10 +1198,8 @@ def gi_frame_terms(
     """
     from xrd_tools.corrections.optics import optical_constants  # noqa: PLC0415
 
-    # GI-CORRECTIONS-1222: Int applies refraction (stage 4) and the specular check (stage 5) only when they land;
-    # until then it refuses either rather than reducing as if it were off
-    if spec.refraction:
-        raise _optics_error("Int cannot apply the refraction correction yet; turn Refraction off in Advanced")
+    # GI-CORRECTIONS-1222: Int runs the specular check (stage 5) only when it lands; until then it refuses it rather
+    # than reducing as if it were off
     if spec.specular_check:
         raise _optics_error("Int cannot run the specular check yet; turn the specular check off in Advanced")
     theta = float(np.radians(float(theta_deg)))
@@ -1278,6 +1299,8 @@ __all__ = [
     "GICorrections",
     "GIFrameTerms",
     "GI_CORRECTIONS_SCHEMA",
+    "GI_REFRACTION_CONVENTION",
+    "refracted_normal_sine",
     "GI_CORRECTIONS_VERSION",
     "GI_DEPTH_CRITERION",
     "GI_FIELD_MODEL",

@@ -120,9 +120,12 @@ def gi_record_header(spec: Any, gi: Any) -> dict[str, Any]:
         GI_DEPTH_CRITERION,
         GI_FIELD_MODEL,
         GI_HORIZON_POLICY,
+        GI_REFRACTION_CONVENTION,
     )
     conventions = {"pose": GI_RECORD_CONVENTIONS_TEXT, "sample_orientation": int(gi.sample_orientation),
                    "tilt_deg": float(gi.tilt_angle), "exit_angle_convention": str(gi.gi_exit_angle_convention)}
+    if spec.refraction:  # the coordinates a refracted output was binned on (DESIGN §3.5)
+        conventions["refraction"] = GI_REFRACTION_CONVENTION
     return {
         "schema": GI_RECORD_SCHEMA, "version": GI_RECORD_VERSION, "spec": _canonical(spec.to_dict()),
         "model": GI_FIELD_MODEL, "depth_criterion": GI_DEPTH_CRITERION, "horizon_policy": GI_HORIZON_POLICY,
@@ -149,9 +152,13 @@ def gi_record_row(facts: Mapping[str, Any]) -> dict[str, float | int]:
     }
 
 
+#: The coordinates an output was binned on: measured, refracted, or measured with refraction on and the reason.
+GI_COORDINATES = ("measured", "refracted", "refraction does not change q_ip", "measured angles; refraction not applied")
+
+
 def applied_state_text(applied: Mapping[str, Any], spec: Any) -> str:
     """One output's applied state as canonical text: each factor applied, disabled (off in the spec) or inapplicable
-    (on, but not to this output), and the spec it describes."""
+    (on, but not to this output), the coordinates it was binned on, and the spec it describes."""
     def state(on: bool, done: bool) -> str:
         return "applied" if done else "inapplicable" if on else "disabled"
     footprint = spec.footprint.model != "off"
@@ -162,6 +169,7 @@ def applied_state_text(applied: Mapping[str, Any], spec: Any) -> str:
         "absorption": state(spec.absorption, bool(applied["absorption"])),
         "refraction": state(spec.refraction, bool(applied["refraction"])),
         "horizon": "applied" if applied["horizon_excluded"] else "disabled",
+        "coordinates": str(applied["coordinates"]),
     })
 
 
@@ -177,11 +185,12 @@ def read_applied_state(group: Any) -> dict[str, Any] | None:
         value = json.loads(text)
     except json.JSONDecodeError as error:
         raise GIRecordError(f"{group.name} applied GI state is malformed") from error
-    keys = {"schema", "version", "spec_digest", "footprint", "fresnel", "absorption", "refraction", "horizon"}
+    keys = {"schema", "version", "spec_digest", "footprint", "fresnel", "absorption", "refraction", "horizon",
+            "coordinates"}
     if (type(value) is not dict or set(value) != keys or value["schema"] != GI_APPLIED_SCHEMA
             or value["version"] != GI_APPLIED_VERSION or _canonical(value) != text
             or any(value[name] not in _STATES for name in ("footprint", "fresnel", "absorption", "refraction"))
-            or value["horizon"] not in {"applied", "disabled"}):
+            or value["horizon"] not in {"applied", "disabled"} or value["coordinates"] not in GI_COORDINATES):
         raise GIRecordError(f"{group.name} applied GI state is malformed")
     return value
 

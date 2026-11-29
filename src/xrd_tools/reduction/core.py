@@ -7062,7 +7062,8 @@ def _reduce_frame(
                     else _frame_gi_terms(integrators, gi_spec, fi, incident_angle, plan.gi, image.shape,
                                          energy_eV=_frame_admitted_energy_eV(integrators, plan, frame.index)))
         gi_applied: dict[str, dict] = {}
-        mask_1d, flat_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(gi_terms, gi_spec, mask, plan.flat, integrators)
+        mask_1d, flat_1d, footprint_1d, gi_applied["1d"] = _gi_dispatch(
+            gi_terms, gi_spec, mask, plan.flat, integrators, mode=plan.gi.mode_1d)
         r1d = (
             _run_gi_1d(
                 image,
@@ -7076,13 +7077,15 @@ def _reduce_frame(
                 flat=flat_1d,
                 dark=plan.dark,
                 footprint_factor=footprint_1d,
+                refraction=_gi_refraction(gi_terms, gi_spec, plan.gi.mode_1d),
             )
             if plan.integration_1d is not None else None
         )
         if support_capture is not None and r1d is not None:
             angular_support_1d = _gi_frame_support(
                 support_capture, fi, mask_1d, plan, p1_frame, incident_angle, r1d, grouped, cancel_token)
-        mask_2d, flat_2d, footprint_2d, gi_applied["2d"] = _gi_dispatch(gi_terms, gi_spec, mask, plan.flat, integrators)
+        mask_2d, flat_2d, footprint_2d, gi_applied["2d"] = _gi_dispatch(
+            gi_terms, gi_spec, mask, plan.flat, integrators, mode=plan.gi.mode_2d)
         r2d = (
             _run_gi_2d(
                 image,
@@ -7096,6 +7099,7 @@ def _reduce_frame(
                 flat=flat_2d,
                 dark=plan.dark,
                 footprint_factor=footprint_2d,
+                refraction=_gi_refraction(gi_terms, gi_spec, plan.gi.mode_2d),
             )
             if plan.integration_2d is not None else None
         )
@@ -7104,7 +7108,7 @@ def _reduce_frame(
             if extra_results_2d is None:
                 extra_results_2d = {}
             mask_c, flat_c, footprint_c, gi_applied[f"2d:{companion}"] = _gi_dispatch(
-                gi_terms, gi_spec, mask, plan.flat, integrators)
+                gi_terms, gi_spec, mask, plan.flat, integrators, mode=single.gi.mode_2d)
             extra_results_2d[companion] = _run_gi_2d(
                 image,
                 fi,
@@ -7117,6 +7121,7 @@ def _reduce_frame(
                 flat=flat_c,
                 dark=plan.dark,
                 footprint_factor=footprint_c,
+                refraction=_gi_refraction(gi_terms, gi_spec, single.gi.mode_2d),
             )
         if gi_terms is not None:
             produced = {"1d": r1d is not None, "2d": r2d is not None}
@@ -7769,16 +7774,33 @@ def _frame_gi_composed_flat(integrators: Any, terms: Any, user_flat: np.ndarray 
     return flat, corrected_weight_faults(user_flat, flat)
 
 
+#: The GI outputs refraction moves (DESIGN §3.5): q_oop, |q| and chi_GI; q_ip and the measured exit angles stay.
+_REFRACTED_MODES = frozenset({"q_oop", "q_total", "chi_gi", "qip_qoop", "q_chi"})
+#: Why a GI output under refraction is not refracted, as its applied state records it.
+_UNREFRACTED_NOTES = {"q_ip": "refraction does not change q_ip",
+                      "exit_angle": "measured angles; refraction not applied",
+                      "exit_angles": "measured angles; refraction not applied"}
+
+
+def _gi_refraction(terms: Any, spec: Any, mode: Any) -> tuple[float, float] | None:
+    """The film's (delta, beta) at the frame's energy when this output is refracted, else None."""
+    if terms is None or spec is None or not spec.refraction or str(getattr(mode, "value", mode)) not in _REFRACTED_MODES:
+        return None
+    return float(terms.film.delta), float(terms.film.beta)
+
+
 def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, user_flat: np.ndarray | None,
-                 integrators: Any, *, refracted: bool = False) -> tuple[np.ndarray | None, np.ndarray | None, float, dict]:
+                 integrators: Any, *, mode: Any = None) -> tuple[np.ndarray | None, np.ndarray | None, float, dict]:
     """One GI output's (mask, flat, footprint factor, applied state) under the Run's corrections.
 
     With an optical factor the horizon joins this output's mask and G joins a transient flat (the user flat x G);
-    with refraction alone only a refracted output takes the horizon. The footprint scales the producer's
-    normalization. The user flat, its cutoff mask and the monitor are never modified.
+    with refraction alone only a refracted output (``mode`` one refraction moves) takes the horizon. The footprint
+    scales the producer's normalization. The user flat, its cutoff mask and the monitor are never modified.
     """
     if terms is None:
         return base_mask, user_flat, 1.0, {}
+    name = str(getattr(mode, "value", mode))
+    refracted = bool(spec.refraction) and name in _REFRACTED_MODES
     mask, flat = base_mask, user_flat
     horizon = spec.optical or (spec.refraction and refracted)
     if horizon and terms.horizon is not None:
@@ -7787,8 +7809,10 @@ def _gi_dispatch(terms: Any, spec: Any, base_mask: np.ndarray | None, user_flat:
         flat, faults = _frame_gi_composed_flat(integrators, terms, user_flat)
         if np.any(faults & ~mask):
             raise ValueError("a GI correction weight is nonpositive or not finite on an admitted pixel")
+    coordinates = ("refracted" if refracted else _UNREFRACTED_NOTES.get(name, "measured") if spec.refraction
+                   else "measured")
     applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
-               "refraction": bool(spec.refraction and refracted), "horizon_excluded": bool(horizon)}
+               "refraction": refracted, "horizon_excluded": bool(horizon), "coordinates": coordinates}
     return mask, flat, float(terms.footprint_factor), applied
 
 
@@ -7855,6 +7879,7 @@ def _run_gi_1d(
     flat: np.ndarray | None = None,
     dark: np.ndarray | None = None,
     footprint_factor: float = 1.0,
+    refraction: tuple[float, float] | None = None,
 ) -> IntegrationResult1D:
     extra = _gi_footprint_normalized(_gi_plan_extra(plan, normalization_factor), footprint_factor)
     for name, value in (("flat", flat), ("dark", dark)):
@@ -7889,6 +7914,7 @@ def _run_gi_1d(
             unit="qoop_A^-1",
             npt_oop=npt_oop,
             vertical_integration=True,
+            refraction=refraction,
             **common,
             **extra,
         )
@@ -7908,6 +7934,7 @@ def _run_gi_1d(
             image,
             fi,
             npt_q=npt_oop,
+            refraction=refraction,
             **common,
             **extra,
         )
@@ -7915,6 +7942,7 @@ def _run_gi_1d(
         image,
         fi,
         unit=plan.unit,
+        refraction=refraction,
         **common,
         **extra,
     )
@@ -7932,6 +7960,7 @@ def _run_gi_2d(
     flat: np.ndarray | None = None,
     dark: np.ndarray | None = None,
     footprint_factor: float = 1.0,
+    refraction: tuple[float, float] | None = None,
 ) -> IntegrationResult2D:
     extra = _gi_footprint_normalized(_gi_plan_extra(plan, normalization_factor), footprint_factor)
     for name, value in (("flat", flat), ("dark", dark)):
@@ -7965,6 +7994,7 @@ def _run_gi_2d(
             unit=plan.unit,
             radial_range=plan.radial_range,
             azimuth_range=plan.azimuth_range,
+            refraction=refraction,
             **common,
             **extra,
         )
@@ -7985,6 +8015,7 @@ def _run_gi_2d(
         unit=_qip_qoop_unit(plan.unit),
         radial_range=x_range,
         azimuth_range=y_range,
+        refraction=refraction,
         **common,
         **extra,
     )

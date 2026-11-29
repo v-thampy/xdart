@@ -36,7 +36,7 @@ transpose to ``(npt_ip, npt_oop) = (npt_rad, npt_azim)`` so that
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -297,6 +297,109 @@ def _xdart_exit_angle_units(
     return horizontal, vertical
 
 
+class RefractedUnits(NamedTuple):
+    """One film's private refracted fiber units (DESIGN §3.5)."""
+
+    q_oop: Any
+    q_total: Any
+    chi_gi: Any
+
+
+#: Pixels per block of the refraction shift's arithmetic (its temporaries stay a few MB whatever the detector).
+_REFRACTION_BLOCK_PIXELS = 1 << 18
+
+
+def _refraction_tag(delta: float, beta: float) -> str:
+    import hashlib  # noqa: PLC0415
+    return "r" + hashlib.sha256(repr((float(delta), float(beta))).encode("ascii")).hexdigest()[:16]
+
+
+def refracted_fiber_units(delta: float, beta: float, *, radial_unit: str = "A^-1",
+                          polar_degrees: bool = True) -> RefractedUnits:
+    """Private refracted FiberUnits for a film of index 1 - delta + i beta: q_oop', |q|' and chi_GI'.
+
+    Each is the stock unit's own array (pyFAI's evaluation, bit for bit) plus the refraction shift of its normal
+    component, k0 [Re q1(ai) - sin ai + Re q1(af) - sin af] with k0 from the mapping wavelength pyFAI passes; the
+    signed in-plane component is kept and |q|' and chi_GI' are formed from it and q_oop'. The shift is exactly zero for
+    delta = beta = 0, and zero below the horizon (those pixels are masked for a refracted output). The optics digest
+    sits before the units suffix, so it joins pyFAI's ``Unit.space`` cache key: two films never share an array.
+    """
+    from pyFAI.units import UnitFiber, get_unit_fiber  # noqa: PLC0415
+
+    from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
+    delta, beta = float(delta), float(beta)
+    tag = _refraction_tag(delta, beta)
+    suffix = "A^-1" if radial_unit == "A^-1" else "nm^-1"
+    q_scale = 0.1 if suffix == "A^-1" else 1.0
+
+    def stock(name, incident_angle, tilt_angle, sample_orientation):
+        return get_unit_fiber(name, incident_angle=float(incident_angle), tilt_angle=float(tilt_angle),
+                              sample_orientation=int(sample_orientation))
+
+    def shift_of(q_oop_nm, wavelength, incident_angle, tilt_angle):
+        k0 = 2.0 * np.pi / (float(wavelength) * 1.0e9)  # per nm, from the mapping wavelength
+        si = float(np.sin(incident_angle) * np.cos(tilt_angle))
+        sf = np.asarray(q_oop_nm, dtype=np.float64) / k0 - si
+        shift = np.zeros(np.shape(sf), dtype=np.float64)
+        up = sf > 0.0
+        if np.any(up):
+            shift[up] = refracted_normal_sine(sf[up], delta, beta) - sf[up]
+        shift += float(refracted_normal_sine(si, delta, beta)) - si
+        shift *= k0
+        return shift
+
+    def blocks(shape):
+        if not len(shape):
+            return (Ellipsis,)
+        rows = max(1, _REFRACTION_BLOCK_PIXELS // max(1, int(np.prod(shape[1:], dtype=np.int64))))
+        return (slice(start, start + rows) for start in range(0, shape[0], rows))
+
+    def eq_q_oop(x, y, z, wavelength=None, incident_angle=0.0, tilt_angle=0.0, sample_orientation=1):
+        out = np.array(stock("qoop_nm^-1", incident_angle, tilt_angle, sample_orientation).equation(
+            x, y, z, wavelength), dtype=np.float64)
+        for part in blocks(out.shape):
+            out[part] += shift_of(out[part], wavelength, incident_angle, tilt_angle)
+        return out
+
+    def from_parts(base_name, combine, x, y, z, wavelength, incident_angle, tilt_angle, sample_orientation):
+        out = np.array(stock(base_name, incident_angle, tilt_angle, sample_orientation).equation(
+            x, y, z, wavelength), dtype=np.float64)
+        q_oop = stock("qoop_nm^-1", incident_angle, tilt_angle, sample_orientation)
+        q_ip = stock("qip_nm^-1", incident_angle, tilt_angle, sample_orientation)
+        for part in blocks(out.shape):
+            xs, ys, zs = (np.asarray(v)[part] for v in (x, y, z))
+            oop = np.asarray(q_oop.equation(xs, ys, zs, wavelength), dtype=np.float64)
+            ip = np.asarray(q_ip.equation(xs, ys, zs, wavelength), dtype=np.float64)
+            out[part] += combine(ip, oop + shift_of(oop, wavelength, incident_angle, tilt_angle)) - combine(ip, oop)
+        return out
+
+    def eq_q_total(x, y, z, wavelength=None, incident_angle=0.0, tilt_angle=0.0, sample_orientation=1):
+        return from_parts("qtot_nm^-1", np.hypot, x, y, z, wavelength, incident_angle, tilt_angle, sample_orientation)
+
+    def eq_chi_gi(x, y, z, wavelength=None, incident_angle=0.0, tilt_angle=0.0, sample_orientation=1):
+        return from_parts("chigi_rad", np.arctan2, x, y, z, wavelength, incident_angle, tilt_angle,
+                          sample_orientation)
+
+    common = {"incident_angle": 0.0, "tilt_angle": 0.0, "sample_orientation": 1, "positive": False}
+    chi_suffix = "deg" if polar_degrees else "rad"
+    return RefractedUnits(
+        UnitFiber(f"qoop_{tag}_{suffix}", scale=q_scale, label=f"Refracted q_oop ({suffix})", equation=eq_q_oop,
+                  short_name="qoop", unit_symbol=suffix, **common),
+        UnitFiber(f"qtot_{tag}_{suffix}", scale=q_scale, label=f"Refracted |q| ({suffix})", equation=eq_q_total,
+                  short_name="qtot", unit_symbol=suffix, **common),
+        UnitFiber(f"chigi_{tag}_{chi_suffix}", scale=180.0 / np.pi if polar_degrees else 1.0,
+                  label=f"Refracted polar angle chi ({chi_suffix})", equation=eq_chi_gi, short_name="chigi",
+                  unit_symbol="degree" if polar_degrees else "rad", period=360.0 if polar_degrees else 2.0 * np.pi,
+                  **common),
+    )
+
+
+def _posed(unit: Any, incident_angle: float, tilt_angle: float, sample_orientation: int) -> Any:
+    unit.incident_angle, unit.tilt_angle, unit.sample_orientation = (
+        float(incident_angle), float(tilt_angle), int(sample_orientation))
+    return unit
+
+
 def _to_result_2d(result: Any, unit_fallback: str,
                   azim_unit_fallback: str = "qoop_A^-1") -> IntegrationResult2D:
     """Convert pyFAI grazing-incidence 2D result → ``IntegrationResult2D``.
@@ -455,8 +558,10 @@ def exact_window_mask(fi, shape, windows, incident_angle, tilt_angle, sample_ori
     from pyFAI.units import get_unit_fiber
     outside = np.zeros(shape, dtype=bool)
     for name, (low, high) in windows:
-        unit = get_unit_fiber(str(name), incident_angle=incident_angle, tilt_angle=tilt_angle,
-                              sample_orientation=sample_orientation, angle_unit="rad")
+        # a unit object (a refracted unit) is posed as given; a name is pyFAI's registered unit
+        unit = (get_unit_fiber(str(name), incident_angle=incident_angle, tilt_angle=tilt_angle,
+                               sample_orientation=sample_orientation, angle_unit="rad") if isinstance(name, str)
+                else _posed(name, incident_angle, tilt_angle, sample_orientation))
         fi.reset_integrator(unit.incident_angle, unit.tilt_angle, unit.sample_orientation)
         values = np.asarray(fi.array_from_unit(shape, "center", unit, scale=True))
         outside |= ~((values >= low) & (values <= high))
@@ -477,6 +582,7 @@ def integrate_gi_1d(
     tilt_angle: float | None = None,
     sample_orientation: int | None = None,
     vertical_integration: bool = True,
+    refraction: tuple[float, float] | None = None,
     **kwargs: Any,
 ) -> IntegrationResult1D:
     """
@@ -523,6 +629,11 @@ def integrate_gi_1d(
     inc, tilt, orient = _effective_gi_params(fi, incident_angle, tilt_angle, sample_orientation)
     unit_ip = kwargs.pop("unit_ip", _DEFAULT_UNIT_IP)
     _npt_oop = npt_oop if npt_oop is not None else npt
+    label = None
+    if refraction is not None and vertical_integration:
+        # GI-CORRECTIONS-1222: the q_oop profile on the film's refracted q_oop' (the window in q_ip is unchanged)
+        label = str(unit)
+        unit = refracted_fiber_units(*refraction, radial_unit="A^-1" if "A^-1" in label else "nm^-1").q_oop
 
     mask = mask_with_detector(fi, mask)   # geometric gaps: always-on
     # exactly the explicit window, as Stitch's GI cuts (deferred item 8, GI-WIN)
@@ -552,7 +663,7 @@ def integrate_gi_1d(
         radial=np.asarray(radial, dtype=float),
         intensity=_nan_empty_1d(result),
         sigma=np.asarray(sigma, dtype=float) if sigma is not None else None,
-        unit=_unit_str(result.unit),
+        unit=_unit_str(result.unit) if label is None else label,
     )
 
 
@@ -569,6 +680,7 @@ def integrate_gi_2d(
     incident_angle: float | None = None,
     tilt_angle: float | None = None,
     sample_orientation: int | None = None,
+    refraction: tuple[float, float] | None = None,
     **kwargs: Any,
 ) -> IntegrationResult2D:
     """
@@ -612,6 +724,11 @@ def integrate_gi_2d(
     """
     inc, tilt, orient = _effective_gi_params(fi, incident_angle, tilt_angle, sample_orientation)
     unit_oop = kwargs.pop("unit_oop", _DEFAULT_UNIT_OOP)
+    label = None
+    if refraction is not None:
+        # GI-CORRECTIONS-1222: the q_oop axis is the film's refracted q_oop' (q_ip is unchanged)
+        label = str(unit_oop)
+        unit_oop = refracted_fiber_units(*refraction, radial_unit="A^-1" if "A^-1" in label else "nm^-1").q_oop
 
     mask = mask_with_detector(fi, mask)   # geometric gaps: always-on
     result = fi.integrate2d_grazing_incidence(
@@ -629,7 +746,10 @@ def integrate_gi_2d(
         tilt_angle=tilt,
         **kwargs,
     )
-    return _to_result_2d(result, unit_fallback=unit)
+    converted = _to_result_2d(result, unit_fallback=unit)
+    if label is not None:
+        converted.azimuthal_unit = label  # the measured axis's label: a digest never reaches a saved unit
+    return converted
 
 
 def integrate_gi_polar(
@@ -645,6 +765,7 @@ def integrate_gi_polar(
     incident_angle: float | None = None,
     tilt_angle: float | None = None,
     sample_orientation: int | None = None,
+    refraction: tuple[float, float] | None = None,
     **kwargs: Any,
 ) -> IntegrationResult2D:
     """
@@ -691,6 +812,16 @@ def integrate_gi_polar(
                          min(float(azimuth_range[1]), 180.0))
 
     mask = mask_with_detector(fi, mask)   # geometric gaps: always-on
+    if refraction is not None:
+        # GI-CORRECTIONS-1222: the polar map on the film's refracted |q|' and chi_GI', as integrate2d_polar builds it
+        units = refracted_fiber_units(*refraction, radial_unit=radial_unit)
+        result = fi.integrate2d_fiber(
+            image, npt_ip=npt_rad, unit_ip=units.q_total, ip_range=radial_range, npt_oop=npt_azim,
+            unit_oop=units.chi_gi, oop_range=azimuth_range, sample_orientation=orient, method=method, mask=mask,
+            incident_angle=inc, tilt_angle=tilt, **kwargs)
+        converted = _to_result_2d(result, unit_fallback=f"qtot_{radial_unit}", azim_unit_fallback="chigi_deg")
+        converted.unit, converted.azimuthal_unit = f"qtot_{radial_unit}", "chigi_deg"
+        return converted
     result = fi.integrate2d_polar(
         polar_degrees=True,
         radial_unit=radial_unit,
@@ -822,6 +953,7 @@ def integrate_gi_polar_1d(
     incident_angle: float | None = None,
     tilt_angle: float | None = None,
     sample_orientation: int | None = None,
+    refraction: tuple[float, float] | None = None,
     **kwargs: Any,
 ) -> IntegrationResult1D:
     """
@@ -874,6 +1006,26 @@ def integrate_gi_polar_1d(
     """
     inc, tilt, orient = _effective_gi_params(fi, incident_angle, tilt_angle, sample_orientation)
     radial_unit = "A^-1" if "A^-1" in unit else "nm^-1"
+
+    if refraction is not None:
+        # GI-CORRECTIONS-1222: |q|' over chi_GI' through the fiber path, as integrate1d_polar builds it, in a chi
+        # wedge or over all chi (the measured fast path's 2-theta q cannot be refracted); fiber integration returns
+        # no sigma, so a refracted q_total has no uncertainty
+        units = refracted_fiber_units(*refraction, radial_unit=radial_unit)
+        full = gi_total_q_uses_radial(azimuth_range)
+        fiber_kwargs = {k: v for k, v in kwargs.items() if k not in {"polar_degrees", "radial_integration"}}
+        mask = mask_with_detector(fi, mask)   # geometric gaps: always-on
+        result = fi.integrate_fiber(
+            image, npt_ip=npt, unit_ip=units.q_total, ip_range=radial_range, npt_oop=npt, unit_oop=units.chi_gi,
+            oop_range=(-180.0, 180.0) if full else azimuth_range, vertical_integration=False,
+            sample_orientation=orient, method=method, mask=mask, incident_angle=inc, tilt_angle=tilt,
+            **fiber_kwargs)
+        radial = getattr(result, "integrated", None)
+        return IntegrationResult1D(
+            radial=np.asarray(result.radial if radial is None else radial, dtype=float),
+            intensity=_nan_empty_1d(result),  # pyFAI's fiber path returns no sigma (test_gi_refraction R7)
+            sigma=None if result.sigma is None else np.asarray(result.sigma, dtype=float),
+            unit=f"q_{radial_unit}" if full else f"qtot_{radial_unit}")  # the measured path's label
 
     # --- fast path: full χ → standard 1D azimuthal integration --------------
     if gi_total_q_uses_radial(azimuth_range):
@@ -947,6 +1099,7 @@ def integrate_gi_azimuthal_1d(
     incident_angle: float | None = None,
     tilt_angle: float | None = None,
     sample_orientation: int | None = None,
+    refraction: tuple[float, float] | None = None,
     **kwargs: Any,
 ) -> IntegrationResult1D:
     """GI azimuthal profile: pooled **I vs χ_GI** (= arctan(q_oop/q_ip),
@@ -984,6 +1137,18 @@ def integrate_gi_azimuthal_1d(
         azimuth_range = (max(float(azimuth_range[0]), -180.0),
                          min(float(azimuth_range[1]), 180.0))
     mask = mask_with_detector(fi, mask)   # geometric gaps: always-on
+    if refraction is not None:
+        # GI-CORRECTIONS-1222: chi_GI' over a band of |q|', as integrate1d_polar(radial_integration=True) builds it
+        units = refracted_fiber_units(*refraction, radial_unit="A^-1")
+        result = fi.integrate_fiber(
+            image, npt_oop=npt, unit_oop=units.chi_gi, npt_ip=npt_q, unit_ip=units.q_total, ip_range=radial_range,
+            oop_range=azimuth_range, vertical_integration=True, sample_orientation=orient, incident_angle=inc,
+            tilt_angle=tilt, method=method, mask=mask,
+            **{k: v for k, v in kwargs.items() if k not in {"polar_degrees", "radial_integration"}})
+        chi = getattr(result, "integrated", None)
+        return IntegrationResult1D(
+            radial=np.asarray(result.radial if chi is None else chi, dtype=float), intensity=_nan_empty_1d(result),
+            sigma=None if result.sigma is None else np.asarray(result.sigma, dtype=float), unit="chigi_deg")
     result = fi.integrate1d_polar(
         data=image,
         radial_integration=True,        # -> I vs χ_GI (not I vs q_total)
