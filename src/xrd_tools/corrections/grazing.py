@@ -866,13 +866,14 @@ GI_TERMS_BUILDS = _BuildCounter()
 #: How many exit pixels one block of a frame's field evaluation takes (its transients stay near 0.2 GiB).
 _TERMS_BLOCK_PIXELS = 1 << 18
 # The per-worker memory of one terms build and what a worker then holds, measured at a pose the integrator had not
-# seen on three detectors (1.0, 4.5 and 9.4 Mpixel; probes/s2b3/terms_memory_v2.py): the exit-angle phase holds pyFAI's
-# float64 q_oop with the exit angles and their temporaries (32 B per pixel); the field phase the exit angles, horizon
+# seen on three detectors (1.0, 4.5 and 9.4 Mpixel; probes/s2b3/terms_memory_v2.py, v3): the exit-angle phase holds
+# pyFAI's float64 q_oop with the exit angles and their temporaries (32.004 B per pixel at 9.4 Mpixel, funded at 36 so a
+# small temporary cannot pass it); the field phase the exit angles, horizon
 # and G (13 B per pixel) and one block's transients (about 600 B per evaluated pixel with a substrate, 100 B without;
 # rounded up here); between builds the held entry (horizon and G) and the composed flat with its faults hold 14 B per
 # pixel with a float64 user flat. A build drops the previous entry first, so the peak is the larger phase. pyFAI's own
 # pose read is serialised by the cold-geometry lock, and its cached arrays count against the warm-integrator allowance.
-_EXIT_PHASE_BYTES_PER_PIXEL = 32
+_EXIT_PHASE_BYTES_PER_PIXEL = 36
 _FIELD_PHASE_BYTES_PER_PIXEL = 13
 _HELD_BYTES_PER_PIXEL = 14
 _BLOCK_BYTES_PER_PIXEL_SUBSTRATE = 640

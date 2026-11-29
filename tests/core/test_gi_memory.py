@@ -80,7 +80,7 @@ def test_a_substrate_block_costs_more_than_a_single_interface_one():
     frame, while a 9 Mpixel one is ruled by the exit-angle phase for both."""
     substrate, single = _spec("substrate"), _spec("single")
     assert substrate.worker_memory_bytes(1043, 981) > 3 * single.worker_memory_bytes(1043, 981)
-    assert substrate.worker_memory_bytes(3072, 3072) >= single.worker_memory_bytes(3072, 3072) == 32 * 3072 * 3072
+    assert substrate.worker_memory_bytes(3072, 3072) >= single.worker_memory_bytes(3072, 3072) == 36 * 3072 * 3072
 
 
 def test_a_footprint_only_spec_funds_nothing():
@@ -88,16 +88,19 @@ def test_a_footprint_only_spec_funds_nothing():
     assert footprint.gi_correction_bytes == 0 and footprint.fingerprint == plain.fingerprint
 
 
-@pytest.mark.parametrize("kind", ["substrate", "single"])
-def test_the_funded_bytes_cover_a_measured_build_and_what_a_worker_holds(kind, monkeypatch):
-    """A real terms build at a pose the integrator has not seen, on a 1 Mpixel detector (four blocks), and the
-    composed flat from a float32 user flat with the entry held: both stay within the funded bytes."""
+@pytest.mark.parametrize(("kind", "detector"), [("substrate", "Pilatus1M"), ("single", "Pilatus1M"),
+                                               ("single", "Pilatus2M")])
+def test_the_funded_bytes_cover_a_measured_build_and_what_a_worker_holds(kind, detector, monkeypatch):
+    """A real terms build at a pose the integrator has not seen, and the composed flat from a float32 user flat with
+    the entry held: both stay within the funded bytes. On a 1 Mpixel detector (four blocks) the field phase binds; on
+    a single-interface 2.5 Mpixel one the exit-angle phase does."""
     import pyFAI.units as U
     from xrd_tools.core.containers import PONI
     from xrd_tools.corrections.grazing import corrected_weight_faults, gi_frame_terms
     from xrd_tools.integrate.calibration import poni_to_integrator
     from xrd_tools.integrate.gid import _fiber_from_integrator
-    ai = poni_to_integrator(PONI(dist=0.25, poni1=0.0, poni2=0.084, wavelength=1.0e-10, detector="Pilatus1M"))
+    ai = poni_to_integrator(PONI(dist=0.25, poni1=0.0, poni2=0.084 if detector == "Pilatus1M" else 0.127,
+                                 wavelength=1.0e-10, detector=detector))
     shape = tuple(ai.detector.shape)
     spec = _spec(kind)
     fi = _fiber_from_integrator(ai, incident_angle=0.15, tilt_angle=0.0, sample_orientation=1)
