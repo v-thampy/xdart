@@ -1505,6 +1505,14 @@ class StitchSupportAccumulator:
         self._wavelength: float | None = None
         self._refusal: tuple[SupportReason, str] | None = None
 
+    def refuse(self, reason: SupportReason, detail: str) -> None:
+        """Mark this Stitch's support unavailable for ``reason`` (the first refusal stands): a refracted profile is
+        binned on a projection the support geometry does not model (GI-CORRECTIONS-1222 T4,
+        ``SupportReason.REFRACTED_PROJECTION``); measured support never stands in for it."""
+        with self._lock:
+            if self._refusal is None:
+                self._refusal = (SupportReason(reason), str(detail))
+
     def window(self, requested, used) -> None:
         """The profile's requested χ window and the window MultiGeometry actually received (scouted or given)."""
         self._requested = None if requested is None else tuple(float(value) for value in requested)

@@ -169,9 +169,6 @@ class StitchGI:
                 raise TypeError("Stitch GI corrections must be an exact GICorrections")
             if self.corrections.specular_check:
                 raise ValueError("the specular incidence check is Int's: a Stitch has no specular check")
-            if self.corrections.refraction:  # until a Stitch moves its coordinates (DESIGN T3): never claimed unapplied
-                raise ValueError("refraction is not yet available in a GI Stitch: turn Refraction off (Fresnel, "
-                                 "absorption and the footprint apply)")
             effective = self.corrections.effective()
             object.__setattr__(self, "corrections", effective if effective.active else None)
 
@@ -283,6 +280,11 @@ class StitchGI:
         return axis / length
 
 
+#: The refraction a Stitch does not yet apply (GI-CORRECTIONS-1222 T3 so far), refused by name before any read or output.
+REFRACTION_SCOPE_REFUSAL = ("refraction is available for a native (pyFAI) GI Stitch 1D over every chi: turn Refraction "
+                            "off for an xrayutilities Stitch, a Stitch 2D or an I(q) chi window")
+
+
 def native_stitch_holds(gi) -> tuple[str, ...]:
     """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds only refraction (GI-CORRECTIONS-1222);
     every other keeps the holds it had."""
@@ -291,21 +293,27 @@ def native_stitch_holds(gi) -> tuple[str, ...]:
 
 
 def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
-    """A corrected GI Stitch's applied state per output (GI-CORRECTIONS-1222 T1): Int's applied-state record of the
-    spec for each output ``outputs`` names, with the producer that binned it (``outputs``: output mode -> (producer,
-    its Auto range keys)). The intensity factors apply to every output, on measured coordinates, with the horizon left
-    out when they need exit angles; each Auto range spans the admitted pixels (T5: "admitted_support", as Int's L4);
-    refraction is not a Stitch option yet."""
+    """A corrected GI Stitch's applied state per output (GI-CORRECTIONS-1222 T1, T3): Int's applied-state record of
+    the spec for each output ``outputs`` names, with the producer that binned it (``outputs``: output mode ->
+    (producer, its Auto range keys)). The intensity factors apply to every output, with the horizon left out when they
+    need exit angles; each Auto range spans the admitted pixels (T5: "admitted_support", as Int's L4). With refraction
+    the total-q profile and the q_oop cut are binned on refracted coordinates (the profile by fiber passes, with no
+    uncertainty and support unavailable, ``refracted_projection``); q_ip is unchanged by refraction, as Int's."""
     import json  # noqa: PLC0415
 
     from xrd_tools.io.gi_record import applied_state_text  # noqa: PLC0415
     spec = gi.corrections
     out = {}
     for name, (producer, automatic) in outputs.items():
+        moved = spec.refraction and name in ("q_total", "q_oop")
+        coordinates = ("refracted" if moved else "refraction does not change q_ip" if spec.refraction and name == "q_ip"
+                       else "measured")
         applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
-                   "refraction": False, "horizon_excluded": spec.needs_exit_angles, "coordinates": "measured",
+                   "refraction": moved, "horizon_excluded": spec.needs_exit_angles, "coordinates": coordinates,
                    "range_origin": {key: "admitted_support" for key in automatic}}
         out[name] = {"state": json.loads(applied_state_text(applied, spec)), "producer": producer}
+        if moved and name == "q_total":
+            out[name].update(sigma="unavailable", support="refracted_projection")
     return out
 
 

@@ -89,7 +89,7 @@ def _normalization_factors(
     return values
 
 
-def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, excluded=None):
+def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, excluded=None, radial_values=None):
     """One frame's (radial (min, max), χ (min, max)) for MultiGeometry's range guesses, each None when not
     asked: what ``array_from_unit`` gives (pyFAI's ``center_array`` formula), its pixel positions (pyFAI's
     Cython) computed once for both and outside the numexpr lock, only the unit formulas under it. A geometry
@@ -109,8 +109,10 @@ def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, exclude
         if getattr(integrator, "_parallax", True) is None and not isinstance(radial_unit, units.UnitFiber):
             positions = integrator.position_array(corners=False)
 
-        def extent(unit):
-            if positions is None:
+        def extent(unit, given=None):
+            if given is not None:  # a refracted output's own coordinate (T3)
+                values = given
+            elif positions is None:
                 values = integrator.array_from_unit(unit=unit)
             else:  # center_array's own formula (scale=True) on those positions
                 values = unit.equation(positions[..., 2], positions[..., 1], positions[..., 0],
@@ -123,7 +125,7 @@ def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, exclude
             return float(values.min()), float(values.max())
 
         with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:  # the unit formulas are numexpr's
-            return (extent(radial_unit) if radial else None,
+            return (extent(radial_unit, radial_values) if radial else None,
                     extent(units.CHI_DEG) if azimuth else None)
     finally:
         integrator.reset(collect_garbage=False)
@@ -139,6 +141,7 @@ def _resolve_streaming_ranges(
     workers: int = 1,
     excluded: Callable[[int, Any], np.ndarray] | None = None,
     check_cancelled: Callable[[], None] | None = None,
+    radial_values: Callable[[int, Any], np.ndarray] | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Match MultiGeometry's global range guesses with O(one-AI) residency (one a worker: ``workers``
     frames scouted at once, ``_scout_extents``; their extents merge in frame order). A corrected Stitch's
@@ -171,7 +174,9 @@ def _resolve_streaming_ranges(
         if check_cancelled is not None:  # a frame read ahead does not start after a Stop (the running ones finish)
             check_cancelled()
         return _scout_extents(integrator, radial_unit, radial_range is None, azimuth_range is None,
-                              None if excluded is None else excluded(index, integrator))
+                              None if excluded is None else excluded(index, integrator),
+                              None if radial_values is None or radial_range is not None
+                              else radial_values(index, integrator))
 
     def merge(extents):
         nonlocal radial_min, radial_max, azimuth_min, azimuth_max
@@ -269,6 +274,63 @@ def _preview_bin_centres(bounds, count):
     lower, upper = bounds
     half_step = (upper - lower) / (2 * count)
     return np.linspace(lower + half_step, upper - half_step, count)
+
+
+class _FiberProfile:
+    """A refracted native I(q) (GI-CORRECTIONS-1222 T3): no-split fiber sums on Int's refracted |q|', one frame's or
+    merged, with the fields the merger and the payload read (pyFAI's names); no uncertainty."""
+
+    sigma = sum_variance = sum_normalization2 = None
+
+    def __init__(self, radial, sum_signal, sum_normalization, count, unit):
+        self.radial = np.asarray(radial, dtype=np.float64)
+        self.sum_signal = np.asarray(sum_signal, dtype=np.float64)
+        self.sum_normalization = np.asarray(sum_normalization, dtype=np.float64)
+        self.count = np.asarray(count, dtype=np.float64)
+        self.unit = unit
+
+    @property
+    def intensity(self):
+        out = np.full(self.sum_signal.shape, np.nan)
+        occupied = self.sum_normalization > 0
+        out[occupied] = self.sum_signal[occupied] / self.sum_normalization[occupied]
+        return out
+
+    def union(self, other):
+        return _FiberProfile(self.radial, self.sum_signal + other.sum_signal,
+                             self.sum_normalization + other.sum_normalization, self.count + other.count, self.unit)
+
+
+def _posed_refracted(refraction, incidence_rad, tilt_rad, orientation):
+    """Int's private refracted fiber units (q_oop', |q|', chi_GI') at one frame's pose (fresh objects: a pose is set
+    on the unit, so frames never share one)."""
+    from xrd_tools.integrate.gid import _posed, refracted_fiber_units
+    units = refracted_fiber_units(*refraction, radial_unit="A^-1")
+    return type(units)(*(_posed(unit, incidence_rad, tilt_rad, orientation) for unit in units))
+
+
+def _refracted_profile(integrator, image, angles, gi, refraction, npt, radial_range, *, mask, correct_solid_angle,
+                       polarization_factor, dark, flat, monitor, unit):
+    """One frame's refracted I(q) (T3): a thin no-split fiber pass on Int's refracted |q|' (``npt`` bins over
+    ``radial_range``) over every chi_GI' (one bin), with the frame's corrected inputs; its normalization in the
+    measured MultiGeometry I(q)'s units (times pixel area / distance squared), as ``_gi_frame_sums``' cuts."""
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+    incidence, tilt = angles
+    fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
+                                   sample_orientation=gi.sample_orientation)
+    angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
+    units = _posed_refracted(refraction, angle, tilt_rad, orientation)
+    fiber.reset_integrator(**units.q_total.get_config_shared())
+    scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
+    result = fiber.integrate2d_fiber(
+        image, npt_ip=npt, unit_ip=units.q_total, ip_range=radial_range, npt_oop=1, unit_oop=units.chi_gi,
+        oop_range=(-180.0, 180.0), correctSolidAngle=correct_solid_angle, mask=mask,
+        polarization_factor=polarization_factor, dark=dark, flat=flat, method=("no", "histogram", "cython"),
+        normalization_factor=monitor, incident_angle=angle, tilt_angle=tilt_rad, sample_orientation=orientation)
+    return _FiberProfile(np.asarray(result.inplane, dtype=np.float64),
+                         np.asarray(result.sum_signal, dtype=np.float64).sum(axis=-2),
+                         np.asarray(result._sum_normalization, dtype=np.float64).sum(axis=-2) * scale,
+                         np.asarray(result.count, dtype=np.float64).sum(axis=-2), unit)
 
 
 #: The incident beam in psic's surface lab frame (``StitchGI.normal``'s: x up, y along the beam, z horizontal).
@@ -419,6 +481,32 @@ def _streaming_multigeometry(
                                                     gi_normals[index]))
         return out
     excluded = None if spec is None else admitted_out
+    refracting = spec is not None and spec.refraction
+    if refracting and (mode != "1d" or azimuth_range is not None or preview is not None):
+        from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL
+        raise ValueError(REFRACTION_SCOPE_REFUSAL)
+
+    def frame_refraction(_index, integrator):
+        """The film's (delta, beta) at a frame's optics energy: refraction's input to Int's refracted units."""
+        from xrd_tools.corrections.optics import optical_constants
+        energy = (float(optics_energy_eV) if optics_energy_eV is not None
+                  else 1.239841984e-6 / float(integrator.wavelength))
+        bound = spec.bound(energy) if spec.needs_reference_energy else spec
+        with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:  # the optics lookup, as Int's terms take it
+            film = optical_constants(bound.film, energy)
+        return float(film.delta), float(film.beta)
+
+    def refracted_q(index, integrator):
+        """A refracted I(q)'s coordinate at one frame: Int's refracted |q|' at the frame's pose (T3, T5)."""
+        from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+        incidence, tilt = gi_angles[index]
+        fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
+                                       sample_orientation=gi.sample_orientation)
+        angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
+        unit = _posed_refracted(frame_refraction(index, integrator), angle, tilt_rad, orientation).q_total
+        fiber.reset_integrator(**unit.get_config_shared())
+        return np.asarray(fiber.array_from_unit(tuple(integrator.detector.shape), "center", unit, scale=True),
+                          dtype=np.float64)
     if profile_npt is not None and (mode != "2d" or type(profile_npt) is not int or profile_npt < 1):
         raise ValueError("an I(q) profile goes beside a 2-D Stitch, with a positive point count")
     if profile_azimuth_range is not None and profile_npt is None:
@@ -442,7 +530,8 @@ def _streaming_multigeometry(
     else:
         fixed_radial, fixed_azimuth = _resolve_streaming_ranges(
             integrator_factory, image_count, unit=unit, radial_range=radial_range,
-            azimuth_range=azimuth_range, workers=workers, excluded=excluded, check_cancelled=check_cancelled)
+            azimuth_range=azimuth_range, workers=workers, excluded=excluded, check_cancelled=check_cancelled,
+            radial_values=refracted_q if refracting else None)
         footprint = {"radial": fixed_radial, "azimuthal": fixed_azimuth}
         automatic = {axis for axis, explicit in (("radial", radial_range), ("azimuthal", azimuth_range))
                      if explicit is None}
@@ -461,7 +550,8 @@ def _streaming_multigeometry(
             if profile_azimuth_range is None:
                 automatic.add("profile_azimuthal")
         gi_bins = ({} if gi is None else
-                   _gi_bins(integrator_factory, gi_angles, gi, excluded=excluded, check_cancelled=check_cancelled))
+                   _gi_bins(integrator_factory, gi_angles, gi, excluded=excluded, check_cancelled=check_cancelled,
+                            refraction=frame_refraction if refracting else None))
         if preview is not None:  # geometry-only scout
             footprint.update(gi_bins)
             automatic.update(cut for cut in gi_bins if gi.bins(cut) is None)
@@ -472,6 +562,10 @@ def _streaming_multigeometry(
         profile_radial, profile_azimuth, tuple(gi_bins.items())))
     if preview is not None:
         sums = preview.sums(sums)
+    if support is not None and refracting:
+        # a refracted I(q) is binned on a projection the support geometry does not model (T4): never measured support
+        from xrd_tools.core.angular_support import SupportReason
+        support.refuse(SupportReason.REFRACTED_PROJECTION, "the refracted |q| is binned by fiber passes")
     if support is not None:
         # angular support follows the native radial profile: a 1-D Stitch's I(q), or the I(q) beside a map
         if mode == "1d":
@@ -556,7 +650,15 @@ def _streaming_multigeometry(
                 azimuth_range=fixed_azimuth,
                 threadpoolsize=0,
             )
-            if mode == "1d":
+            refraction = None if not refracting else (float(terms.film.delta), float(terms.film.beta))
+            if refracting:  # T3: the refracted I(q) by fiber passes on |q|' (no sigma); the measured one MultiGeometry
+                with numexpr_lock:  # its fiber units' stock formulas are numexpr's
+                    result = _refracted_profile(
+                        integrator, image, gi_angles[index], gi, refraction, npt_rad, fixed_radial, mask=frame_mask,
+                        correct_solid_angle=correct_solid_angle, polarization_factor=polarization_factor,
+                        dark=frame_dark, flat=frame_flat, monitor=pass_monitor, unit=unit)
+                current_shape = (npt_rad,)
+            elif mode == "1d":
                 result = multigeometry.integrate1d(
                     [image],
                     npt_rad,
@@ -637,7 +739,7 @@ def _streaming_multigeometry(
                         npt_rad if mode == "1d" else profile_npt,
                         mask=frame_mask, correct_solid_angle=correct_solid_angle,
                         polarization_factor=polarization_factor, dark=frame_dark, flat=frame_flat,
-                        monitor=pass_monitor, map_npt=gi_map_npt)
+                        monitor=pass_monitor, map_npt=gi_map_npt, refraction=refraction)
             total = None
             if frame_screen is not None:
                 # Whole-frame monitor-normalised total over valid pixels: the
@@ -652,7 +754,7 @@ def _streaming_multigeometry(
                 total = (float('nan') if statistics is not None and not statistics.exposure_multiplier
                          else signal / monitor)
             # the geometric pose only (the operation's mask with the detector's), never value-invalid pixels
-            member = (None if support is None or (mode == "2d" and profile_npt is None)
+            member = (None if support is None or refracting or (mode == "2d" and profile_npt is None)
                       else support.pose(integrator, mask))
             return (result, profile, gi_part, total, np.asarray(result.radial, dtype=float),
                     np.asarray(result.azimuthal, dtype=float) if mode == "2d" else None, member)
@@ -747,7 +849,7 @@ def _drop_unsplit_bins(result):
 
 
 def _gi_frame_sums(integrator, image, angles, gi, bins, npt, *, mask, correct_solid_angle,
-                   polarization_factor, dark, flat, monitor, map_npt=None):
+                   polarization_factor, dark, flat, monitor, map_npt=None, refraction=None):
     """One frame's GI cuts as pyFAI's fiber sums, each [signal, normalization × pixel area/dist²,
     count, axis] in ``gi.cuts`` order, accumulated across frames as pyFAI's MultiGeometryFiber does.
 
@@ -772,6 +874,8 @@ def _gi_frame_sums(integrator, image, angles, gi, bins, npt, *, mask, correct_so
     angle, tilt, orientation = _effective_gi_params(fiber, None, None, None)
     units = {cut: get_unit_fiber(GI_UNITS[cut], incident_angle=angle, tilt_angle=tilt,
                                  sample_orientation=orientation) for cut in GI_CUTS}
+    if refraction is not None:  # T3: q_oop is refracted (Int's private unit), q_ip unchanged
+        units["q_oop"] = _posed_refracted(refraction, angle, tilt, orientation).q_oop
     # The configuration integrate2d_fiber sets (its angles modulo a turn), so it keeps the geometry.
     fiber.reset_integrator(**units["q_ip"].get_config_shared())
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
@@ -828,7 +932,7 @@ def _gi_window_mask(fiber, shape, gi, units, mask):
                       dtype=bool)
 
 
-def _gi_bins(integrator_factory, gi_angles, gi, excluded=None, check_cancelled=None):
+def _gi_bins(integrator_factory, gi_angles, gi, excluded=None, check_cancelled=None, refraction=None):
     """Both coordinates' ranges (the one 2-D pass needs both, whichever cuts are written): each its
     own range, else its full extent inside the other's range over every frame (one pass, no image
     reads). A corrected Stitch's ``excluded(index, integrator)`` leaves each frame's static mask and horizon out
@@ -854,7 +958,9 @@ def _gi_bins(integrator_factory, gi_angles, gi, excluded=None, check_cancelled=N
                 q_ip = np.asarray(fiber.array_from_unit(
                     shape, "center", get_unit_fiber("qip_A^-1", **unit), scale=True))
                 q_oop = np.asarray(fiber.array_from_unit(
-                    shape, "center", get_unit_fiber("qoop_A^-1", **unit), scale=True))
+                    shape, "center", get_unit_fiber("qoop_A^-1", **unit) if refraction is None else _posed_refracted(
+                        refraction(index, integrator), np.radians(float(incidence)), np.radians(float(tilt)),
+                        gi.sample_orientation).q_oop, scale=True))
                 for cut in scouted:
                     values, other = (q_ip, q_oop) if cut == "q_ip" else (q_oop, q_ip)
                     inside = np.isfinite(values) if left_out is None else np.isfinite(values) & ~left_out

@@ -525,7 +525,9 @@ def native_provenance(value, source, output, plan, manifest, *, preparation=None
 
             def automatic(*pairs):  # the range keys left Auto: they span the admitted pixels (T5)
                 return tuple(key for key, value in pairs if value is None)
-            outputs = {"q_total": (histogram, automatic(("radial_range", plan.radial_range))),
+            # a refracted I(q) is binned by fiber passes on |q|' (T3), a measured one by the backend's own producer
+            outputs = {"q_total": (fiber if pyfai and plan.gi.corrections.refraction else histogram,
+                                   automatic(("radial_range", plan.radial_range))),
                        **{cut: (fiber, automatic(("radial_range", plan.gi.bins(cut)))) for cut in plan.gi.cuts}}
             if plan.mode == "2d":  # the map, I(q) beside it (q_total) and the q_ip-q_oop map
                 outputs.update(
