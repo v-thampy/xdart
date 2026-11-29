@@ -515,11 +515,18 @@ def native_provenance(value, source, output, plan, manifest, *, preparation=None
             "sha256": receipt.sha256, "revision": list(receipt.revision),
             "shape": list(receipt.shape), "receipt_fingerprint": receipt.fingerprint,
         })
-    if plan.gi is not None:  # how the GI cuts were made, as the record's reader sees it
-        value["plan"]["gi"] = plan.gi.to_provenance()
-    value["wavelength_A"] = wavelength
     from xrd_tools.analysis.stitch_operation import StitchOperationPlan
     pyfai = type(plan) is StitchOperationPlan
+    if plan.gi is not None:  # how the GI cuts were made, as the record's reader sees it
+        value["plan"]["gi"] = plan.gi.to_provenance()
+        if plan.gi.corrections is not None:  # GI-CORRECTIONS-1222 T1: each output's applied state and producer
+            from xrd_tools.integrate.stitch_gi import stitch_gi_applied
+            histogram, fiber = ("multigeometry", "fiber") if pyfai else ("xu_histogram", "xu_histogram")
+            outputs = {"q_total": histogram, **{cut: fiber for cut in plan.gi.cuts}}
+            if plan.mode == "2d":  # the map, I(q) beside it (q_total) and the q_ip-q_oop map
+                outputs.update(q_chi=histogram, qip_qoop=fiber)
+            value["plan"]["gi"]["applied"] = stitch_gi_applied(plan.gi, outputs)
+    value["wavelength_A"] = wavelength
     if pyfai or plan.metadata_energy_eV is not None:
         value['plan']['energy_selection'] = native_energy_selection(plan)
         if pyfai and 'effective_calibration' in value['geometry']:

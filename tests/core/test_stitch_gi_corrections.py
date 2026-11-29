@@ -578,3 +578,66 @@ def test_t2b_run_stitch_applies_the_corrections_through_its_own_circle_poses():
     np.testing.assert_allclose(mine, np.asarray(direct.intensity), rtol=1e-12, atol=0, equal_nan=True)
     theirs = np.asarray(plain.payload.intensity if hasattr(plain, "payload") else plain.result.intensity)
     assert not np.allclose(mine, theirs, equal_nan=True)
+
+
+# ---- T1 (the record): an operation's published record carries the spec, each output's applied state and its holds ---
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t1_a_corrected_gi_stitch_records_its_spec_applied_state_and_holds_and_the_record_decodes(tmp_path, backend):
+    """F (T1's record): a corrected GI Stitch operation's published record holds the spec and its digest, each
+    output's applied state (Int's: footprint, Fresnel and absorption applied, refraction disabled, the horizon left
+    out, measured coordinates) with the producer that binned it, and (native) holds only refraction; its GI value
+    decodes to the plan's; reopened, the intensities differ from the uncorrected record's on the same axes. An
+    uncorrected GI record keeps its holds and has no spec or applied state (P)."""
+    import json
+    from dataclasses import replace
+
+    import h5py
+    import numpy as np
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import run_stitch_operation
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.io.frame_view import read_frame_view
+    import re
+    spec = _acquisition_spec()
+    # the fixtures' detectors lie on opposite sides of their beams (each backend's own calibration): the native
+    # one below, so its sample is mounted surface down (chi -90, eta -0.3, pyFAI's orientation 3), a reflection
+    # geometry with admitted pixels, as the XU one is with the header's chi 90 and eta 0.3
+    native = backend == "multigeometry"
+    gi = StitchGI(("q_ip",), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  sample_orientation=3 if native else 2, corrections=spec)
+
+    def run(value, name):
+        (tmp_path / name).mkdir()
+        form = _gi_form(tmp_path / name, backend, value)
+        if native:
+            header = Path(form.spec_path).read_text()
+            Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
+                                                   flags=re.M))
+        request = prepare_stitch_tool(form).request
+        result = run_stitch_operation(request)
+        assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+        target = request.module.output.target
+        with h5py.File(target, "r") as handle:
+            return request, target, json.loads(handle["entry/stitch/provenance_json"][()])
+    request, target, recorded = run(gi, "corrected")
+    _plain_request, plain_target, plain_recorded = run(replace(gi, corrections=None), "plain")
+    record = recorded["plan"]["gi"]
+    assert record["corrections"] == spec.to_dict() and record["corrections_digest"] == spec.digest()
+    expected = {"q_total": "multigeometry" if native else "xu_histogram", "q_ip": "fiber" if native else "xu_histogram"}
+    assert {name: value["producer"] for name, value in record["applied"].items()} == expected
+    for value in record["applied"].values():
+        state = value["state"]
+        assert (state["footprint"], state["fresnel"], state["absorption"], state["refraction"], state["horizon"],
+                state["coordinates"], state["spec_digest"]) == ("applied", "applied", "applied", "disabled", "applied",
+                                                                "measured", spec.digest())
+    if native:
+        assert recorded["holds"] == ["2d-orientation-parity", "gi-refraction"]
+        assert plain_recorded["holds"] == ["2d-orientation-parity", "gi-corrections"]
+    assert not {"applied", "corrections", "corrections_digest"} & set(plain_recorded["plan"]["gi"])
+    assert StitchGI.from_provenance(record) == request.plan.gi
+    mine, theirs = (read_frame_view(path, 1, mode_1d="q_total") for path in (target, plain_target))
+    np.testing.assert_array_equal(mine.axis_1d.values, theirs.axis_1d.values)
+    assert not np.allclose(mine.intensity_1d, theirs.intensity_1d, equal_nan=True)

@@ -61,7 +61,7 @@ from xrd_tools.integrate.xu_stitch import (
 from xrd_tools.core.scan import SourceKind, SourceSpec
 from xrd_tools.analysis.stitch_sources import StitchSourceSelection
 from xrd_tools.integrate.stitch_conditioning import StitchConditioning
-from xrd_tools.integrate.stitch_gi import StitchGI
+from xrd_tools.integrate.stitch_gi import StitchGI, native_stitch_holds
 from xrd_tools.io.analysis_artifact import (
     AnalysisArtifactKind,
     AnalysisArtifactOverwrite,
@@ -1153,7 +1153,7 @@ def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_toke
         overwrite=form.overwrite,
         max_frame_bytes=form.max_frame_bytes,
         holds=(
-            ("2d-orientation-parity", "gi-corrections")
+            native_stitch_holds(form.gi)
             if form.backend == "multigeometry"
             else (
                 "xu-2d-and-chi",

@@ -89,7 +89,7 @@ from xrd_tools.io.stat_identity import identity_ctime_ns
 from xrd_tools.integrate.frame_screen import FrameScreen, FrameScreenPolicy
 from xrd_tools.integrate.multi import StitchDiagnostics
 from xrd_tools.integrate.stitch_conditioning import StitchConditioning
-from xrd_tools.integrate.stitch_gi import StitchGI
+from xrd_tools.integrate.stitch_gi import StitchGI, native_stitch_holds
 from xrd_tools.analysis.stitch_native import (
     capture_mask, revalidate_mask, native_mask, native_plan_identity,
     native_provenance, capture_callback, geometry_facts, label_saturation,
@@ -2204,10 +2204,7 @@ def _provenance(
         },
         "engine": {"pyfai": _engine_version(), "numpy": np.__version__},
         "output": {"kind": output.kind.value},
-        "holds": [
-            "2d-orientation-parity",
-            "gi-corrections",
-        ],
+        "holds": list(native_stitch_holds(plan.gi)),
     }
     return native_provenance(value, source, output, plan, manifest, preparation=preparation)
 

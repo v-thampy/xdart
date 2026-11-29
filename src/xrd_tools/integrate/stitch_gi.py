@@ -224,6 +224,7 @@ class StitchGI:
         for name in ("sample_motors", "motor_zeros"):
             if name in gi:
                 gi[name] = tuple(sorted(gi[name].items()))
+        gi.pop("applied", None)  # each output's applied state: derived from the value and the record's outputs
         digest = gi.pop("corrections_digest", None)
         if gi.get("corrections") is not None:
             from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
@@ -282,6 +283,29 @@ class StitchGI:
         return axis / length
 
 
+def native_stitch_holds(gi) -> tuple[str, ...]:
+    """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds only refraction (GI-CORRECTIONS-1222);
+    every other keeps the holds it had."""
+    corrected = gi is not None and getattr(gi, "corrections", None) is not None
+    return ("2d-orientation-parity", "gi-refraction" if corrected else "gi-corrections")
+
+
+def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
+    """A corrected GI Stitch's applied state per output (GI-CORRECTIONS-1222 T1): Int's applied-state record of the
+    spec for each output ``outputs`` names, with the producer that binned it (``outputs``: output mode -> producer).
+    The intensity factors apply to every output, on measured coordinates, with the horizon left out when they need
+    exit angles; refraction is not a Stitch option yet."""
+    import json  # noqa: PLC0415
+
+    from xrd_tools.io.gi_record import applied_state_text  # noqa: PLC0415
+    spec = gi.corrections
+    applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
+               "refraction": False, "horizon_excluded": spec.needs_exit_angles, "coordinates": "measured",
+               "range_origin": {}}
+    state = json.loads(applied_state_text(applied, spec))
+    return {name: {"state": dict(state), "producer": producer} for name, producer in outputs.items()}
+
+
 def _level_chi(sample_orientation: int) -> float:
     """The chi that makes a sample level in a pyFAI sample orientation (eta, mu, phi zero): its surface
     normal along the orientation's vertical axis (90° for orientations 1 and 2, a chi-90 mounting)."""
@@ -310,5 +334,5 @@ def gi_coordinates(qx: np.ndarray, qy: np.ndarray, qz: np.ndarray, normal, axis)
     return q_ip, q_oop
 
 
-__all__ = ["GI_CUTS", "GI_SAMPLE_ROLES", "GI_UNITS", "StitchGI", "gi_coordinates", "psic_normal",
-           "tilt_angle_from_chi"]
+__all__ = ["GI_CUTS", "GI_SAMPLE_ROLES", "GI_UNITS", "StitchGI", "gi_coordinates", "native_stitch_holds",
+           "psic_normal", "stitch_gi_applied", "tilt_angle_from_chi"]
