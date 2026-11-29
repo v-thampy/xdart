@@ -96,6 +96,41 @@ def test_l4_an_interior_pose_extremum_is_inside_the_corrected_grid():
         assert held == every, theta
 
 
+def test_l4_repeated_theta_with_different_frame_energy_changes_the_grid_and_live_memo():
+    """A higher-energy frame at the same pose extends q, even after the base pose was memoized."""
+    from xrd_tools.corrections.grazing import GICorrections
+    from xrd_tools.corrections.optics import OpticalMaterial
+    from xrd_tools.reduction.core import gi_extent_overreach
+    from tests.core.test_gi_int_stack import ENERGY_EV
+
+    pytest.importorskip("xrayutilities")
+    film = OpticalMaterial(formula="Si", density_g_cm3=2.329)
+    spec = GICorrections(film=film, refraction=True)
+    plan = replace(_plan("q_total", gi_corrections=spec), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, radial_range=None), extra={
+        **plan.extra, "energy_selection": {"energy_eV": ENERGY_EV, "frame_labels": [0, 1],
+                                          "frame_energies_eV": [ENERGY_EV, 1.2 * ENERGY_EV]}})
+    saved = _freeze(plan, _scan((0.25,)))
+    scan = _scan((0.25, 0.25))
+    union = _freeze(plan, scan)
+    assert union.integration_1d.radial_range[1] > 1.15 * saved.integration_1d.radial_range[1]
+    assert gi_extent_overreach(union, scan, labels=(0, 1)) == {}
+    known = {}
+    assert gi_extent_overreach(saved, scan, labels=(0,), known=known) == {}
+    assert gi_extent_overreach(saved, scan, labels=(1,), known=known) == {"q_total": (1,)}
+
+
+def test_l4_overreach_reports_each_outside_pose_in_a_long_suffix():
+    from xrd_tools.reduction.core import gi_extent_overreach
+
+    plan = replace(_plan("exit_angle", gi_corrections=_optical()), integration_2d=None)
+    plan = replace(plan, integration_1d=replace(plan.integration_1d, radial_range=None, azimuth_range=None))
+    frozen = _freeze(plan, _scan((0.5,)))
+    scan = _scan(tuple(np.linspace(0.10, 0.30, 9)))
+    labels = tuple(range(9))
+    assert gi_extent_overreach(frozen, scan, labels=labels) == {"exit_angle": labels}
+
+
 def test_l4_a_measured_q_ip_keeps_its_scout_grid_beside_a_corrected_primary_and_companion():
     """F/P: under refraction alone the measured q_ip profile keeps exactly the scout freeze an uncorrected Run gives
     (P), while the refracted q_ip-q_oop primary and q-chi companion hold every admitted pixel at each pose of a
@@ -242,5 +277,7 @@ def test_l4_the_live_overreach_evaluates_each_pose_once_with_its_memo(monkeypatc
     monkeypatch.setattr(core, "gi_admitted_extents", counted)
     known = {}
     assert [core.gi_extent_overreach(frozen, later, labels=(label,), known=known) for label in range(4)] == expected
-    assert calls == [(0.40,), (0.10,)]  # 0.40 evaluated once, then served from the memo
-    assert known == {0.40: frozenset(), 0.10: frozenset({"exit_angle"})}
+    base_wavelength = scan.integrator.wavelength
+    first, outside = (0.40, base_wavelength, None), (0.10, base_wavelength, None)
+    assert calls == [(first,), (outside,)]  # 0.40 evaluated once, then served from the memo
+    assert known == {first: frozenset(), outside: frozenset({"exit_angle"})}

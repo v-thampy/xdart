@@ -89,7 +89,7 @@ def test_l4_a_live_session_evaluates_a_repeated_pose_once(tmp_path, monkeypatch)
 
     def counted(*args, **kwargs):
         if kwargs.get("pixel_margin") is False:  # the overreach's evaluations (the freeze keeps its margin)
-            calls.append(tuple(round(float(pose), 6) for pose in kwargs["poses"]))
+            calls.append(tuple(round(theta, 6) for theta, _, _ in kwargs["poses"]))
         return original(*args, **kwargs)
     monkeypatch.setattr(core, "gi_admitted_extents", counted)
     monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))

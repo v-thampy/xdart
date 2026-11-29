@@ -789,7 +789,7 @@ class DynamicOutputAdapter:
         # GI-CORRECTIONS-1222 L4: the current Live target's poses already checked against its started grid, with the
         # target, plan and integrator geometry they were checked under (one entry: another target, plan or geometry
         # starts afresh; each poll rebuilds its scan and integrator, so the geometry is compared, never the object)
-        self._live_extent_known: tuple[Any, Any, Any, dict[float, frozenset[str]]] | None = None
+        self._live_extent_known: tuple[Any, Any, Any, dict[tuple, frozenset[str]]] | None = None
         self._graphs: dict[str, dict[str, Any]] = {}
         self._pending_preflights: list[Any] = []
         self._pending_nexus: list[NexusSink] = []

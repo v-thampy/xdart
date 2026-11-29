@@ -5637,6 +5637,9 @@ class GIExtentRefused(SavedGIGridRefused):
     """A reopened Append's new frames admit pixels beyond a corrected output's saved extent (L4; A4's strict half)."""
 
 
+_GIExtentPose = tuple[float, float, float | None]  # pitch, projection wavelength, admitted optical energy
+
+
 def _gi_ranges_2d(p2d: Any, mode: str) -> dict[str, Any]:
     keys = ("x_range", "y_range") if mode == GI2DMode.QIP_QOOP.value else ("radial_range", "azimuth_range")
     return {key: (p2d.extra.get(key) if key in ("x_range", "y_range") else getattr(p2d, key)) for key in keys}
@@ -5677,9 +5680,9 @@ def _gi_extent_checks(plan: ReductionPlan) -> list[tuple[str, ReductionPlan, tup
 
 
 def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int],
-                        known: dict[float, frozenset[str]] | None = None) -> dict[str, tuple[int, ...]]:
+                        known: dict[_GIExtentPose, frozenset[str]] | None = None) -> dict[str, tuple[int, ...]]:
     """Which corrected outputs' automatic extents (origin: admitted support) the frames ``labels`` reach beyond, and at
-    which of those labels: each distinct pose (sampled as the freeze does, the extremes kept) is evaluated with the
+    which of those labels: each distinct pose and energy is evaluated with the
     freeze's own extent owner; within ``_GRID_TOLERANCE_ULPS`` float32 steps of a bound is the same grid (a companion's
     saved bounds are rebuilt from its float32 centres). Outputs without a recorded origin are not checked. ``known``
     (the caller's, for one plan and integrator) memoizes each evaluated pose's outputs beyond, so a Live session at a
@@ -5687,15 +5690,13 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
     checks = _gi_extent_checks(plan)
     if not checks or plan.gi is None or scan is None or getattr(scan, "integrator", None) is None:
         return {}
-    frames = {int(frame.index): frame for frame in scan.frames}
-    by_pose: dict[float, list[int]] = {}
-    for label in labels:
-        if int(label) in frames:
-            pose = _gi_resolvable_poses((frames[int(label)],), plan.gi)
-            if pose:  # a frame without its incidence is left to its own reduction
-                by_pose.setdefault(pose[0], []).append(int(label))
+    frames = scan._frame_by_index
+    by_pose: dict[_GIExtentPose, list[int]] = {}
+    selected = (frames[int(label)] for label in labels if int(label) in frames)
+    for label, pose in _gi_resolvable_poses(plan, scan.integrator, selected):
+        by_pose.setdefault(pose, []).append(label)
     beyond: dict[str, set[int]] = {}
-    for pose in _gi_sampled_poses(by_pose):
+    for pose, pose_labels in by_pose.items():
         modes = None if known is None else known.get(pose)
         if modes is None:
             reached = set()
@@ -5714,7 +5715,7 @@ def gi_extent_overreach(plan: ReductionPlan, scan: Any, *, labels: Iterable[int]
             if known is not None:
                 known[pose] = modes
         for mode in modes:
-            beyond.setdefault(mode, set()).update(by_pose[pose])
+            beyond.setdefault(mode, set()).update(pose_labels)
     return {mode: tuple(sorted(found)) for mode, found in sorted(beyond.items())}
 
 
@@ -5834,18 +5835,8 @@ def _gi_output_corrected(spec: Any, mode: Any) -> bool:
     return bool(spec.optical or (spec.refraction and str(getattr(mode, "value", mode)) in _REFRACTED_MODES))
 
 
-def _gi_sampled_poses(angles: Iterable[float]) -> list[float]:
-    """Every distinct pose up to ``_CLIPPING_POSES``, else that many spread evenly, the smallest and largest kept."""
-    distinct = sorted({float(angle) for angle in angles if np.isfinite(float(angle))})
-    if len(distinct) > _CLIPPING_POSES:
-        picks = np.unique(np.linspace(0, len(distinct) - 1, _CLIPPING_POSES).round().astype(int))
-        distinct = [distinct[int(index)] for index in picks]
-    return distinct
-
-
-def _gi_extent_poses(plan: ReductionPlan, scan: Any, freeze_policy: str | None) -> list[float]:
-    """The poses a corrected Auto grid is computed at: explicit scout frames when given, the first frame for a Live
-    freeze, otherwise every frame's pose (an interior extremum included), sampled as ``_gi_sampled_poses``."""
+def _gi_extent_poses(plan: ReductionPlan, scan: Any, freeze_policy: str | None) -> tuple[_GIExtentPose, ...]:
+    """The distinct pose and energy states for corrected Auto, honoring explicit scouts and first-frame Live."""
     extra = getattr(plan, "extra", None) or {}
     explicit = extra.get("gi_freeze_scout_indices") if isinstance(extra, dict) else None
     if explicit is not None:
@@ -5853,20 +5844,26 @@ def _gi_extent_poses(plan: ReductionPlan, scan: Any, freeze_policy: str | None) 
     elif freeze_policy == "first_frame":
         frames = [scan.frames[0]]
     else:
-        frames = list(scan.frames)
-    return _gi_sampled_poses(_gi_resolvable_poses(frames, plan.gi))
+        frames = scan.frames
+    return tuple(dict.fromkeys(pose for _, pose in _gi_resolvable_poses(plan, scan.integrator, frames)))
 
 
-def _gi_resolvable_poses(frames: Iterable[Any], gi: GIMode) -> list[float]:
-    """The poses of the frames whose incidence resolves; a frame without one is left to its own reduction (where the
-    Run's strictness decides), so one bad frame does not refuse the whole grid (L4's "valid continuation")."""
-    poses = []
+def _gi_resolvable_poses(
+    plan: ReductionPlan, integrator: Any, frames: Iterable[Frame],
+) -> Iterable[tuple[int, _GIExtentPose]]:
+    """Use the reduction's per-label projection wavelength and admitted optical energy for each resolved pitch."""
+    base_wavelength = float(integrator.wavelength)
+    wavelengths = _energy_scan_wavelengths(plan) or {}
+    energies, base_energy = _admitted_energies_eV(plan)
+    energies = energies or {}
     for frame in frames:
         try:
-            poses.append(float(_resolve_gi_incident_angle(frame, gi)))
+            angle = _resolve_gi_incident_angle(frame, plan.gi)
         except ValueError:
-            continue
-    return poses
+            continue  # its own reduction handles the unresolved pose
+        if np.isfinite(angle):
+            label = int(frame.index)
+            yield label, (angle, wavelengths.get(label, base_wavelength), energies.get(label, base_energy))
 
 
 #: The axes whose values cannot leave a range: |q| is not negative, angles stay within one turn (the scout freeze's
@@ -5918,7 +5915,7 @@ def _pixel_step(values: np.ndarray, flat_index: int) -> float:
 
 
 def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys: Iterable[str],
-                        poses: Iterable[float], authored: Mapping[str, tuple[float, float]] | None = None,
+                        poses: Iterable[_GIExtentPose], authored: Mapping[str, tuple[float, float]] | None = None,
                         suffix: str = "A^-1", pixel_margin: bool = True) -> dict[str, tuple[float, float]]:
     """Each named axis's min and max over the pixels a corrected GI output admits, across ``poses`` (DESIGN §5's frozen
     grid, L4): the producer's own unit (refracted where refraction moves ``mode``), the detector and plan masks, the
@@ -5937,26 +5934,28 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
     gi, spec = plan.gi, plan.gi_corrections
     keys = tuple(keys)
     shape = tuple(int(n) for n in integrator.detector.shape)
-    wavelength = float(integrator.wavelength)
-    refraction = None
-    if spec is not None and spec.refraction and mode in _REFRACTED_MODES:
-        film = optical_constants(spec.film, 1.239841984e-6 / wavelength)
-        refraction = (float(film.delta), float(film.beta))
     plan_mask = _cached_mask_for_shape(plan.mask, shape, "ReductionPlan.mask", {})
     tilt, orientation = float(gi.tilt_angle), int(gi.sample_orientation)
     found: dict[str, list[float]] = {}
-    for angle in poses:
+    for angle, wavelength, energy in poses:
+        refraction = None
+        if spec is not None and spec.refraction and mode in _REFRACTED_MODES:
+            film = optical_constants(spec.film, energy if energy is not None else 1.239841984e-6 / wavelength)
+            refraction = (float(film.delta), float(film.beta))
         theta, tilt_rad = float(np.radians(angle)), float(np.radians(tilt))
         with _PYFAI_COLD_GEOMETRY_LOCK:  # per pose: pyFAI compiles unit formulas when the pose changes
             fi = _fiber_from_integrator(integrator, incident_angle=float(angle), tilt_angle=tilt,
                                         sample_orientation=orientation)
+            if fi.wavelength != wavelength:
+                fi.wavelength = wavelength
             fi.reset_integrator(theta, tilt_rad, orientation)
             q_oop = np.asarray(fi.array_from_unit(shape, "center", U.get_unit_fiber(
                 "qoop_A^-1", incident_angle=theta, tilt_angle=tilt_rad, sample_orientation=orientation),
                 scale=True), dtype=np.float64)
-            excluded = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt_rad,
-                                               wavelength_m=wavelength) <= 0.0
+            exit_angle = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt_rad, wavelength_m=wavelength)
+            excluded = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2.0)
             del q_oop
+            del exit_angle
             base = mask_with_detector(fi, plan_mask)
             if base is not None:
                 excluded |= np.asarray(base, dtype=bool)
