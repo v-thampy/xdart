@@ -362,6 +362,68 @@ def test_i3_fiber_centres_match_pyfai_and_pose_free_ones_survive_a_pose_reset():
                                rtol=1e-12)
 
 
+
+def test_i3_parallax_positions_evaluate_numexpr_under_the_shared_lock(monkeypatch):
+    """F (P3 fix): with sensor parallax enabled pyFAI corrects each pixel position through its Parallax model, whose
+    sensor formula is a compiled NumExpr expression (pyFAI.parallax), so a cold centre takes its positions under the
+    shared lock too (without parallax they are pyFAI's compiled geometry, outside it)."""
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+    scan = _scan((0.25,))
+    ai = scan.integrator
+    ai.enable_parallax(sensor_material="Si", sensor_thickness=0.001)
+    fi = _fiber_from_integrator(ai, incident_angle=0.25, tilt_angle=0.0, sample_orientation=1)
+    parallax = getattr(fi, "_parallax", None)
+    assert parallax is not None
+    correct, owned = parallax.correct, []
+
+    def checked(*args, **kwargs):
+        owned.append(PYFAI_NUMEXPR_LOCK._is_owned())
+        return correct(*args, **kwargs)
+    monkeypatch.setattr(parallax, "correct", checked)
+    fi.center_array(tuple(ai.detector.shape), "q_A^-1")
+    assert owned and all(owned), owned
+
+
+def test_i3_refracted_units_lock_their_numexpr_and_shift_outside_it(monkeypatch):
+    """F (P3 fix): a private refracted unit's cold centre evaluates each stock NumExpr formula under the shared lock
+    and its refraction shift outside it (so parallel workers overlap there), with values unchanged."""
+    import pyFAI.units as U
+    from xrd_tools.corrections import grazing
+    from xrd_tools.integrate.gid import _fiber_from_integrator, _posed, refracted_fiber_units
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK
+    scan = _scan((0.25,))
+    shape = tuple(scan.integrator.detector.shape)
+    theta = np.radians(0.25)
+
+    def centre():
+        fi = _fiber_from_integrator(scan.integrator, incident_angle=0.25, tilt_angle=0.0, sample_orientation=1)
+        unit = _posed(refracted_fiber_units(*CXRO_HFO2).q_total, theta, 0.0, 1)
+        return fi.center_array(shape, unit)
+    expected = np.array(centre())
+    stock_owned, shift_owned = [], []
+    get_unit_fiber, normal_sine = U.get_unit_fiber, grazing.refracted_normal_sine
+
+    def checked_unit(*args, **kwargs):
+        unit = get_unit_fiber(*args, **kwargs)
+        equation = unit.equation
+
+        def checked(*a, **k):
+            stock_owned.append(PYFAI_NUMEXPR_LOCK._is_owned())
+            return equation(*a, **k)
+        unit.equation = checked
+        return unit
+
+    def checked_sine(*args, **kwargs):
+        shift_owned.append(PYFAI_NUMEXPR_LOCK._is_owned())
+        return normal_sine(*args, **kwargs)
+    monkeypatch.setattr(U, "get_unit_fiber", checked_unit)
+    monkeypatch.setattr(grazing, "refracted_normal_sine", checked_sine)
+    np.testing.assert_array_equal(centre(), expected)
+    assert stock_owned and all(stock_owned), stock_owned
+    assert shift_owned and not any(shift_owned), shift_owned
+
+
 # ---------------------------------------------------------------------------- I11: the headless adapter
 
 def test_i11_legacy_stack_uses_the_shared_model():

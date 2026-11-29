@@ -4,6 +4,8 @@ Imported lazily by :mod:`xrd_tools.integrate.gid` so importing the public
 headless module does not select a Qt binding through pyFAI.
 """
 
+from contextlib import nullcontext
+
 import numpy
 from pyFAI.integrator.fiber import FiberIntegrator
 from pyFAI.units import UnitFiber, to_unit
@@ -40,9 +42,12 @@ class _XrdToolsFiberIntegrator(FiberIntegrator):
         shape = self.get_shape(shape)
         ary = self._cached_array.get(key)
         if ary is None or ary.shape != shape:
-            pos = self.position_array(shape, corners=False)
+            # positions are pyFAI's compiled geometry, except that its sensor-parallax correction evaluates NumExpr
+            with PYFAI_NUMEXPR_LOCK if getattr(self, "_parallax", None) is not None else nullcontext():
+                pos = self.position_array(shape, corners=False)
             x, y, z = pos[..., 2], pos[..., 1], pos[..., 0]
-            with PYFAI_NUMEXPR_LOCK:
+            # the project's refracted units lock their own stock NumExpr calls and keep their shift outside the lock
+            with nullcontext() if getattr(unit, "locks_numexpr", False) else PYFAI_NUMEXPR_LOCK:
                 if isinstance(unit, UnitFiber):
                     ary = unit.equation(x, y, z, self.wavelength, unit.incident_angle, unit.tilt_angle,
                                         unit.sample_orientation)

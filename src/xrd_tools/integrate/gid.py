@@ -327,6 +327,7 @@ def refracted_fiber_units(delta: float, beta: float, *, radial_unit: str = "A^-1
     from pyFAI.units import UnitFiber, get_unit_fiber  # noqa: PLC0415
 
     from xrd_tools.corrections.grazing import refracted_normal_sine  # noqa: PLC0415
+    from xrd_tools.integrate.pyfai_numexpr import PYFAI_NUMEXPR_LOCK  # noqa: PLC0415
     delta, beta = float(delta), float(beta)
     tag = _refraction_tag(delta, beta)
     suffix = "A^-1" if radial_unit == "A^-1" else "nm^-1"
@@ -335,6 +336,10 @@ def refracted_fiber_units(delta: float, beta: float, *, radial_unit: str = "A^-1
     def stock(name, incident_angle, tilt_angle, sample_orientation):
         return get_unit_fiber(name, incident_angle=float(incident_angle), tilt_angle=float(tilt_angle),
                               sample_orientation=int(sample_orientation))
+
+    def evaluate(unit, x, y, z, wavelength):  # a stock unit's compiled NumExpr formula, never shared across threads
+        with PYFAI_NUMEXPR_LOCK:
+            return unit.equation(x, y, z, wavelength)
 
     def shift_of(q_oop_nm, wavelength, incident_angle, tilt_angle):
         k0 = 2.0 * np.pi / (float(wavelength) * 1.0e9)  # per nm, from the mapping wavelength
@@ -355,21 +360,21 @@ def refracted_fiber_units(delta: float, beta: float, *, radial_unit: str = "A^-1
         return (slice(start, start + rows) for start in range(0, shape[0], rows))
 
     def eq_q_oop(x, y, z, wavelength=None, incident_angle=0.0, tilt_angle=0.0, sample_orientation=1):
-        out = np.array(stock("qoop_nm^-1", incident_angle, tilt_angle, sample_orientation).equation(
-            x, y, z, wavelength), dtype=np.float64)
+        out = np.array(evaluate(stock("qoop_nm^-1", incident_angle, tilt_angle, sample_orientation),
+                                x, y, z, wavelength), dtype=np.float64)
         for part in blocks(out.shape):
             out[part] += shift_of(out[part], wavelength, incident_angle, tilt_angle)
         return out
 
     def from_parts(base_name, combine, x, y, z, wavelength, incident_angle, tilt_angle, sample_orientation):
-        out = np.array(stock(base_name, incident_angle, tilt_angle, sample_orientation).equation(
-            x, y, z, wavelength), dtype=np.float64)
+        out = np.array(evaluate(stock(base_name, incident_angle, tilt_angle, sample_orientation),
+                                x, y, z, wavelength), dtype=np.float64)
         q_oop = stock("qoop_nm^-1", incident_angle, tilt_angle, sample_orientation)
         q_ip = stock("qip_nm^-1", incident_angle, tilt_angle, sample_orientation)
         for part in blocks(out.shape):
             xs, ys, zs = (np.asarray(v)[part] for v in (x, y, z))
-            oop = np.asarray(q_oop.equation(xs, ys, zs, wavelength), dtype=np.float64)
-            ip = np.asarray(q_ip.equation(xs, ys, zs, wavelength), dtype=np.float64)
+            oop = np.asarray(evaluate(q_oop, xs, ys, zs, wavelength), dtype=np.float64)
+            ip = np.asarray(evaluate(q_ip, xs, ys, zs, wavelength), dtype=np.float64)
             out[part] += combine(ip, oop + shift_of(oop, wavelength, incident_angle, tilt_angle)) - combine(ip, oop)
         return out
 
@@ -382,7 +387,7 @@ def refracted_fiber_units(delta: float, beta: float, *, radial_unit: str = "A^-1
 
     common = {"incident_angle": 0.0, "tilt_angle": 0.0, "sample_orientation": 1, "positive": False}
     chi_suffix = "deg" if polar_degrees else "rad"
-    return RefractedUnits(
+    units = RefractedUnits(
         UnitFiber(f"qoop_{tag}_{suffix}", scale=q_scale, label=f"Refracted q_oop ({suffix})", equation=eq_q_oop,
                   short_name="qoop", unit_symbol=suffix, **common),
         UnitFiber(f"qtot_{tag}_{suffix}", scale=q_scale, label=f"Refracted |q| ({suffix})", equation=eq_q_total,
@@ -392,6 +397,9 @@ def refracted_fiber_units(delta: float, beta: float, *, radial_unit: str = "A^-1
                   unit_symbol="degree" if polar_degrees else "rad", period=360.0 if polar_degrees else 2.0 * np.pi,
                   **common),
     )
+    for unit in units:
+        unit.locks_numexpr = True  # the project fiber integrator then leaves its shift outside the lock
+    return units
 
 
 def _posed(unit: Any, incident_angle: float, tilt_angle: float, sample_orientation: int) -> Any:
