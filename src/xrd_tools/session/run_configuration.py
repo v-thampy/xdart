@@ -1083,12 +1083,13 @@ class FrozenRunConfiguration:
 
     @property
     def effective_gi_corrections(self) -> Any:
-        """The Run's GI correction science: the authored spec when it is active under grazing incidence, else None
-        (an inactive or Standard-geometry spec is no science and joins no identity, provenance or record)."""
+        """The Run's GI correction science: the authored spec when it is active under grazing incidence, without its
+        inactive authored values, else None (an inactive or Standard-geometry spec is no science and joins no
+        identity, provenance or record)."""
         spec = self.gi_corrections
         if spec is None or not spec.active or not bool(self.gi.enabled):
             return None
-        return spec
+        return spec.effective()
 
     @property
     def identity(self) -> tuple[int, str]:

@@ -926,33 +926,64 @@ def gi_fringe() -> GIFringeFigure:
 
 @dataclass(frozen=True)
 class GIFootprintFigure:
-    factor: float
-    incidence_deg: float
     beam_um: float
+    sample_mm: float
+    crossover_deg: float
+    low_deg: float
+    unbounded_low: float
+    top_hat_low: float
+    gaussian_low: float
+    high_deg: float
+    unbounded_high: float
+    gaussian_high: float
+    gaussian_limit: float
     length_mm: float
     svg: str
 
 
 def gi_footprint() -> GIFootprintFigure:
-    """The unbounded-sample footprint factor 1/sin αi against the incidence (log scale), xdart's footprint owner."""
+    """The footprint factor against the incidence (log scale) for xdart's three models, from the footprint owner: the
+    unbounded sample's 1/sin αi, and a 10 mm sample lit by a 100 µm top-hat or Gaussian (FWHM) beam, with the top-hat
+    crossover at sin αi = h/L. The sampled grid (0.005° steps) misses the crossover; the quoted values are at fixed
+    angles."""
     from xrd_tools.corrections.grazing import Footprint
-    model = Footprint("unbounded")
+    beam, sample = 100.0, 10.0  # µm, mm
+    unbounded = Footprint("unbounded")
+    top_hat = Footprint("finite", beam_height_m=beam * 1e-6, sample_length_m=sample * 1e-3)
+    gaussian = Footprint("finite", beam_height_m=beam * 1e-6, sample_length_m=sample * 1e-3, profile="gaussian")
     alphas = np.linspace(0.05, 2.0, 391)
-    factor = np.array([model.factor(np.radians(a)) for a in alphas])
-    svg = _Svg(680, 300, "The footprint factor one over the sine of the incidence against the incidence on a log "
-                         "scale, falling from over a thousand at 0.05 degrees to under thirty at two degrees")
+    svg = _Svg(680, 300, "The footprint factor against the incidence on a log scale for three models. The unbounded "
+                         "sample's one over sine of the incidence falls from over a thousand at 0.05 degrees. A 10 mm "
+                         "sample under a 100 micrometre top-hat beam stays at 100 until the crossover near 0.57 degrees "
+                         "and then follows the unbounded curve; a Gaussian beam of that width stays below the top-hat "
+                         "throughout")
     frame = _frame(svg, (76, 16, 584, 222), (0.0, 2.0), (1.0, 3.5), nx=8, ny=5, xlabel="incidence αi (°)",
                    ylabel="footprint factor (log)", ylabels=False)
     for exponent in (1, 2, 3):
         svg.text(69, frame.Y(exponent) + 4, f"{10 ** exponent:g}", anchor="end")
-    svg.path(frame.d(alphas, np.log10(factor)), "fit")
-    incidence, beam = 0.2, 100.0
-    at = model.factor(np.radians(incidence))
-    length = beam * 1e-3 * at
-    svg.add("circle", {"cx": _f(frame.X(incidence)), "cy": _f(frame.Y(np.log10(at))), "r": "3.6", "class": "pt"})
-    svg.text(frame.X(incidence) + 9, frame.Y(np.log10(at)) - 8,
-             f"αi = {incidence:g}°: {at:.1f}, a {beam:g} µm beam spans {length:.1f} mm", "lab")
-    return GIFootprintFigure(round(float(at), 1), incidence, beam, round(float(length), 1), svg.render())
+    curves = ((unbounded, "c2", "unbounded sample: 1/sin αi"), (top_hat, "c1", "top-hat: min(1/sin αi, L/h)"),
+              (gaussian, "c3", "Gaussian: erf(L sin αi √ln2 / h)/sin αi"))
+    for row, (model, cls, label) in enumerate(curves):
+        factor = np.array([model.factor(np.radians(a)) for a in alphas])
+        svg.path(frame.d(alphas, np.log10(factor)), cls)
+        y = 30 + 17 * row
+        svg.line(frame.X(1.02), y - 4, frame.X(1.14), y - 4, cls)
+        svg.text(frame.X(1.17), y, label, "lab")
+    crossover = float(np.degrees(np.arcsin(beam * 1e-6 / (sample * 1e-3))))
+    svg.line(frame.X(crossover), frame.Y(1.0), frame.X(crossover), frame.Y(2.6), "marker")
+    svg.text(frame.X(crossover) + 5, frame.Y(1.12), f"sin αi = h/L ({crossover:.3f}°)", "lab")
+    low, high = 0.2, 1.0
+    for model in (unbounded, top_hat, gaussian):
+        value = model.factor(np.radians(low))
+        svg.add("circle", {"cx": _f(frame.X(low)), "cy": _f(frame.Y(np.log10(value))), "r": "3.2", "class": "pt"})
+    values = [round(float(model.factor(np.radians(low))), 1) for model in (unbounded, top_hat, gaussian)]
+    svg.text(frame.X(low) + 9, frame.Y(np.log10(values[0])) - 6, f"αi = {low:g}°: {values[0]:.1f}", "lab")
+    svg.text(frame.X(low) + 9, frame.Y(np.log10(values[2])) + 16, f"{values[1]:.1f} and {values[2]:.1f}", "lab")
+    gaussian_limit = 2.0 * float(np.sqrt(np.log(2.0) / np.pi)) * sample * 1e-3 / (beam * 1e-6)
+    return GIFootprintFigure(
+        beam, sample, round(crossover, 3), low, values[0], values[1], values[2], high,
+        round(float(unbounded.factor(np.radians(high))), 1), round(float(gaussian.factor(np.radians(high))), 1),
+        round(gaussian_limit, 1), round(beam * 1e-3 * float(unbounded.factor(np.radians(low))), 1), svg.render())
 
 
 @dataclass(frozen=True)

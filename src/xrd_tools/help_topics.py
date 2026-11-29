@@ -1113,19 +1113,25 @@ Steps
    bound once for each output).
 3. Give the film thickness in nm for a finite film; leave it blank for a thick
    film. A substrate needs it.
-4. Turn on the Footprint, Fresnel transmission and Absorption as needed. With
-   a substrate, Absorption follows Fresnel.
+4. Choose the Footprint: Unbounded (1/sin αi; spillover ignored) or Finite,
+   with the beam height at the sample (µm; the FWHM for a Gaussian), the
+   sample length along the beam (mm) and the profile. Turn on Fresnel
+   transmission and Absorption as needed. With a substrate, Absorption
+   follows Fresnel.
 5. Read the critical angle and depth rows, then press OK. The summary under
    Grazing names what is on.
 
 Units and conventions
-Thickness in nm (recorded in m), density in g/cm³, energy in eV, δ and β
-dimensionless. The footprint factor is 1/sin αi per frame; with absorption on,
-G is a length in nm.
+Thickness in nm, beam height in µm and sample length in mm (each recorded in
+m), density in g/cm³, energy in eV, δ and β dimensionless. The footprint
+factor is per frame: 1/sin αi unbounded, min(1/sin αi, L/h) for a top-hat
+beam, erf(L sin αi √ln2 / h)/sin αi for a Gaussian. With absorption on, G is
+a length in nm.
 
 Assumptions
-Flat, sharp interfaces; a film and an optional substrate; the beam's footprint
-lies on the sample, with the beam centred.
+Flat, sharp interfaces; a film and an optional substrate; the beam centred on
+a flat sample and uniform across its width. A slit gap such as v1gap is not
+the beam height.
 
 Expected observations
 The corrected intensity changes absolute scale. With Fresnel or absorption on,

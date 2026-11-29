@@ -5,6 +5,7 @@ to the float (a 20 nm film's metres included, or an Append would refuse), and sp
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 
 import pytest
@@ -35,28 +36,52 @@ def _typed(delta, beta, *, energy=None):
 
 #: The specs the round trips use, by name (resolved inside each row, so this file collects on the parent too)
 SPEC_NAMES = ("typed film on substrate", "literal typed, thick", "formula, finite", "footprint only", "inactive optics",
-              "refraction on", "saved crystal", "mixed energy policies")
+              "refraction on", "saved crystal", "finite Gaussian", "finite top-hat optics", "inactive finite values",
+              "mixed energy policies")
+
+
+class _Specs(Mapping):
+    """The specs by name, each built when asked for: a parent that lacks a model still builds the others."""
+
+    def __init__(self, builders):
+        self._builders = builders
+
+    def __getitem__(self, name):
+        return self._builders[name]()
+
+    def __iter__(self):
+        return iter(self._builders)
+
+    def __len__(self):
+        return len(self._builders)
 
 
 def _specs():
     from xrd_tools.corrections.grazing import Footprint, GICorrections
     from xrd_tools.corrections.optics import OpticalMaterial
-    return {
-        "typed film on substrate": GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
+    return _Specs({
+        "typed film on substrate": lambda: GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
                                                  substrate=_typed(*CXRO_SI), footprint=Footprint("unbounded"),
                                                  fresnel=True, absorption=True),
-        "literal typed, thick": GICorrections(film=_typed(*CXRO_HFO2, energy=12700.0), fresnel=True),
-        "formula, finite": GICorrections(film=OpticalMaterial(formula="HfO2", density_g_cm3=9.68),
+        "literal typed, thick": lambda: GICorrections(film=_typed(*CXRO_HFO2, energy=12700.0), fresnel=True),
+        "formula, finite": lambda: GICorrections(film=OpticalMaterial(formula="HfO2", density_g_cm3=9.68),
                                          film_thickness_m=17.3e-9, absorption=True),
-        "footprint only": GICorrections(footprint=Footprint("unbounded")),
-        "inactive optics": GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=1.234567e-8),
-        "refraction on": GICorrections(film=_typed(*CXRO_HFO2), refraction=True),
-        "saved crystal": GICorrections(film=OpticalMaterial(crystal="Si"), fresnel=True),
+        "footprint only": lambda: GICorrections(footprint=Footprint("unbounded")),
+        "inactive optics": lambda: GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=1.234567e-8),
+        "refraction on": lambda: GICorrections(film=_typed(*CXRO_HFO2), refraction=True),
+        "saved crystal": lambda: GICorrections(film=OpticalMaterial(crystal="Si"), fresnel=True),
+        "finite Gaussian": lambda: GICorrections(footprint=Footprint("finite", beam_height_m=100e-6, sample_length_m=10e-3,
+                                                             profile="gaussian")),
+        "finite top-hat optics": lambda: GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
+                                               footprint=Footprint("finite", beam_height_m=1.234e-5,
+                                                                   sample_length_m=0.0125), fresnel=True),
+        "inactive finite values": lambda: GICorrections(footprint=Footprint("unbounded", beam_height_m=5e-5,
+                                                                    sample_length_m=0.02, profile="gaussian")),
         # one typed-energy row cannot show a film on the acquisition default over a substrate at a literal energy
-        "mixed energy policies": GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
+        "mixed energy policies": lambda: GICorrections(film=_typed(*CXRO_HFO2), film_thickness_m=20e-9,
                                                substrate=_typed(*CXRO_SI, energy=10000.0), fresnel=True,
                                                absorption=True),
-    }
+    })
 
 
 @pytest.mark.parametrize("name", SPEC_NAMES)
@@ -158,8 +183,10 @@ def _set(dialog, key, value):
         if row.editor.isChecked() != value:
             row.editor.click()
     elif row.editor.metaObject().className().endswith("ComboBox"):
-        row.editor.setCurrentIndex(row.editor.findText(value))
-        row.editor.textActivated.emit(value)  # a user's choice: the row commits it on the next event-loop turn
+        index = row.editor.findData(value) if row._choice_labels else row.editor.findText(value)
+        assert index >= 0, (key, value)
+        row.editor.setCurrentIndex(index)
+        row.editor.textActivated.emit(row.editor.itemText(index))  # a user's choice: committed on the next turn
         _app().processEvents()
     else:
         row.editor.setFocus()
@@ -303,14 +330,16 @@ def test_2c_the_summary_line_follows_the_intent():
     line = _summary_field(_projection(_intent(spec)))
     assert line is not None and not line.enabled
     assert (line.value, line.reason) == gi_summary(spec)
-    assert line.value == "GI corrections: footprint, Fresnel, absorption (typed film 20 nm on typed substrate)"
+    assert line.value == ("GI corrections: unbounded-sample footprint, Fresnel, absorption (typed film 20 nm on "
+                          "typed substrate)")
     assert _summary_field(_projection(_intent(spec, grazing=False))) is None
     assert _summary_field(_projection(_intent())).value == "GI corrections: off"
     store = RunIntentStore(_intent(spec))
     values = advanced_settings_values(store.snapshot())
     rows = values.gi_corrections.with_value("fresnel", False).with_value("absorption", False)
     candidate = reduce_advanced_settings(store.snapshot(), replace(values, gi_corrections=rows))
-    assert _summary_field(_projection(candidate)).value == "GI corrections: footprint (typed film 20 nm on typed substrate)"
+    assert _summary_field(_projection(candidate)).value == ("GI corrections: unbounded-sample footprint (typed film 20 nm "
+                                                            "on typed substrate)")
 
 
 def test_2c_the_controls_panel_shows_the_summary_as_its_own_row():
@@ -325,7 +354,7 @@ def test_2c_the_controls_panel_shows_the_summary_as_its_own_row():
         rows = [row for row in panel.findChildren(FormRow) if row.path == GI_CORRECTIONS_SUMMARY]
         assert len(rows) == 1
         row = rows[0]
-        assert not row.editor.isEnabled() and row.current_value().startswith("GI corrections: footprint")
+        assert not row.editor.isEnabled() and row.current_value().startswith("GI corrections: unbounded-sample footprint")
         assert "Advanced" in row.editor.toolTip()
         panel.reconcile(_projection(_intent(_specs()["typed film on substrate"], grazing=False)))
         assert not [row for row in panel.findChildren(FormRow) if row.path == GI_CORRECTIONS_SUMMARY
@@ -395,3 +424,98 @@ def test_2c_the_summary_row_follows_a_new_spec_and_keeps_its_tooltip_during_a_ru
         panel.close()
         panel.deleteLater()
         QtWidgets.QApplication.instance().processEvents()
+
+
+# ---- stage 3 (C2b): the finite footprint's rows ----------------------------------------------------------------------
+
+FINITE_ROWS = ("beam_height", "sample_length", "beam_profile")
+
+
+def test_3_the_finite_rows_show_only_for_the_finite_model():
+    """F: beam height, sample length and profile show only while Footprint is Finite; the footprint's choices say what
+    the unbounded model ignores, each committing its stored choice."""
+    dialog, _store = _dialog(_specs()["footprint only"])
+    try:
+        dialog.show()
+        assert not any(dialog._gi_rows[key].isVisible() for key in FINITE_ROWS)
+        combo = dialog._gi_rows["footprint"].editor
+        assert [combo.itemText(index) for index in range(combo.count())] == [
+            "Off", "Unbounded sample: spillover ignored", "Finite sample"]
+        assert dialog._gi_rows["footprint"].current_value() == "Unbounded"
+        _set(dialog, "footprint", "Finite")
+        assert all(dialog._gi_rows[key].isVisible() for key in FINITE_ROWS)
+        assert dialog._gi_rows["footprint"].current_value() == "Finite"
+        _set(dialog, "footprint", "Off")
+        assert not any(dialog._gi_rows[key].isVisible() for key in FINITE_ROWS)
+    finally:
+        dialog.close()
+
+
+def test_3_typed_finite_values_reach_the_intent_exactly():
+    """F: 100 µm, 10 mm and Gaussian typed in the rows become exactly 1e-4 m and 1e-2 m (decimal shifts) with the
+    Gaussian profile, and the frozen fingerprint moves from the unbounded spec's."""
+    from xdart.gui.tabs.scattering.controls_editing import reduce_advanced_settings
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    dialog, store = _dialog(_specs()["footprint only"])
+    try:
+        dialog.show()
+        _set(dialog, "footprint", "Finite")
+        _set(dialog, "beam_height", "100")
+        _set(dialog, "sample_length", "10")
+        _set(dialog, "beam_profile", "Gaussian")
+        candidate = reduce_advanced_settings(store.snapshot(), dialog.values())
+        assert candidate.gi_corrections == GICorrections(
+            footprint=Footprint("finite", beam_height_m=1e-4, sample_length_m=1e-2, profile="gaussian"))
+        before = store.snapshot().thaw().clone_candidate().freeze(generation=1).fingerprint
+        assert candidate.clone_candidate().freeze(generation=1).fingerprint != before
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize(("row", "value", "message"), [
+    ("beam_height", "", "Give the beam height in µm."),
+    ("sample_length", "0", "The sample length in mm must be a positive number."),
+    ("beam_height", "wide", "The beam height in µm must be a number."),
+])
+def test_3_a_finite_footprint_without_its_lengths_refuses_naming_the_row(row, value, message):
+    """F: the finite model is unavailable without a positive finite beam height and sample length (F2): OK keeps the
+    dialog open naming the row, and what was typed stays."""
+    dialog, _store = _dialog(_specs()["finite Gaussian"])
+    try:
+        dialog.show()
+        _set(dialog, row, value) if value else dialog._gi_rows[row].editor.clear()
+        dialog._gi_rows[row].editor.editingFinished.emit()
+        dialog.accept()
+        assert dialog.isVisible() and dialog.result() != dialog.DialogCode.Accepted
+        assert dialog.gi_corrections_card.status.text() == message
+    finally:
+        dialog.close()
+
+
+def test_3_leaving_finite_keeps_its_values_inactive_and_out_of_the_identity():
+    """F (DESIGN §5): switching a finite footprint to Unbounded keeps the beam height, sample length and profile as
+    inactive authored values (the rows show them again on Finite); the Run's fingerprint is the unbounded spec's."""
+    from xdart.gui.tabs.scattering.controls_editing import advanced_settings_values, reduce_advanced_settings
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    store = RunIntentStore(_intent(_specs()["finite Gaussian"]))
+    snapshot = store.snapshot()
+    values = advanced_settings_values(snapshot)
+    candidate = reduce_advanced_settings(snapshot, replace(
+        values, gi_corrections=values.gi_corrections.with_value("footprint", "Unbounded")))
+    assert candidate.gi_corrections == GICorrections(
+        footprint=Footprint("unbounded", beam_height_m=1e-4, sample_length_m=1e-2, profile="gaussian"))
+    plain = RunIntentStore(_intent(_specs()["footprint only"])).snapshot().thaw()
+    assert (candidate.clone_candidate().freeze(generation=1).fingerprint
+            == plain.clone_candidate().freeze(generation=1).fingerprint)
+    back = advanced_settings_values(RunIntentStore(candidate).snapshot()).gi_corrections.as_dict()
+    assert (back["beam_height"], back["sample_length"], back["beam_profile"]) == ("100", "10", "Gaussian")
+
+
+def test_3_the_summary_names_the_finite_model_and_its_regime():
+    """F: the summary line names the model and its numbers; its tooltip states the qualified regime, including that a
+    slit gap is not the beam height."""
+    from xdart.gui.tools.gi_correction_values import gi_summary
+    text, tip = gi_summary(_specs()["finite Gaussian"])
+    assert text == "GI corrections: finite footprint (100 µm Gaussian beam, 10 mm sample)"
+    assert "centred on a flat sample" in tip and "slit gap such as v1gap is not the beam height" in tip
+    assert gi_summary(_specs()["inactive finite values"])[0] == "GI corrections: unbounded-sample footprint"

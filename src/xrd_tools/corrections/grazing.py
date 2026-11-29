@@ -833,7 +833,7 @@ GI_CORRECTIONS_SCHEMA = "xdart.gi-corrections"
 GI_CORRECTIONS_VERSION = 1
 #: The field model of every optical factor written by this version.
 GI_FIELD_MODEL = "xdart_gi_film_field_v1"
-FOOTPRINT_MODELS = ("off", "unbounded")
+FOOTPRINT_MODELS = ("off", "unbounded", "finite")
 BEAM_PROFILES = ("top_hat", "gaussian")
 #: The depth criterion the record and the guide state with every depth value.
 GI_DEPTH_CRITERION = ("1/e intensity depth of the transmitted beam along the surface normal, single interface, "
@@ -882,7 +882,11 @@ _BLOCK_BYTES_PER_PIXEL_SINGLE = 128
 
 @dataclass(frozen=True)
 class Footprint:
-    """The footprint model: off, or the unbounded-sample 1/sin(physical incidence) (finite arrives with C2b)."""
+    """The footprint model (DESIGN §3.4): off; the unbounded sample's 1/sin(physical incidence); or a finite sample of
+    length L along the beam lit by a beam of height h at the sample, a top-hat min(1/sin αi, L/h) or a Gaussian of FWHM
+    h, erf(L sin αi √ln2 / h)/sin αi. Qualified regime: the beam centred on a flat sample, uniform across its width;
+    a slit gap such as v1gap is not the beam height. Under another model, a beam height, sample length or profile is an
+    authored inactive value: kept here, omitted from the science by ``effective`` (DESIGN §5)."""
 
     model: str = "off"
     beam_height_m: float | None = None
@@ -894,15 +898,42 @@ class Footprint:
             raise _optics_error(f"unknown footprint model {self.model!r}")
         if self.profile not in BEAM_PROFILES:
             raise _optics_error(f"unknown beam profile {self.profile!r}")
-        if self.model != "finite" and (self.beam_height_m is not None or self.sample_length_m is not None):
-            raise _optics_error("beam height and sample length belong to the finite footprint")
+        for name in ("beam_height_m", "sample_length_m"):
+            value = getattr(self, name)
+            if value is None and self.model != "finite":
+                continue
+            if (value is None or isinstance(value, bool)
+                    or not isinstance(value, (int, float, np.floating, np.integer))
+                    or not np.isfinite(float(value)) or float(value) <= 0.0):
+                raise _optics_error("the finite footprint needs a positive finite beam height and sample length")
+            object.__setattr__(self, name, float(value))
+
+    def effective(self) -> "Footprint":
+        """This footprint as science: a model other than finite carries no beam height, sample length or profile."""
+        if self.model == "finite" or (self.beam_height_m is None and self.sample_length_m is None
+                                      and self.profile == "top_hat"):
+            return self
+        return Footprint(self.model)
 
     def factor(self, incidence_rad: float) -> float:
-        """The per-frame footprint factor at the physical incidence (dimensionless)."""
+        """The per-frame footprint factor at the physical incidence (dimensionless). The finite model takes its
+        analytic limit at exactly zero incidence (L/h, or 2√(ln2/π)·L/h for the Gaussian); a negative, non-finite or
+        right-angle incidence refuses."""
         if self.model == "off":
             return 1.0
-        alpha = float(_admitted_angles(incidence_rad, "physical incidence"))
-        return float(1.0 / np.sin(alpha))
+        if self.model == "unbounded":
+            alpha = float(_admitted_angles(incidence_rad, "physical incidence"))
+            return float(1.0 / np.sin(alpha))
+        alpha = float(incidence_rad)
+        if not np.isfinite(alpha) or alpha < 0.0 or alpha >= np.pi / 2.0:
+            raise _optics_error("the physical incidence must lie from 0 up to 90 degrees for the finite footprint")
+        height, length = float(self.beam_height_m), float(self.sample_length_m)
+        s = float(np.sin(alpha))
+        if self.profile == "top_hat":
+            return length / height if s == 0.0 else min(1.0 / s, length / height)
+        a = length * float(np.sqrt(np.log(2.0))) / height
+        from math import erf  # noqa: PLC0415
+        return 2.0 * a / float(np.sqrt(np.pi)) if s == 0.0 else erf(a * s) / s
 
     def to_dict(self) -> dict[str, Any]:
         return {"model": self.model, "beam_height_m": self.beam_height_m, "sample_length_m": self.sample_length_m,
@@ -1018,6 +1049,16 @@ class GICorrections:
             return self
         return GICorrections(film=film, film_thickness_m=self.film_thickness_m, substrate=substrate,
                              footprint=self.footprint, fresnel=self.fresnel, absorption=self.absorption,
+                             refraction=self.refraction, specular_check=self.specular_check)
+
+    def effective(self) -> "GICorrections":
+        """This spec as a Run's science: authored inactive footprint values omitted (DESIGN §5), so they join no
+        identity, provenance, Append identity or record."""
+        footprint = self.footprint.effective()
+        if footprint is self.footprint:
+            return self
+        return GICorrections(film=self.film, film_thickness_m=self.film_thickness_m, substrate=self.substrate,
+                             footprint=footprint, fresnel=self.fresnel, absorption=self.absorption,
                              refraction=self.refraction, specular_check=self.specular_check)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1145,9 +1186,12 @@ def gi_frame_terms(
     if not (np.isfinite(theta) and np.isfinite(tilt)):
         raise _optics_error("the GI incidence and tilt must be finite")
     incidence = physical_incidence(theta, tilt)
-    if (spec.needs_exit_angles or spec.footprint.model != "off") and not (0.0 < incidence < np.pi / 2.0):
+    if (spec.needs_exit_angles or spec.footprint.model == "unbounded") and not (0.0 < incidence < np.pi / 2.0):
         raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie strictly between 0 and "
                             "90 degrees for a GI correction")
+    if spec.footprint.model == "finite" and not (0.0 <= incidence < np.pi / 2.0):
+        raise _optics_error(f"the physical incidence {np.degrees(incidence):g} deg must lie from 0 up to 90 degrees "
+                            "for the finite footprint")
     if spec.needs_exit_angles and validate_gi_exit_angle_convention(exit_angle_convention) != GI_EXIT_ANGLE_CONVENTION:
         raise ValueError("GI corrections need the current exit-angle convention; a result on the legacy exit-angle "
                          "convention cannot take Fresnel, absorption or refraction")

@@ -103,7 +103,14 @@ def _hand_terms(scan, theta_deg, spec, tilt_deg=0.0, orientation=1):
         sub = None if spec.substrate is None else optical_constants(spec.substrate, ENERGY_EV)
         g[~horizon] = film_field_factor(ai, exit_angle[~horizon], film=film, thickness_m=spec.film_thickness_m,
                                         substrate=sub, fresnel=spec.fresnel, absorption=spec.absorption)
-    f = 1.0 / np.sin(ai) if spec.footprint.model == "unbounded" else 1.0
+    f = 1.0
+    if spec.footprint.model == "unbounded":
+        f = 1.0 / np.sin(ai)
+    elif spec.footprint.model == "finite":  # the closed forms, written out (DESIGN §3.4)
+        import math  # noqa: PLC0415
+        h, length, s = spec.footprint.beam_height_m, spec.footprint.sample_length_m, float(np.sin(ai))
+        f = (min(1.0 / s, length / h) if spec.footprint.profile == "top_hat"
+             else math.erf(length * s * math.sqrt(math.log(2.0)) / h) / s)
     return g, horizon, f
 
 

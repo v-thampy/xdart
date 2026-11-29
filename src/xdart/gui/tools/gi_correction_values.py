@@ -21,19 +21,25 @@ from typing import Any
 GI_KEYS = (
     "film_kind", "film_formula", "film_density", "film_delta", "film_beta", "film_thickness",
     "substrate_kind", "substrate_formula", "substrate_density", "substrate_delta", "substrate_beta",
-    "typed_energy", "footprint", "fresnel", "absorption", "refraction", "specular_check",
+    "typed_energy", "footprint", "beam_height", "sample_length", "beam_profile", "fresnel", "absorption", "refraction",
+    "specular_check",
 )
 NONE, FORMULA, TYPED, CRYSTAL = "None", "Formula", "Typed δ, β", "Crystal (saved)"
 MATERIAL_CHOICES = (NONE, FORMULA, TYPED)
-FOOTPRINT_CHOICES = ("Off", "Unbounded")
+FOOTPRINT_CHOICES = ("Off", "Unbounded", "Finite")
+#: What the footprint choices show (DESIGN §3.4: without h and L, Unbounded is labelled as ignoring spillover).
+FOOTPRINT_LABELS = (("Off", "Off"), ("Unbounded", "Unbounded sample: spillover ignored"), ("Finite", "Finite sample"))
+PROFILE_CHOICES = ("Top-hat", "Gaussian")
+_PROFILES = {"Top-hat": "top_hat", "Gaussian": "gaussian"}
 BOOL_KEYS = ("fresnel", "absorption", "refraction", "specular_check")
-COMBO_KEYS = ("film_kind", "substrate_kind", "footprint")
+COMBO_KEYS = ("film_kind", "substrate_kind", "footprint", "beam_profile")
 LABELS = {
     "film_kind": "Film optics", "film_formula": "Film formula", "film_density": "Film density (g/cm³)",
     "film_delta": "Film δ", "film_beta": "Film β", "film_thickness": "Film thickness (nm)",
     "substrate_kind": "Substrate optics", "substrate_formula": "Substrate formula",
     "substrate_density": "Substrate density (g/cm³)", "substrate_delta": "Substrate δ", "substrate_beta": "Substrate β",
-    "typed_energy": "Typed δ, β at (eV)", "footprint": "Footprint", "fresnel": "Fresnel transmission",
+    "typed_energy": "Typed δ, β at (eV)", "footprint": "Footprint", "beam_height": "Beam height (µm)",
+    "sample_length": "Sample length (mm)", "beam_profile": "Beam profile", "fresnel": "Fresnel transmission",
     "absorption": "Absorption", "refraction": "Refraction", "specular_check": "Specular check",
 }
 TIPS = {
@@ -52,8 +58,14 @@ TIPS = {
     "substrate_beta": "The substrate's absorption index β.",
     "typed_energy": "The energy (eV) typed δ and β hold at. Blank: the Run's acquisition energy, bound once for "
                     "each output; typed values then hold for frames within 1 eV of it.",
-    "footprint": "Unbounded: the lit strip grows as 1/sin αi while the sample is longer than it; each frame is "
-                 "divided by that factor.",
+    "footprint": "Each frame is divided by its footprint factor. Unbounded: the lit strip h/sin αi always lies on "
+                 "the sample (1/sin αi; spillover ignored). Finite: a sample of length L, min(1/sin αi, L/h) for a "
+                 "top-hat beam. Both assume the beam centred on a flat sample, uniform across its width.",
+    "beam_height": "The beam's height at the sample in µm (the FWHM for a Gaussian profile). A slit gap such as "
+                   "v1gap is not the beam height.",
+    "sample_length": "The sample's length along the beam, in mm.",
+    "beam_profile": "Top-hat: a uniform beam of height h. Gaussian: a beam whose FWHM is h, "
+                    "erf(L sin αi √ln2 / h)/sin αi.",
     "fresnel": "The Fresnel transmission of the surface on the way in and on the way out, |T(αi)|²·|T(αf)|².",
     "absorption": "Absorption on the way in and on the way out, summed over the film's depth (a length in nm).",
     "refraction": "Int does not apply the refraction correction yet: turn it off to run.",
@@ -104,11 +116,30 @@ def _number_text(value: float | None) -> str:
     return "" if value is None else repr(float(value))
 
 
-def _nm_text(metres: float | None) -> str:
+def _shift_text(metres: float | None, exponent: int) -> str:
+    """Metres as text in 10^-exponent metres, by a decimal shift (exact: it parses back to the same float)."""
     if metres is None:
         return ""
-    text = format(Decimal(repr(float(metres))).scaleb(9).normalize(), "f")
+    text = format(Decimal(repr(float(metres))).scaleb(exponent).normalize(), "f")
     return text[:-2] if text.endswith(".0") else text
+
+
+def _nm_text(metres: float | None) -> str:
+    return _shift_text(metres, 9)
+
+
+def _shifted(values: Mapping[str, Any], key: str, what: str, exponent: int) -> float:
+    """A row's positive length in 10^-exponent metres, as metres by a decimal shift."""
+    text = str(values[key]).strip()
+    if not text:
+        raise GIValueError(key, f"Give the {what}.")
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        raise GIValueError(key, f"The {what} must be a number.") from None
+    if not number.is_finite() or number <= 0:
+        raise GIValueError(key, f"The {what} must be a positive number.")
+    return float(number.scaleb(-exponent))
 
 
 def _material_texts(material) -> tuple[str, str, str, str, str]:
@@ -130,13 +161,18 @@ def gi_values_from_spec(spec) -> GICorrectionValues:
     sub_kind, sub_formula, sub_density, sub_delta, sub_beta = _material_texts(substrate)
     typed = [m for m in (film, substrate) if m is not None and m.kind == "typed"]
     energy = "" if not typed or typed[0].energy_policy == "acquisition" else _number_text(typed[0].reference_energy_eV)
-    footprint = "Off" if spec is None or spec.footprint.model == "off" else "Unbounded"
+    model = "off" if spec is None else spec.footprint.model
+    footprint = {"off": "Off", "unbounded": "Unbounded", "finite": "Finite"}[model]
+    shown = None if spec is None else spec.footprint  # its parameters show under any model (inactive ones kept)
     values = {
         "film_kind": film_kind, "film_formula": film_formula, "film_density": film_density,
         "film_delta": film_delta, "film_beta": film_beta,
         "film_thickness": "" if spec is None else _nm_text(spec.film_thickness_m),
         "substrate_kind": sub_kind, "substrate_formula": sub_formula, "substrate_density": sub_density,
         "substrate_delta": sub_delta, "substrate_beta": sub_beta, "typed_energy": energy, "footprint": footprint,
+        "beam_height": "" if shown is None else _shift_text(shown.beam_height_m, 6),
+        "sample_length": "" if shown is None else _shift_text(shown.sample_length_m, 3),
+        "beam_profile": "Gaussian" if shown is not None and shown.profile == "gaussian" else "Top-hat",
         "fresnel": bool(spec is not None and spec.fresnel), "absorption": bool(spec is not None and spec.absorption),
         "refraction": bool(spec is not None and spec.refraction),
         "specular_check": bool(spec is not None and spec.specular_check),
@@ -221,7 +257,25 @@ def gi_spec_from_values(values: GICorrectionValues):
         thickness = float(nm.scaleb(-9))
     if substrate is not None and thickness is None:
         raise GIValueError("film_thickness", "A substrate needs the film's thickness.")
-    footprint = Footprint("unbounded") if rows["footprint"] == "Unbounded" else Footprint("off")
+    footprint_rows = ("footprint", "beam_height", "sample_length", "beam_profile")
+    if base_texts is not None and all(rows[key] == base_texts[key] for key in footprint_rows):
+        footprint = base.footprint  # its rows untouched: the footprint itself
+    elif rows["footprint"] == "Finite":
+        footprint = Footprint("finite", beam_height_m=_shifted(rows, "beam_height", "beam height in µm", 6),
+                              sample_length_m=_shifted(rows, "sample_length", "sample length in mm", 3),
+                              profile=_PROFILES.get(rows["beam_profile"], "top_hat"))
+    else:
+        # the finite rows are hidden: what they hold is kept as an inactive authored value (DESIGN §5) when it is a
+        # valid length, and dropped when not (no reason can name a hidden row)
+        def inactive(key, what, exponent):
+            try:
+                return _shifted(rows, key, what, exponent)
+            except GIValueError:
+                return None
+        footprint = Footprint("unbounded" if rows["footprint"] == "Unbounded" else "off",
+                              beam_height_m=inactive("beam_height", "beam height", 6),
+                              sample_length_m=inactive("sample_length", "sample length", 3),
+                              profile=_PROFILES.get(rows["beam_profile"], "top_hat"))
     fresnel, absorption = bool(rows["fresnel"]), bool(rows["absorption"])
     refraction, specular = bool(rows["refraction"]), bool(rows["specular_check"])
     if film is None and (fresnel or absorption or refraction):
@@ -262,6 +316,8 @@ def gi_row_states(values: GICorrectionValues) -> dict[str, GIRowState]:
         states[f"{role}_delta"] = states[f"{role}_beta"] = GIRowState(visible=shown and kind == TYPED)
     states["film_thickness"] = GIRowState(visible=has_film)
     states["typed_energy"] = GIRowState(visible=film == TYPED or (has_film and substrate == TYPED))
+    for key in ("beam_height", "sample_length", "beam_profile"):
+        states[key] = GIRowState(visible=rows["footprint"] == "Finite")
     missing = "Needs the film's optics: choose Formula or Typed δ, β under Film optics."
     states["fresnel"] = GIRowState(enabled=has_film, reason="" if has_film else missing)
     linked = has_film and substrate != NONE
@@ -348,7 +404,14 @@ def gi_summary(spec) -> tuple[str, str]:
     """The Controls summary line (text, tooltip): what the corrections do, or that they are off."""
     if spec is None or not spec.active:
         return ("GI corrections: off", "No grazing-incidence correction is applied. Set them in Advanced.")
-    factors = [name for name, on in (("footprint", spec.footprint.model != "off"), ("Fresnel", spec.fresnel),
+    footprint = spec.footprint
+    if footprint.model == "finite":
+        shape = "Gaussian" if footprint.profile == "gaussian" else "top-hat"
+        footprint_name = (f"finite footprint ({_shift_text(footprint.beam_height_m, 6)} µm {shape} beam, "
+                          f"{_shift_text(footprint.sample_length_m, 3)} mm sample)")
+    else:
+        footprint_name = "unbounded-sample footprint"
+    factors = [name for name, on in ((footprint_name, footprint.model != "off"), ("Fresnel", spec.fresnel),
                                      ("absorption", spec.absorption), ("refraction", spec.refraction),
                                      ("specular check", spec.specular_check)) if on]
 
@@ -368,11 +431,15 @@ def gi_summary(spec) -> tuple[str, str]:
     text = "GI corrections: " + ", ".join(factors) + (f" ({layers.strip()})" if layers.strip() else "")
     tip = ("Each frame's footprint and each pixel's optical factor are divided out before binning; the result "
            "records them per frame. Change them in Advanced.")
+    if footprint.model != "off":
+        tip += (" The footprint assumes the beam centred on a flat sample, uniform across its width; a slit gap such as "
+                "v1gap is not the beam height.")
     return (text, tip)
 
 
 __all__ = [
-    "BOOL_KEYS", "COMBO_KEYS", "CRYSTAL", "FOOTPRINT_CHOICES", "FORMULA", "GI_KEYS", "GICorrectionValues",
+    "BOOL_KEYS", "COMBO_KEYS", "CRYSTAL", "FOOTPRINT_CHOICES", "FOOTPRINT_LABELS", "FORMULA", "GI_KEYS",
+    "GICorrectionValues", "PROFILE_CHOICES",
     "GIRowState", "GIValueError", "LABELS", "MATERIAL_CHOICES", "NONE", "READOUT_KEYS", "READOUT_LABELS",
     "READOUT_TIPS", "TIPS", "TYPED", "gi_readouts", "gi_row_states", "gi_spec_from_values", "gi_summary",
     "gi_values_from_spec",

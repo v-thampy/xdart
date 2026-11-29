@@ -593,6 +593,7 @@ class AdvancedSettingsDialog(AdvancedDialog):
             kind = "combo" if key in gv.COMBO_KEYS else "bool" if key in gv.BOOL_KEYS else "line"
             choices = self._gi_choices(key, None)
             row = FormRow(label=gv.LABELS[key], path=(_GI_PATH, key), kind=kind, choices=choices,
+                          choice_labels=dict(gv.FOOTPRINT_LABELS) if key == "footprint" else None,
                           value=False if kind == "bool" else (choices[0] if choices else ""))
             row.setObjectName(f"vnextGI_{key}")
             row.set_purpose_tooltip(gv.TIPS[key])
@@ -619,6 +620,8 @@ class AdvancedSettingsDialog(AdvancedDialog):
         from xdart.gui.tools import gi_correction_values as gv
         if key == "footprint":
             return gv.FOOTPRINT_CHOICES
+        if key == "beam_profile":
+            return gv.PROFILE_CHOICES
         if key in {"film_kind", "substrate_kind"}:
             material = None if base is None else getattr(base, key.split("_")[0])
             saved = material is not None and material.kind == "crystal"
@@ -633,7 +636,8 @@ class AdvancedSettingsDialog(AdvancedDialog):
         label = gv.LABELS.get(key) or gv.READOUT_LABELS[key]
         base = None if self._gi_loaded is None else self._gi_loaded.base
         return ControlFormField(SectionId.PROCESSING, label, (_GI_PATH, key), value, kind=kind,
-                                choices=self._gi_choices(key, base), enabled=enabled, reason=reason)
+                                choices=self._gi_choices(key, base), enabled=enabled, reason=reason,
+                                choice_labels=gv.FOOTPRINT_LABELS if key == "footprint" else ())
 
     def _gi_load(self, values) -> None:
         for key, row in self._gi_rows.items():
