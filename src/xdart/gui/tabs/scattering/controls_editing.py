@@ -173,6 +173,9 @@ class AdvancedSettingsValues:
     flat_file: object = ""
     flat_min_fraction: object = DEFAULT_MIN_FLAT_FRACTION
     record_angular_support: object = DEFAULT_RECORD_ANGULAR_SUPPORT
+    #: GI-CORRECTIONS-1222 (2c): the grazing-incidence corrections group's row values (``GICorrectionValues``), None
+    #: from an editor without the group; the reducer parses them into the authored spec.
+    gi_corrections: object = None
 
 
 def advanced_settings_values(
@@ -205,7 +208,13 @@ def advanced_settings_values(
         flat_file=intent.flat_file,
         flat_min_fraction=intent.flat_min_fraction,
         record_angular_support=intent.run_options.get("record_angular_support", DEFAULT_RECORD_ANGULAR_SUPPORT),
+        gi_corrections=_gi_values(intent.gi_corrections),
     )
+
+
+def _gi_values(spec):
+    from xdart.gui.tools.gi_correction_values import gi_values_from_spec
+    return gi_values_from_spec(spec)
 
 
 def reduce_advanced_settings(
@@ -288,6 +297,17 @@ def reduce_advanced_settings(
     recording = reduce_control_edit(snapshot, RECORD_ANGULAR_SUPPORT, values.record_angular_support)
     if isinstance(recording, EditRefusal):
         return recording
+    current_gi = snapshot.thaw().gi_corrections
+    desired_gi = current_gi
+    if values.gi_corrections is not None:
+        from xdart.gui.tools.gi_correction_values import GICorrectionValues, GIValueError, gi_spec_from_values
+        if type(values.gi_corrections) is not GICorrectionValues:
+            return EditRefusal("GI correction settings are invalid.")
+        try:
+            desired_gi = gi_spec_from_values(values.gi_corrections)
+        except GIValueError as error:
+            return EditRefusal(f"GI corrections: {error}")
+    current = replace(current, gi_corrections=current_gi)
     desired = AdvancedSettingsValues(
         one_d=one_d,
         two_d=two_d,
@@ -301,6 +321,7 @@ def reduce_advanced_settings(
         flat_file=values.flat_file.strip(),
         flat_min_fraction=cutoff,
         record_angular_support=values.record_angular_support,
+        gi_corrections=desired_gi,
     )
     if desired == current:
         return EditNoChange()
@@ -334,6 +355,7 @@ def reduce_advanced_settings(
     candidate.dark_file = desired.dark_file
     candidate.flat_file = desired.flat_file
     candidate.flat_min_fraction = desired.flat_min_fraction
+    candidate.gi_corrections = desired.gi_corrections
     return candidate
 
 

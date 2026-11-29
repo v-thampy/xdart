@@ -21,7 +21,7 @@ GUIDES = {"peak-fit.html": ("peak-fit.model", "peak-fit.background", "peak-fit.p
           # NEXT-128-HELP-FOLLOWUPS (the maintainer's "Strain guide"): the Strain window (stage 2) mounts it too
           "strain.html": ("strain.sin2psi",),
           # GI-CORRECTIONS-1222 G1 (stage 1: optics, depth, the film field and the tilted pose)
-          "gi_corrections.html": ("gi_corrections.optics", "gi_corrections.depth")}
+          "gi_corrections.html": ("gi_corrections.factors", "gi_corrections.optics", "gi_corrections.depth")}
 FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles", "template", "weights"),
            "phase-analysis.html": ("pattern", "widths", "texture", "mixture"),
            "strain.html": ("sin2psi", "scatter"),
@@ -262,13 +262,13 @@ def test_g1_the_gi_guide_and_topics_describe_current_int_scope():
     from xrd_tools.help_topics import get_topic
 
     text = _gi_guide()
-    assert "a Run profile that already contains GI correction settings" in text
+    assert "Set them in the Grazing-incidence corrections group of Int's Advanced dialog" in text
     assert "Reintegrate replays supported constant-energy GI runs from raw data" in text
     assert "G supplies an inverse-length scale per nanometre of effective scattering thickness" in text
     assert "xdart says the tabulated values are estimates" not in text
     optics = get_topic("gi_corrections.optics").text
     depth = get_topic("gi_corrections.depth").text
-    assert "Run profile" in optics
+    assert "Grazing-incidence corrections" in optics and "Run profile" not in optics
     assert "GI depth 1/e (nm)" in depth and "Plot Metadata draws depth against θ" in depth
     # the corrected Average (I7) and the metadata columns (I14) are shipped now
     assert "Average Scan averages corrected frames only when they share one incidence" in text

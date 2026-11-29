@@ -39,6 +39,7 @@ from .controls_inventory import (
     BACKGROUND_SCALE,
     BACKGROUND_DARK_CORRECTED,
     BACKGROUND_TYPE,
+    GI_CORRECTIONS_SUMMARY,
     GI_ENABLED,
     GI_MOTOR,
     GI_ORIENTATION,
@@ -197,6 +198,16 @@ def project_controls(
                 "Tilt angle",
                 GI_TILT,
                 intent.gi.tilt_angle,
+            ),
+        )
+        # GI-CORRECTIONS-1222 (2c): what the corrections do, read-only; Advanced edits them
+        from xdart.gui.tools.gi_correction_values import gi_summary
+        summary, summary_tip = gi_summary(intent.gi_corrections)
+        gi_fields += (
+            replace(
+                field(SectionId.EXPERIMENT, "GI corrections", GI_CORRECTIONS_SUMMARY, summary,
+                      reason=summary_tip),
+                enabled=False,
             ),
         )
     if not unlocked:

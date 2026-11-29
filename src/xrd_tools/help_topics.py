@@ -1010,13 +1010,14 @@ xrayutilities' tables at each frame's energy), or δ and β typed with the
 energy they hold at. A thickness is optional; a substrate needs one.
 
 Steps
-1. Load a Run profile that contains the film optics and correction settings.
-2. For typed values, use their reference energy or the profile's
-   acquisition-energy policy, which binds once per output.
-3. If the settings include a substrate, specify the film thickness and the
-   substrate's optics in the profile.
-4. In a corrected result's Metadata window, read the GI film αc and GI
-   energy columns; the result's record keeps each frame's optical constants.
+1. Turn Grazing on, open Advanced, and choose Film optics under
+   Grazing-incidence corrections.
+2. Enter the formula and density, or δ and β with the energy they hold at
+   (blank: the Run's acquisition energy, bound once for each output).
+3. For a substrate, give the film thickness and the substrate's optics.
+4. Read the Critical angle αc row; in a corrected result's Metadata window,
+   the GI film αc and GI energy columns (the record keeps each frame's
+   optical constants).
 
 Units and conventions
 Density in g/cm³, energy in eV, δ and β dimensionless. The small-angle
@@ -1059,10 +1060,12 @@ The film's optics (formula and density, or typed δ and β) and the incidence.
 With a tilted sample the physical incidence asin(sin θ · cos tilt) is used.
 
 Steps
-1. Use a Run profile with the film optics and correction settings.
-2. Open the corrected result's Metadata window: the GI depth 1/e (nm)
-   column sits beside GI θ and GI incidence for each frame (the record's
-   depth_1e column), and Plot Metadata draws depth against θ.
+1. Set the film optics in Advanced, under Grazing-incidence corrections.
+2. Read the 1/e depth row at a Manual incidence (per frame when a motor
+   gives it), or open a corrected result's Metadata window: the
+   GI depth 1/e (nm) column sits beside GI θ and GI incidence for each
+   frame (the record's depth_1e column), and
+   Plot Metadata draws depth against θ.
 
 Units and conventions
 Depth in nm (recorded in m). Single interface, the film's own material.
@@ -1092,6 +1095,62 @@ Si at 10 keV with CXRO's δ and β: 3.8 nm at 0.1° (the floor is 3.2 nm), about
 
 References
 xrd_tools/corrections/grazing.py — penetration_depth_1e and scattering_depth.
+"""),
+    HelpTopic("gi_corrections.factors", "Grazing incidence: the corrections Int applies", """Purpose
+Set the grazing-incidence corrections Int divides out of each frame and pixel:
+the footprint, Fresnel transmission and absorption, from the film's optics and
+optionally a substrate. The illustrated guide explains the physics.
+
+Required inputs
+Grazing on. The film's optics: a formula with its density, or δ and β with the
+energy they hold at. A film thickness for a finite film, and for a substrate,
+whose optics are then needed too.
+
+Steps
+1. Turn Grazing on and open Advanced.
+2. Under Grazing-incidence corrections choose Film optics and fill the formula
+   and density, or δ and β (a blank energy is the Run's acquisition energy,
+   bound once for each output).
+3. Give the film thickness in nm for a finite film; leave it blank for a thick
+   film. A substrate needs it.
+4. Turn on the Footprint, Fresnel transmission and Absorption as needed. With
+   a substrate, Absorption follows Fresnel.
+5. Read the critical angle and depth rows, then press OK. The summary under
+   Grazing names what is on.
+
+Units and conventions
+Thickness in nm (recorded in m), density in g/cm³, energy in eV, δ and β
+dimensionless. The footprint factor is 1/sin αi per frame; with absorption on,
+G is a length in nm.
+
+Assumptions
+Flat, sharp interfaces; a film and an optional substrate; the beam's footprint
+lies on the sample, with the beam centred.
+
+Expected observations
+The corrected intensity changes absolute scale. With Fresnel or absorption on,
+pixels at or below the sample horizon are left out, and the record counts them
+for each frame.
+
+Diagnostics
+OK names a missing input (a formula without its density, a substrate without a
+thickness) and keeps the dialog open. A formula needs xrayutilities. Int does
+not apply refraction or the specular check yet: a Run refuses until they are
+off.
+
+Common mistakes and corrective actions
+Correcting counts that hold much substrate or background scattering: subtract
+them with the Run's Background first. Typing δ and β taken at another energy:
+they hold only within 1 eV of it.
+
+Worked example
+20 nm of HfO2 on Si (CXRO's δ and β at 10 keV) at αi = 0.2°: the footprint
+factor is 286.5, and G peaks where the exit angle passes the film's critical
+angle, 0.315°.
+
+References
+xdart/gui/tools/gi_correction_values.py — the rows, their states and readouts.
+xrd_tools/corrections/grazing.py — the footprint and the film field factor.
 """),
 )
 

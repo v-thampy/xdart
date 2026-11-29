@@ -372,14 +372,16 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
 
   <section>
     <h2>Optical inputs</h2>
-    <p>Use a Run profile that already contains GI correction settings. The settings describe the film, and
+    <p>Set them in the Grazing-incidence corrections group of Int's Advanced dialog, shown in Grazing
+      mode. The settings describe the film, and
       optionally a substrate under a film of given thickness, either by a chemical formula and
       a density or by δ and β typed with the energy they hold at. A formula is evaluated at each frame's energy with
       xrayutilities' tables (Kissel's), which the conda install includes and pip installs with
       <span class="mono">xdart[rsm]</span>; without it, typed δ and β still work. Typed values hold for frames within
       1 eV of their reference energy. When the profile selects the acquisition-energy default, it binds once for
       that output. Treat tabulated values near absorption edges as estimates. HfO2 at 11.27 keV is near hafnium's
-      L1 edge, where measured δ and β can be more informative.</p>
+      L1 edge, where measured δ and β can be more informative. With a formula, the group's Absorption edge row
+      says when the energy is within 100 eV of an element's edge.</p>
   </section>
 
   <section>
@@ -423,7 +425,7 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       reading only; they never enter a frame's metadata.</p>
   </section>
 
-  <footer>Help topics: <span class="mono">gi_corrections.optics</span>, <span class="mono">gi_corrections.depth</span>.
+  <footer>Help topics: <span class="mono">gi_corrections.factors</span>, <span class="mono">gi_corrections.optics</span>, <span class="mono">gi_corrections.depth</span>.
     This guide ships with xdart and works offline. Its plots are drawn by xdart's grazing-incidence correction owner
     (<span class="mono">xrd_tools.guide_figures</span>), and the test suite checks that they still match it and that
     the numbers and formulae printed here are the code's. See also the <a href="strain.html">Strain Analysis

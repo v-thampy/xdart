@@ -644,6 +644,20 @@ class SubsectionCard(QtWidgets.QFrame):
     def add_row(self, widget: QtWidgets.QWidget) -> None:
         self.body_layout.addWidget(widget)
 
+    def set_purpose_tooltip(self, text: str) -> None:
+        """Explain the group on the card and on its title, as ``SectionCard`` does."""
+        self.setToolTip(text)
+        self.title.setToolTip(text)
+
+    def set_status_text(self, text: str = "", *, tooltip: str | None = None) -> None:
+        """The header's status, as ``SectionCard``'s; ``tooltip`` explains it, and None keeps the one it has."""
+        if tooltip is not None and self.status.toolTip() != tooltip:
+            self.status.setToolTip(tooltip)
+        if self.status.text() == text and self.status.isVisible() == bool(text):
+            return
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
+
     def add_header_widget(self, widget: QtWidgets.QWidget) -> None:
         self.header_extra_layout.addWidget(widget)
         self.header_extra.show()
@@ -2148,6 +2162,7 @@ class ControlsPanel(QtWidgets.QWidget):
             ("GI", "Grazing"),
             ("GI", "th_motor"),
             ("GI", "th_val"),
+            ("GI", "corrections_summary"),
             *gi_popup_paths,
         }
         experiment_statuses = {}
@@ -2594,6 +2609,7 @@ class ControlsPanel(QtWidgets.QWidget):
             ("GI", "th_val"),
             ("GI", "sample_orientation"),
             ("GI", "tilt_angle"),
+            ("GI", "corrections_summary"),  # GI-CORRECTIONS-1222: the read-only corrections summary
         }
         groups = [
             (
@@ -2654,8 +2670,11 @@ class ControlsPanel(QtWidgets.QWidget):
         popup_paths = {("GI", "sample_orientation"), ("GI", "tilt_angle")}
         inline = []
         popup_fields = []
+        summary_fields = []  # the read-only corrections summary: its own full-width row below (GI-CORRECTIONS-1222)
         for field in fields:
-            if field.path == ("GI", "Grazing"):
+            if field.path == ("GI", "corrections_summary"):
+                summary_fields.append(field)
+            elif field.path == ("GI", "Grazing"):
                 seg = SegmentedControl(
                     field.path,
                     (("Standard", False), ("Grazing", True)),
@@ -2700,6 +2719,8 @@ class ControlsPanel(QtWidgets.QWidget):
             )
             lay.addWidget(more, 0)
         group.add_row(row)
+        for field in summary_fields:
+            group.add_row(self._make_bound_row(field))
 
     def _close_gi_more_popup(self) -> None:
         """Close + dispose the GI '…' options popup if open, clearing the ref so a

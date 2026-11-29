@@ -24,6 +24,8 @@ from .controls_inventory import RECORD_ANGULAR_SUPPORT, recording_control_field
 
 #: Browse titles for the detector-correction images, by role.
 _CORRECTION_TITLES = {"dark": "Choose dark", "flat": "Choose flat field"}
+#: The grazing-incidence corrections group's rows' path root (GI-CORRECTIONS-1222, 2c).
+_GI_PATH = "Int GI corrections"
 
 
 @dataclass(slots=True)
@@ -64,8 +66,19 @@ class AdvancedDialog(QtWidgets.QDialog):
         self._accept_buttons = accept_buttons
         self._live_preview_setting = None
         layout = QtWidgets.QVBoxLayout(self)
-        self._sections = QtWidgets.QVBoxLayout()
-        layout.addLayout(self._sections)
+        # the groups scroll inside a fixed-size dialog, so a tall page (Int's Grazing corrections group, up to
+        # 1150 px of rows) still fits a laptop screen with its buttons in view (GI-CORRECTIONS-1222)
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setObjectName("advancedDialogScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QtWidgets.QWidget()
+        body.setObjectName("advancedDialogBody")
+        self._sections = QtWidgets.QVBoxLayout(body)
+        self._sections.setContentsMargins(0, 0, 0, 0)
+        self.scroll.setWidget(body)
+        layout.addWidget(self.scroll, 1)
         self.buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok
             | QtWidgets.QDialogButtonBox.StandardButton.Cancel
@@ -75,6 +88,21 @@ class AdvancedDialog(QtWidgets.QDialog):
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802 (Qt's name)
+        """The groups' own size plus the buttons, as before the groups scrolled, but never taller than most of
+        the screen: a page that fits keeps its size, and a taller one scrolls."""
+        hint = super().sizeHint()
+        body = self.scroll.widget().sizeHint()
+        margins = self.layout().contentsMargins()
+        height = (body.height() + self.buttons.sizeHint().height() + self.layout().spacing()
+                  + margins.top() + margins.bottom())
+        width = max(hint.width(), body.width() + self.scroll.verticalScrollBar().sizeHint().width()
+                    + margins.left() + margins.right())
+        screen = self.screen()
+        if screen is not None:
+            height = min(height, int(screen.availableGeometry().height() * 0.9))
+        return QtCore.QSize(width, height)
 
     def add_group(self, title: str, rows=()) -> SubsectionCard:
         """A titled group of shared rows, below the groups before it; returns its card, to which
@@ -128,6 +156,7 @@ class AdvancedSettingsDialog(AdvancedDialog):
         *,
         path_chooser: Callable[[str, str], str | None] | None = None,
         correction_inspector: Callable[[str, str, float], object] | None = None,
+        gi_energy: Callable[[RunIntentSnapshot], tuple[float | None, str]] | None = None,
     ) -> None:
         super().__init__(
             parent,
@@ -174,6 +203,11 @@ class AdvancedSettingsDialog(AdvancedDialog):
         gi_form.addRow("Histogram backend", self.gi_method)
         self.gi_group.setVisible(False)
         self.add_section(self.gi_group)
+        # GI-CORRECTIONS-1222 (2c): the corrections group, composed from the shared declaration with shared rows
+        self._gi_energy = gi_energy
+        self._gi_context: tuple[float | None, str, float | None, float] = (None, "the PONI", None, 0.0)
+        self._gi_loaded = None
+        self.gi_corrections_card, self._gi_rows, self._gi_readouts = self._gi_corrections_group()
         self.poni_v3_group = QtWidgets.QGroupBox(
             "Detector sensor / parallax (PONI v3)"
         )
@@ -390,6 +424,11 @@ class AdvancedSettingsDialog(AdvancedDialog):
     ) -> AdvancedSettingsValues | None:
         """Load one snapshot and return values only after explicit acceptance."""
 
+        intent = snapshot.thaw()
+        energy, origin = (None, "the PONI") if self._gi_energy is None else self._gi_energy(snapshot)
+        manual = intent.gi.incidence_motor in {None, "Manual"}
+        self._gi_context = (energy, origin, float(intent.gi.th_val) if manual else None,
+                            float(intent.gi.tilt_angle or 0.0))
         self.load_values(advanced_settings_values(snapshot))
         result = self.exec()
         if result != QtWidgets.QDialog.DialogCode.Accepted:
@@ -399,6 +438,10 @@ class AdvancedSettingsDialog(AdvancedDialog):
     def load_values(self, values: AdvancedSettingsValues) -> None:
         if type(values) is not AdvancedSettingsValues:
             raise TypeError("values must be AdvancedSettingsValues")
+        from xdart.gui.tools.gi_correction_values import gi_values_from_spec
+        self._gi_loaded = values.gi_corrections if values.gi_corrections is not None else gi_values_from_spec(None)
+        self._gi_load(self._gi_loaded)
+        self.gi_corrections_card.setVisible(bool(values.gi_enabled))
         self._load_dimension(self.one_d, values.one_d)
         self._load_dimension(self.two_d, values.two_d)
         self.record_angular_support.apply_fields({RECORD_ANGULAR_SUPPORT:
@@ -529,7 +572,120 @@ class AdvancedSettingsDialog(AdvancedDialog):
             flat_file=self.flat_file.text(),
             flat_min_fraction=round(self.flat_min_percent.value(), 1) / 100.0,
             record_angular_support=dict(self.record_angular_support.current_edits())[RECORD_ANGULAR_SUPPORT],
+            # outside Grazing the group is hidden and its loaded values return unchanged
+            gi_corrections=self._gi_current() if self._gi_enabled is True else self._gi_loaded,
         )
+
+    # ---- GI-CORRECTIONS-1222 (2c): the grazing-incidence corrections group ----------------------------------------
+
+    def _gi_corrections_group(self):
+        """The group's card, its input rows and its read-only rows, all shared Controls rows built from the one
+        declaration (``gi_correction_values``); hidden until a Grazing snapshot loads."""
+        from xdart.gui.tools import gi_correction_values as gv
+        from xdart.gui.widgets.controls_panel import FormRow
+        card = self.add_group("Grazing-incidence corrections")
+        card.setObjectName("vnextGICorrectionsCard")
+        card.set_purpose_tooltip("The film's optics and the corrections Int divides out of each frame and pixel; "
+                                 "the illustrated guide explains the physics.")
+        card.set_help_topic("gi_corrections.factors")
+        rows = {}
+        for key in gv.GI_KEYS:
+            kind = "combo" if key in gv.COMBO_KEYS else "bool" if key in gv.BOOL_KEYS else "line"
+            choices = self._gi_choices(key, None)
+            row = FormRow(label=gv.LABELS[key], path=(_GI_PATH, key), kind=kind, choices=choices,
+                          value=False if kind == "bool" else (choices[0] if choices else ""))
+            row.setObjectName(f"vnextGI_{key}")
+            row.set_purpose_tooltip(gv.TIPS[key])
+            row.valueChanged.connect(self._gi_row_changed)
+            card.add_row(row)
+            rows[key] = row
+        readouts = {}
+        for key in gv.READOUT_KEYS:
+            row = FormRow(label=gv.READOUT_LABELS[key], path=(_GI_PATH, key), value="", kind="line",
+                          enabled=False, reason=gv.READOUT_TIPS[key])
+            row.setObjectName(f"vnextGI_{key}")
+            row.set_purpose_tooltip(gv.READOUT_TIPS[key])
+            card.add_row(row)
+            readouts[key] = row
+        card.setVisible(False)
+        return card, rows, readouts
+
+    @staticmethod
+    def _gi_choices(key: str, base) -> tuple[str, ...]:
+        from xdart.gui.tools import gi_correction_values as gv
+        if key == "footprint":
+            return gv.FOOTPRINT_CHOICES
+        if key in {"film_kind", "substrate_kind"}:
+            material = None if base is None else getattr(base, key.split("_")[0])
+            saved = material is not None and material.kind == "crystal"
+            return gv.MATERIAL_CHOICES + ((gv.CRYSTAL,) if saved else ())
+        return ()
+
+    def _gi_field(self, key: str, value, *, enabled: bool = True, reason: str = ""):
+        from xdart.gui.tools import gi_correction_values as gv
+        from xrd_tools.session.readiness import ControlFieldKind, ControlFormField, SectionId
+        kind = (ControlFieldKind.COMBO if key in gv.COMBO_KEYS else ControlFieldKind.BOOL if key in gv.BOOL_KEYS
+                else ControlFieldKind.LINE)
+        label = gv.LABELS.get(key) or gv.READOUT_LABELS[key]
+        base = None if self._gi_loaded is None else self._gi_loaded.base
+        return ControlFormField(SectionId.PROCESSING, label, (_GI_PATH, key), value, kind=kind,
+                                choices=self._gi_choices(key, base), enabled=enabled, reason=reason)
+
+    def _gi_load(self, values) -> None:
+        for key, row in self._gi_rows.items():
+            row.apply_field(self._gi_field(key, values[key]))
+        self.gi_corrections_card.set_status_text("")
+        self._gi_refresh()
+
+    def _gi_current(self):
+        from xdart.gui.tools import gi_correction_values as gv
+        texts = tuple((key, bool(row.current_value()) if key in gv.BOOL_KEYS else row.current_value())
+                      for key, row in self._gi_rows.items())
+        return gv.GICorrectionValues(texts, None if self._gi_loaded is None else self._gi_loaded.base)
+
+    def _gi_refresh(self) -> None:
+        """Each row's state from the committed values (a kind shows only its inputs; a factor names the missing
+        optics; Absorption follows Fresnel with a substrate) and the read-only rows."""
+        from xdart.gui.tools import gi_correction_values as gv
+        current = self._gi_current()
+        for key, state in gv.gi_row_states(current).items():
+            row = self._gi_rows[key]
+            row.setVisible(state.visible)
+            row.apply_field(self._gi_field(key, current[key], enabled=state.enabled, reason=state.reason))
+        energy, origin, incidence, tilt = self._gi_context
+        for key, (text, shown) in gv.gi_readouts(current, energy_eV=energy, energy_origin=origin,
+                                                 incidence_deg=incidence, tilt_deg=tilt).items():
+            row = self._gi_readouts[key]
+            row.apply_field(self._gi_field(key, text, enabled=False, reason=gv.READOUT_TIPS[key]))
+            row.setVisible(shown)
+
+    def _gi_row_changed(self, path, value) -> None:
+        from xdart.gui.tools import gi_correction_values as gv
+        key = tuple(path)[-1]
+        if key == "fresnel" and self._gi_current()["substrate_kind"] != gv.NONE:
+            # with a substrate Fresnel and absorption are one calculation: Absorption follows
+            self._gi_rows["absorption"].apply_field(self._gi_field("absorption", bool(value), enabled=False))
+        if key == "substrate_kind" and value != gv.NONE:
+            self._gi_rows["absorption"].apply_field(
+                self._gi_field("absorption", bool(self._gi_current()["fresnel"])))
+        self.gi_corrections_card.set_status_text("")
+        self._gi_refresh()
+
+    def accept(self) -> None:
+        """OK keeps the dialog open, with the row's reason in the group's status, when the corrections rows do not
+        describe a spec (a formula without its density, a substrate without a thickness): nothing typed is lost."""
+        from xdart.gui.tools.gi_correction_values import GIValueError, gi_spec_from_values
+        if self._gi_enabled is True:
+            try:
+                gi_spec_from_values(self._gi_current())
+            except GIValueError as error:
+                row = self._gi_rows.get(error.key)
+                if row is not None and row.isVisible():
+                    row.editor.setFocus()  # first: a row committing as focus leaves it refreshes the group
+                self.gi_corrections_card.set_status_text(
+                    str(error), tooltip="Fix this row, or press Cancel to leave the corrections as they were.")
+                return
+        super().accept()
 
     @staticmethod
     def _dimension_values(

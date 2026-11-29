@@ -8877,6 +8877,7 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         if dialog is None:
             dialog = AdvancedSettingsDialog(
                 self, correction_inspector=self._inspect_detector_correction,
+                gi_energy=self._gi_readout_energy,
             )
             self._advanced_dialog = dialog
             dialog.add_section(self.point_images)
@@ -8889,6 +8890,20 @@ class ScatteringWorkspace(QtWidgets.QWidget):
             return result
         finally:
             self._correction_inspections = {}
+
+    @staticmethod
+    def _gi_readout_energy(snapshot: RunIntentSnapshot) -> tuple[float | None, str]:
+        """The energy the GI corrections group's read-only rows use: the selected PONI's (a Run binds each output's
+        own acquisition energy; the readouts say which they use), or None without a readable PONI."""
+        poni_file = str(snapshot.thaw().poni_file or "")
+        if not poni_file:
+            return None, "the PONI"
+        try:
+            from xrd_tools.integrate.calibration import load_poni
+            wavelength = float(load_poni(poni_file).wavelength)
+        except Exception:  # noqa: BLE001 - an unreadable PONI leaves the readouts without an energy, named there
+            return None, "the PONI"
+        return (1.239841984e-6 / wavelength if wavelength > 0 else None), "the PONI"
 
     def _inspect_detector_correction(
         self, role: str, path: str, min_fraction: float,

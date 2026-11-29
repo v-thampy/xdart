@@ -41,6 +41,8 @@ GI_MOTOR = ("GI", "th_motor")
 GI_THETA = ("GI", "th_val")
 GI_ORIENTATION = ("GI", "sample_orientation")
 GI_TILT = ("GI", "tilt_angle")
+#: GI-CORRECTIONS-1222 (2c): the read-only summary of the grazing-incidence corrections, under the GI rows.
+GI_CORRECTIONS_SUMMARY = ("GI", "corrections_summary")
 THRESHOLD_ENABLED = ("Mask", "Threshold")
 THRESHOLD_MIN = ("Mask", "min")
 THRESHOLD_MAX = ("Mask", "max")
