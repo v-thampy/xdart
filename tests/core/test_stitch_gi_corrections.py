@@ -618,11 +618,14 @@ def test_t1_a_corrected_gi_stitch_records_its_spec_applied_state_and_holds_and_t
             Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
                                                    flags=re.M))
         request = prepare_stitch_tool(form).request
-        result = run_stitch_operation(request)
+        from xrd_tools.analysis.angular_support import AngularSupportPolicy  # "Record angular coverage" on
+        result = run_stitch_operation(request, angular_support=AngularSupportPolicy(enabled=True))
         assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+        run_support.insert(0, result.angular_support)
         target = request.module.output.target
         with h5py.File(target, "r") as handle:
             return request, target, json.loads(handle["entry/stitch/provenance_json"][()])
+    run_support = []
     request, target, recorded = run(gi, "corrected")
     _plain_request, plain_target, plain_recorded = run(replace(gi, corrections=None), "plain")
     record = recorded["plan"]["gi"]
@@ -642,6 +645,14 @@ def test_t1_a_corrected_gi_stitch_records_its_spec_applied_state_and_holds_and_t
         assert plain_recorded["holds"] == ["2d-orientation-parity", "gi-corrections"]
     assert not {"applied", "corrections", "corrections_digest"} & set(plain_recorded["plan"]["gi"])
     assert StitchGI.from_provenance(record) == request.plan.gi
+    # T4's reopen: the saved angular support is the run's own (computed on the admitted geometry), read as saved
+    from xrd_tools.io.stitch_record import read_stitch_record
+    reopened = read_stitch_record(target).angular_support
+    assert reopened is not None and reopened.reason is None and reopened.origin.value == "saved"
+    ran = run_support[-1]  # the corrected run's profile (each run inserts at the front)
+    assert ran is not None and ran.reason is None
+    np.testing.assert_array_equal(np.asarray(reopened.supported_deg, dtype=float),  # the record's float32 cast
+                                  np.asarray(ran.supported_deg, dtype=np.float32).astype(float))
     mine, theirs = (read_frame_view(path, 1, mode_1d="q_total") for path in (target, plain_target))
     np.testing.assert_array_equal(mine.axis_1d.values, theirs.axis_1d.values)
     assert not np.allclose(mine.intensity_1d, theirs.intensity_1d, equal_nan=True)
@@ -1042,7 +1053,8 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
     header = Path(form.spec_path).read_text()
     Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header, flags=re.M))
     request = prepare_stitch_tool(form).request
-    result = run_stitch_operation(request)
+    from xrd_tools.analysis.angular_support import AngularSupportPolicy  # "Record angular coverage" on
+    result = run_stitch_operation(request, angular_support=AngularSupportPolicy(enabled=True))
     assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
     with h5py.File(request.module.output.target, "r") as handle:
         recorded = json.loads(handle["entry/stitch/provenance_json"][()])
@@ -1054,6 +1066,9 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
     assert (applied["q_ip"]["state"]["refraction"], applied["q_ip"]["state"]["coordinates"]) == (
         "inapplicable", "refraction does not change q_ip")
     assert applied["q_ip"]["state"]["horizon"] == "applied"  # an optical spec: every output leaves the horizon out
+    from xrd_tools.io.stitch_record import read_stitch_record  # T4's reopen: refused support stays refused
+    reopened = read_stitch_record(request.module.output.target).angular_support
+    assert reopened is not None and reopened.reason is not None and reopened.reason.value == "refracted_projection"
     assert recorded["holds"] == ["2d-orientation-parity"]
     assert result.payload is not None
 
