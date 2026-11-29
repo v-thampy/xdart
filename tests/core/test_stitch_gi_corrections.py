@@ -1004,27 +1004,27 @@ def test_t3_native_refracted_stitch_merges_fiber_sums_without_sigma_and_refuses_
     assert profile.reason is not None and profile.reason.value == "refracted_projection"
 
 
-def test_t3_refraction_beyond_the_native_one_d_stitch_refuses_by_name():
-    """F (T3's scope so far): refraction in a Stitch 2D, with an I(q) chi window, or in an xrayutilities Stitch refuses
-    by name, at the producer and at the operation plan, before any read or output."""
+def test_t3_refraction_reaches_a_native_stitch_2d_and_a_chi_window_and_only_xu_refuses():
+    """F (T3's scope): a native refracting Stitch 2D and a refracting I(q) chi window run (the refracted detector chi);
+    the refusal names only the xrayutilities Stitch."""
     import numpy as np
-    from xrd_tools.integrate.multi import _streaming_multigeometry
+    from xrd_tools.integrate.multi import _FiberMap, _FiberProfile, _streaming_multigeometry
     from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL, StitchGI
     gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
                   corrections=_refraction_spec(), oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
     series = _arm_series((1.0,), (0.5,))
-    image = np.ones(tuple(next(iter(series)).detector.shape))
+    image = np.random.default_rng(3).uniform(20, 80, tuple(next(iter(series)).detector.shape))
     normal = gi.normal({"eta": 0.3, "chi": 90.6})
     common = dict(npt_azim=24, unit="q_A^-1", method="full", radial_range=(0.2, 3.0), mask=None, normalization=None,
                   correct_solid_angle=True, error_model=None, polarization_factor=None, gi=gi,
                   gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal])
-    with pytest.raises(ValueError, match="GI Stitch 1D over every chi"):
-        _streaming_multigeometry([image], 1, series.__iter__, mode="1d", npt_rad=24, azimuth_range=(-30.0, 30.0),
-                                 **common)
-    with pytest.raises(ValueError, match="GI Stitch 1D over every chi"):
-        _streaming_multigeometry([image], 1, series.__iter__, mode="2d", npt_rad=24, azimuth_range=None,
-                                 profile_npt=24, gi_map_npt=(24, 24), **common)
-    assert "xrayutilities" in REFRACTION_SCOPE_REFUSAL
+    windowed, _cuts, _ = _streaming_multigeometry([image], 1, series.__iter__, mode="1d", npt_rad=24,
+                                                  azimuth_range=(-30.0, 30.0), **common)
+    mapped, _cuts, profile = _streaming_multigeometry([image], 1, series.__iter__, mode="2d", npt_rad=24,
+                                                      azimuth_range=None, profile_npt=24, gi_map_npt=(24, 24),
+                                                      **common)
+    assert type(windowed) is _FiberProfile and type(mapped) is _FiberMap and type(profile) is _FiberProfile
+    assert REFRACTION_SCOPE_REFUSAL.endswith("an xrayutilities Stitch")
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
@@ -1047,7 +1047,7 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
                   sample_orientation=3 if native else 2, corrections=_refraction_spec())
     form = _gi_form(tmp_path, backend, gi)
     if not native:
-        with pytest.raises(Exception, match="GI Stitch 1D over every chi"):
+        with pytest.raises(Exception, match="an xrayutilities Stitch"):
             prepare_stitch_tool(form)
         return
     header = Path(form.spec_path).read_text()
@@ -1280,9 +1280,9 @@ def test_t3_with_refraction_alone_the_unrefracted_q_ip_cut_keeps_its_below_horiz
     assert state["q_ip"]["state"]["horizon"] == "disabled" and state["q_oop"]["state"]["horizon"] == "applied"
 
 
-def test_t3_xu_refraction_refuses_in_its_kernel_and_native_two_d_and_chi_window_plans_refuse():
-    """F (T3's scope): the XU kernel itself refuses a refracting GI value before any read, and the native operation
-    plan refuses refraction for a Stitch 2D and for an I(q) chi window, by name."""
+def test_t3_xu_refraction_refuses_in_its_kernel_and_plan_and_the_native_plan_admits_two_d_and_chi_windows():
+    """F (T3's scope): the XU kernel itself refuses a refracting GI value before any read, as its operation plan does,
+    by name; the native operation plan admits refraction for a Stitch 2D and an I(q) chi window."""
     from types import SimpleNamespace
 
     from xrd_tools.analysis.stitch_operation import _gi_field
@@ -1294,16 +1294,16 @@ def test_t3_xu_refraction_refuses_in_its_kernel_and_native_two_d_and_chi_window_
 
         def metadata_for(self, label):
             raise AssertionError("read before the refusal")
-    with pytest.raises(XuStitchScienceRefused, match="GI Stitch 1D over every chi"):
+    with pytest.raises(XuStitchScienceRefused, match="an xrayutilities Stitch"):
         run_xu_hist_stitch_1d(None, Unread(), frame_indices=(1,), npt=16, monitor_key=None, max_frame_bytes=1 << 20,
                               gi=_refracting_gi(_refraction_spec()))
     gi = _refracting_gi(_refraction_spec())
-    for changes in ({"mode": "2d"}, {"azimuth_range_1d": (-30.0, 30.0)}, {"backend": "xu_hist"}):
-        plan = SimpleNamespace(**{**dict(gi=gi, native_records=True, unit="q_A^-1", backend="multigeometry",
-                                         mode="1d", azimuth_range_1d=None), **changes})
-        with pytest.raises(ValueError, match="GI Stitch 1D over every chi"):
-            _gi_field(plan)
-    assert "Stitch 2D" in REFRACTION_SCOPE_REFUSAL
+    native = dict(gi=gi, native_records=True, unit="q_A^-1", backend="multigeometry", mode="1d", azimuth_range_1d=None)
+    for changes in ({"mode": "2d"}, {"azimuth_range_1d": (-30.0, 30.0)}):  # the native plan applies them
+        _gi_field(SimpleNamespace(**{**native, **changes}))
+    with pytest.raises(ValueError, match="an xrayutilities Stitch"):
+        _gi_field(SimpleNamespace(**{**native, "backend": "xu_hist"}))
+    assert "xrayutilities" in REFRACTION_SCOPE_REFUSAL
 
 
 def test_t3_a_refracted_auto_scout_on_two_workers_equals_one_worker_s_bytes():
@@ -1433,3 +1433,120 @@ def test_t3_the_refracted_detector_chi_is_pyfai_s_chi_at_zero_optics_and_the_mov
     assert np.max(np.abs(wrap[up])) < 1e-9 and np.max(np.abs(turn[up])) > 1e-4
     assert np.all(mine[up] > -180.0) and np.all(mine[up] <= 180.0)
     assert math.isclose(float(si), math.sin(math.radians(theta)) * math.cos(math.radians(tilt)), rel_tol=1e-12)
+
+
+def _oracle_chi_prime(spec, integrator, eta):
+    """The oracle's refracted detector chi (degrees): the azimuth of the q vector moved along the circles' normal
+    (mapped into pyFAI's lab frame) by the shared kernel, per pixel; with the oracle's above-horizon pixels."""
+    import numpy as np
+    from xrd_tools.corrections.grazing import refracted_normal_sine
+    up, _q_oop_r, _q_r, (delta, beta) = _oracle_refracted(spec, integrator, eta)
+    shape = tuple(integrator.detector.shape)
+    positions = np.asarray(integrator.position_array(shape, corners=False), dtype=np.float64)
+    x, y, z = positions[..., 2], positions[..., 1], positions[..., 0]
+    r = np.sqrt(x * x + y * y + z * z)
+    k0 = 2 * np.pi / (integrator.wavelength * 1e10)
+    normal = _circle_normal(0.0, eta, 90.6, 0.0)
+    n = np.array((-normal[2], normal[0], normal[1]))
+    si, sf = float(-normal[1]), (np.stack((x, y, z), axis=-1) / r[..., None]) @ n
+    shift = np.zeros(shape)
+    shift[up] = k0 * ((refracted_normal_sine(si, delta, beta) - si)
+                      + (refracted_normal_sine(sf[up], delta, beta) - sf[up]))
+    return up, np.degrees(np.arctan2(k0 * y / r + shift * n[1], k0 * x / r + shift * n[0]))
+
+
+def test_t3_the_native_refracted_map_profile_and_chi_window_sum_their_fiber_passes_on_admitted_bounds():
+    """F (T3, T5): a refracting native Stitch 2D's q-chi map and the I(q) beside it sum, bin for bin, the per-frame
+    fiber passes on |q|' by the refracted detector chi (explicit bounds, 1e-12); with Auto bounds the map spans the
+    oracle's admitted |q|' and refracted detector chi over every frame (edges, 1e-6); a refracting 1-D Stitch with an
+    authored chi window sums the per-frame passes over that window of the refracted detector chi."""
+    import numpy as np
+    from xrd_tools.integrate import pyfai_numexpr
+    from xrd_tools.integrate.multi import _corrected_frame, _refracted_map, _refracted_profile, _streaming_multigeometry
+    spec = _refraction_spec()
+    frames = _T5_FRAMES
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    normals = [gi.normal({"eta": f[2], "chi": 90.6}) for f in frames]
+    angles = [gi.pyfai_angles(n) for n in normals]
+    shape = tuple(next(iter(_arm_series((1.0,), (0.5,)))).detector.shape)
+    images = [np.random.default_rng(110 + i).uniform(20, 80, shape) for i in range(len(frames))]
+
+    def run(mode, **ranges):
+        series = _arm_series([f[0] for f in frames], [f[1] for f in frames])
+        options = dict(profile_npt=40, gi_map_npt=(32, 24)) if mode == "2d" else {}
+        return _streaming_multigeometry(
+            images, len(frames), series.__iter__, mode=mode, npt_rad=32, npt_azim=24, unit="q_A^-1", method="full",
+            mask=None, normalization=None, correct_solid_angle=True, error_model=None, polarization_factor=0.99,
+            gi=gi, gi_angles=angles, gi_normals=normals, **options, **ranges)
+    explicit, _gi_totals, profile = run("2d", radial_range=(0.3, 2.9), azimuth_range=(-60.0, 60.0),
+                                        profile_radial_range=(0.3, 2.9))
+    windowed, _cuts, _ = run("1d", radial_range=(0.3, 2.9), azimuth_range=(-30.0, 30.0))
+    sums = {"map": [0.0, 0.0], "profile": [0.0, 0.0], "window": [0.0, 0.0]}
+    for image, integrator, angle, normal in zip(images, list(_arm_series([f[0] for f in frames],
+                                                                          [f[1] for f in frames])), angles, normals):
+        flat, monitor, mask, terms = _corrected_frame(spec, integrator, shape, angle, normal, None, flat=None,
+                                                      monitor=1.0, mask=None, lock=pyfai_numexpr.PYFAI_NUMEXPR_LOCK)
+        refraction = (float(terms.film.delta), float(terms.film.beta))
+        passes = dict(mask=mask, correct_solid_angle=True, polarization_factor=0.99, dark=None, flat=flat,
+                      monitor=monitor, unit="q_A^-1")
+        parts = {"map": _refracted_map(integrator, image, angle, gi, refraction, 32, 24, (0.3, 2.9), (-60.0, 60.0),
+                                       **passes),
+                 "profile": _refracted_profile(integrator, image, angle, gi, refraction, 40, (0.3, 2.9), **passes),
+                 "window": _refracted_profile(integrator, image, angle, gi, refraction, 32, (0.3, 2.9),
+                                              chi_window=(-30.0, 30.0), **passes)}
+        for name, part in parts.items():
+            sums[name][0] = sums[name][0] + part.sum_signal
+            sums[name][1] = sums[name][1] + part.sum_normalization
+    for name, merged in (("map", explicit), ("profile", profile), ("window", windowed)):
+        np.testing.assert_allclose(merged.sum_signal, sums[name][0], rtol=1e-12, atol=0)
+        np.testing.assert_allclose(merged.sum_normalization, sums[name][1], rtol=1e-12, atol=0)
+    auto, _gi_totals, _profile = run("2d", radial_range=None, azimuth_range=None)
+    q_admitted, chi_admitted = [], []
+    for integrator, (_d, _n, eta) in zip(_arm_series([f[0] for f in frames], [f[1] for f in frames]), frames):
+        up, _q_oop_r, q_r, _refraction = _oracle_refracted(spec, integrator, eta)
+        _up, chi_r = _oracle_chi_prime(spec, integrator, eta)
+        horizon, *_ = _independent_terms(spec, integrator, _circle_normal(0.0, eta, 90.6, 0.0), shape)
+        detector = integrator.detector.mask
+        keep = ~horizon & up & (True if detector is None else ~np.asarray(detector, dtype=bool))
+        q_admitted.append(q_r[keep])
+        chi_admitted.append(chi_r[keep])
+    for axis, admitted in ((np.asarray(auto.radial, dtype=float), np.concatenate(q_admitted)),
+                           (np.asarray(auto.azimuthal, dtype=float), np.concatenate(chi_admitted))):
+        step = (axis[-1] - axis[0]) / (len(axis) - 1)
+        np.testing.assert_allclose((axis[0] - step / 2, axis[-1] + step / 2), (admitted.min(), admitted.max()),
+                                   rtol=1e-6, atol=1e-9)
+
+
+def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_and_gi_map(tmp_path):
+    """F (T3's record, 2-D): a refracting native GI Stitch 2D publishes the q-chi map (producer fiber, no uncertainty,
+    support refracted_projection), the I(q) beside it and the q_ip-q_oop map on refracted coordinates; it holds no GI
+    correction."""
+    import json
+    import re
+    from dataclasses import replace
+
+    import h5py
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.angular_support import AngularSupportPolicy
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import run_stitch_operation
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  sample_orientation=3, corrections=_refraction_spec())
+    form = replace(_gi_form(tmp_path, "multigeometry", gi), mode="2d", npt_rad_2d=48, npt_azim_2d=32)
+    header = Path(form.spec_path).read_text()
+    Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header, flags=re.M))
+    request = prepare_stitch_tool(form).request
+    result = run_stitch_operation(request, angular_support=AngularSupportPolicy(enabled=True))
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    with h5py.File(request.module.output.target, "r") as handle:
+        recorded = json.loads(handle["entry/stitch/provenance_json"][()])
+    applied = recorded["plan"]["gi"]["applied"]
+    assert set(applied) == {"q_total", "q_ip", "q_oop", "q_chi", "qip_qoop"}
+    for name in ("q_total", "q_oop", "q_chi", "qip_qoop"):
+        assert (applied[name]["state"]["refraction"], applied[name]["state"]["coordinates"]) == ("applied", "refracted")
+    for name in ("q_total", "q_chi"):
+        assert (applied[name]["producer"], applied[name]["sigma"], applied[name]["support"]) == (
+            "fiber", "unavailable", "refracted_projection")
+    assert recorded["holds"] == ["2d-orientation-parity"]

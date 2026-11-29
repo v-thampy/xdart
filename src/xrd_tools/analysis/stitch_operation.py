@@ -1732,9 +1732,8 @@ def _gi_field(plan):
     if not plan.native_records or plan.unit != "q_A^-1":
         raise ValueError("a GI cut is written beside I(q) by a native Stitch in Q")
     corrections = plan.gi.corrections
-    if corrections is not None and corrections.refraction and (
-            plan.backend != "multigeometry" or plan.mode != "1d" or plan.azimuth_range_1d is not None):
-        # GI-CORRECTIONS-1222 T3 so far: a native 1-D Stitch over every chi moves its coordinates; the rest refuse
+    if corrections is not None and corrections.refraction and plan.backend != "multigeometry":
+        # GI-CORRECTIONS-1222 T3 so far: a native Stitch moves its coordinates; XU refuses
         raise ValueError(REFRACTION_SCOPE_REFUSAL)
 
 

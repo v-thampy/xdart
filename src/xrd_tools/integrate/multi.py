@@ -89,7 +89,8 @@ def _normalization_factors(
     return values
 
 
-def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, excluded=None, radial_values=None):
+def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, excluded=None, radial_values=None,
+                   azimuth_values=None):
     """One frame's (radial (min, max), χ (min, max)) for MultiGeometry's range guesses, each None when not
     asked: what ``array_from_unit`` gives (pyFAI's ``center_array`` formula), its pixel positions (pyFAI's
     Cython) computed once for both and outside the numexpr lock, only the unit formulas under it. A geometry
@@ -126,7 +127,7 @@ def _scout_extents(integrator, radial_unit, radial: bool, azimuth: bool, exclude
 
         with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:  # the unit formulas are numexpr's
             return (extent(radial_unit, radial_values) if radial else None,
-                    extent(units.CHI_DEG) if azimuth else None)
+                    extent(units.CHI_DEG, azimuth_values) if azimuth else None)
     finally:
         integrator.reset(collect_garbage=False)
 
@@ -142,6 +143,7 @@ def _resolve_streaming_ranges(
     excluded: Callable[[int, Any], np.ndarray] | None = None,
     check_cancelled: Callable[[], None] | None = None,
     radial_values: Callable[[int, Any], np.ndarray] | None = None,
+    azimuth_values: Callable[[int, Any], np.ndarray] | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
     """Match MultiGeometry's global range guesses with O(one-AI) residency (one a worker: ``workers``
     frames scouted at once, ``_scout_extents``; their extents merge in frame order). A corrected Stitch's
@@ -176,7 +178,9 @@ def _resolve_streaming_ranges(
         return _scout_extents(integrator, radial_unit, radial_range is None, azimuth_range is None,
                               None if excluded is None else excluded(index, integrator),
                               None if radial_values is None or radial_range is not None
-                              else radial_values(index, integrator))
+                              else radial_values(index, integrator),
+                              None if azimuth_values is None or azimuth_range is not None
+                              else azimuth_values(index, integrator))
 
     def merge(extents):
         nonlocal radial_min, radial_max, azimuth_min, azimuth_max
@@ -301,6 +305,63 @@ class _FiberProfile:
                              self.sum_normalization + other.sum_normalization, self.count + other.count, self.unit)
 
 
+class _FiberMap:
+    """A refracted native Stitch 2D's map (T3): no-split fiber sums on |q|' and the refracted detector chi, one frame's
+    or merged, in pyFAI's (chi, q) orientation, with the fields the merger and ``_stitch_2d_payload`` read."""
+
+    sigma = sum_variance = sum_normalization2 = None
+
+    def __init__(self, radial, azimuthal, sum_signal, sum_normalization, count, radial_unit):
+        self.radial = np.asarray(radial, dtype=np.float64)
+        self.azimuthal = np.asarray(azimuthal, dtype=np.float64)
+        self.sum_signal = np.asarray(sum_signal, dtype=np.float64)
+        self.sum_normalization = np.asarray(sum_normalization, dtype=np.float64)
+        self.count = np.asarray(count, dtype=np.float64)
+        self.radial_unit, self.azimuthal_unit = radial_unit, "chi_deg"
+
+    @property
+    def intensity(self):
+        out = np.zeros(self.sum_signal.shape)
+        occupied = self.sum_normalization > 0
+        out[occupied] = self.sum_signal[occupied] / self.sum_normalization[occupied]
+        return out
+
+    def union(self, other):
+        return _FiberMap(self.radial, self.azimuthal, self.sum_signal + other.sum_signal,
+                         self.sum_normalization + other.sum_normalization, self.count + other.count, self.radial_unit)
+
+
+def _refracted_chi_unit(refraction, incidence_rad, tilt_rad, orientation):
+    """The refracted detector chi at one frame's pose (``stitch_hist.refracted_detector_chi_unit``, a fresh unit)."""
+    from xrd_tools.integrate.gid import _posed
+    from xrd_tools.integrate.stitch_hist import refracted_detector_chi_unit
+    return _posed(refracted_detector_chi_unit(*refraction), incidence_rad, tilt_rad, orientation)
+
+
+def _refracted_map(integrator, image, angles, gi, refraction, npt_rad, npt_azim, radial_range, azimuth_range, *,
+                   mask, correct_solid_angle, polarization_factor, dark, flat, monitor, unit):
+    """One frame's refracted q-chi map (T3): a no-split fiber pass on Int's refracted |q|' by the refracted detector
+    chi, with the frame's corrected inputs; normalization in MultiGeometry's units, as the profile's."""
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+    incidence, tilt = angles
+    fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
+                                   sample_orientation=gi.sample_orientation)
+    angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
+    q_total = _posed_refracted(refraction, angle, tilt_rad, orientation).q_total
+    chi = _refracted_chi_unit(refraction, angle, tilt_rad, orientation)
+    fiber.reset_integrator(**q_total.get_config_shared())
+    scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
+    result = fiber.integrate2d_fiber(
+        image, npt_ip=npt_rad, unit_ip=q_total, ip_range=radial_range, npt_oop=npt_azim, unit_oop=chi,
+        oop_range=azimuth_range, correctSolidAngle=correct_solid_angle, mask=mask,
+        polarization_factor=polarization_factor, dark=dark, flat=flat, method=("no", "histogram", "cython"),
+        normalization_factor=monitor, incident_angle=angle, tilt_angle=tilt_rad, sample_orientation=orientation)
+    return _FiberMap(np.asarray(result.inplane, dtype=np.float64), np.asarray(result.outofplane, dtype=np.float64),
+                     np.asarray(result.sum_signal, dtype=np.float64),
+                     np.asarray(result._sum_normalization, dtype=np.float64) * scale,
+                     np.asarray(result.count, dtype=np.float64), unit)
+
+
 def _posed_refracted(refraction, incidence_rad, tilt_rad, orientation):
     """Int's private refracted fiber units (q_oop', |q|', chi_GI') at one frame's pose (fresh objects: a pose is set
     on the unit, so frames never share one)."""
@@ -310,21 +371,24 @@ def _posed_refracted(refraction, incidence_rad, tilt_rad, orientation):
 
 
 def _refracted_profile(integrator, image, angles, gi, refraction, npt, radial_range, *, mask, correct_solid_angle,
-                       polarization_factor, dark, flat, monitor, unit):
+                       polarization_factor, dark, flat, monitor, unit, chi_window=None):
     """One frame's refracted I(q) (T3): a thin no-split fiber pass on Int's refracted |q|' (``npt`` bins over
-    ``radial_range``) over every chi_GI' (one bin), with the frame's corrected inputs; its normalization in the
-    measured MultiGeometry I(q)'s units (times pixel area / distance squared), as ``_gi_frame_sums``' cuts."""
+    ``radial_range``) over every chi_GI' (one bin), or with ``chi_window`` (degrees) over that window of the refracted
+    detector chi, with the frame's corrected inputs; its normalization in the measured MultiGeometry I(q)'s units
+    (times pixel area / distance squared), as ``_gi_frame_sums``' cuts."""
     from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
     incidence, tilt = angles
     fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
                                    sample_orientation=gi.sample_orientation)
     angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
     units = _posed_refracted(refraction, angle, tilt_rad, orientation)
+    chi = (units.chi_gi if chi_window is None else _refracted_chi_unit(refraction, angle, tilt_rad, orientation))
     fiber.reset_integrator(**units.q_total.get_config_shared())
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
     result = fiber.integrate2d_fiber(
-        image, npt_ip=npt, unit_ip=units.q_total, ip_range=radial_range, npt_oop=1, unit_oop=units.chi_gi,
-        oop_range=(-180.0, 180.0), correctSolidAngle=correct_solid_angle, mask=mask,
+        image, npt_ip=npt, unit_ip=units.q_total, ip_range=radial_range, npt_oop=1, unit_oop=chi,
+        oop_range=(-180.0, 180.0) if chi_window is None else tuple(chi_window), correctSolidAngle=correct_solid_angle,
+        mask=mask,
         polarization_factor=polarization_factor, dark=dark, flat=flat, method=("no", "histogram", "cython"),
         normalization_factor=monitor, incident_angle=angle, tilt_angle=tilt_rad, sample_orientation=orientation)
     return _FiberProfile(np.asarray(result.inplane, dtype=np.float64),
@@ -482,9 +546,6 @@ def _streaming_multigeometry(
         return out
     excluded = None if spec is None else admitted_out
     refracting = spec is not None and spec.refraction
-    if refracting and (mode != "1d" or azimuth_range is not None):
-        from xrd_tools.integrate.stitch_gi import REFRACTION_SCOPE_REFUSAL
-        raise ValueError(REFRACTION_SCOPE_REFUSAL)
 
     def frame_refraction(_index, integrator):
         """The film's (delta, beta) at a frame's optics energy: refraction's input to Int's refracted units."""
@@ -507,6 +568,20 @@ def _streaming_multigeometry(
                                            sample_orientation=gi.sample_orientation)
             angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
             unit = _posed_refracted(refraction, angle, tilt_rad, orientation).q_total
+            fiber.reset_integrator(**unit.get_config_shared())
+            return np.asarray(fiber.array_from_unit(tuple(integrator.detector.shape), "center", unit, scale=True),
+                              dtype=np.float64)
+
+    def refracted_chi(index, integrator):
+        """A refracted map's (or chi window's) azimuth at one frame: the refracted detector chi at its pose (T3, T5)."""
+        from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+        incidence, tilt = gi_angles[index]
+        refraction = frame_refraction(index, integrator)
+        with pyfai_numexpr.PYFAI_NUMEXPR_LOCK:
+            fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
+                                           sample_orientation=gi.sample_orientation)
+            angle, tilt_rad, orientation = _effective_gi_params(fiber, None, None, None)
+            unit = _refracted_chi_unit(refraction, angle, tilt_rad, orientation)
             fiber.reset_integrator(**unit.get_config_shared())
             return np.asarray(fiber.array_from_unit(tuple(integrator.detector.shape), "center", unit, scale=True),
                               dtype=np.float64)
@@ -534,7 +609,7 @@ def _streaming_multigeometry(
         fixed_radial, fixed_azimuth = _resolve_streaming_ranges(
             integrator_factory, image_count, unit=unit, radial_range=radial_range,
             azimuth_range=azimuth_range, workers=workers, excluded=excluded, check_cancelled=check_cancelled,
-            radial_values=refracted_q if refracting else None)
+            radial_values=refracted_q if refracting else None, azimuth_values=refracted_chi if refracting else None)
         footprint = {"radial": fixed_radial, "azimuthal": fixed_azimuth}
         automatic = {axis for axis, explicit in (("radial", radial_range), ("azimuthal", azimuth_range))
                      if explicit is None}
@@ -546,7 +621,8 @@ def _streaming_multigeometry(
                 profile_radial, profile_azimuth = _resolve_streaming_ranges(
                     integrator_factory, image_count, unit=profile_unit, radial_range=profile_radial,
                     azimuth_range=profile_azimuth, workers=workers, excluded=excluded,
-                    check_cancelled=check_cancelled)
+                    check_cancelled=check_cancelled, radial_values=refracted_q if refracting else None,
+                    azimuth_values=refracted_chi if refracting else None)
             footprint.update(profile_radial=profile_radial, profile_azimuthal=profile_azimuth)
             if (radial_range if shared else profile_radial_range) is None:
                 automatic.add("profile_radial")
@@ -654,13 +730,20 @@ def _streaming_multigeometry(
                 threadpoolsize=0,
             )
             refraction = None if not refracting else (float(terms.film.delta), float(terms.film.beta))
-            if refracting:  # T3: the refracted I(q) by fiber passes on |q|' (no sigma); the measured one MultiGeometry
-                with numexpr_lock:  # its fiber units' stock formulas are numexpr's
-                    result = _refracted_profile(
-                        integrator, image, gi_angles[index], gi, refraction, npt_rad, fixed_radial, mask=frame_mask,
-                        correct_solid_angle=correct_solid_angle, polarization_factor=polarization_factor,
-                        dark=frame_dark, flat=frame_flat, monitor=pass_monitor, unit=unit)
-                current_shape = (npt_rad,)
+            passes = dict(mask=frame_mask, correct_solid_angle=correct_solid_angle,
+                          polarization_factor=polarization_factor, dark=frame_dark, flat=frame_flat,
+                          monitor=pass_monitor)
+            if refracting:  # T3: refracted outputs by no-split fiber passes (no sigma); measured ones MultiGeometry
+                with numexpr_lock:  # their fiber units' stock formulas are numexpr's
+                    if mode == "1d":  # every chi, or the authored window of the refracted detector chi
+                        result = _refracted_profile(
+                            integrator, image, gi_angles[index], gi, refraction, npt_rad, fixed_radial, unit=unit,
+                            chi_window=None if azimuth_range is None else fixed_azimuth, **passes)
+                        current_shape = (npt_rad,)
+                    else:  # the map on |q|' by the refracted detector chi
+                        result = _refracted_map(integrator, image, gi_angles[index], gi, refraction, npt_rad,
+                                                npt_azim, fixed_radial, fixed_azimuth, unit=unit, **passes)
+                        current_shape = (npt_azim, npt_rad)
             elif mode == "1d":
                 result = multigeometry.integrate1d(
                     [image],
@@ -692,7 +775,12 @@ def _streaming_multigeometry(
                 current_shape = (npt_azim, npt_rad)
             result = _drop_unsplit_bins(result)
             profile = None
-            if profile_npt is not None:
+            if profile_npt is not None and refracting:  # I(q) beside the map, refracted (T3)
+                with numexpr_lock:
+                    profile = _refracted_profile(
+                        integrator, image, gi_angles[index], gi, refraction, profile_npt, profile_radial,
+                        unit=profile_unit, chi_window=profile_azimuth_range, **passes)
+            elif profile_npt is not None:
                 profile = MultiGeometry(
                     [integrator], unit=profile_unit, radial_range=profile_radial, azimuth_range=profile_azimuth,
                     threadpoolsize=0,

@@ -531,8 +531,8 @@ def native_provenance(value, source, output, plan, manifest, *, preparation=None
                        **{cut: (fiber, automatic(("radial_range", plan.gi.bins(cut)))) for cut in plan.gi.cuts}}
             if plan.mode == "2d":  # the map, I(q) beside it (q_total) and the q_ip-q_oop map
                 outputs.update(
-                    q_chi=(histogram, automatic(("radial_range", plan.map_radial_range),
-                                                ("azimuth_range", plan.azimuth_range))),
+                    q_chi=(fiber if pyfai and plan.gi.corrections.refraction else histogram,
+                           automatic(("radial_range", plan.map_radial_range), ("azimuth_range", plan.azimuth_range))),
                     qip_qoop=(fiber, automatic(("x_range", plan.gi.bins("q_ip")), ("y_range", plan.gi.bins("q_oop")))))
             value["plan"]["gi"]["applied"] = stitch_gi_applied(plan.gi, outputs)
     value["wavelength_A"] = wavelength

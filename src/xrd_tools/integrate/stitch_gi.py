@@ -281,17 +281,17 @@ class StitchGI:
 
 
 #: The refraction a Stitch does not yet apply (GI-CORRECTIONS-1222 T3 so far), refused by name before any read or output.
-REFRACTION_SCOPE_REFUSAL = ("refraction is available for a native (pyFAI) GI Stitch 1D over every chi: turn Refraction "
-                            "off for an xrayutilities Stitch, a Stitch 2D or an I(q) chi window")
+REFRACTION_SCOPE_REFUSAL = ("refraction is available for a native (pyFAI) GI Stitch: turn Refraction off for an "
+                            "xrayutilities Stitch")
 
 
 def native_stitch_holds(gi, *, mode: str, chi_window) -> tuple[str, ...]:
-    """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds refraction only where it is not yet applied
-    (a Stitch 2D, an I(q) chi window: ``REFRACTION_SCOPE_REFUSAL``), none for a 1-D Stitch over every chi
-    (GI-CORRECTIONS-1222 T3); every other keeps the holds it had."""
+    """A native (pyFAI) Stitch's declared holds: a corrected GI Stitch holds no GI correction (GI-CORRECTIONS-1222 T3:
+    every native output applies them, refraction included); every other keeps the holds it had. ``mode`` and
+    ``chi_window`` are the plan's (kept for the holds' callers)."""
     if gi is None or getattr(gi, "corrections", None) is None:
         return ("2d-orientation-parity", "gi-corrections")
-    return ("2d-orientation-parity",) + (("gi-refraction",) if mode != "1d" or chi_window is not None else ())
+    return ("2d-orientation-parity",)
 
 
 def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
@@ -307,7 +307,7 @@ def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
     spec = gi.corrections
     out = {}
     for name, (producer, automatic) in outputs.items():
-        moved = spec.refraction and name in ("q_total", "q_oop")
+        moved = spec.refraction and name in ("q_total", "q_oop", "q_chi", "qip_qoop")
         coordinates = ("refracted" if moved else "refraction does not change q_ip" if spec.refraction and name == "q_ip"
                        else "measured")
         # Int's rule (``_gi_dispatch``): the horizon joins every optical output, and with refraction alone only a
@@ -316,7 +316,7 @@ def stitch_gi_applied(gi, outputs) -> dict[str, dict[str, object]]:
                    "refraction": moved, "horizon_excluded": spec.optical or moved, "coordinates": coordinates,
                    "range_origin": {key: "admitted_support" for key in automatic}}
         out[name] = {"state": json.loads(applied_state_text(applied, spec)), "producer": producer}
-        if moved and name == "q_total":
+        if moved and name in ("q_total", "q_chi"):  # fiber passes: no uncertainty, no measured support
             out[name].update(sigma="unavailable", support="refracted_projection")
     return out
 
