@@ -7484,13 +7484,14 @@ def _gi_terms_key(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: 
 
 def _build_gi_terms(spec: Any, fi: Any, incident_angle: float, gi: GIMode, shape: tuple[int, ...], *,
                     role: str = "fiber", energy_eV: float | None = None) -> Any:
-    """Build a frame's GI correction terms on its fiber integrator, under the cold-geometry lock (pyFAI compiles
-    unit formulas when the pose changes)."""
+    """Build a frame's GI correction terms on its fiber integrator; its pyFAI pose reset and unit read take the
+    cold-geometry lock (pyFAI compiles unit formulas when the pose changes), its field evaluation does not."""
     from xrd_tools.corrections.grazing import gi_frame_terms  # noqa: PLC0415
-    with _PYFAI_COLD_GEOMETRY_LOCK:
-        return gi_frame_terms(spec, fi, theta_deg=float(incident_angle), tilt_deg=float(gi.tilt_angle),
-                              sample_orientation=int(gi.sample_orientation), shape=tuple(shape[:2]),
-                              exit_angle_convention=gi.gi_exit_angle_convention, role=role, energy_eV=energy_eV)
+    # pyFAI compiles unit formulas when the pose changes: only that part runs under the cold-geometry lock
+    return gi_frame_terms(spec, fi, theta_deg=float(incident_angle), tilt_deg=float(gi.tilt_angle),
+                          sample_orientation=int(gi.sample_orientation), shape=tuple(shape[:2]),
+                          exit_angle_convention=gi.gi_exit_angle_convention, role=role, energy_eV=energy_eV,
+                          geometry_lock=_PYFAI_COLD_GEOMETRY_LOCK)
 
 
 def _frame_gi_terms(integrators: Any, spec: Any, fi: Any, incident_angle: float, gi: GIMode,

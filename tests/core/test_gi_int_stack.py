@@ -312,3 +312,34 @@ def test_i15_known_film_scattering_is_recovered():
         finite = values[np.isfinite(values)]
         assert finite.size > 0
         np.testing.assert_allclose(finite, 1000.0, rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------- the terms' field evaluation in blocks
+
+def test_terms_evaluate_g_in_blocks_exactly_as_one_pass():
+    """A frame larger than one evaluation block (a Pilatus 1M: four blocks) gets the same G, pixel for pixel, as one
+    whole-frame evaluation; the blocks only bound the transients (5.4 GiB at once on a 3072 x 3072 frame)."""
+    import pyFAI.units as U
+    from xrd_tools.corrections import grazing
+    from xrd_tools.corrections.grazing import film_field_factor, gi_frame_terms, physical_exit_from_qoop
+    from xrd_tools.corrections.optics import optical_constants
+    from xrd_tools.integrate.gid import _fiber_from_integrator
+    poni = PONI(dist=0.2, poni1=0.02, poni2=0.08, wavelength=WAVELENGTH, detector="Pilatus1M")
+    integrator = poni_to_integrator(poni)
+    shape = tuple(integrator.detector.shape)
+    assert shape[0] * shape[1] > 3 * grazing._TERMS_BLOCK_PIXELS
+    spec, theta = _spec(), 0.2
+    fi = _fiber_from_integrator(integrator, incident_angle=theta, tilt_angle=0.0, sample_orientation=1)
+    terms = gi_frame_terms(spec, fi, theta_deg=theta, tilt_deg=0.0, sample_orientation=1, shape=shape)
+    unit = U.get_unit_fiber("qoop_A^-1", incident_angle=np.radians(theta), tilt_angle=0.0, sample_orientation=1)
+    fi.reset_integrator(np.radians(theta), 0.0, 1)
+    q_oop = np.asarray(fi.array_from_unit(shape, "center", unit), dtype=np.float64)
+    exit_angle = physical_exit_from_qoop(q_oop, theta_rad=np.radians(theta), tilt_rad=0.0, wavelength_m=WAVELENGTH)
+    eligible = ~terms.horizon
+    assert eligible.sum() > grazing._TERMS_BLOCK_PIXELS
+    whole = np.ones(shape, dtype=np.float32)
+    whole[eligible] = film_field_factor(terms.incidence_rad, exit_angle[eligible],
+                                        film=optical_constants(spec.film, ENERGY_EV),
+                                        thickness_m=spec.film_thickness_m,
+                                        substrate=optical_constants(spec.substrate, ENERGY_EV))
+    np.testing.assert_array_equal(terms.optical, whole)

@@ -863,6 +863,8 @@ class _BuildCounter:
 
 
 GI_TERMS_BUILDS = _BuildCounter()
+#: How many exit pixels one block of a frame's field evaluation takes (its transients stay near 0.2 GiB).
+_TERMS_BLOCK_PIXELS = 1 << 18
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1096,7 @@ def gi_frame_terms(
     exit_angle_convention: str = GI_EXIT_ANGLE_CONVENTION,
     role: str = "fiber",
     energy_eV: float | None = None,
+    geometry_lock: Any = None,
 ) -> GIFrameTerms:
     """Build one frame's terms on its fiber integrator ``fi`` (already at the frame's wavelength).
 
@@ -1120,33 +1123,47 @@ def gi_frame_terms(
     if spec.needs_exit_angles and validate_gi_exit_angle_convention(exit_angle_convention) != GI_EXIT_ANGLE_CONVENTION:
         raise ValueError("GI corrections need the current exit-angle convention; a result on the legacy exit-angle "
                          "convention cannot take Fresnel, absorption or refraction")
+    from contextlib import nullcontext  # noqa: PLC0415
+    lock = nullcontext() if geometry_lock is None else geometry_lock
     wavelength = float(fi.wavelength)
     # the frame's admitted energy (eV) when the Run gives it: its optics and the 1 eV typed-optics boundary use that
     # value, never a wavelength round trip (V2-5); a headless frame without one takes its wavelength's energy
     energy = 1.239841984e-6 / wavelength if energy_eV is None else float(energy_eV)
     if not (np.isfinite(energy) and energy > 0.0):
         raise _optics_error("the frame's X-ray energy must be finite and positive")
-    film = None if spec.film is None else optical_constants(spec.film, energy)
-    substrate = None if spec.substrate is None else optical_constants(spec.substrate, energy)
     footprint = spec.footprint.factor(incidence)
     horizon = optical = None
     below = 0
+    # Only pyFAI's pose reset and unit read (and the frame's optics lookup) take the caller's geometry lock: the field
+    # evaluation, the cost of a variable-angle frame, runs concurrently across workers.
+    with lock:
+        film = None if spec.film is None else optical_constants(spec.film, energy)
+        substrate = None if spec.substrate is None else optical_constants(spec.substrate, energy)
+        if spec.needs_exit_angles:
+            import pyFAI.units as U  # noqa: PLC0415
+            orientation = int(sample_orientation)
+            unit = U.get_unit_fiber("qoop_A^-1", incident_angle=theta, tilt_angle=tilt,
+                                    sample_orientation=orientation)
+            fi.reset_integrator(theta, tilt, orientation)
+            q_oop = np.asarray(fi.array_from_unit(tuple(shape), "center", unit), dtype=np.float64)
     if spec.needs_exit_angles:
-        import pyFAI.units as U  # noqa: PLC0415
-        orientation = int(sample_orientation)
-        unit = U.get_unit_fiber("qoop_A^-1", incident_angle=theta, tilt_angle=tilt, sample_orientation=orientation)
-        fi.reset_integrator(theta, tilt, orientation)
-        q_oop = np.asarray(fi.array_from_unit(tuple(shape), "center", unit), dtype=np.float64)
         exit_angle = physical_exit_from_qoop(q_oop, theta_rad=theta, tilt_rad=tilt, wavelength_m=wavelength)
+        del q_oop
         horizon = (exit_angle <= 0.0) | (exit_angle >= np.pi / 2.0)
         below = int(np.count_nonzero(horizon))
         if spec.optical:
             optical = np.ones(tuple(shape), dtype=np.float32)
-            eligible = ~horizon
-            if np.any(eligible):
-                optical[eligible] = film_field_factor(
-                    incidence, exit_angle[eligible], film=film, thickness_m=spec.film_thickness_m,
-                    substrate=substrate, fresnel=spec.fresnel, absorption=spec.absorption)
+            # row blocks bound the field evaluation's transient arrays (about 1 KiB per evaluated pixel with a
+            # substrate): the whole frame at once peaked at 5.4 GiB on a 3072 x 3072 detector
+            rows = max(1, _TERMS_BLOCK_PIXELS // max(1, int(np.prod(shape[1:]))))
+            for start in range(0, int(shape[0]), rows):
+                block = slice(start, start + rows)
+                eligible = ~horizon[block]
+                if np.any(eligible):
+                    optical[block][eligible] = film_field_factor(
+                        incidence, exit_angle[block][eligible], film=film, thickness_m=spec.film_thickness_m,
+                        substrate=substrate, fresnel=spec.fresnel, absorption=spec.absorption)
+        del exit_angle
         horizon.setflags(write=False)
         if optical is not None:
             optical.setflags(write=False)
