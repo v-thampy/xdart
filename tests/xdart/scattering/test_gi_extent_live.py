@@ -25,6 +25,12 @@ def _notices(events) -> str:
                     if getattr(getattr(event, "kind", None), "name", "") == "CONTEXT_READY")
 
 
+def _processed(events, count):
+    # Poll durable Run receipts so a test reader cannot hold the file open
+    # read-only while the executor opens its next writing epoch.
+    return any(event.files_processed >= count for event in events)
+
+
 def _labels(tmp_path):
     outputs = sorted((tmp_path / "processed").rglob("scanA*.nexus"))
     if not outputs:
@@ -58,15 +64,15 @@ def test_l4_an_active_live_session_keeps_its_corrected_grid_and_says_what_it_cli
     identity = _start(executor, intent, request_value=141)
     events = []
     try:
-        _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 1 or _terminal(values))
+        _wait(executor, events, lambda values: _processed(values, 1) or _terminal(values))
         first_axis = _labels(tmp_path)[1]
         assert first_axis is not None and first_axis.size == 40  # the saved axis is read, not absent
         assert "reaches beyond" not in _notices(events), _notices(events)
         _frame(raw, "scanA", 1, theta=0.40, energy_kev=10.0)  # inside the started grid
-        _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 2 or _terminal(values))
+        _wait(executor, events, lambda values: _processed(values, 2) or _terminal(values))
         assert "reaches beyond" not in _notices(events), _notices(events)
         _frame(raw, "scanA", 2, theta=0.10, energy_kev=10.0)  # beyond it
-        _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 3 or _terminal(values))
+        _wait(executor, events, lambda values: _processed(values, 3) or _terminal(values))
     finally:
         _stop(executor, identity, events)
     labels, axis = _labels(tmp_path)
@@ -105,10 +111,10 @@ def test_l4_a_live_session_evaluates_a_repeated_pose_once(tmp_path, monkeypatch)
     identity = _start(executor, intent, request_value=143)
     events = []
     try:
-        _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 1 or _terminal(values))
+        _wait(executor, events, lambda values: _processed(values, 1) or _terminal(values))
         for k, theta in ((1, 0.40), (2, 0.10), (3, 0.40)):
             _frame(raw, "scanA", k, theta=theta, energy_kev=10.0)
-            _wait(executor, events, lambda values, n=k + 1: len(_labels(tmp_path)[0]) == n or _terminal(values))
+            _wait(executor, events, lambda values, n=k + 1: _processed(values, n) or _terminal(values))
     finally:
         _stop(executor, identity, events)
     assert len(_labels(tmp_path)[0]) == 4
