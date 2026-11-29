@@ -158,3 +158,41 @@ def test_r5_strain_s_legacy_estimate_is_unchanged():
     for angle, slope in pinned.items():
         estimate = refraction_estimate(points, fit, incident_angle_deg=angle, energy_eV=12700.0, material="Pt")
         assert estimate.slope == pytest.approx(slope, rel=1e-12, abs=0), angle
+
+
+def _wrap(angle_deg):
+    return (np.asarray(angle_deg, dtype=np.float64) + 180.0) % 360.0 - 180.0
+
+
+@pytest.mark.parametrize("tilt, orientation", [(3.0, 1), (-2.0, 2), (5.0, 6)])
+def test_r1_the_refracted_chi_is_the_moved_vector_s_azimuth_for_a_real_film(tilt, orientation):
+    """F (before milestone A): for Si at 10 keV the refracted detector chi is the azimuth of the moved q vector in
+    pyFAI's own chi convention (established on the measured vector), so the turn has the right sense, not merely a
+    size; the moved vector is built here from the documented sample normal and the shared kernel."""
+    from xrd_tools.corrections.grazing import refracted_normal_sine
+    from xrd_tools.integrate.stitch_hist import refracted_stitch_q_chi
+    delta, beta = _film()
+    fi = _fiber(THETA, tilt, orientation)
+    shape, pose, q_oop, q, chi, admitted = _stock(fi, THETA, tilt, orientation)
+    pos = fi.position_array(shape, corners=False)
+    x, y, z = (np.asarray(pos[..., i], dtype=np.float64) for i in (2, 1, 0))
+    # pyFAI's chi is atan2(y, x) to its float32 precision (2e-4 degrees here); a mirrored sense would differ by degrees
+    assert np.max(np.abs(_wrap(np.degrees(np.arctan2(y, x)) - chi))) < 1e-3
+    _q2, chi2 = refracted_stitch_q_chi(fi, shape, q_oop, q, chi, theta_rad=pose["incident_angle"],
+                                       tilt_rad=pose["tilt_angle"], sample_orientation=orientation,
+                                       delta=delta, beta=beta)
+    k0 = 2.0 * math.pi / (fi.wavelength * 1e10)
+    r = np.sqrt(x * x + y * y + z * z)
+    th, t = pose["incident_angle"], pose["tilt_angle"]
+    si = math.sin(th) * math.cos(t)
+    sf = q_oop / k0 - si
+    shift = np.zeros(shape)
+    shift[admitted] = k0 * ((float(refracted_normal_sine(si, delta, beta)) - si)
+                            + (refracted_normal_sine(sf[admitted], delta, beta) - sf[admitted]))
+    from tests.core.test_gi_specular import _UNORIENT  # the documented normal's detector components
+    n_x, n_y = _UNORIENT[orientation](-math.sin(t), math.cos(th) * math.cos(t))
+    expected = np.degrees(np.arctan2(k0 * y / r + shift * n_y, k0 * x / r + shift * n_x))
+    turn = np.abs(_wrap(chi2 - chi))[admitted]
+    error = np.abs(_wrap(chi2 - expected))[admitted]
+    print(f"tilt {tilt} orientation {orientation}: turn max {turn.max():.3e} deg, error max {error.max():.3e} deg")
+    assert error.max() < 1e-3 and turn.max() > 10 * 1e-3, (error.max(), turn.max())  # a reversed turn: 2x off
