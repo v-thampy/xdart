@@ -5705,8 +5705,8 @@ def gi_extent_refusal(bound_plan: ReductionPlan, scan: Any, *, write_labels: tup
     if not beyond:
         return None
     mode = next(iter(beyond))
-    return GIExtentRefused(f"New grazing-incidence data extend beyond the saved {mode} grid. Choose Overwrite to "
-                           "rebuild this output with all frames.")
+    return GIExtentRefused(f"The projected detector coverage of the new grazing-incidence frames extends beyond the "
+                           f"saved {mode} grid. Choose Overwrite to rebuild this output with all frames.")
 
 
 #: How many distinct new poses the clipping report checks (more are sampled evenly, extremes included). One pose's
@@ -5905,7 +5905,7 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
                         pixel_margin: bool = True) -> dict[str, tuple[float, float]]:
     """Each named axis's min and max over the pixels a corrected GI output admits, across ``poses`` (DESIGN §5's frozen
     grid, L4): the producer's own unit (refracted where refraction moves ``mode``), the detector and plan masks, the
-    horizon, and the ``authored`` orthogonal windows, from geometry alone (no image is read; the GI histogram engines
+    static flat and dark validity, the horizon, and the ``authored`` orthogonal windows (no image is read; the engines
     split no pixel, so centres are binned). With ``pixel_margin`` each end reaches one coordinate step past its
     extreme admitted centre (that pixel's step to its neighbours): the horizon cuts the detector between pixel rows,
     and any change of pose moves the first admitted row by a fraction of a pixel (0.25 to 0.2501 degrees lowers the
@@ -5922,6 +5922,12 @@ def gi_admitted_extents(plan: ReductionPlan, integrator: Any, *, mode: str, keys
     keys = tuple(keys)
     shape = tuple(int(n) for n in integrator.detector.shape)
     plan_mask = _cached_mask_for_shape(plan.mask, shape, "ReductionPlan.mask", {})
+    for correction in (plan.flat, plan.dark):
+        if correction is not None and np.shape(correction) == shape:
+            invalid = ~np.isfinite(correction)
+            if np.any(invalid):
+                plan_mask = invalid if plan_mask is None else plan_mask | invalid
+            del invalid
     tilt, orientation = float(gi.tilt_angle), int(gi.sample_orientation)
     found: dict[str, list[float]] = {}
     for angle, wavelength, energy in poses:

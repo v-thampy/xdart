@@ -78,8 +78,8 @@ def test_l4_an_append_beyond_a_corrected_extent_refuses_before_writing(tmp_path)
     _terminal, events = _run(tmp_path, raw, mode="Append", request=134)
     said = _said_all(events)  # a directory Run skips a refused target, naming why (as a saved grid it cannot verify)
     assert f"Skipped {output.name}: " in said, said
-    assert ("New grazing-incidence data extend beyond the saved exit_angle grid. Choose Overwrite to rebuild this "
-            "output with all frames.") in said, said
+    assert ("The projected detector coverage of the new grazing-incidence frames extends beyond the saved exit_angle "
+            "grid. Choose Overwrite to rebuild this output with all frames.") in said, said
     assert output.read_bytes() == before
 
 
@@ -347,6 +347,6 @@ def test_l4_a_reintegrated_extent_frozen_output_still_refuses_an_append_beyond_i
     _frame(raw, "scanA", 2, theta=0.1, energy_kev=10.0)
     _terminal, events = _run(tmp_path, raw, mode="Append", request=176)
     said = _said_all(events)
-    assert ("New grazing-incidence data extend beyond the saved exit_angle grid. Choose Overwrite to rebuild this "
-            "output with all frames.") in said, said
+    assert ("The projected detector coverage of the new grazing-incidence frames extends beyond the saved exit_angle "
+            "grid. Choose Overwrite to rebuild this output with all frames.") in said, said
     assert replayed.read_bytes() == before

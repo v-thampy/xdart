@@ -151,6 +151,22 @@ def test_l4_qip_qoop_grid_matches_each_axis_units_independently():
     assert mixed["y_range"] == angstrom["y_range"]
 
 
+def test_l4_static_invalid_dark_and_flat_have_the_same_support_as_the_plan_mask():
+    scan = _scan((0.25,))
+    plan = replace(_plan("exit_angle", "exit_angles", gi_corrections=_optical()), integration_1d=None)
+    plan = replace(plan, integration_2d=replace(plan.integration_2d, radial_range=None, azimuth_range=None))
+    shape = scan.integrator.detector.shape
+    mask = np.zeros(shape, dtype=bool)
+    mask[-40:] = True
+    dark, flat = np.zeros(shape), np.ones(shape)
+    dark[-40:-20] = np.nan
+    flat[-20:] = np.nan
+    reference = _freeze(replace(plan, mask=mask), scan).integration_2d
+    corrected = _freeze(replace(plan, dark=dark, flat=flat), scan).integration_2d
+    assert corrected.radial_range == reference.radial_range
+    assert corrected.azimuth_range == reference.azimuth_range
+
+
 def test_l4_a_measured_q_ip_keeps_its_scout_grid_beside_a_corrected_primary_and_companion():
     """F/P: under refraction alone the measured q_ip profile keeps exactly the scout freeze an uncorrected Run gives
     (P), while the refracted q_ip-q_oop primary and q-chi companion hold every admitted pixel at each pose of a

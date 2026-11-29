@@ -61,10 +61,10 @@ def test_l4_an_active_live_session_keeps_its_corrected_grid_and_says_what_it_cli
         _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 1 or _terminal(values))
         first_axis = _labels(tmp_path)[1]
         assert first_axis is not None and first_axis.size == 40  # the saved axis is read, not absent
-        assert "reach beyond" not in _notices(events), _notices(events)
+        assert "reaches beyond" not in _notices(events), _notices(events)
         _frame(raw, "scanA", 1, theta=0.40, energy_kev=10.0)  # inside the started grid
         _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 2 or _terminal(values))
-        assert "reach beyond" not in _notices(events), _notices(events)
+        assert "reaches beyond" not in _notices(events), _notices(events)
         _frame(raw, "scanA", 2, theta=0.10, energy_kev=10.0)  # beyond it
         _wait(executor, events, lambda values: len(_labels(tmp_path)[0]) == 3 or _terminal(values))
     finally:
@@ -73,7 +73,7 @@ def test_l4_an_active_live_session_keeps_its_corrected_grid_and_says_what_it_cli
     assert len(labels) == 3
     np.testing.assert_array_equal(axis, first_axis)  # the grid the session started on
     notice = _notices(events)
-    assert "frame 3 reach beyond the exit_angle grid this Live session started on" in notice, notice
+    assert "coverage for frame 3 reaches beyond the exit_angle grid this Live session started on" in notice, notice
     assert "Overwrite" in notice
 
 
@@ -114,5 +114,5 @@ def test_l4_a_live_session_evaluates_a_repeated_pose_once(tmp_path, monkeypatch)
     assert len(_labels(tmp_path)[0]) == 4
     assert sorted(calls) == [(0.1,), (0.4,)], calls  # the second 0.40 frame was not evaluated again
     notice = _notices(events)
-    assert "frame 3 reach beyond the exit_angle grid this Live session started on" in notice, notice
+    assert "coverage for frame 3 reaches beyond the exit_angle grid this Live session started on" in notice, notice
     assert "frame 4" not in notice and "frames 3, 4" not in notice, notice

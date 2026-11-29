@@ -1830,9 +1830,9 @@ class DynamicOutputAdapter:
             return (f"{name}: whether the new frames reach beyond the grazing-incidence grid this Live session "
                     f"started on could not be checked ({error})")
         return "; ".join(
-            f"{name}: frame{'s' if len(labels) > 1 else ''} {', '.join(str(label) for label in labels)} reach "
-            f"beyond the {mode} grid this Live session started on, and the data outside it are left out; Overwrite "
-            "rebuilds the output with all frames"
+            f"{name}: projected detector coverage for frame{'s' if len(labels) > 1 else ''} "
+            f"{', '.join(str(label) for label in labels)} reaches beyond the {mode} grid this Live session started on. "
+            "Eligible data outside the grid are clipped. Overwrite rebuilds the output with all frames."
             for mode, labels in beyond.items())
 
     def _arm(
