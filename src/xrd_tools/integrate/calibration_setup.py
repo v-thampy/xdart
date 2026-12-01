@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import math
@@ -11,6 +11,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import stat
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -20,6 +21,9 @@ from xrd_tools.core.geometry.stacked_arm import (
     TURNED_DETECTOR_KEY, StackedDetectorArm, checked_turned_detector,
 )
 from xrd_tools.session.instrument import InstrumentGeometry
+
+if TYPE_CHECKING:
+    from xrd_tools.analysis.xu_stitch_calibration import XuStitchCalibrationReceipt
 
 
 SETUP_KEY = "xdart_setup"
@@ -110,6 +114,7 @@ class CalibrationSetup:
     _provenance: bytes
     _partner: bytes
     _partner_provenance: bytes
+    xu_receipt: XuStitchCalibrationReceipt | None = field(default=None, repr=False, compare=False)
 
     @property
     def primary_sha256(self):
@@ -190,6 +195,14 @@ def _read(path, limit, *, required=False):
 
 def _sidecar(path):
     return path.with_suffix(path.suffix + ".provenance.json")
+
+
+def revalidate_calibration_setup(setup: CalibrationSetup):
+    """Check the exact set of files consulted by an accepted setup."""
+    for (role, _), (path, digest) in zip(setup.content_identity, setup.bindings, strict=True):
+        bound = _MAX_PROVENANCE_BYTES if role.endswith("_provenance") else _MAX_CALIBRATION_BYTES
+        if _read(path, bound)[1] != digest:
+            raise ValueError(f"{path.name} changed since calibration setup capture")
 
 
 def _pair_values(values, *, integer):
@@ -598,6 +611,7 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
              ("primary_provenance", provenance_path, provenance_sha, _MAX_PROVENANCE_BYTES)]
     partner, partner_path, partner_digest, partner_problem = None, None, None, ""
     partner_raw, partner_provenance_raw, partner_provenance = b"", b"", {}
+    xu_receipt = None
     if pyfai:
         candidate = xu_partner_path(path)
         candidate_sidecar = _sidecar(candidate)
@@ -609,7 +623,8 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
             try:
                 pins = _decode(sidecar) if sidecar else {}
                 check_xu_pair_pins(path, candidate, pins, primary_sha, digest)
-                partner = parse_xu_stitch_calibration_bytes(companion).value
+                if purpose == "native":
+                    partner = parse_xu_stitch_calibration_bytes(companion).value
                 partner_path, partner_raw, partner_digest = candidate, companion, digest
                 partner_provenance_raw = sidecar
                 partner_provenance = pins
@@ -627,10 +642,12 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
         if isinstance(instrument, dict):
             instrument = _instrument(instrument)
         if purpose == "xu":
-            asset = partner if pyfai else parse_xu_stitch_calibration_bytes(primary_raw).value
-            receipt = capture_xu_stitch_calibration(XuStitchCalibrationInput(partner_path or path), project_root=root)
-            if receipt.raw_sha256 != (partner_digest if pyfai else primary_sha):
+            xu_receipt = capture_xu_stitch_calibration(
+                XuStitchCalibrationInput(partner_path or path), project_root=root,
+            )
+            if xu_receipt.raw_sha256 != (partner_digest if pyfai else primary_sha):
                 raise ValueError("xrayutilities calibration changed during setup capture")
+            asset = xu_receipt.projection.value
             frame, orientation = _xu_orientation(asset)
             camera, detector = stitch_camera(orientation, frame=frame), _xu_detector(asset, orientation)
             if authored is not None:
@@ -688,7 +705,7 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
         tuple((locator, digest) for _, locator, digest, _ in named),
         tuple((role, digest) for role, _, digest, _ in named),
         detector, camera, orientation, instrument, mapping, layout, mask, MappingProxyType(origins),
-        preframe, warning, partner_problem, primary_raw, provenance_raw, partner_raw, partner_provenance_raw,
+        preframe, warning, partner_problem, primary_raw, provenance_raw, partner_raw, partner_provenance_raw, xu_receipt,
     )
 
 

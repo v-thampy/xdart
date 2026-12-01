@@ -3266,6 +3266,8 @@ def _rsm_v2_provenance(
             "resolved_relative_path": asset.resolved_relative_path,
             "byte_count": asset.byte_count,
             "raw_sha256": asset.raw_sha256,
+            **({"primary_sha256": asset.setup.primary_sha256}
+               if isinstance(asset, RSMCalibrationGeometryReceipt) and asset.setup.partner_path is not None else {}),
             "semantic_fingerprint": asset.semantic_fingerprint,
             "receipt_fingerprint": asset.receipt_fingerprint,
         },
@@ -3990,13 +3992,18 @@ def _rsm_member_saturation(threshold, members, detector):
     return member_saturation(ceilings)
 
 
-def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=None, detector_mask=None):
+def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=None, detector_mask=None,
+                         expected_mask_sha256=None):
     """Bind a plan's corrections at Preview: Stitch's mask capture and Int-admitted dark and flat
     (``capture_detector_image``), each the members' full detector shape, and an Auto threshold's ceilings
     from ``detector``, the calibrated detector's name (``_rsm_member_saturation``). ``detector_mask``, its own
     mask in the raw frame, is left out of the dark's and flat's usability counts, as Int passes it. None: None."""
     if type(corrections) not in {RSMFrameCorrections, type(None)}:
         raise TypeError("RSM corrections must be exact RSMFrameCorrections")
+    if expected_mask_sha256 is not None:
+        _require_rsm_v2_digest(expected_mask_sha256, "RSM expected mask digest")
+        if corrections is None or corrections.mask_path is None:
+            raise RSMOperationRefused("RSM_MASK_INVALID", "the captured Mask File is missing from the form")
     if corrections is None or corrections == RSMFrameCorrections():  # every field at its default: none
         return None
     if corrections.gi_corrections is not None and corrections.gi_corrections.refraction:
@@ -4016,7 +4023,7 @@ def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=Non
     mask = dark = flat = None
     try:
         if corrections.mask_path is not None:
-            mask = capture_mask(corrections.mask_path)
+            mask = capture_mask(corrections.mask_path, expected_sha256=expected_mask_sha256)
             if tuple(mask.shape) != shape:
                 raise RSMOperationRefused("RSM_MASK_INVALID", f"the mask is {mask.shape}, the detector {shape}")
     except ValueError as error:
@@ -4724,6 +4731,7 @@ def prepare_rsm_operation_v2(
     cancel_token: threading.Event | None = None,
     corrections: RSMFrameCorrections | None = None,
     ub_override: RSMUBOverride | None = None,
+    expected_mask_sha256: str | None = None,
 ) -> RSMOperationRequestV2:
     """Build one ordered, image-free RSM v2 Preview transaction. ``corrections`` (``RSMFrameCorrections``)
     binds the Mask File, dark and flat here, as Stitch's Preview does. ``ub_override`` (``RSMUBOverride``, HKL
@@ -4947,7 +4955,8 @@ def prepare_rsm_operation_v2(
             max_chunk_bytes=max_chunk_bytes,
             corrections=_bind_rsm_corrections(
                 corrections, captured, max_frame_bytes,
-                detector=_rsm_calibration_detector(geometry_asset_receipt), detector_mask=detector_mask),
+                detector=_rsm_calibration_detector(geometry_asset_receipt), detector_mask=detector_mask,
+                expected_mask_sha256=expected_mask_sha256),
             ub_override=bound_ub,
             detector_mask=detector_mask,
         )
@@ -6184,7 +6193,7 @@ def _revalidate_rsm_v2_geometry(request: RSMOperationRequestV2) -> None:
             request.preflight.geometry_asset_receipt
         )
     except RSMGeometryAssetRefused as error:
-        raise RSMOperationRefused(error.code) from error
+        raise RSMOperationRefused(error.code, str(error)) from error
     if (
         current_effective.fingerprint
         != request.plan.effective_geometry.fingerprint

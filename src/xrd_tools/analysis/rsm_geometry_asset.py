@@ -13,6 +13,7 @@ from pathlib import Path
 import posixpath
 import stat
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from xrd_tools.analysis.canonical_fingerprint import analysis_canonical_fingerprint
 from xrd_tools.io import descriptor_path
@@ -22,6 +23,9 @@ from xrd_tools.io.descriptor_path import (
     directory_identity,
 )
 from xrd_tools.io.stat_identity import identity_ctime_ns
+
+if TYPE_CHECKING:
+    from xrd_tools.integrate.calibration_setup import CalibrationSetup
 
 
 _MAX_ASSET_BYTES = 65_536
@@ -1186,6 +1190,8 @@ class RSMCalibrationGeometryReceipt:
     raw_sha256: str
     semantic_fingerprint: str
     receipt_fingerprint: str
+    setup: CalibrationSetup = field(repr=False)
+    motor_aliases: tuple[tuple[str, str], ...]
     refinement: bool = True
     #: The calibration's instrument record (``InstrumentGeometry.to_record()`` as canonical JSON) from the
     #: partner's provenance, which gives every circle's direction (decision 2); None when it records none.
@@ -1199,6 +1205,7 @@ class RSMCalibrationGeometryReceipt:
             or type(self.refinement) is not bool
             or not (self.instrument_record is None or type(self.instrument_record) is str)
             or type(self.calibration) is not XuStitchCalibrationReceipt
+            or self.setup.xu_receipt is not self.calibration
             or self.project_root != self.calibration.project_root
             or self.byte_count != self.calibration.byte_count
             or self.raw_sha256 != self.calibration.raw_sha256
@@ -1211,6 +1218,10 @@ class RSMCalibrationGeometryReceipt:
     @property
     def fingerprint(self) -> str:
         return self.receipt_fingerprint
+
+    @property
+    def content_identity(self) -> tuple[tuple[str, str | None], ...]:
+        return self.setup.content_identity
 
     (
         __copy__,
@@ -1226,48 +1237,50 @@ def capture_rsm_calibration_geometry(
     *,
     project_root: str | Path,
     refinement: bool = True,
+    expected_content_identity: tuple[tuple[str, str | None], ...] = (),
 ) -> RSMCalibrationGeometryReceipt:
-    """Capture the calibration on RSM's Calibration row: the pyFAI file's xrayutilities partner
-    (``xu_partner_path``), or the partner named directly. Refused (``RSM_CALIBRATION_UNSUPPORTED``): a pyFAI file
-    with no partner, a partner the reader refuses, a single 2θ arm (a fourc or twoc: one detector circle held at
-    zero, not psic). Parallax and sensor models never reach a partner (the window's transfer refuses them)."""
-
-    from xrd_tools.analysis.xu_stitch_calibration import (
-        XuStitchCalibrationInput,
-        XuStitchCalibrationRefused,
-        capture_xu_stitch_calibration,
-    )
+    """Capture the verified pair or explicitly selected XU asset and its recorded defaults."""
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
     from xrd_tools.integrate.stitch_calibration import xu_partner_path
 
-    root = Path(project_root)
-    given = Path(os.fspath(locator))
-    named = given if given.is_absolute() else root / given
-    partner = named if named.stem.endswith(".xu") else xu_partner_path(named)
-    if not partner.is_file():
+    if type(refinement) is not bool:
+        raise TypeError("RSM calibration refinement must be an exact bool")
+    root = Path(project_root).expanduser().resolve()
+    named = root / Path(locator).expanduser()
+    if not named.is_relative_to(root) or named.resolve() != named:
+        _refuse("RSM_CALIBRATION_UNSUPPORTED", "Calibration must be an exact file inside the Project")
+    try:
+        setup = read_calibration_setup(named, root, purpose="xu")
+    except (OSError, TypeError, ValueError) as error:
+        if expected_content_identity:
+            _refuse("RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH", f"Calibration or its XU partner changed: {error}")
+        if named.stem.casefold().endswith(".xu"):
+            _refuse("RSM_CALIBRATION_UNSUPPORTED", f"{named.name}: {error}")
+        candidate = xu_partner_path(named)
         _refuse(
             "RSM_CALIBRATION_UNSUPPORTED",
-            f"{named.name} has no xrayutilities partner ({partner.name}): save the calibration again from "
-            "the calibration window",
+            f"{named.name} needs a verified xrayutilities partner ({candidate.name}): {error}. "
+            f"Select {candidate.name} directly or save a verified pair from Calibrate.",
         )
-    try:
-        calibration = capture_xu_stitch_calibration(
-            XuStitchCalibrationInput(partner), project_root=root,
-        )
-    except XuStitchCalibrationRefused as error:
-        _refuse("RSM_CALIBRATION_UNSUPPORTED", f"{partner.name}: {error.code}: {error}")
+    check_rsm_calibration_identity(setup.content_identity, expected_content_identity)
+    if setup.instrument is not None and setup.instrument.geometry != "psic":
+        _refuse("RSM_CALIBRATION_UNSUPPORTED",
+                f"Calibration records a {setup.instrument.geometry} instrument; RSM needs psic's six circles")
+    calibration = setup.xu_receipt
     motors = calibration.projection.value["acquisition"]["source_motors"]
     if any(motor is None for motor in motors.values()):
         _refuse(
             "RSM_CALIBRATION_UNSUPPORTED",
-            f"{partner.name} is a single 2θ arm (one detector circle held at zero); RSM needs psic's two",
+            f"{setup.asset_path.name} is a single 2θ arm (one detector circle held at zero); RSM needs psic's two",
         )
-    if type(refinement) is not bool:
-        raise TypeError("RSM calibration refinement must be an exact bool")
-    record = _calibration_instrument_record(partner)
+    partner_provenance = setup.partner_provenance if setup.partner_path is not None else setup.provenance
+    partner_instrument = partner_provenance.get("instrument_geometry")
+    record = _calibration_instrument_record(partner_instrument)
+    aliases = _rsm_calibration_motor_aliases(setup, partner_instrument)
     fingerprint = analysis_canonical_fingerprint(
         "rsm-calibration-geometry-receipt-v1",
-        (calibration.fingerprint, calibration.semantic_fingerprint, calibration.raw_sha256, refinement)
-        + (() if record is None else (record,)),
+        (calibration.fingerprint, calibration.semantic_fingerprint, calibration.raw_sha256, refinement,
+         setup.content_identity, record),
     )
     return RSMCalibrationGeometryReceipt(
         calibration,
@@ -1278,33 +1291,72 @@ def capture_rsm_calibration_geometry(
         calibration.raw_sha256,
         calibration.semantic_fingerprint,
         fingerprint,
+        setup,
+        aliases,
         refinement,
         record,
         _claim=_CALIBRATION_FACTORY,
     )
 
 
-def _calibration_instrument_record(partner: Path) -> str | None:
+def _rsm_calibration_motor_aliases(setup: CalibrationSetup, partner_instrument) -> tuple[tuple[str, str], ...]:
+    """Project only recorded names and check roles also bound by the XU arm."""
+    from xrd_tools.integrate.calibration_setup import SETUP_KEY
+
+    origin = setup.origins.get("instrument")
+    if origin == "authored":
+        instrument = setup.record[SETUP_KEY]["instrument"]
+    elif origin == "primary_provenance":
+        instrument = setup.provenance["instrument_geometry"]
+    else:
+        instrument = partner_instrument
+    arm = dict(setup.source_motors)
+    for source in (instrument, partner_instrument):
+        if source is None:
+            continue
+        for role, name in source.get("motors", {}).items():
+            if role in arm and arm[role] != name:
+                _refuse(
+                    "RSM_CALIBRATION_UNSUPPORTED",
+                    f"Calibration instrument names {role} as {name!r}, but its XU arm binds {arm[role]!r}",
+                )
+    aliases = {**({} if instrument is None else instrument.get("motors", {})), **arm}
+    return tuple((role, aliases[role]) for role in _PSIC_ROLES if role in aliases)
+
+
+def check_rsm_calibration_identity(actual, expected):
+    """Require exactly the calibration files admitted by a captured form."""
+    if not expected or actual == expected:
+        return
+    current, required = dict(actual), dict(expected)
+    names = {
+        "primary": "Calibration primary",
+        "primary_provenance": "Calibration primary provenance",
+        "partner": "Calibration XU partner",
+        "partner_provenance": "Calibration XU partner provenance",
+    }
+    missing = next((role for role, digest in expected if role not in current or current[role] != digest), None)
+    role = missing or next((role for role, _ in actual if role not in required), None)
+    _refuse("RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH",
+            f"{names.get(role, 'Calibration binding')} changed since setup capture")
+
+
+def _calibration_instrument_record(record) -> str | None:
     """The instrument record a calibration carries (the calibration window saves its ``InstrumentGeometry``
     in the partner's provenance, ``<name>.xu.json.provenance.json``) as canonical JSON; None when the calibration
     records none (an older save). A record that is not a psic instrument, or a provenance that cannot be read, is
     refused: RSM's circle directions come from it (decision 2)."""
     from xrd_tools.session.instrument import InstrumentGeometry
 
-    provenance = partner.with_suffix(partner.suffix + ".provenance.json")
-    if not provenance.exists():
+    if record is None:
         return None
     try:
-        value = json.loads(provenance.read_text(encoding="utf-8"))
-        record = value.get("instrument_geometry") if isinstance(value, dict) else None
-        if record is None:
-            return None
-        geometry = InstrumentGeometry.from_record(dict(record))
+        geometry = InstrumentGeometry.from_record(record)
     except (OSError, ValueError, TypeError, AttributeError) as error:
-        _refuse("RSM_CALIBRATION_UNSUPPORTED", f"{provenance.name}: its instrument record cannot be read ({error})")
+        _refuse("RSM_CALIBRATION_UNSUPPORTED", f"XU instrument record cannot be read ({error})")
     if geometry.geometry != "psic":
         _refuse("RSM_CALIBRATION_UNSUPPORTED",
-                f"{provenance.name} records a {geometry.geometry} instrument; RSM needs psic's six circles")
+                f"XU provenance records a {geometry.geometry} instrument; RSM needs psic's six circles")
     return json.dumps(geometry.to_record(), sort_keys=True, separators=(",", ":"))
 
 
@@ -1314,12 +1366,13 @@ def revalidate_rsm_geometry_source(receipt) -> bytes:
 
     if type(receipt) is RSMCalibrationGeometryReceipt:
         from xrd_tools.analysis.xu_stitch_calibration import revalidate_xu_stitch_calibration
-        content = revalidate_xu_stitch_calibration(receipt.calibration)
-        partner = Path(receipt.project_root) / receipt.resolved_relative_path
-        if _calibration_instrument_record(partner) != receipt.instrument_record:
-            _refuse("RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH",
-                    "the calibration's instrument record no longer matches its receipt")
-        return content
+        from xrd_tools.integrate.calibration_setup import revalidate_calibration_setup
+
+        try:
+            revalidate_calibration_setup(receipt.setup)
+            return revalidate_xu_stitch_calibration(receipt.calibration)
+        except (OSError, ValueError) as error:
+            _refuse("RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH", str(error))
     return revalidate_rsm_geometry_asset(receipt)
 
 
@@ -1376,13 +1429,20 @@ def rsm_calibration_detector(receipt) -> str | None:
 def rsm_calibration_raw_frame(
     locator: str | Path, *, project_root: str | Path,
 ) -> tuple[int, int] | None:
-    """RSM's RAW decoder follows its XU partner, with the pyFAI record as a fallback before transfer."""
-    from xrd_tools.integrate.stitch_calibration import xu_partner_path
+    """Return a detector-frame hint from the shared reader, even before pair publication."""
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
 
     root = Path(project_root).expanduser()
     named = root / Path(locator).expanduser()
-    partner = named if named.stem.endswith(".xu") else xu_partner_path(named)
-    return _xu_record_raw_frame(partner, root) or _pyfai_record_raw_frame(named)
+    try:
+        setup = read_calibration_setup(named, root, purpose="xu")
+    except (OSError, ValueError, TypeError):
+        try:
+            setup = read_calibration_setup(named, root)
+        except (OSError, ValueError, TypeError):
+            return None
+    shape = None if setup.detector is None else setup.detector.raw_shape
+    return shape if shape is not None and min(shape) >= 2 else None
 
 
 def stitch_calibration_raw_frame(
@@ -1514,20 +1574,17 @@ def rsm_calibration_solid_angle_source(receipt) -> str:
 
 
 def rsm_calibration_kind(receipt) -> str | None:
-    """What kind of calibration the Calibration row's pair is, in words, for the Preview only (item 7; it enters
-    no identity): from the pair's provenance (``<name>.xu.json.provenance.json``), the calibration window's
+    """What kind of calibration the Calibration row's pair is, in words, for the Preview only: from the captured
+    XU provenance, the calibration window's
     ``calibration_kind`` (``direct_beam_not_ring_fitted``: 2 · Rough geometry's distance and beam pixel), else the
     calibrant frames a ring fit used. None for the canonical asset; a pair without a readable provenance says so."""
     if type(receipt) is not RSMCalibrationGeometryReceipt:
         return None
-    partner = Path(receipt.project_root) / receipt.resolved_relative_path
-    provenance = partner.with_suffix(partner.suffix + ".provenance.json")
-    try:
-        value = json.loads(provenance.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    setup = receipt.setup
+    role = "partner_provenance" if setup.partner_path is not None else "primary_provenance"
+    if dict(setup.content_identity).get(role) is None:
         return "its kind is not recorded (no provenance beside the pair)"
-    except (OSError, ValueError):
-        return "its kind is not recorded (its provenance cannot be read)"
+    value = setup.partner_provenance if setup.partner_path is not None else setup.provenance
     kind = value.get("calibration_kind") if isinstance(value, dict) else None
     if kind == "direct_beam_not_ring_fitted":
         return "direct-beam (rough): the distance and beam pixel, rotations held; not ring-fitted"
