@@ -3754,17 +3754,24 @@ def _rsm_v2_correction_charge(value, dark: bool, flat: bool, detector_shape, cro
     cropped = math.prod(cropped_shape)
     resident = full * (1 + 8 * (bool(dark) + bool(flat) + int(value.solid_angle)))
     polarized = value.polarization_factor is not None
-    gi = getattr(value, "gi_corrections", None) is not None
-    # S2.3: the polarization's working set is one band of rows (``_rsm_weight_band_rows``), not the detector;
-    # Int's threshold works on whole frames at another moment, so the larger of the two is charged
+    gi = getattr(value, "gi_corrections", None)
+    # Polarization, the GI field, and Int's threshold run at different moments.
     rows, columns = cropped_shape
-    band = min(int(rows), _rsm_weight_band_rows(columns)) * int(columns)
-    # GI-CORRECTIONS-1222 M3: a GI band's rays, exit angles, horizon and optical factor beside the polarization's
-    working = max(80 * band * (1 + int(gi)) if polarized else 80 * band * int(gi),
+    band_rows = min(int(rows), _rsm_weight_band_rows(columns))
+    band = band_rows * int(columns)
+    working = max(80 * band if polarized else 0,
                   9 * full if value.threshold is not None else 0)
-    weighted = value.solid_angle or polarized or bool(flat) or gi
+    plain_weighted = value.solid_angle or polarized or bool(flat)
+    if gi is not None:
+        if gi.needs_exit_angles:
+            # The ray band is live while the shared kernel evaluates the field on it.
+            working = max(working, 80 * band + gi.worker_memory_bytes(band_rows, columns))
+        if plain_weighted:
+            # A common ordinary weight plane can coexist with the new per-frame stack during its initial copy.
+            working = max(working, 8 * cropped)
     # the weights: one detector array, or one per frame when the polarization or the GI factors follow the pose
-    return resident + working + (8 * cropped * (frame_count if polarized or gi else 1) if weighted else 0)
+    weight_planes = frame_count if polarized or gi is not None else int(plain_weighted)
+    return resident + working + 8 * cropped * weight_planes
 
 
 def rsm_v2_chunk_bytes(detector_shape, cropped_shape, frame_count: int, *, static_hot: bool,
@@ -4256,11 +4263,14 @@ def _rsm_gi_chunk_weights(state, mapper, session, angles, energy, roi, spec):
     plain = None if (state.solid is None and state.axes is None and state.flat is None) else _rsm_chunk_weights(
         replace(state, bound=replace(state.bound, corrections=replace(state.bound.corrections, gi_corrections=None))),
         mapper, session, angles, energy, roi)
-    weights = np.empty((frames, *shape), dtype=np.float64)
-    if plain is None:
-        weights.fill(1.0)
+    if plain is not None and plain.ndim == 3:
+        # The ordinary weight owner has just allocated this private stack. Apply GI in place.
+        weights = plain
+        weights.setflags(write=True)
     else:
-        weights[...] = plain  # one detector array for every frame, or one per frame (the polarization)
+        weights = np.empty((frames, *shape), dtype=np.float64)
+        weights[...] = 1.0 if plain is None else plain
+    del plain
     calibrated = float(mapper.mapped_energy(energy))
     bound = spec.bound(calibrated) if spec.needs_reference_energy else spec
     sample = tuple(np.asarray(angles[index], dtype=np.float64) for index in range(4))

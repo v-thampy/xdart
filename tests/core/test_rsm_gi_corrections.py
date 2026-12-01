@@ -486,6 +486,61 @@ def test_m3_the_gi_planes_are_charged_and_a_cap_between_one_and_two_frames_takes
     assert frames == 1 and one <= cap < two
 
 
+def test_m3_preview_refuses_a_cap_below_the_linked_field_s_working_set(tmp_path):
+    from dataclasses import replace
+
+    from tests.core.test_rsm_operation_r2 import _form as synthetic_form, _write_member
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2
+
+    # This detector has a small raw plane, but the linked HfO2/Si field needs far more than 32 MiB.
+    member = _write_member(tmp_path, 1, energy_eV=12400.0)
+    spec_path = Path(member.spec_path)
+    spec_path.write_text(spec_path.read_text().replace("#P0 12400.0 11 20 30 40 50", "#P0 12400.0 0 90 0 0 12"))
+    form = replace(synthetic_form(tmp_path, (member,)), max_chunk_bytes=32 * 1024**2,
+                   corrections=RSMFrameCorrections(gi_corrections=_acquisition_spec()))
+    with pytest.raises(RSMToolPreflightRefused) as refused:
+        prepare_rsm_tool_v2(form)
+    assert refused.value.code == "Q_MEMORY_LIMIT_EXCEEDED"
+    assert "one frame needs" in str(refused.value) and "Max chunk MiB is 32" in str(refused.value)
+
+
+def test_m3_changing_polarization_does_not_hold_two_weight_stacks(tmp_path, v3_asset):
+    from dataclasses import replace
+    import tracemalloc
+
+    from xrd_tools.analysis.rsm_gi import rsm_gi_normals
+    from xrd_tools.analysis.rsm_operation import _rsm_chunk_weights, _rsm_v2_correction_charge
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.corrections.frame_preparation import polarization_axes
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+
+    spec = GICorrections(footprint=Footprint("unbounded"))
+    mapper, receipt, state, solid, _flat = _gi_state(tmp_path, v3_asset, spec)
+    corrections = replace(state.bound.corrections, polarization_factor=0.99)
+    axes = polarization_axes(mapper.diff_config.r_i, mapper.diff_config.detector_circles[0])
+    state = replace(state, bound=replace(state.bound, corrections=corrections), axes=axes)
+    plain = replace(state, bound=replace(state.bound, corrections=replace(corrections, gi_corrections=None)))
+    energy = receipt.calibration.projection.value["acquisition"]["source_energy_eV"]
+    poses = GI_POSES[:2] * 16  # distinct detector poses produce a full polarization stack
+    angles = tuple(np.array([pose[index] for pose in poses]) for index in range(6))
+    charge = _rsm_v2_correction_charge(corrections, False, True, solid.shape, solid.shape, len(poses))
+    with xu_runtime_session() as session:
+        expected = _rsm_chunk_weights(plain, mapper, session, angles, energy, None)
+        tracemalloc.start()
+        try:
+            weights = _rsm_chunk_weights(state, mapper, session, angles, energy, None)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peak <= charge, (peak, charge)
+    assert weights.shape == expected.shape == (len(poses), *solid.shape)
+    assert not weights.flags.writeable
+    incidences = np.arcsin(-(rsm_gi_normals(mapper, angles[:4]) @ np.asarray(mapper.diff_config.r_i)))
+    factors = np.asarray([spec.footprint.factor(incidence) for incidence in incidences])
+    np.testing.assert_array_equal(weights, expected * factors[:, None, None])
+
+
 @pytest.mark.slow
 def test_m3_a_frame_whose_incidence_the_factors_do_not_hold_refuses_at_preview(rsm_r2_project, monkeypatch):
     """F: scan 43 is a bulk alignment scan (mu -6.88, chi 200.29): its sample circles put the beam under the surface
