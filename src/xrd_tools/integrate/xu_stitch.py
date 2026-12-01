@@ -1821,12 +1821,10 @@ def run_xu_hist_stitch_1d(
             from xrd_tools.corrections.grazing import exit_angles_from_rays, gi_horizon
             xu_wavelength = float(geometry.projection.runtime_xu_wavelength_A)
 
-            # the static mask as the native scouts take it: the geometric mask with the invalid flat and dark pixels
-            static = np.array(geometric_mask if mask is None else np.logical_or(geometric_mask, mask), dtype=bool)
-
             def excluded(index, lease):
-                """A corrected frame's pixels its histograms leave out (T5): the static mask and its horizon."""
-                out = static.copy()
+                """A corrected frame's static and horizon exclusions, with the dark cancelled for Difference."""
+                frame_mask = mask_without_dark if differences[index] else mask
+                out = geometric_mask.copy() if frame_mask is None else np.logical_or(geometric_mask, frame_mask)
                 if gi.corrections.needs_exit_angles:
                     out |= gi_horizon(exit_angles_from_rays(lease.scattered_rays(xu_wavelength, _SURFACE_BEAM),
                                                             normals[index]))

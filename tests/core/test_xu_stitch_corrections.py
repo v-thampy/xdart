@@ -247,6 +247,31 @@ def _run_point_source(receipt, source, **kwargs):
         max_frame_bytes=4 * 1024 * 1024, allow_extrapolation=True, **kwargs)
 
 
+def test_corrected_xu_difference_auto_range_ignores_the_cancelled_dark_mask(tmp_path):
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    images = [np.full(SHAPE, value, dtype=np.uint16) for value in (10, 4, 20, 8)]
+    source = _raw_point_source(tmp_path / "difference", images, PointImagePolicy(2, "difference"))
+    receipt = _receipt(tmp_path)
+    spec = GICorrections(footprint=Footprint("unbounded"))
+    gi = StitchGI(("q_oop",), incident_angle_deg=0.3, corrections=spec, ip_range=(-6., 6.), oop_range=(-6., 6.))
+    dark = np.full(SHAPE, np.nan)
+    dark[50:145, 300:1175] = 2.0
+
+    def run(dark_image):
+        return run_xu_hist_stitch_1d(receipt, source, frame_indices=tuple(source.frame_indices), npt=32,
+                                    monitor_key="monitor", max_frame_bytes=4 * 1024 * 1024,
+                                    allow_extrapolation=True, gi=gi, dark=dark_image)
+
+    baseline, corrected = run(None), run(dark)
+    assert np.sum(baseline.diagnostics.coverage) > 0
+    np.testing.assert_array_equal(corrected.payload.radial, baseline.payload.radial)
+    np.testing.assert_array_equal(corrected.payload.intensity, baseline.payload.intensity)
+    np.testing.assert_array_equal(corrected.diagnostics.coverage, baseline.diagnostics.coverage)
+
+
 @pytest.mark.parametrize('operation', ['average', 'difference', 'select'])
 @pytest.mark.parametrize('source_kind', ['spec', 'composite', 'frame_statistics'])
 def test_xu_point_images_native_masks_dark_and_divisor_match_explicit_images(
