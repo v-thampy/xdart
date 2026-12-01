@@ -345,6 +345,36 @@ def test_native_only_save_adopts_the_recorded_mask_and_raw_decoder_for_make_mask
         _close(page, qapp)
 
 
+def test_native_calibration_fallback_does_not_read_through_a_project_directory_link(qapp, tmp_path, monkeypatch):
+    from xrd_tools.integrate import calibration_setup
+
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    project.mkdir()
+    locator = _pilatus_raw_source(outside, partner=False)
+    try:
+        (project / "calibration").symlink_to(outside / "calibration", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory links are unavailable")
+    external_reads = []
+    read = calibration_setup._read
+
+    def record_read(path, *args, **kwargs):
+        if path.is_relative_to(outside):
+            external_reads.append(path.name)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(calibration_setup, "_read", record_read)
+    page = _page(qapp)
+    try:
+        page.set_field("project_root", str(project))
+        page.set_field("geometry_path", locator)
+        refusal = _preview(page, qapp)
+        assert "exact file inside the Project" in refusal
+        assert not external_reads, external_reads
+    finally:
+        _close(page, qapp)
+
+
 def test_raw_rows_columns_follow_a_calibration_chosen_and_one_saved_from_the_window(qapp, tmp_path):
     """Choosing a calibration sets Rows/Columns at once, and so does the window saving one under the name the row
     already holds (its row does not change)."""

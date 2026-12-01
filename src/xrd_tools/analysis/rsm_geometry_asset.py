@@ -1232,6 +1232,15 @@ class RSMCalibrationGeometryReceipt:
     ) = _uncopyable_geometry_value("RSM calibration geometry receipt")
 
 
+def rsm_calibration_project_file(locator: str | Path, *, project_root: str | Path) -> tuple[Path, Path]:
+    """Return the resolved Project and exact contained calibration path before a read."""
+    root = Path(project_root).expanduser().resolve()
+    named = root / Path(locator).expanduser()
+    if not named.is_relative_to(root) or named.resolve() != named:
+        _refuse("RSM_CALIBRATION_UNSUPPORTED", "Calibration must be an exact file inside the Project")
+    return root, named
+
+
 def capture_rsm_calibration_geometry(
     locator: str | Path,
     *,
@@ -1245,10 +1254,7 @@ def capture_rsm_calibration_geometry(
 
     if type(refinement) is not bool:
         raise TypeError("RSM calibration refinement must be an exact bool")
-    root = Path(project_root).expanduser().resolve()
-    named = root / Path(locator).expanduser()
-    if not named.is_relative_to(root) or named.resolve() != named:
-        _refuse("RSM_CALIBRATION_UNSUPPORTED", "Calibration must be an exact file inside the Project")
+    root, named = rsm_calibration_project_file(locator, project_root=project_root)
     try:
         setup = read_calibration_setup(named, root, purpose="xu")
     except (OSError, TypeError, ValueError) as error:

@@ -83,6 +83,7 @@ from xrd_tools.analysis.live_scans import LiveScanHandoff, LiveScanObserver, req
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
 from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused, capture_rsm_calibration_geometry, rsm_calibration_geometry_input,
+    rsm_calibration_project_file,
 )
 from xrd_tools.analysis.rsm_operation import (
     RSMFrameCorrections, RSMImageConditioning, RSMNormalizationMode, RSMNormalizationPolicy, RSMOperationResultV2,
@@ -196,11 +197,12 @@ def _read_calibration_selection(request, _cancel=None, _progress=None):
     try:
         receipt = capture_rsm_calibration_geometry(path, project_root=root)
     except RSMGeometryAssetRefused as error:
+        project, named = rsm_calibration_project_file(path, project_root=root)
         try:
-            setup = read_calibration_setup(path, root, purpose="native")
+            setup = read_calibration_setup(named, project, purpose="native")
         except (OSError, ValueError, TypeError):
             raise error from None
-        if setup.path != setup.project_root / path or setup.partner_path is not None:
+        if setup.path != named or setup.partner_path is not None:
             raise
         # The native record can decode frames and supply a mask while RSM geometry is unavailable.
         return _CalibrationSelection(setup, geometry_problem=f"Calibration refused: {error}")
