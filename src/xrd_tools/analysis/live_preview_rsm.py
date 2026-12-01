@@ -42,6 +42,8 @@ class RSMPreviewOptions:
     motor_selectors: tuple
     detector_shape: tuple[int, int]
     raw_dtype: str
+    expected_calibration_assets: tuple[tuple[str, str | None], ...] = ()
+    expected_mask_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +93,7 @@ class RSMPreviewKernel:
         calibration = options.geometry_asset
         self.receipt = capture_rsm_calibration_geometry(
             calibration.locator, project_root=options.project_root, refinement=calibration.refinement,
+            expected_content_identity=options.expected_calibration_assets,
         )
         self.geometry = lower_rsm_effective_geometry(self.receipt)
         self.mapper = rsm_effective_pixel_q_map(self.geometry)
@@ -106,6 +109,7 @@ class RSMPreviewKernel:
         self.corrections = native._bind_rsm_corrections(
             options.corrections, (detector,), options.max_frame_bytes,
             detector=rsm_calibration_detector(self.receipt), detector_mask=self.detector_mask,
+            expected_mask_sha256=options.expected_mask_sha256,
         )
         self.correction_state = native._rsm_correction_state(
             _CorrectionInputs(self.corrections, options.max_frame_bytes), header,

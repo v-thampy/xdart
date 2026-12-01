@@ -8,7 +8,7 @@ consume unchanged; the GUI never reconstructs scientific authority at dispatch.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 import json
 import math
@@ -37,7 +37,7 @@ from xrd_tools.analysis.rsm_geometry_asset import (
     rsm_calibration_kind,
     rsm_calibration_solid_angle_source,
 )
-from xrd_tools.analysis.stitch_native import detector_image_warnings
+from xrd_tools.analysis.stitch_native import capture_mask, detector_image_warnings
 from xrd_tools.analysis.rsm_operation import (
     RSMDetectorGeometry,
     RSMFrameCorrections,
@@ -86,6 +86,7 @@ _MAX_RSM_VOXELS = 8_000_000
 _MAX_CHUNK_SIZE = 1024
 _MAX_FRAME_OR_CHUNK_BYTES = 4 * 1024 * 1024 * 1024
 _PSIC_ROLES = ("mu", "eta", "chi", "phi", "nu", "del")
+_CALIBRATION_ASSET_ROLES = ("primary", "primary_provenance", "partner", "partner_provenance")
 
 
 class RSMToolPreflightRefused(ValueError):
@@ -698,6 +699,10 @@ class RSMToolFormV2:
     #: applies to HKL only, so a Q form neither passes nor fingerprints it (AUD-9 stage 2b C5). None: the
     #: sources' own UB.
     ub: RSMUBOverride | None = None
+    #: Byte identity of the accepted calibration and its consulted files, when captured by the page.
+    expected_calibration_assets: tuple[tuple[str, str | None], ...] = ()
+    #: Byte identity of an applied calibration mask, or the active mask captured for Live or replay.
+    expected_mask_sha256: str | None = None
     fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -739,6 +744,7 @@ class RSMToolFormV2:
             or (self.ub is not None and type(self.ub) is not RSMUBOverride)
         ):
             raise TypeError("RSM v2 tool form is invalid")
+        _validate_rsm_form_asset_pins(self)
         normalization_keys = {
             (selector.name, selector.occurrence) for selector in self.normalization.selectors
         }
@@ -779,11 +785,52 @@ class RSMToolFormV2:
             else (("gi-corrections", self.corrections.gi_corrections.digest()),)) + (
             () if self.ub is None or self.coordinate_frame is not RSMCoordinateFrame.HKL
             else (("ub-override", repr(self.ub)),))
+        if self.expected_calibration_assets or self.expected_mask_sha256 is not None:
+            canonical += (("asset-bindings-v1", self.expected_calibration_assets, self.expected_mask_sha256),)
         object.__setattr__(
             self,
             "fingerprint",
             analysis_canonical_fingerprint("rsm-tool-form-v2", canonical),
         )
+
+
+def _validate_rsm_form_asset_pins(form: RSMToolFormV2) -> None:
+    bindings = form.expected_calibration_assets
+    if type(bindings) is not tuple or any(
+        type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str for pair in bindings
+    ):
+        raise TypeError("RSM calibration asset pins must be a tuple of role-and-digest pairs")
+    if bindings and (
+        type(form.geometry_asset) is not RSMCalibrationGeometryInput
+        or tuple(role for role, _ in bindings) not in (_CALIBRATION_ASSET_ROLES[:2], _CALIBRATION_ASSET_ROLES)
+        or bindings[0][1] is None
+        or any(digest is not None and (type(digest) is not str or _SHA256.fullmatch(digest) is None)
+               for _, digest in bindings)
+    ):
+        raise ValueError("RSM calibration asset pins need the selected calibration and its companion SHA-256 digests")
+    mask = form.expected_mask_sha256
+    if mask is not None and (form.corrections is None or form.corrections.mask_path is None
+                             or type(mask) is not str or _SHA256.fullmatch(mask) is None):
+        raise ValueError("RSM mask pin needs an active mask and a SHA-256 digest")
+
+
+def _capture_rsm_form_calibration(form: RSMToolFormV2, project):
+    return capture_rsm_calibration_geometry(
+        form.geometry_asset.locator, project_root=project, refinement=form.geometry_asset.refinement,
+        expected_content_identity=form.expected_calibration_assets,
+    )
+
+
+def bind_rsm_form_assets(form: RSMToolFormV2) -> RSMToolFormV2:
+    """Freeze the effective form's calibration and active mask for a new workflow."""
+    if type(form) is not RSMToolFormV2:
+        raise TypeError("asset binding requires exact RSMToolFormV2")
+    calibration = (_capture_rsm_form_calibration(form, form.project_root)
+                   if type(form.geometry_asset) is RSMCalibrationGeometryInput else None)
+    mask_path = form.corrections.mask_path if form.corrections is not None else None
+    mask = None if mask_path is None else capture_mask(mask_path, expected_sha256=form.expected_mask_sha256)
+    return replace(form, expected_calibration_assets=() if calibration is None else calibration.content_identity,
+                   expected_mask_sha256=None if mask is None else mask.sha256)
 
 
 class RSMScanPreset(str, Enum):
@@ -1959,8 +2006,7 @@ def _prepare_rsm_tool_v2(
     # makes the folder, as Stitch's does (AUD-9 stage 2); Preview creates nothing.
     try:
         if type(form.geometry_asset) is RSMCalibrationGeometryInput:
-            asset = capture_rsm_calibration_geometry(form.geometry_asset.locator, project_root=project,
-                                                     refinement=form.geometry_asset.refinement)
+            asset = _capture_rsm_form_calibration(form, project)
             header = lower_rsm_effective_geometry(asset).detector_header  # the raw frame's shape
             expected_shape = (header.Nch1, header.Nch2)
         else:
@@ -2099,6 +2145,7 @@ def _prepare_rsm_tool_v2(
             coordinate_frame=form.coordinate_frame,
             cancel_token=cancel_token,
             **({} if form.corrections is None else {"corrections": form.corrections}),
+            **({} if form.expected_mask_sha256 is None else {"expected_mask_sha256": form.expected_mask_sha256}),
             **({} if form.ub is None or form.coordinate_frame is not RSMCoordinateFrame.HKL
                else {"ub_override": form.ub}),
         )
@@ -2395,6 +2442,7 @@ __all__ = [
     "RSMToolPreflightSummaryV2",
     "RSMToolPreflightV2",
     "RSMToolPresetValues",
+    "bind_rsm_form_assets",
     "parse_rsm_ub_rows",
     "prepare_rsm_tool",
     "prepare_rsm_tool_v2",

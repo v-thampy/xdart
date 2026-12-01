@@ -34,7 +34,11 @@ from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
 
 
 _SCHEMA = "operation-replay-v1"
-_OPTIONAL_STITCH_FIELDS = ("allow_extrapolation", "expected_calibration_assets", "expected_mask_sha256")
+_ASSET_BINDING_FIELDS = ("expected_calibration_assets", "expected_mask_sha256")
+_OPTIONAL_FORM_FIELDS = {
+    StitchToolForm: ("allow_extrapolation", *_ASSET_BINDING_FIELDS),
+    RSMToolFormV2: _ASSET_BINDING_FIELDS,
+}
 _TYPES = {cls.__name__: cls for cls in (
     StitchToolForm, StitchFrameSelector, StitchSourceSelection, StitchConditioning, StitchGI, PointImagePolicy,
     StitchFoilNormalization, MetadataColumnSelector, RSMToolFormV2, RSMScanMemberForm,
@@ -95,7 +99,7 @@ def _encode(value, project):
             if not field.init:
                 continue  # fingerprints are recomputed by the exact form constructors
             item = getattr(value, field.name)
-            if kind is StitchToolForm and field.name in _OPTIONAL_STITCH_FIELDS and not item:
+            if field.name in _OPTIONAL_FORM_FIELDS.get(kind, ()) and not item:
                 continue  # Preserve default replay payloads; old notebooks restore the strict default.
             if field.name in {"point_images", "point_image_choices"} and not item:
                 continue  # Additive grouping options leave legacy replay payloads unchanged.
@@ -148,8 +152,7 @@ def _decode(value, data_root, output_root):
     if set(value) == {"$type", "fields"} and value["$type"] in _TYPES and type(value["fields"]) is dict:
         cls = _TYPES[value["$type"]]
         allowed = {field.name for field in fields(cls) if field.init}
-        if cls is StitchToolForm:
-            allowed.difference_update(set(_OPTIONAL_STITCH_FIELDS) - value["fields"].keys())
+        allowed.difference_update(set(_OPTIONAL_FORM_FIELDS.get(cls, ())) - value["fields"].keys())
         for name in ("point_images", "point_image_choices"):
             if name in allowed and name not in value["fields"]:
                 allowed.remove(name)
