@@ -1,5 +1,51 @@
 # Release notes
 
+## 1.2.22 (2026-11-30)
+
+### Changes
+
+- **Choosing a calibration in Stitch applies the setup it was made
+  with:** the camera, RAW layout, motor bindings, fitted arm zeros and mask
+  follow the calibration. So a quarter-turned calibration no longer meets
+  "The calibration's detector was turned for another camera" while the
+  page keeps its default camera. Each value shows where it came from.
+  Edits stay when the same calibration is saved again and at Preview; a
+  different calibration applies its own setup. A calibration fitted
+  before xdart recorded its camera keeps the page's camera and asks once
+  to confirm it. Restoring settings keeps the saved Rows/Columns, and Run
+  is refused until they fit the calibration. The RSM page keeps its own
+  settings for now, apart from Rows/Columns.
+- **Calibrations record their setup:** new saves write an `xdart_setup`
+  block into the pyFAI JSON with the camera, detector, RAW layout, motors,
+  zeros and mask. Calibrate's Save As writes a copy of an edited setup
+  under a new name. Stitch's saved settings gain a `calibration_setup`
+  section that ties them to their calibration. Workflow forms pin the
+  calibration, its partner and the mask by content, so changed files are
+  refused by name.
+- **Calibrate starts from the page's calibration:** opening Calibrate
+  links the page's calibration (1.2.21 dropped that link while the window
+  was busy), so Guided Fit, the rough arm and the direct beam start from
+  its zeros. Fit estimates say where each zero came from, and after Save,
+  Stitch and Calibrate show the fit's arm zeros. Closing Calibrate asks
+  about unsaved changes only to what the calibration records.
+- **Quick calibration without a calibrant scan:** with only a direct-beam
+  scan, Quick calibration ends after the direct-beam fit instead of
+  stopping at the calibrant step. The Direct-beam fit window's "Save
+  direct-beam geometry and use" saves that geometry as the calibration
+  and closes the window, as "Save geometry and use" does after a calibrant
+  scan. This works in Stitch and RSM.
+
+### Fixes
+
+- **Camera messages name the cameras:** the refusal names both cameras by
+  their captions ("Calibration camera: 90° CW. Selected camera: 270° CW"),
+  and a calibration that records no camera shows a notice that the local
+  camera is unverified.
+- **Native Stitch accepts a horizontally mirrored camera.**
+- **A JSON file that is not a calibration is refused by name:** Live's
+  message for an unreadable calibration now reads "Calibration changed or
+  cannot be read".
+
 ## 1.2.21 (2026-11-27)
 
 ### Fixes
