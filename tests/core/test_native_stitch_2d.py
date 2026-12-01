@@ -53,8 +53,10 @@ def _kernel_map(monkeypatch):
 
     def both(images, image_count, integrator_factory, **kwargs):
         frames = [np.array(image, copy=True) for image in images]
+        # the 2-D kernel takes neither the 1-D pass's own arguments, its GI cuts' nor its cancel check
         alone = {key: value for key, value in kwargs.items()
-                 if key not in {"npt_1d", "gi", "gi_angles", "unit_1d", "radial_range_1d"}}
+                 if key not in {"npt_1d", "gi", "gi_angles", "gi_normals", "optics_energy_eV", "check_cancelled",
+                                "unit_1d", "radial_range_1d"}}
         alone["frame_screen"] = copy.deepcopy(kwargs.get("frame_screen"))  # a fresh screen, as the pass's
         captured["map"] = multi.stitch_2d_streaming(iter(frames), image_count, integrator_factory, **alone)
         return one_pass(iter(frames), image_count, integrator_factory, **kwargs)
