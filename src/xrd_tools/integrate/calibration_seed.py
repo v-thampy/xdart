@@ -32,25 +32,22 @@ def load_calibration_record(record):
     return record if isinstance(record, dict) else json.loads(Path(record).read_text(encoding='utf-8'))
 
 
-def calibration_seed_inputs(path, *, fallback_instrument):
-    """Decode supported committed arm inputs, retaining the full file as the refinement seed.
-
-    The beam and distance are evaluated at the arm's motor zeros by the same
-    physical intersection used to construct rough geometries. No fit is recreated.
-    """
+def calibration_seed_inputs(path, *, fallback_instrument, fallback_camera=None, setup=None):
+    """Evaluate the shared setup's arm at its motor zeros for the linked editor."""
     from xrd_tools.core.geometry import Diffractometer, ImageOrientation
     from xrd_tools.core.geometry.camera import stitch_camera
     from xrd_tools.core.energy import calibration_recorded_energy_eV, wavelength_m_to_energy_eV
-    from xrd_tools.session.instrument import InstrumentGeometry
+    from xrd_tools.integrate.calibration_setup import instrument_with_fitted_arm_zeros, read_calibration_setup
+
     path = Path(path).resolve()
-    identity = calibration_file_identity(path)
-    record = load_calibration_record(path)
-    sidecar = path.with_suffix(path.suffix + '.provenance.json')
-    provenance = json.loads(sidecar.read_text(encoding='utf-8')) if sidecar.exists() else {}
-    geometry = (InstrumentGeometry.from_record(provenance['instrument_geometry'])
-                if provenance.get('instrument_geometry') else fallback_instrument)
+    if setup is None:
+        setup = read_calibration_setup(path, path.parent)
+    elif setup.path != path:
+        raise ValueError('the selected calibration changed; select it again')
+    record = setup.record
+    geometry = setup.instrument or fallback_instrument
     del_motor, nu_motor = geometry.stitch_arm()
-    mapping = provenance.get('source_motors') or {'del_angle': del_motor, 'nu_angle': nu_motor}
+    mapping = dict(setup.source_motors) or {'del_angle': del_motor, 'nu_angle': nu_motor}
     diff = Diffractometer.from_pyfai_goniometer(record, source_motors=mapping)
     arm, calibration = diff.stacked_arm, diff.calibration
     if arm is None:
@@ -61,26 +58,31 @@ def calibration_seed_inputs(path, *, fallback_instrument):
     if recorded is not None:
         energy_record['source_energy_eV'] = recorded
     zeros = arm.motor_zeros()
-    motors, instrument_zeros = dict(geometry.motors), dict(geometry.zeros)
-    for circle in geometry.circles:
-        role = geometry.as_psic().get(circle, circle)
-        if role in ('del', 'nu'):
-            motor = getattr(arm, role + '_motor')
-            if motor is not None:
-                motors[circle], instrument_zeros[circle] = motor, zeros[role]
-    geometry = replace(geometry, motors=tuple(motors.items()), zeros=tuple(instrument_zeros.items()))
-    turned = calibration.turned_from or {}
-    orientation = ImageOrientation(rotation=turned.get('image_rotation', provenance.get('image_rotation', 0)),
-                                   flip_horizontal=turned.get('image_flip', provenance.get('image_flip', False)))
+    if setup.origins.get('instrument') != 'authored':
+        motors = dict(geometry.motors)
+        roles = geometry.as_psic()
+        for circle in geometry.circles:
+            role = roles.get(circle, circle)
+            if role in ('del', 'nu'):
+                motor = getattr(arm, role + '_motor')
+                if motor is not None:
+                    motors[circle] = motor
+        geometry = instrument_with_fitted_arm_zeros(replace(geometry, motors=tuple(motors.items())), arm)
+    camera = setup.camera
+    if setup.preframe:
+        camera = fallback_camera
+    elif camera is None and setup.native_orientation is not None:
+        camera = stitch_camera(setup.native_orientation)
+    if camera is None:
+        camera = fallback_camera or stitch_camera(ImageOrientation())
     readings = {getattr(arm, role + '_motor'): zero for role, zero in zeros.items()}
     (row, column), distance = _direct_beam_hit(record, del_motor=arm.del_motor,
                                               nu_motor=arm.nu_motor, readings=readings)
     if not all(math.isfinite(v) for v in (row, column, distance, energy_eV)) or min(distance, energy_eV) <= 0:
         raise ValueError('the calibration has no finite, positive direct-beam distance')
-    if identity != calibration_file_identity(path):
-        raise ValueError('the calibration changed while loading; select it again')
-    return dict(identity=identity, instrument=geometry, calibration_kind=provenance.get('calibration_kind'),
-                camera=stitch_camera(orientation), detector=turned.get('detector', calibration.poni.detector),
+    detector = setup.detector
+    return dict(identity=setup.identity, instrument=geometry, calibration_kind=setup.provenance.get('calibration_kind'),
+                camera=camera, detector=detector.model if detector is not None else calibration.poni.detector,
                 orientation=int(calibration.detector_config.get('orientation', 3)),
                 distance_m=distance, beam_px=(column, row), energy_eV=energy_eV, energy_record=energy_record,
                 mount_deg=tuple(map(math.degrees, (arm.mount_tilt, arm.mount_roll))))

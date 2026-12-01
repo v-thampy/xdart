@@ -876,7 +876,7 @@ def _point_raw_frame(scan_file, point, *, source_base=None, source_root=None, ex
             raise FileNotFoundError("point raw constituent source unavailable")
         snapshot = member["source_snapshot"]
         _require_point_source_revision(path, snapshot)
-        options = {key: snapshot[key] for key in ("dataset_path", "raw_dtype", "rotation") if key in snapshot}
+        options = {key: snapshot[key] for key in ("dataset_path", "raw_dtype", "rotation", "flip_horizontal") if key in snapshot}
         if "raw_shape" in snapshot:
             options["detector_shape"] = tuple(snapshot["raw_shape"])
         if "raw_header_bytes" in snapshot:
@@ -897,6 +897,8 @@ def _require_point_source_revision(path, snapshot):
 
 def _frame_source_read_options(frame_group) -> dict:
     """Forward the persisted exact decoder/selector to the shared image reader."""
+    from xrd_tools.io.nexus_record import read_frame_source_flip
+
     source = None if frame_group is None else frame_group.get("source")
     if not isinstance(source, h5py.Group):
         return {}
@@ -909,6 +911,9 @@ def _frame_source_read_options(frame_group) -> dict:
     for attr, option in (("raw_header_bytes", "raw_header_skip"), ("rotation", "rotation")):
         if attr in source.attrs:
             options[option] = int(source.attrs[attr])
+    flip = read_frame_source_flip(source)
+    if flip is not None:
+        options["flip_horizontal"] = flip
     if options:
         options["exact_frame"] = True
     return options

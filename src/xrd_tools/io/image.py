@@ -364,6 +364,8 @@ def read_image(
     dataset_path: str | None = None,
     preserve_dtype: bool = False,
     exact_frame: bool = False,
+    *,
+    flip_horizontal: bool = False,
 ) -> np.ndarray:
     """
     Read a single detector image frame.
@@ -396,6 +398,8 @@ def read_image(
         NumPy dtype string for raw binary files (default ``'int32'``).
     raw_header_skip : int
         Bytes to skip at the start of raw binary files (default ``0``).
+    flip_horizontal : bool
+        Mirror the horizontal detector axis after rotation.
     Returns
     -------
     np.ndarray
@@ -403,6 +407,8 @@ def read_image(
     """
     path = Path(path)
     ext = path.suffix.lower()
+    if type(flip_horizontal) is not bool:
+        raise TypeError("horizontal source flip must be boolean")
     if (type(preserve_dtype) is not bool or type(exact_frame) is not bool or
             (dataset_path is not None and (type(dataset_path) is not str or not dataset_path))):
         raise TypeError("dataset selector/native-dtype policy is malformed")
@@ -459,7 +465,8 @@ def read_image(
     if mask is not None:
         arr[np.asarray(mask, dtype=bool)] = np.nan
 
-    return apply_rotation(arr, rotation)
+    oriented = apply_rotation(arr, rotation)
+    return np.ascontiguousarray(np.flip(oriented, axis=-1)) if flip_horizontal else oriented
 
 
 def read_image_stack(

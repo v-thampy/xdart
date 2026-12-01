@@ -355,8 +355,9 @@ def test_clearing_the_source_box_clears_the_selection_and_refuses_run(qapp, tmp_
         _commit_source_box(page, qapp, spec[0], key="Return")
         _wait(page, qapp)
         assert page._source_paths == spec and page.settings()["sources"]["Spec"] == list(spec)
-        assert (page.run_bar.readinessLabel.full_text()  # with its frames, as Int's (maintainer, 2026-09-30)
-                == "sample, scan 1 · 2 frames · pyFAI MultiGeometry")
+        assert page.run_bar.readinessLabel.full_text() == (
+            "sample, scan 1 · 2 frames · pyFAI MultiGeometry"
+            " · Calibration does not record a camera; the local camera is unverified.")
         assert page.run_bar.startButton.isEnabled() and row.toolTip() == spec[0]
         for kind, paths in (("NeXus", (str(tmp_path / "one.nxs"), str(tmp_path / "two.nxs"))),
                             ("Directory", (str(tmp_path),))):

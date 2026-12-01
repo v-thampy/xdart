@@ -2,6 +2,7 @@
 reach the prepared plan through the page, and XU keeps only the frame check."""
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -194,10 +195,11 @@ def test_preview_lists_the_shared_dark_and_flat_checks_warnings_once(tmp_path):
 
 def test_the_angle_mapping_follows_the_geometry_not_the_files_position_names(qapp, tmp_path):
     import json
+    from tests.core.test_stitch_operation import _goniometer_record
     from xrd_tools.session.instrument import InstrumentGeometry
 
     values = tmp_path / "MG_gonio_object.json"  # declares del_value/nu_value, not del_angle/nu_angle
-    values.write_text(json.dumps({"trans_function": {"pos_names": ["del_value", "nu_value"]}}))
+    values.write_text(json.dumps(_goniometer_record()).replace("del_angle", "del_value").replace("nu_angle", "nu_value"))
     page = StitchPage(empty_host_services(_Status()))
     try:
         page.set_field("geometry_path", str(values))
@@ -206,7 +208,7 @@ def test_the_angle_mapping_follows_the_geometry_not_the_files_position_names(qap
         page._set_instrument(InstrumentGeometry("psic", (("del", "delta"),)))
         assert page._value("source_motors") == "del_value=delta, nu_value=nu"
         other = tmp_path / "stacked.json"
-        other.write_text(json.dumps({"trans_function": {"pos_names": ["del_angle", "nu_angle"]}}))
+        other.write_text(json.dumps(_goniometer_record()))
         page.set_field("geometry_path", str(other))
         assert page._value("source_motors") == "del_angle=delta, nu_angle=nu"
         page.set_field("geometry_path", str(tmp_path / "missing.json"))  # unreadable: untouched
@@ -565,8 +567,9 @@ def test_inputs_view_follows_int(qapp, tmp_path):
     spec.write_text("#F LaB6_17keV\n")
     for scan in (14, 15):  # 17-2's image names: the automatic result name is Int's name for them
         (spec.parent / f"b_thampy_LaB6_17keV_scan{scan}_0000.raw").write_bytes(b"")
+    from tests.core.test_stitch_operation import _goniometer_record
     calibration = tmp_path / "MG_gonio_object.json"
-    calibration.write_text("{}")
+    calibration.write_text(json.dumps(_goniometer_record()))
     page = StitchPage(empty_host_services(_Status()))
     try:
         # Int's readiness line gates Run; Run then checks the inputs in full itself

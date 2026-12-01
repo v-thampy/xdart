@@ -7,6 +7,7 @@ the resulting curves and original contributing frames.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 import functools
@@ -313,6 +314,20 @@ def camera_orientation(text) -> ImageOrientation:
 _FRAME_TIP_LINES = 40
 
 
+_UNREAD_CALIBRATION = object()
+
+
+def _calibration_setup_job(request, _cancel=None, _progress=None):
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
+
+    if request is None:
+        return None
+    path, project, purpose = request
+    if not path.is_file():
+        return None
+    return read_calibration_setup(path, project, purpose=purpose)
+
+
 def _source_admission_job(request, _cancel, _progress):
     """The existing strict source binding, without image pixels, off the GUI thread."""
     from xrd_tools.analysis.stitch_sources import resolve_stitch_sources
@@ -434,6 +449,8 @@ class StitchPage(QtWidgets.QWidget):
         self._source_admission = None
         self._source_observer = LatestRequestOwner(_source_admission_job, self._source_admitted,
                                                   same=lambda a, b: a == b, parent=self)
+        self._setup_observer = LatestRequestOwner(_calibration_setup_job, self._calibration_setup_admitted,
+                                                same=lambda a, b: a == b, parent=self)
         self._source_paths = ()
         self._source_shown = ""  # the source box's display of the selection ("3 files selected")
         self._paths_by_kind = {}
@@ -463,12 +480,24 @@ class StitchPage(QtWidgets.QWidget):
         self._calibration_retiring = None
         # Saved calibration-dialog inputs, applied when the dialog is created.
         self._calibration_settings = None
+        self._calibration_setup = None
+        self._calibration_problem = ""
+        self._calibration_mask = None
+        self._calibration_mask_overridden = False
+        self._calibration_form_mask = None
+        self._calibration_confirmed = None
+        self._calibration_raw_initial = None
+        self._native_calibration_draft = None
+        self._calibration_xu = False
+        self._setup_deferred = False
+        self._setup_applying = False
         # (action, start directory) -> path for File ▸ Save/Load Settings; tests replace it.
         self._settings_path_chooser = self._choose_settings_path
         # File ▸ Save/Load Settings and the last session: the shared owner over Stitch's own part (.settings)
         self._saved_settings = PageSettings(self, STITCH_SETTINGS, document=page_settings,
                                             apply=apply_page_settings, busy=self._settings_busy,
-                                            close=self.shutdown)
+                                            close=self.shutdown, snapshot=self._calibration_settings_snapshot,
+                                            restore=self._restore_calibration_settings_snapshot)
         self._metadata_dialog = None
         self._metadata_plot_dialog = None
         self._metadata_request_dialog = None
@@ -752,8 +781,7 @@ class StitchPage(QtWidgets.QWidget):
         )
         self._field(project, SectionId.PROJECT, "project_root", "Folder", browse=True)
         self._rows["project_root"].valueChanged.connect(self._project_typed)
-        self._rows["project_root"].valueChanged.connect(self._refresh_xu_geometry)
-        self._rows["project_root"].valueChanged.connect(self._follow_calibration_shape)
+        self._rows["project_root"].valueChanged.connect(self._load_calibration_selection)
         self._field(project, SectionId.PROJECT, "output_path", "Save Path", browse=True)
         # One Data format for this page (LT-004; maintainer, October 14: Stitch and RSM each remember their own): the
         # Source rows and files, and the calibration window's calibrant and direct-beam sources, follow it
@@ -786,10 +814,8 @@ class StitchPage(QtWidgets.QWidget):
                                          "file and its xrayutilities file.")
         self.mask_button.setToolTip("Draw a detector mask on one of the scan's frames.")
         self.controls.controlActionRequested.connect(self._control_action)
-        self._rows["geometry_path"].valueChanged.connect(self._refresh_xu_geometry)
-        self._rows["geometry_path"].valueChanged.connect(self._follow_calibration_shape)
-        self._rows["geometry_path"].valueChanged.connect(self._show_early_ceiling)
-        self._rows["geometry_path"].valueChanged.connect(self._sync_calibration_window)
+        self._rows["geometry_path"].valueChanged.connect(self._load_calibration_selection)
+        self._rows["mask_path"].valueChanged.connect(self._calibration_mask_edited)
         # Grazing incidence as Int sets it, in the Experiment section (maintainer, 2026-09-29):
         # Int's own rows, rebuilt from this page's values (_render_gi).
         # tilt_motor None: the default (chi, gonchi, else Manual) once the scan's motors are known
@@ -939,20 +965,20 @@ class StitchPage(QtWidgets.QWidget):
         for key, which in (("detector_rows", "rows"), ("detector_cols", "columns")):
             self._tip(key, f"The stored images' {which} for headerless RAW frames. Follows the Calibration "
                            "and Camera orientation. Eiger and NeXus readers use their frames' own shape.")
-        self._rows["camera"].valueChanged.connect(self._follow_calibration_shape)
-        self._rows["camera"].setToolTip(
+        self._rows["camera"].editor.activated.connect(self._confirm_calibration_camera)
+        self._camera_purpose = (
             "The detector's camera, as Calibrate ▸ 1 · Instrument ▸ Detector gives it: the lab directions the "
             "mounting looking downstream. Upright is stored rows x−, columns z+; rotation is clockwise, "
             "then horizontal flip reverses stored columns. Stitch converts every frame, its mask, dark and "
             "flat into the calibration's recorded frame (native pyFAI for new calibrations).")
+        self._tip("camera", self._camera_purpose)
         self._field(advanced_card, SectionId.SOURCE, "output_family", "Result names")
         self._rows["output_family"].setToolTip(
             "Blank names are automatic: <file>-<scan> for one scan, and the scans listed for a "
             "combined result ([2-5,8] gives <file>-2-5_8). To override, enter one name, or names in "
             "output order separated by ; (a blank entry stays automatic). At most 80 characters; "
             "processing and frame selection keep the same name.")
-        for key in ("geometry_path", "geometry_kind"):
-            self._rows[key].valueChanged.connect(self._sync_goniometer_mapping)
+        self._rows["geometry_kind"].valueChanged.connect(self._load_calibration_selection)
         self._rows["source_motors"].valueChanged.connect(self._mapping_edited)
         self._rows["source_motors"].setToolTip(
             "Which motor each calibration position reads. A position naming a circle (del_angle, "
@@ -1501,6 +1527,10 @@ class StitchPage(QtWidgets.QWidget):
                               for name in self._pill_keys if self._rows[name] is row})
         else:
             self._rows[key].apply_field(field)
+        if self._setup_applying:
+            return
+        if key == "mask_path":
+            self._calibration_mask_edited()
         if switch is not None:
             self.set_field("normalization", switch)
             return
@@ -1522,14 +1552,8 @@ class StitchPage(QtWidgets.QWidget):
             self._processing_axis_changed()
         elif key == "project_root" and output_follows_project:
             self.set_field("output_path", processed_data_folder(value))
-        if key in {"geometry_path", "project_root"}:
-            self._refresh_xu_geometry()
-            self._follow_calibration_shape()
-        if key == "geometry_path":
-            self._show_early_ceiling()
-            self._sync_calibration_window()
-        if key in {"geometry_path", "geometry_kind"}:
-            self._sync_goniometer_mapping()
+        if key in {"geometry_path", "project_root", "geometry_kind"}:
+            self._load_calibration_selection()
 
     def _value(self, key):
         if key in self._range_keys:
@@ -1578,9 +1602,9 @@ class StitchPage(QtWidgets.QWidget):
         if self._drafting and self._disk_facts is not None:
             return self._disk_facts
         project_ready = bool(str(project).strip()) and Path(str(project)).is_dir()
-        calibration_found = bool(calibration) and Path(calibration).is_file()
+        calibration_found = bool(calibration) and self._calibration_path().is_file()
         mask_found = not mask or Path(mask).is_file()
-        arm_problem = ((self._calibration_pair(calibration, xu) or self._arm_problem())
+        arm_problem = ((self._calibration_pair(str(self._calibration_path()), xu) or self._arm_problem())
                        if calibration_found and mask_found else None)
         gone = tuple(path.name for path in sources if not path.exists())
         self._disk_facts = (project_ready, calibration_found, mask_found, arm_problem, gone)
@@ -1670,29 +1694,298 @@ class StitchPage(QtWidgets.QWidget):
         self._sync_actions()
         return True
 
-    def _follow_calibration_shape(self, *_args):
-        """Set the RAW decoder from the selected backend's calibration in the stored frame."""
-        from xrd_tools.analysis.rsm_geometry_asset import stitch_calibration_raw_frame
+    def _calibration_path(self):
+        path = Path(str(self._value("geometry_path") or "").strip()).expanduser()
+        root = Path(str(self._value("project_root") or "")).expanduser()
+        return path if path.is_absolute() else (root / path).absolute()
+
+    @contextmanager
+    def _defer_calibration_setup(self):
+        prior = self._setup_deferred
+        self._setup_deferred = True
+        try:
+            yield
+        finally:
+            self._setup_deferred = prior
+
+    def _load_calibration_selection(self, *_args):
+        if self._setup_deferred or self._setup_applying or self._closing:
+            return
+        request = self._calibration_request()
+        # Preserve immediate local row commits. While another preview is being captured, or over a
+        # network share, the same bounded read belongs to the latest-only worker.
+        if request is not None and (self._owner.busy or str(request[0]).startswith(("\\\\", "//"))):
+            self._setup_observer.forget()
+            self._setup_observer.ask(request)
+            self._sync_calibration_window()
+            self._edited()
+            return
+        self._refresh_calibration_setup()
+        if self._value("geometry_kind") != "Goniometer JSON":
+            self._sync_goniometer_mapping()
+        self._sync_calibration_window()
+
+    def _calibration_request(self):
         named = str(self._value("geometry_path") or "").strip()
         project = str(self._value("project_root") or "").strip()
-        if (self._closing or self._owner.busy or self._live_watcher.busy or not named
-                or not (project or Path(named).expanduser().is_absolute())):
-            return  # a Run or Live keeps the shape it started with
-        root = Path(project).expanduser() if project else Path(named).expanduser().parent
-        try:
-            shape = stitch_calibration_raw_frame(
-                named, project_root=root, xu=self._value("backend") == "xrayutilities histogram",
-                rotation=self._image_orientation().rotation,
-            )
-        except (OSError, ValueError, TypeError):
+        if not named or not (project or Path(named).expanduser().is_absolute()):
+            return None
+        path = self._calibration_path()
+        return path, Path(project).expanduser() if project else path.parent, "xu" if self._calibration_xu else "native"
+
+    def _calibration_setup_admitted(self, request, terminal):
+        if self._closing or request != self._calibration_request():
+            return False
+        if terminal.status is OperationTerminalStatus.FAILED:
+            self._calibration_problem = f"Calibration refused: {terminal.failure_message}"
+            self._sync_calibration_window()
+            self._edited()
+            return False
+        self._refresh_calibration_setup(setup=terminal.payload)
+        self._sync_calibration_window()
+        return True
+
+    def _refresh_calibration_setup(self, *, preserve=False, restored=None, strict=False, setup=_UNREAD_CALIBRATION):
+        """Adopt only a complete, current setup; repeated checks keep the operator's draft."""
+        if self._setup_deferred or self._setup_applying or self._closing:
             return
-        try:
-            current = (int(str(self._value("detector_rows"))), int(str(self._value("detector_cols"))))
-        except (TypeError, ValueError):
-            current = None
-        if shape is not None and shape != current:
-            self.set_field("detector_rows", str(shape[0]))
-            self.set_field("detector_cols", str(shape[1]))
+        previous = self._calibration_setup
+        if setup is _UNREAD_CALIBRATION:
+            self._setup_observer.release()
+            try:
+                setup = _calibration_setup_job(self._calibration_request())
+            except (OSError, ValueError, TypeError) as error:
+                if strict:
+                    raise
+                self._calibration_problem = f"Calibration refused: {error}"
+                self._edited()
+                return
+        problem = self._calibration_problem
+        self._calibration_problem = ""
+        self._calibration_setup = setup
+        if restored is not None:
+            identity = restored.get("identity")
+            preserve = setup is not None and list(setup.identity) == identity
+            if preserve:
+                self._calibration_mask = restored.get("mask_default")
+            self._calibration_mask_overridden = bool(preserve and restored.get("mask_overridden"))
+            form_mask = restored.get("form_mask") if preserve else None
+            self._calibration_form_mask = tuple(form_mask) if form_mask is not None else None
+            self._calibration_confirmed = (setup.identity if preserve and restored.get("confirmed") else None)
+            self._calibration_raw_initial = restored.get("raw_initial") if preserve else None
+        same = setup is not None and previous is not None and setup.identity == previous.identity
+        if not same and restored is None:
+            self._calibration_form_mask = None
+        if setup is None:
+            if not preserve and self._calibration_mask == self._value("mask_path"):
+                self.set_field("mask_path", "")
+            self._calibration_mask = None
+            self._calibration_confirmed = None
+            self._calibration_mask_overridden = False
+            self._calibration_raw_initial = None
+            if self._calibration_xu:
+                self._refresh_xu_geometry()
+            if previous is not None or problem:
+                self._edited()
+            return
+        draft = self._native_calibration_draft
+        returning = (not self._calibration_xu and draft is not None
+                     and list(setup.identity) == draft.get("identity") and not same and not preserve)
+        changed = not same or restored is not None
+        if changed or preserve:
+            self._setup_applying = True
+            try:
+                if returning:
+                    self._restore_calibration_draft(draft)
+                elif not preserve:
+                    self._apply_calibration_defaults(setup)
+                elif self._calibration_xu:
+                    self._show_xu_setup(setup)
+            finally:
+                self._setup_applying = False
+            if not returning and not (preserve and self._calibration_raw_initial is not None):
+                self._calibration_raw_initial = [str(self._value("raw_dtype")), str(self._value("raw_header_skip"))]
+            self._source_committed()
+            self._edited()
+        elif problem or setup != previous:
+            self._edited()
+
+    def _apply_calibration_defaults(self, setup):
+        self._calibration_confirmed = None
+        if setup.instrument is not None:
+            self._set_instrument(setup.instrument)
+        if self._calibration_xu:
+            self._show_xu_setup(setup)
+        else:
+            camera = setup.camera
+            if camera is None and setup.native_orientation is not None and not setup.preframe:
+                self.set_field("camera", camera_text(setup.native_orientation))
+            elif camera is not None and not setup.preframe:
+                self.set_field("camera", ", ".join(camera.to_xu()))
+            if setup.source_motors:
+                self.set_field("source_motors", ", ".join(f"{role}={motor}" for role, motor in setup.source_motors))
+            else:
+                self._sync_goniometer_mapping()
+        if setup.detector is not None and setup.detector.raw_shape is not None:
+            rows, columns = setup.detector.raw_shape
+            self.set_field("detector_rows", str(rows))
+            self.set_field("detector_cols", str(columns))
+        if setup.raw_layout is not None:
+            self.set_field("raw_dtype", setup.raw_layout.dtype)
+            self.set_field("raw_header_skip", str(setup.raw_layout.header_bytes))
+        mask = str(self._value("mask_path") or "")
+        previous = self._calibration_mask
+        self._calibration_mask = None
+        self._calibration_mask_overridden = bool(mask and mask != previous)
+        if not self._calibration_mask_overridden:
+            self._calibration_mask = str(setup.mask.path or setup.mask.locator) if setup.mask is not None else None
+            self.set_field("mask_path", self._calibration_mask or "")
+
+    def _show_xu_setup(self, setup):
+        self.set_field("geometry_kind", "Goniometer JSON")
+        self.set_field("poni_references", "")
+        self.set_field("camera", ", ".join(setup.camera.to_xu()) if setup.camera is not None else "")
+        self.set_field("source_motors", ", ".join(f"{role}={motor}" for role, motor in setup.source_motors))
+        for key in ("camera", "source_motors"):
+            self._rows[key].setToolTip("Defined by the selected XU calibration; change it in Calibrate.")
+
+    def _calibration_mask_edited(self, *_args):
+        if not self._setup_deferred and not self._setup_applying:
+            path = self._value("mask_path")
+            if self._calibration_form_mask is not None and self._calibration_form_mask[0] != path:
+                self._calibration_form_mask = None
+            self._calibration_mask_overridden = path != self._calibration_mask
+            if hasattr(self, "run_bar"):
+                self._refresh_inputs_view()
+                self._show_readiness()
+                self._sync_actions()
+
+    def _confirm_calibration_camera(self, *_args):
+        setup = self._calibration_setup
+        if not self._calibration_xu and setup is not None and setup.preframe:
+            self._calibration_confirmed = setup.identity if self._image_orientation() == setup.native_orientation else None
+            self._edited()
+
+    def _calibration_feedback(self):
+        if self._setup_observer.computing:
+            return "Checking calibration setup…", ""
+        if self._calibration_problem:
+            return self._calibration_problem, ""
+        setup = self._calibration_setup
+        if setup is None:
+            return "", ""
+        if setup.mask is not None and setup.mask.problem and not self._calibration_mask_overridden:
+            return setup.mask.problem, ""
+        if setup.preframe and not self._calibration_xu and self._calibration_confirmed != setup.identity:
+            turn = setup.native_orientation
+            recorded = "" if turn is None else f" {turn.rotation}°"
+            camera = "" if turn is None else f" (choose {self._camera_caption(turn)})"
+            return (f"Pre-frame calibration: confirm the recorded image turn{recorded} in Camera orientation"
+                    f"{camera}. Recalibrate in the current frame or choose the validated XU partner."), ""
+        if not self._calibration_xu and setup.camera is not None:
+            if self._image_orientation() != setup.native_orientation:
+                return "", f"Camera edited; calibration records {self._camera_caption(setup.native_orientation)}."
+        return "", setup.warning
+
+    @staticmethod
+    def _camera_caption(orientation):
+        from xrd_tools.core.geometry.camera import mounting_description, stitch_camera
+
+        return mounting_description(stitch_camera(orientation))
+
+    def _calibration_for_capture(self, *, fit=True):
+        if not self._setup_observer.computing:
+            self._refresh_calibration_setup()
+        problem, _warning = self._calibration_feedback()
+        if fit and not problem:
+            problem = self._calibration_fit_problem()
+        if problem:
+            self._owner.revoke_preflight()
+            self._prepared_revision = None
+            raise ValueError(problem)
+
+    def _calibration_fit_problem(self):
+        from xrd_tools.integrate.calibration_setup import calibration_motor_zeros_agree
+
+        setup = self._calibration_setup
+        if (setup is None or setup.instrument is None or self._calibration_xu
+                or self._value("geometry_kind") != "Goniometer JSON"):
+            return ""
+        edited, fitted = self._instrument(), setup.instrument
+        if ((edited.geometry, edited.plane, edited.arm_senses()) !=
+                (fitted.geometry, fitted.plane, fitted.arm_senses())
+                or not calibration_motor_zeros_agree(edited.arm_zeros(), fitted.arm_zeros())):
+            return "The edited detector arm differs from the calibration. Restore its geometry or fit it in Calibrate."
+        return ""
+
+    def _form_with_calibration(self):
+        form = self.build_form()
+        setup = self._calibration_setup
+        if setup is None:
+            return form
+        mask = setup.mask
+        expected_mask = (mask.sha256 if mask is not None and not self._calibration_mask_overridden
+                         and form.mask_path == self._calibration_mask else None)
+        if self._calibration_form_mask is not None and self._calibration_form_mask[0] == form.mask_path:
+            expected_mask = self._calibration_form_mask[1]
+        return replace(form, expected_calibration_assets=setup.content_identity, expected_mask_sha256=expected_mask)
+
+    def _calibration_document(self):
+        setup = self._calibration_setup
+        return {
+            "identity": list(setup.identity) if setup is not None else None,
+            "mask_default": self._calibration_mask,
+            "mask_overridden": self._calibration_mask_overridden,
+            "form_mask": list(self._calibration_form_mask) if self._calibration_form_mask is not None else None,
+            "confirmed": setup is not None and self._calibration_confirmed == setup.identity,
+            "raw_initial": self._calibration_raw_initial,
+            "native_draft": self._native_calibration_draft,
+        }
+
+    def _calibration_settings_snapshot(self):
+        return (
+            self._calibration_setup, self._calibration_problem, self._calibration_mask,
+            self._calibration_mask_overridden, self._calibration_form_mask,
+            self._calibration_confirmed, self._calibration_raw_initial,
+            self._native_calibration_draft, self._calibration_xu, self._revision, self._prepared_revision, self._setup_observer.wanted,
+        )
+
+    def _restore_calibration_settings_snapshot(self, snapshot):
+        (
+            self._calibration_setup, self._calibration_problem, self._calibration_mask,
+            self._calibration_mask_overridden, self._calibration_form_mask,
+            self._calibration_confirmed, self._calibration_raw_initial,
+            self._native_calibration_draft, self._calibration_xu, self._revision, self._prepared_revision, pending,
+        ) = snapshot
+        if pending is not None:
+            self._setup_observer.forget()
+            self._setup_observer.ask(pending)
+        self._refresh_inputs_view()
+        self._show_readiness()
+        self._sync_actions()
+
+    def _save_native_calibration_draft(self):
+        draft = self._calibration_document()
+        draft.pop("native_draft")
+        return {
+            **draft,
+            "fields": {key: self._value(key) for key in ("camera", "source_motors", "detector_rows",
+                        "detector_cols", "raw_dtype", "raw_header_skip", "mask_path")},
+            "instrument": self._instrument().to_record(),
+        }
+
+    def _restore_calibration_draft(self, draft):
+        from xrd_tools.session.instrument import InstrumentGeometry
+
+        self._set_instrument(InstrumentGeometry.from_record(draft["instrument"]))
+        for key, value in draft["fields"].items():
+            self.set_field(key, value)
+        self._calibration_mask = draft["mask_default"]
+        self._calibration_mask_overridden = draft["mask_overridden"]
+        form_mask = draft.get("form_mask")
+        self._calibration_form_mask = tuple(form_mask) if form_mask is not None else None
+        self._calibration_confirmed = self._calibration_setup.identity if draft["confirmed"] else None
+        self._calibration_raw_initial = draft.get("raw_initial")
 
     def _show_early_ceiling(self, *_args):
         """Threshold Auto's ceiling as soon as the selection is committed, as Int shows it (maintainer,
@@ -1707,7 +2000,7 @@ class StitchPage(QtWidgets.QWidget):
             if read is not None:
                 recorded, dtype = read
         ceiling = resolve_detector_saturation(
-            recorded=recorded, detector=_calibration_detector(self._value("geometry_path")), dtype=dtype)
+            recorded=recorded, detector=_calibration_detector(self._calibration_path()), dtype=dtype)
         self._show_auto_ceiling(() if ceiling is None else (
             (ceiling.value, "data type" if ceiling.source == "dtype" else "saturation"),))
 
@@ -1803,7 +2096,9 @@ class StitchPage(QtWidgets.QWidget):
         xu = value("backend") == "xrayutilities histogram"
         project_ready, calibration_found, mask_found, arm_problem, gone = self._ask_disk(
             value("project_root") or "", calibration, mask, sources, xu)
+        setup_problem, setup_warning = self._calibration_feedback()
         experiment_ready = bool(calibration) and calibration_found and mask_found
+        arm_problem = setup_problem or arm_problem
         detector = ControlsPanel._detector_status(tuple(  # Int's Detector status: fitted, or a mask
             replace(self._fields[key], value=value(key)) for key in ("geometry_path", "mask_path")))
         self._detector_card.status.setText(detector)
@@ -1892,6 +2187,10 @@ class StitchPage(QtWidgets.QWidget):
             self._readiness = ("Needs " + ", ".join(needs.values()), False)
         else:
             self._readiness = (f"Ready · {self._mode} · {self._ready_text(kind, sources, scans, groups)}", True)
+        if setup_warning and self._readiness[1]:
+            self._readiness = (" · ".join((self._readiness[0], setup_warning)), self._readiness[1])
+        if not self._calibration_xu:
+            self._tip("camera", " ".join(filter(None, (self._camera_purpose, setup_problem or setup_warning))))
 
     def _ready_text(self, kind, sources, scans, groups):
         """What a Run stitches, briefly: the SPEC file and scans (or the folder and its options, or the
@@ -1923,14 +2222,12 @@ class StitchPage(QtWidgets.QWidget):
 
     def _backend_changed(self, *_args):
         xu = self._value("backend") == "xrayutilities histogram"
+        if xu and not self._calibration_xu and not self._setup_deferred:
+            self._native_calibration_draft = self._save_native_calibration_draft()
+        self._calibration_xu = xu
         self._sync_advanced()
-        self.set_field("source_motors", "del=del, nu=nu" if xu else "del_angle=del, nu_angle=nu")
-        if not xu and not str(self._value("camera")).strip():
-            self.set_field("camera", CAMERAS[0])
         self.set_field("q_max", "5.2" if xu else "6.2")
-        self._refresh_xu_geometry()
-        self._follow_calibration_shape()
-        self._sync_goniometer_mapping()
+        self._load_calibration_selection()
         self._sync_actions()
 
     def _sync_advanced(self):
@@ -1958,7 +2255,7 @@ class StitchPage(QtWidgets.QWidget):
         except ValueError:
             given = {}
         if self._value("geometry_kind") == "Goniometer JSON":
-            positions = _goniometer_positions(self._value("geometry_path"))
+            positions = _goniometer_positions(self._calibration_path())
         else:  # PONI + offsets: the circles the mapping names (a loaded form's, kept as it is);
             # a fresh mapping takes the Geometry's arm
             positions = tuple(name for name in ("del", "nu") if name in given) or tuple(
@@ -2031,7 +2328,7 @@ class StitchPage(QtWidgets.QWidget):
             moving = {name for name, _motor in bindings} & {"del", "nu"}
             # a mapping naming neither is refused by the form itself
             return geometry.arm_mismatch(moving, {"del", "nu"} - moving) if moving else None
-        path = Path(str(self._value("geometry_path") or "").strip())
+        path = self._calibration_path()
         if _goniometer_record(path) is None:
             return None  # an unreadable calibration is refused where it is read
         state = path.stat()
@@ -2086,8 +2383,9 @@ class StitchPage(QtWidgets.QWidget):
         geometry (Preview decides the sample circles, G-F2), so it is not rebuilt: rebuilding it on
         every Diffractometer keystroke and on Read metadata closed the calibration window on macOS
         (maintainer, 2026-09-29)."""
-        self._sync_goniometer_mapping()
-        self._edited()
+        if not self._setup_applying and not self._setup_deferred:
+            self._sync_goniometer_mapping()
+            self._edited()
 
     def _adopt_mapping(self, pairs):
         """Explicit position → motor pairs (a loaded form) become the geometry's motors (its plane
@@ -2113,7 +2411,7 @@ class StitchPage(QtWidgets.QWidget):
                 from xrd_tools.integrate.stitch_calibration import xu_calibration_path
                 project = Path(self._value("project_root"))
                 calibration = capture_xu_stitch_calibration(
-                    XuStitchCalibrationInput(xu_calibration_path(self._value("geometry_path"), project)),
+                    XuStitchCalibrationInput(xu_calibration_path(self._calibration_path(), project)),
                     project_root=project)
             acquisition = calibration.projection.value["acquisition"]
         except (ValueError, TypeError, OSError):
@@ -2242,7 +2540,7 @@ class StitchPage(QtWidgets.QWidget):
             raw_dtype=value("raw_dtype"), raw_header_skip=int(value("raw_header_skip")),
             frame_selector=StitchFrameSelector(int(value("frame_start")),
                 None if not str(value("frame_stop")).strip() else int(value("frame_stop")), int(value("frame_step"))),
-            geometry_path=value("geometry_path"), geometry_kind=kind,
+            geometry_path=self._calibration_path() if value("geometry_path") else "", geometry_kind=kind,
             source_motors=_parse_pairs(value("source_motors")),
             poni_references=(_parse_references(value("poni_references"))
                              if kind is StitchGeometryKind.PONI else ()),
@@ -2266,6 +2564,39 @@ class StitchPage(QtWidgets.QWidget):
             return
         if form.source_selection is None:
             raise ValueError("the Stitch page takes a native source selection")
+        setup = _UNREAD_CALIBRATION
+        if form.expected_calibration_assets or form.expected_geometry_sha256 is not None:
+            from xrd_tools.analysis.stitch_values import read_stitch_form_calibration
+
+            setup = read_stitch_form_calibration(form)
+            if (form.backend == "multigeometry" and form.expected_geometry_sha256 is not None
+                    and setup.primary_sha256 != form.expected_geometry_sha256):
+                raise ValueError("Calibration geometry changed since capture")
+        if form.expected_mask_sha256 is not None:
+            from xrd_tools.analysis.stitch_native import capture_mask
+
+            capture_mask(form.mask_path, expected_sha256=form.expected_mask_sha256)
+        self._setup_observer.release()
+        with self._defer_calibration_setup():
+            self._load_form_fields(form)
+        self._refresh_calibration_setup(preserve=True, setup=setup)
+        self._calibration_form_mask = ((form.mask_path, form.expected_mask_sha256)
+                                       if form.expected_mask_sha256 is not None else None)
+        accepted = self._calibration_setup if not self._calibration_problem else None
+        if accepted is not None:
+            if accepted.instrument is not None:
+                with self._defer_calibration_setup():
+                    self._set_instrument(accepted.instrument)
+                    self._adopt_mapping(form.source_motors)
+            default = accepted.mask
+            self._calibration_mask = str(default.path or default.locator) if default is not None else None
+            self._calibration_mask_overridden = form.mask_path != self._calibration_mask
+            if accepted.preframe:
+                self._calibration_confirmed = (accepted.identity
+                                               if self._image_orientation() == accepted.native_orientation else None)
+        self._edited()
+
+    def _load_form_fields(self, form):
         fields = {key: getattr(form, key) for key in (
             "project_root", "spec_path", "scan", "image_dir", "image_stem", "raw_dtype",
             "raw_header_skip", "geometry_path", "threshold", "npt_1d", "output_path")}
@@ -2344,7 +2675,6 @@ class StitchPage(QtWidgets.QWidget):
             self._fields[key] = replace(self._fields[key], value=value)
         self._render_ranges()
         self._sync_advanced()
-        self._refresh_xu_geometry()
         self._load_gi(form.gi)
 
     def _commit_typing(self):
@@ -2384,12 +2714,13 @@ class StitchPage(QtWidgets.QWidget):
         if self._live_watcher.busy:
             return
         self._commit_typing()
-        self._follow_calibration_shape()
         self._prepare("Preparing Preview…", then="preview")
 
     def _prepare(self, action, *, then):
         def begin():
-            self._owner.set_form(self.build_form())
+            if then == "preview":
+                self._calibration_for_capture()
+            self._owner.set_form(self._form_with_calibration())
             self._prepared_revision = None
             return self._owner.begin_preflight()
         self._after_prepare = then
@@ -2402,7 +2733,11 @@ class StitchPage(QtWidgets.QWidget):
         # Typing still in a field is part of this Run's inputs: committed first, it makes the check
         # below run again instead of Append reusing Preview's (Codex testing-fixes review F1).
         self._commit_typing()
-        self._follow_calibration_shape()
+        try:
+            self._calibration_for_capture()
+        except ValueError as error:
+            self._status(str(error), ready=False)
+            return
         # “Record angular coverage” is frozen here, at Run start, for every job of this Run (decision 6)
         self._run_angular_support = AngularSupportPolicy(enabled=bool(self._value("record_angular_support")))
         self._follow_save_path(again=True)  # C-15: the browser lists this Run's results as they finish
@@ -2424,7 +2759,9 @@ class StitchPage(QtWidgets.QWidget):
         if self.active():
             return
         try:
-            form = self.build_form()
+            from xrd_tools.analysis.stitch_values import bind_stitch_form_assets
+
+            form = bind_stitch_form_assets(self._form_with_calibration())
             selection = form.source_selection
             if not Path(form.project_root).is_dir() or not Path(form.geometry_path).is_file():
                 raise ValueError("Choose an existing Project and Calibration")
@@ -3047,6 +3384,7 @@ class StitchPage(QtWidgets.QWidget):
                 unconfigured = not (saved.get("fields") or {}).get("source")
                 self._calibration_project = project
                 self._calibration_dialog.calibrationSaved.connect(self._adopt_calibration)
+                self._calibration_dialog.set_save_as_draft(self._calibration_save_as_draft)
                 self._authoring_dialogs.append(self._calibration_dialog)
             source = self._source_spec_for_tools() if unconfigured else None
             if source is not None:  # the window names the motors from the geometry it was given
@@ -3056,7 +3394,7 @@ class StitchPage(QtWidgets.QWidget):
                     geometry_path=(self._value("geometry_path") or None
                                    if self._value("geometry_kind") == "Goniometer JSON" else None))
             self._project_data_format()
-            self._sync_calibration_window()
+            self._load_calibration_selection()
             self._calibration_dialog.show()
             self._calibration_dialog.raise_()
             self._authoring_timer.start()
@@ -3064,8 +3402,16 @@ class StitchPage(QtWidgets.QWidget):
             self._status(str(error), ready=False)
 
     def _sync_calibration_window(self, *_args):
-        if self._calibration_dialog is not None and self._value("geometry_kind") == "Goniometer JSON":
-            self._calibration_dialog.load_calibration(self._value("geometry_path"))
+        dialog = self._calibration_dialog
+        if dialog is None:
+            return
+        if (self._value("geometry_kind") != "Goniometer JSON" or self._calibration_problem
+                or not self._value("geometry_path") or self._setup_observer.computing
+                or self._calibration_project != str(self._value("project_root"))):
+            dialog.retire_linked_calibration()
+            return
+        setup = self._calibration_setup if not self._calibration_xu else None
+        dialog.load_calibration(self._calibration_path(), setup=setup)
 
     def _release_calibration_dialog(self):
         """Let the retained calibration window go (a Project change, or a settings document with no window): it is
@@ -3100,26 +3446,36 @@ class StitchPage(QtWidgets.QWidget):
         if self._closing or self._calibration_project != str(self._value("project_root")):
             self._status(f"Calibration saved: {path} · Project changed; select the calibration to use it")
             return
-        self.set_field("geometry_kind", "Goniometer JSON")
-        self.set_field("geometry_path", path)
-        dialog = self._calibration_dialog
-        if dialog is not None:  # the fit's own instrument and motors, as saved with it
-            from xrd_tools.session.instrument import InstrumentGeometry
-            try:
-                fitted = InstrumentGeometry.from_record(dialog.saved_instrument_geometry)
-            except (ValueError, TypeError):
-                fitted = None
-            if fitted is not None and fitted != self._instrument():
-                self._set_instrument(fitted)
-            if dialog.saved_mask:  # the calibration's mask is this detector's: Stitch leaves it out too
-                self.set_field("mask_path", dialog.saved_mask)
-            # the pyFAI side always (Backend may change later); xrayutilities then shows its partner's
-            self._adopt_mapping(tuple(dialog.saved_source_motors.items()))
-            self._sync_goniometer_mapping()
-            self.set_field("camera", camera_text(ImageOrientation(rotation=dialog.saved_image_rotation,
-                                                                  flip_horizontal=dialog.saved_image_flip)))
-            self._refresh_xu_geometry()
-        self._follow_calibration_shape()  # the name may be unchanged, and a saved fit can change the camera
+        with self._defer_calibration_setup():
+            self.set_field("geometry_kind", "Goniometer JSON")
+            self.set_field("geometry_path", path)
+        self._load_calibration_selection()
+
+    def _calibration_save_as_draft(self):
+        from xdart.gui.tabs.calibration.dialog import CalibrationSaveAsDraft
+        from xrd_tools.core.geometry.camera import stitch_camera
+        from xrd_tools.integrate.calibration_setup import RawLayout
+
+        self._calibration_for_capture(fit=False)
+        setup = self._calibration_setup
+        if setup is None or self._calibration_xu:
+            raise ValueError("Select the native calibration to save its edited setup")
+        orientation = self._image_orientation()
+        camera = (stitch_camera(orientation) if setup.camera is not None or setup.preframe
+                  or setup.native_orientation is not None and orientation != setup.native_orientation else None)
+        raw_fields = [str(self._value("raw_dtype")), str(self._value("raw_header_skip"))]
+        options = {}
+        if raw_fields != self._calibration_raw_initial:
+            raw = RawLayout(raw_fields[0], int(raw_fields[1]))
+            if raw != setup.raw_layout:
+                options["raw_layout"] = raw
+        if self._calibration_mask_overridden:
+            options["mask_path"] = self._value("mask_path") or None
+        return CalibrationSaveAsDraft(
+            self._calibration_path(), identity=setup.identity, camera=camera, instrument=self._instrument(),
+            source_motors=_parse_pairs(self._value("source_motors")),
+            raw_shape=(int(self._value("detector_rows")), int(self._value("detector_cols"))), **options,
+        )
 
     def _image_orientation(self):
         """The camera's turn and mirror into Stitch's frame (none while it is blank or malformed)."""
@@ -3135,8 +3491,8 @@ class StitchPage(QtWidgets.QWidget):
         if self._owner.busy or self._closing or self._authoring_active():
             return
         self._commit_typing()
-        self._follow_calibration_shape()
         try:
+            self._calibration_for_capture(fit=False)
             source = self._source_spec_for_tools()
             dialog = MaskDialog(str(self._value("project_root")), source=source,
                 rotation=self._image_orientation().rotation, reader_options=dict(
@@ -3805,11 +4161,13 @@ class StitchPage(QtWidgets.QWidget):
         self._draw()
 
     def _capture_run_workflow(self):
+        from xrd_tools.analysis.stitch_values import bind_stitch_form_assets
         from xrd_tools.notebooks.workflow import WorkflowRecipe
         from xrd_tools.notebooks.operation_replay import capture_stitch_form
+
         self._commit_typing()
-        self._follow_calibration_shape()
-        return WorkflowRecipe("stitch", capture_stitch_form(self.build_form()))
+        self._calibration_for_capture()
+        return WorkflowRecipe("stitch", capture_stitch_form(bind_stitch_form_assets(self._form_with_calibration())))
 
     def _install_diagnostic_option(self):
         """Stitch's Diagnostic (Intensity, Coverage or Normalization) as a row of the view's
@@ -3954,6 +4312,7 @@ class StitchPage(QtWidgets.QWidget):
         receipt = self._owner.close()
         child_receipts = [dialog.shutdown() for dialog in self._authoring_dialogs]
         child_receipts.append(self._source_observer.shutdown())
+        child_receipts.append(self._setup_observer.shutdown())
         child_receipts.append(self._live_watcher.shutdown())
         child_receipts.append(self._live_preview.shutdown())
         child_receipts.append(self.scientific.shutdown_phase_overlays())

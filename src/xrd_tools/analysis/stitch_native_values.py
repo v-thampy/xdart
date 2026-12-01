@@ -176,11 +176,13 @@ def _affine_geometry_warning(request):
 
 def capture_native_stitch_plan(form, project, gi):
     """Bind the native calibration, correction assets and scientific settings."""
-    from .stitch_values import StitchToolPreflightRefused
+    from .stitch_values import StitchToolPreflightRefused, read_stitch_form_calibration
 
+    setup = read_stitch_form_calibration(form) if form.expected_calibration_assets else None
     common = dict(npt_1d=form.npt_1d, unit=form.unit, radial_range=form.q_range,
                   monitor_selector=form.monitor_selector, max_frame_bytes=form.max_frame_bytes,
                   native_records=True, conditioning=form.conditioning, mask_path=form.mask_path,
+                  expected_mask_sha256=form.expected_mask_sha256,
                   frame_screen=FrameScreenPolicy(exclude=form.frame_screen), gi=gi,
                   azimuth_range_1d=form.chi_range_1d)
     if form.foil_normalization is not None:  # the plan's default (None) otherwise: its identity unchanged
@@ -192,7 +194,8 @@ def capture_native_stitch_plan(form, project, gi):
     if form.backend == "multigeometry":
         geometry = capture_stitch_geometry(StitchGeometryInput(
             form.geometry_path, form.geometry_kind,
-            expected_sha256=form.expected_geometry_sha256, source_motors=form.source_motors,
+            expected_sha256=setup.primary_sha256 if setup else form.expected_geometry_sha256,
+            source_motors=form.source_motors,
             reference_motor_positions=form.poni_references, image_rotation=form.image_rotation,
             image_flip=form.image_flip,
         ))
@@ -208,6 +211,8 @@ def capture_native_stitch_plan(form, project, gi):
         from xrd_tools.integrate.stitch_calibration import xu_calibration_path
         calibration = capture_xu_stitch_calibration(  # a pyFAI file's partner, saved beside it
             XuStitchCalibrationInput(xu_calibration_path(form.geometry_path, project)), project_root=project)
+        if setup is not None and calibration.raw_sha256 != (setup.partner_sha256 or setup.primary_sha256):
+            raise StitchToolPreflightRefused("CALIBRATION_BINDING_CHANGED", "XU calibration asset changed")
         runtime_owner = xu_runtime_session()
         with runtime_owner as session:
             effective = resolve_xu_stitch_effective_geometry(calibration, session).projection

@@ -481,6 +481,13 @@ class StitchToolOwner:
                 self._prepared = None
                 self._prepared_revision = None
 
+    def revoke_preflight(self) -> None:
+        """Reject any prepared or still-capturing request after an input refusal."""
+        with self._lock:
+            self._form_revision += 1
+            self._prepared = None
+            self._prepared_revision = None
+
     def begin_preflight(self, *, live_handoff=None) -> OperationIdentity | None:
         with self._lock:
             if (

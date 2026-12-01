@@ -35,7 +35,9 @@ def test_confirmed_save_replaces_the_current_geometry_and_companion_through_the_
                 app.processEvents()
                 time.sleep(.01)
             assert not dialog.active()
-            assert json.loads(target.read_text()) == fit.asset['calibration'], dialog.status.text()
+            saved = json.loads(target.read_text())
+            assert saved.pop('xdart_setup')['version'] == 1
+            assert saved == fit.asset['calibration'], dialog.status.text()
             assert paired_xu_calibration(target).exists()
     finally:
         dialog.shutdown()

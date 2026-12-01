@@ -89,7 +89,9 @@ def test_grazing_shows_ints_rows_with_the_scans_motors_and_eta_first(qapp, tmp_p
         # Int's fixed statuses (a longer one widened the panel)
         assert page._gi_card.status.text() == page.controls.experiment_card.status.text() == "grazing"
         _wait(page, qapp)
-        assert page.run_bar.readinessLabel.full_text().endswith(" · grazing Q")
+        readiness = page.run_bar.readinessLabel.full_text()
+        summary, _, _warning = readiness.partition(" · Calibration does not record a camera")
+        assert summary.endswith(" · grazing Q")
         assert not any(row.isHidden() for row in page._gi_rows)
         for axis in ("Qip", "Qoop"):
             page.set_field("unit", axis)

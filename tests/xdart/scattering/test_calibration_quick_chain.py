@@ -111,8 +111,7 @@ def _window(qapp, project, page_name):
 
 def _close(qapp, page, dialog):
     from xdart.gui.pages.values import PageCleanup
-    if dialog.isVisible():
-        dialog.close()
+    # The page retires the mounted window even when a test leaves an unsaved draft.
     close = getattr(page, 'close_page', None) or page.shutdown  # RSM's page closes through close_page
     until = time.monotonic() + 10
     receipt = close()

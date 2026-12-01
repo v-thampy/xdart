@@ -24,7 +24,7 @@ _SNAPSHOT_ATTRS = {
     "frame_count": "frame_count", "dataset_path": "dataset_path",
     "self_contained": "self_contained", "raw_shape": "raw_shape",
     "raw_dtype": "raw_dtype", "raw_header_bytes": "raw_header_bytes",
-    "rotation": "rotation",
+    "rotation": "rotation", "flip_horizontal": "flip_horizontal",
 }
 
 
@@ -49,9 +49,9 @@ def _source_member(record, source_base):
     for key, value in tuple(snapshot.items()):
         if key in {"adapter_id", "dataset_path", "raw_dtype"}:
             _text(value, key)
-        elif key == "self_contained":
+        elif key in {"self_contained", "flip_horizontal"}:
             if type(value) is not bool:
-                raise ValueError("invalid self-contained source flag")
+                raise ValueError(f"invalid {key.replace('_', '-')} source flag")
         elif key == "raw_shape":
             if not isinstance(value, (list, tuple)) or len(value) != 2 or any(type(n) is not int or n < 1 for n in value):
                 raise ValueError("invalid raw detector shape")
@@ -292,7 +292,8 @@ def inspect_contributing_frames(entry, provenance):
             if type(expected_value) is str:
                 actual = _bounded_attr_text(source, attr)
             else:
-                actual = number(source, attr, shape=(2,) if key == "raw_shape" else (), kinds="biu")
+                kinds = "b" if key == "flip_horizontal" else "biu"
+                actual = number(source, attr, shape=(2,) if key == "raw_shape" else (), kinds=kinds)
             if actual != expected_value:
                 fail("contributing source descriptor differs")
     collection(frames)

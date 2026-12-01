@@ -248,9 +248,9 @@ def test_stitch_keeps_its_settings_on_the_shared_owner(qapp):
     from xdart.gui.tabs.stitch.page import StitchPage
     from tests.xdart.pages.test_stitch_page import _Status
 
-    # The confirmed point-image section joined the document in adb2f15a.
+    # The shared document also owns the setup binding used by file and session restore.
     assert stitch.STITCH_SETTINGS == SettingsKind("xdart-stitch-settings", 1, "stitch_settings", "Stitch",
-                                                  ("gi", "point_images", "phase_references"))
+                                                  ("gi", "point_images", "phase_references", "calibration_setup"))
     for function in (stitch.validate_settings, stitch.dump_settings, stitch.load_settings):
         assert function.__self__ is stitch.STITCH_SETTINGS
     page = StitchPage(empty_host_services(_Status()))

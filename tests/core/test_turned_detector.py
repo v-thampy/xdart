@@ -457,8 +457,13 @@ def test_stitch_refuses_a_quarter_turned_calibration_under_another_camera(tmp_pa
         return capture_stitch_geometry(StitchGeometryInput(
             path, StitchGeometryKind.PYFAI_GONIOMETER_JSON, source_motors=tuple(sorted(_MOTORS.items())),
             image_rotation=rotation, image_flip=flip))
-    for rotation, flip in ((90, False), (270, True), (90, True), (0, False), (180, True)):
-        with pytest.raises(StitchOperationRefused, match="turned for another camera") as refused:
+    for rotation, flip, selected in (
+        (90, False, "270° CW"), (270, True, "270° CW, horizontal flip"),
+        (90, True, "90° CW, horizontal flip"), (0, False, "180° CW"),
+        (180, True, "upright, horizontal flip"),
+    ):
+        with pytest.raises(StitchOperationRefused) as refused:
             capture(rotation, flip)
         assert refused.value.code == "GEOMETRY_CAMERA_MISMATCH"
+        assert f"Calibration camera: 90° CW. Selected camera: {selected}." in str(refused.value)
     assert capture(270).request.image_rotation == 270

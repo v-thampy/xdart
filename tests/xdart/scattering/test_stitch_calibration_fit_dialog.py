@@ -1,4 +1,5 @@
 """Calibrate dialog: automatic arm model, automatic refinement, cancel, summary, saving both files and adoption."""
+from copy import deepcopy
 import json
 from pathlib import Path
 from threading import Event
@@ -311,7 +312,8 @@ def test_a_twoc_arm_is_fitted_saved_and_adopted_with_nu_held_at_zero(qapp, tmp_p
         _wait(dialog)
         assert Path(page._value("geometry_path")) == target
         assert page._value("mask_path") == str(mask)
-        assert page._instrument() == InstrumentGeometry('twoc', zeros=(('tth', float(f'{-np.rad2deg(.05):.12g}')),))
+        zero = float(f"{np.rad2deg(fitted['del_offset']):.12g}")
+        assert page._instrument() == InstrumentGeometry('twoc', zeros=(('tth', zero),))
         assert page._value("source_motors") == "del_angle=tth"
         assert page._arm_problem() is None
         partner = json.loads((tmp_path / 'calibration' / 'twoc.xu.json').read_text())
@@ -447,7 +449,8 @@ def test_a_horizontal_twoc_arm_is_fitted_saved_and_adopted_with_del_held_at_zero
         _save_to(monkeypatch, target)
         dialog.save_button.click()
         _wait(dialog)
-        assert page._instrument() == InstrumentGeometry('twoc', plane='horizontal')
+        zero = float(f"{np.rad2deg(fitted['nu_offset']):.12g}")
+        assert page._instrument() == InstrumentGeometry('twoc', plane='horizontal', zeros=(('tth', zero),))
         assert page._value("source_motors") == "nu_angle=tth"
         assert page._arm_problem() is None
         page._set_instrument(InstrumentGeometry('twoc'))  # the vertical plane cannot take it
@@ -565,12 +568,16 @@ def test_a_fit_belongs_to_the_instrument_its_frames_were_staged_with(qapp, tmp_p
         _wait(dialog)
         fitted = dialog.fit.asset['provenance']['instrument_geometry']
         assert fitted == dialog.geometry_editor.value().to_record()
+        from xrd_tools.core.geometry import Diffractometer
+        arm = Diffractometer.from_pyfai_goniometer(
+            dialog.fit.asset['calibration'], source_motors={'del_angle': 'del', 'nu_angle': 'nu'}).stacked_arm
         target = (tmp_path / 'calibration' / 'psic.json').resolve()
         _save_to(monkeypatch, target)
         dialog.save_button.click()
         _wait(dialog)
-        # adoption keeps the fitted instrument and its motors
-        assert page._instrument().to_record() == fitted
+        adopted = page._instrument().to_record()
+        assert adopted.pop('zeros') == pytest.approx(arm.motor_zeros())
+        assert adopted == fitted
         assert page._value("source_motors") == "del_angle=del, nu_angle=nu"
     finally:
         dialog.close()
@@ -590,11 +597,11 @@ def test_the_guided_save_equals_the_core_save(qapp, tmp_path, monkeypatch):
         dialog.fit_button.click()
         _wait(dialog)
         assert dialog.fit is not None, dialog.status.text()
+        geometry = dialog.geometry_editor.value().to_record()  # both fit paths start from the same instrument
         target = (tmp_path / 'calibration' / 'dialog.json').resolve()
         _save_to(monkeypatch, target)
         dialog.save_button.click()
         _wait(dialog)
-        geometry = dialog.geometry_editor.value().to_record()  # the window records its diffractometer
         fit = fit_calibration(frames, instrument_geometry=geometry, arm_model='auto',
                               energy_bound_eV=dialog._energy_bound())
         direct = save_calibration_pair(fit, tmp_path / 'calibration' / 'core.json',
@@ -752,6 +759,7 @@ def test_the_xrayutilities_file_is_checked_over_the_scan_and_a_refusal_keeps_the
         _wait(dialog)
         dialog.fit_button.click()
         _wait(dialog)
+        fit_instrument = deepcopy(dialog.fit.asset['provenance']['instrument_geometry'])
         target = (tmp_path / 'calibration' / 'arm.json').resolve()
         _save_to(monkeypatch, target)
         adopted = []
@@ -768,8 +776,8 @@ def test_the_xrayutilities_file_is_checked_over_the_scan_and_a_refusal_keeps_the
         asset = json.loads((tmp_path / 'calibration' / 'arm.xu.json').read_text())
         assert asset['validation']['validated_scan_domain_source_deg'] == {
             'del': [dels[0], dels[-1]], 'nu': [nus[0], nus[-1]]}  # the scan's range, as before
-        # the partner records its instrument too (Codex round 11 residual)
-        assert provenance['instrument_geometry'] == dialog.geometry_editor.value().to_record()
+        # The partner retains the instrument used for this fit, including its starting values.
+        assert provenance['instrument_geometry'] == fit_instrument
         dialog.scales.setChecked(True)
         dialog.fit_button.click()
         _wait(dialog)
