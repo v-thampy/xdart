@@ -794,6 +794,55 @@ def test_t5_xu_corrected_auto_bounds_span_the_admitted_pixels_of_every_frame(tmp
     assert edges(plain)[0] < edges(corrected)[0] or edges(plain)[1] > edges(corrected)[1]
 
 
+@pytest.mark.parametrize("authored", ["chi", "radial"])
+def test_t5_xu_refracted_auto_axes_follow_the_authored_orthogonal_window(tmp_path, authored):
+    import numpy as np
+
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import _record
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    spec = _refraction_spec()
+    captured = {}
+    _xu_two_frames(tmp_path / "reference", transferred, spec, captured, azimuth_range_1d=(-180.0, 180.0))
+    q, chi = (np.concatenate([frame[key][frame["valid"]] for frame in captured["arrays"]])
+              for key in ("q", "chi"))
+
+    def extent(values):
+        return float(values.min()), float(values.max())
+
+    def edges(centres):
+        step = (centres[-1] - centres[0]) / (len(centres) - 1)
+        return centres[0] - step / 2, centres[-1] + step / 2
+
+    if authored == "chi":
+        profile_window = tuple(float(v) for v in np.quantile(chi, [0.05, 0.25]))
+        map_window = tuple(float(v) for v in np.quantile(chi, [0.75, 0.95]))
+        profile_q = extent(q[(chi >= profile_window[0]) & (chi <= profile_window[1])])
+        map_q = extent(q[(chi >= map_window[0]) & (chi <= map_window[1])])
+        assert profile_q != map_q and profile_q != extent(q) and map_q != extent(q)
+        options = dict(radial_range=None, azimuth_range_1d=profile_window, map_grid=(24, 16, map_window))
+        result, _ = _xu_two_frames(tmp_path / "separate-chi", transferred, spec, {}, **options)
+        np.testing.assert_allclose(edges(result.payload.radial), profile_q, atol=1e-12)
+        np.testing.assert_allclose(edges(result.map[0].radial), map_q, atol=1e-12)
+
+        baseline = {}
+        plain, _ = _xu_two_frames(tmp_path / "plain", transferred, None, baseline, **options)
+        plain_q = extent(np.concatenate([frame["q"].ravel() for frame in baseline["arrays"]]))
+        np.testing.assert_allclose(edges(plain.payload.radial), plain_q, atol=1e-12)
+        np.testing.assert_allclose(edges(plain.map[0].radial), plain_q, atol=1e-12)
+    else:
+        radial_window = tuple(float(v) for v in np.quantile(q, [0.35, 0.65]))
+        map_chi = extent(chi[(q >= radial_window[0]) & (q <= radial_window[1])])
+        assert map_chi != extent(chi)
+        result, _ = _xu_two_frames(tmp_path / "radial-window", transferred, spec, {}, radial_range=None,
+                                   map_grid=(24, 16, None), map_unit="q_A^-1", map_radial_range=radial_window)
+        np.testing.assert_allclose(edges(result.map[0].azimuthal), map_chi, atol=1e-12)
+        np.testing.assert_allclose(edges(result.map[0].radial), radial_window, atol=1e-12)
+        np.testing.assert_allclose(edges(result.payload.radial), extent(q), atol=1e-12)
+
+
 def test_t1_native_optics_take_the_frozen_acquisition_energy_not_the_projection_wavelength(monkeypatch):
     """F (T1's optics energy): a native operation's frozen acquisition energy reaches the corrected producer as its
     optics energy (``StitchPlan.optics_energy_eV``, from ``metadata_energy_eV``), so typed optics bind there and not
@@ -1930,8 +1979,9 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
     """F (T3, T5; XU 2-D): a refracting XU Stitch 2D takes each pixel's chi from its moved lease, for the map and for
     I(q)'s chi window: pyFAI's chi of the shared kernel's moved q in the asset's frame (computed here from the moved q,
     1e-12), not the measured q's; the map's automatic chi range spans the moved chi of the admitted pixels of both
-    frames (the geometric mask and each frame's horizon out, the horizon from the measured q and an independently
-    built circle normal); and I(q)'s windowed coverage counts the valid pixels whose moved chi lies in the window."""
+    frames inside its authored radial window (the geometric mask and each frame's horizon out, the horizon from the
+    measured q and an independently built circle normal). I(q)'s windowed coverage counts the valid pixels whose
+    moved chi lies in the window."""
     import numpy as np
     from tests.core.test_stacked_arm_extension import ANGLES
     from tests.core.test_xu_extended_arm import SHAPE, _receipt, _record
@@ -1959,9 +2009,10 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
         runs[name] = (result, captured)
     admitted_chi, windowed, measured_windowed = [], 0, 0
     _result, captured = runs["map"]
-    moved = [q for q in captured["q"] if q[0].shape == SHAPE]
     arrays = [a for a in captured["arrays"] if a["chi"] is not None and a["chi"].shape == SHAPE]
+    moved = [q for q in captured["q"] if q[0].shape == SHAPE][-2:]  # histogram leases come after the scout
     assert len(moved) == len(arrays) == 2
+    radial_window = (0.1, 3.0)  # the figure's map inherits the profile's authored range
     for frame in range(2):
         q, mine = moved[frame], arrays[frame]
         expected = np.degrees(np.arctan2(q[0], -q[2]))
@@ -1976,7 +2027,7 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
         up = (m[0] * normal[0] + m[1] * normal[1] + m[2] * normal[2]) / k0 + normal[1] > 0
         admitted = up & ~geometric & finite
         assert 0 < int(admitted.sum()) < admitted.size  # the frame straddles its horizon
-        admitted_chi.append(expected[admitted])
+        admitted_chi.append(expected[admitted & (mine["q"] >= radial_window[0]) & (mine["q"] <= radial_window[1])])
     chi_map = np.asarray(runs["map"][0].map[0].azimuthal, dtype=float)
     step = (chi_map[-1] - chi_map[0]) / (len(chi_map) - 1)
     span = np.concatenate(admitted_chi)
