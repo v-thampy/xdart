@@ -161,6 +161,25 @@ def test_m1_a_corrected_rsm_replays_to_a_fresh_volume_with_the_applied_state(rsm
         "refraction": "disabled", "coordinates": "measured"}
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("material_kind,reason", [("typed", "typed delta and beta"), ("formula", "formula")])
+def test_m1_preview_refuses_invalid_optics_at_the_mapped_scan_energy(rsm_grazing_project, material_kind, reason):
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
+    from xrd_tools.corrections.optics import OpticalMaterial
+
+    if material_kind == "typed":
+        film = OpticalMaterial(delta=CXRO_HFO2[0], beta=CXRO_HFO2[1], reference_energy_eV=10000.0)
+    else:
+        film = OpticalMaterial(formula="NotAnElement", density_g_cm3=9.68)
+    corrections = RSMFrameCorrections(gi_corrections=_spec(film=film, substrate=None))
+    with pytest.raises(RSMToolPreflightRefused) as refused:
+        _grazing_request(rsm_grazing_project, "bad-optics", corrections)
+    assert refused.value.code == "RSM_GI_OPTICS_INVALID"
+    assert reason in str(refused.value).lower()
+    assert not (rsm_grazing_project / "rsm-gi-bad-optics.nexus").exists()
+
+
 # ---- M4: refraction stays gated ---------------------------------------------------------------------------------------
 
 @pytest.mark.slow

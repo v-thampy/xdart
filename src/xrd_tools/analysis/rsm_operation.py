@@ -4210,16 +4210,22 @@ def _rsm_chunk_weights(state, mapper, session, angles, energy, roi):
     return weights
 
 
-def _require_rsm_gi_incidences(spec, preflight, mapper) -> None:
-    """GI-CORRECTIONS-1222 at Preview: the geometry defines a surface normal, and every frame's physical incidence
-    from its own sample circles is one the spec's factors hold at (the shared law's check), each refused by name
-    before any decode, gridder or output target."""
+def _require_rsm_gi_inputs(spec, preflight, mapper) -> None:
+    """Qualify every scan's calibrated optics energy and every frame's physical incidence before decoding."""
     from xrd_tools.analysis.rsm_gi import rsm_gi_normals
     from xrd_tools.corrections.grazing import _check_incidence
-    from xrd_tools.corrections.optics import OpticalInputError
+    from xrd_tools.corrections.optics import OpticalInputError, optical_constants
     beam = np.asarray(mapper.diff_config.r_i, dtype=np.float64)
     beam = beam / float(np.linalg.norm(beam))
     for member in preflight.members:
+        energy = float(mapper.mapped_energy(member.energy_eV))
+        try:
+            bound = spec.bound(energy) if spec.needs_reference_energy else spec
+            for material in (bound.film, bound.substrate):
+                if material is not None:
+                    optical_constants(material, energy)
+        except OpticalInputError as error:
+            raise RSMOperationRefused("RSM_GI_OPTICS_INVALID", f"scan {member.source_scan}: {error}") from None
         angles = _rsm_v2_contribution_angles(member, member.contributions)
         incidences = np.arcsin(np.clip(-(rsm_gi_normals(mapper, angles[:4]) @ beam), -1.0, 1.0))
         for index, incidence in enumerate(incidences):
@@ -4971,7 +4977,7 @@ def prepare_rsm_operation_v2(
             plan=plan,
         )
         if plan.corrections is not None and plan.corrections.corrections.gi_corrections is not None:
-            _require_rsm_gi_incidences(plan.corrections.corrections.gi_corrections, preflight, mapper)
+            _require_rsm_gi_inputs(plan.corrections.corrections.gi_corrections, preflight, mapper)
 
     revalidate_rsm_geometry_source(geometry_asset_receipt)
     for source in source_group.members:
