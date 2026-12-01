@@ -169,15 +169,20 @@ def test_d2_strip_alignment_and_transforms(qapp, tmp_path):
         baseline = {title: data.copy() for title, (data, _profile) in _curves(view).items()}
         strip_box = view.angular_support_plot.getPlotItem().getViewBox()
         curve_box = view.curve.getPlotItem().getViewBox()
+
+        def pixel_offset(x):
+            point = QtCore.QPointF(x, 0)
+            return abs(strip_box.mapViewToScene(point).x() - curve_box.mapViewToScene(point).x())
+
         for low, high, width in ((10., 20., 900), (12.5, 13.5, 600), (5., 30., 1200)):
             page.resize(width, 900)
             curve_box.setXRange(low, high, padding=0)
             qapp.processEvents()
+            # Both ViewBoxes follow the resize and their axes size lazily across layout events.
+            points = (low, .5 * (low + high), high)
+            assert _pump(qapp, lambda: all(pixel_offset(x) <= 1.0 for x in points)), [
+                (x, pixel_offset(x)) for x in points]
             assert strip_box.viewRange()[0] == pytest.approx(curve_box.viewRange()[0], abs=1e-9)
-            for x in (low, .5 * (low + high), high):
-                strip_px = strip_box.mapViewToScene(QtCore.QPointF(x, 0)).x()
-                curve_px = curve_box.mapViewToScene(QtCore.QPointF(x, 0)).x()
-                assert abs(strip_px - curve_px) <= 1.0, (x, strip_px, curve_px)
             assert strip_box.viewRange()[1] == [0.0, 100.0], 'the percentage axis never rescales'
         # intensity transforms and overlays never transform support
         dialog = view.plot_options_dialog
