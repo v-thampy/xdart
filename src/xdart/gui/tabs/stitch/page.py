@@ -1221,19 +1221,8 @@ class StitchPage(QtWidgets.QWidget):
         return energy
 
     def _gi_corrections_context(self):
-        """The shared GI corrections group's readout context (energy, its origin, Manual incidence, tilt): the
-        calibration's energy; with the incidence and the tilt both Manual, their angles (Int's incidence and tilt
-        angle), else the incidence varies per frame."""
-        def number(text):
-            try:
-                value = float(str(text))
-            except (TypeError, ValueError):
-                return None
-            return value if math.isfinite(value) else None
-        manual = (self._gi["motor"] or "Manual") == "Manual" and (self._gi["tilt_motor"] or "Manual") == "Manual"
-        incidence = number(self._gi["angle"]) if manual else None
-        tilt = (number(self._gi["tilt_angle"]) or 0.0) if manual else 0.0
-        return self._calibration_energy_eV(), "the calibration", incidence, tilt
+        """Use the calibration energy for readouts. Physical incidence follows the frame's circle geometry."""
+        return self._calibration_energy_eV(), "the calibration", None, 0.0
 
     def _refresh_gi_readouts(self, *_args):
         """The GI corrections group's read-only rows after a GI setting or the calibration changes."""
