@@ -356,7 +356,9 @@ class RSMFrameCorrections:
 
     ``mask_path``: a Mask File (with the detector's own mask). ``threshold``: Int's threshold policy on the
     native values. ``dark_path`` and ``flat_path`` (with ``flat_min_fraction``): admitted by Int's owners.
-    ``solid_angle`` and ``polarization_factor``: the normalization weight, as pyFAI's. Every field at its
+    ``solid_angle`` and ``polarization_factor``: the normalization weight, as pyFAI's. ``gi_corrections``
+    (GI-CORRECTIONS-1222 M1): Int's ``GICorrections``, held as effective science (an inactive spec is None), whose
+    f.G joins each frame's weight from its own surface normal and pixel rays (``rsm_gi``). Every field at its
     default is no correction, and a plan without corrections keeps the identity it had."""
 
     mask_path: str | None = None
@@ -366,6 +368,8 @@ class RSMFrameCorrections:
     flat_min_fraction: float = 0.1
     solid_angle: bool = False
     polarization_factor: float | None = None
+    #: out of the repr, so an uncorrected form's fingerprint keeps its bytes; the form adds its digest when set
+    gi_corrections: object = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         from xrd_tools.integrate.stitch_conditioning import StitchConditioning
@@ -386,6 +390,14 @@ class RSMFrameCorrections:
             if not -1 <= factor <= 1:
                 raise ValueError("RSM polarization factor must lie in [-1, 1]")
             object.__setattr__(self, "polarization_factor", factor)
+        if self.gi_corrections is not None:
+            from xrd_tools.corrections.grazing import GICorrections  # noqa: PLC0415
+            if type(self.gi_corrections) is not GICorrections:
+                raise TypeError("RSM GI corrections must be Int's exact GICorrections")
+            if self.gi_corrections.specular_check:
+                raise ValueError("the specular incidence check is Int's, for one frame: an RSM has no specular check")
+            effective = self.gi_corrections.effective()
+            object.__setattr__(self, "gi_corrections", effective if effective.active else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,8 +424,12 @@ class RSMBoundCorrections:
                 None if self.dark_receipt is None else self.dark_receipt.fingerprint,
                 None if self.flat_receipt is None else (self.flat_receipt.fingerprint, value.flat_min_fraction),
                 value.solid_angle, value.polarization_factor)
-        # a resolved ceiling only when one applies: an identity without it is the one it was
-        return identity if self.saturation is None else (*identity, ("saturation", self.saturation))
+        # a resolved ceiling, and GI corrections, only when they apply: an identity without them is the one it was
+        if self.saturation is not None:
+            identity = (*identity, ("saturation", self.saturation))
+        if value.gi_corrections is not None:
+            identity = (*identity, ("gi-corrections-v1", value.gi_corrections.digest()))
+        return identity
 
     def to_provenance(self) -> dict[str, object]:
         value = self.corrections
@@ -432,6 +448,10 @@ class RSMBoundCorrections:
                 "min_fraction": value.flat_min_fraction},
             "solid_angle": value.solid_angle,
             "polarization_factor": value.polarization_factor,
+            # the GI corrections this RSM applies, only when it applies some (the spec and its digest)
+            **({} if value.gi_corrections is None else {
+                "gi_corrections": value.gi_corrections.to_dict(),
+                "gi_corrections_digest": value.gi_corrections.digest()}),
         }
 
 
@@ -3271,8 +3291,17 @@ def _rsm_v2_provenance(
                 else {"artifact_family": output.artifact_family}
             ),
         },
-        "holds": list(_RSM_V2_HOLDS),
+        "holds": list(_rsm_v2_holds(plan)),
     }
+
+
+def _rsm_v2_holds(plan) -> tuple[str, ...]:
+    """RSM's declared holds: a GI-corrected RSM applies the intensity corrections (GI-CORRECTIONS-1222 M1), so it
+    no longer holds them; the q-coordinate correction stays held (M4). Every other RSM keeps the holds it had."""
+    bound = getattr(plan, "corrections", None)
+    if bound is None or bound.corrections.gi_corrections is None:
+        return _RSM_V2_HOLDS
+    return tuple(hold for hold in _RSM_V2_HOLDS if hold != "gi-intensity-corrections")
 
 
 @dataclass(eq=False, frozen=True, slots=True)
@@ -3967,6 +3996,12 @@ def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=Non
         raise TypeError("RSM corrections must be exact RSMFrameCorrections")
     if corrections is None or corrections == RSMFrameCorrections():  # every field at its default: none
         return None
+    if corrections.gi_corrections is not None and corrections.gi_corrections.refraction:
+        # GI-CORRECTIONS-1222 M4: refraction moves q in 3-D, which needs RSM's own position gate
+        raise RSMOperationRefused(
+            "RSM_GI_REFRACTION_GATED",
+            "RSM applies the GI intensity corrections but not refraction, which would move q in 3-D: turn "
+            "refraction off in the GI corrections")
     from xrd_tools.analysis.stitch_native import capture_detector_image, capture_mask
     shapes = {tuple(member.detector_shape) for member in members}
     if len(shapes) != 1:

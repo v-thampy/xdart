@@ -101,6 +101,8 @@ def _encode(value, project):
                 continue  # Additive grouping options leave legacy replay payloads unchanged.
             if kind is StitchGI and field.name == "corrections" and item is None:
                 continue  # an uncorrected GI Stitch keeps the payload it had
+            if kind is RSMFrameCorrections and field.name == "gi_corrections" and item is None:
+                continue  # RSM corrections without GI keep the payload they had
             if kind is StitchSourceSelection and field.name == "point_image_choices":
                 settings[field.name] = {"$tuple": [{"$tuple": [
                     _path(uri, project), scan, _encode(policy, project)]} for uri, scan, policy in item]}
@@ -153,6 +155,8 @@ def _decode(value, data_root, output_root):
                 allowed.remove(name)
         if cls is StitchGI and "corrections" not in value["fields"]:
             allowed.remove("corrections")
+        if cls is RSMFrameCorrections and "gi_corrections" not in value["fields"]:
+            allowed.remove("gi_corrections")
         if set(value["fields"]) != allowed:
             raise ValueError("WORKFLOW_FIELDS_INVALID: operator fields must be exact")
         settings = {key: _decode(item, data_root, output_root) for key, item in value["fields"].items()}

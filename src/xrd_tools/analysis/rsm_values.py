@@ -774,6 +774,9 @@ class RSMToolFormV2:
             self.coordinate_frame.matrix_policy,
         ) + (() if self.output_family is None else (self.output_family,)) + (
             () if self.corrections is None else (("frame-corrections", repr(self.corrections)),)) + (
+            # GI-CORRECTIONS-1222 M1: the GI corrections' digest, only when set (an uncorrected form keeps its bytes)
+            () if self.corrections is None or self.corrections.gi_corrections is None
+            else (("gi-corrections", self.corrections.gi_corrections.digest()),)) + (
             () if self.ub is None or self.coordinate_frame is not RSMCoordinateFrame.HKL
             else (("ub-override", repr(self.ub)),))
         object.__setattr__(
