@@ -84,19 +84,31 @@ def _same(left, right):
 
 @pytest.fixture
 def builds(monkeypatch):
-    """Real geometry-table builds: pyFAI caches each computed array in ``_cached_array``; count each growth."""
+    """Real geometry-table builds: pyFAI caches each computed array in ``_cached_array``; count each growth. The GI
+    producer's own class overrides pyFAI's centre and corner arrays (``_XrdToolsFiberIntegrator``), so both classes'
+    methods are counted, a nested ``super()`` call once with its caller (one build)."""
+    from xrd_tools.integrate._fiber import _XrdToolsFiberIntegrator
     built = []
-    for name in ("center_array", "corner_array", "delta_array"):
-        real = getattr(Geometry, name)
+    state = threading.local()
+    for owner in (Geometry, _XrdToolsFiberIntegrator):
+        for name in ("center_array", "corner_array", "delta_array"):
+            if name not in vars(owner):
+                continue
 
-        def counting(self, *args, _real=real, **kwargs):
-            before = len(self._cached_array)
-            out = _real(self, *args, **kwargs)
-            if len(self._cached_array) > before:
-                built.append(id(self))
-            return out
+            def counting(self, *args, _real=vars(owner)[name], **kwargs):
+                if getattr(state, "inside", False):
+                    return _real(self, *args, **kwargs)
+                before = len(self._cached_array)
+                state.inside = True
+                try:
+                    out = _real(self, *args, **kwargs)
+                finally:
+                    state.inside = False
+                if len(self._cached_array) > before:
+                    built.append(id(self))
+                return out
 
-        monkeypatch.setattr(Geometry, name, counting)
+            monkeypatch.setattr(owner, name, counting)
     return built
 
 
@@ -118,6 +130,7 @@ def test_a_gi_series_at_the_same_angle_reuses_the_workers_integrator_and_its_tab
     reuse = WarmIntegrators(1)
     _reduce(_scan("first", (0.2, 0.2)), reuse=reuse)
     first = len(builds)
+    assert first > 0  # the counter sees the producer's builds (an equality of zeros would prove nothing)
     second = _reduce(_scan("second", (0.2, 0.2), seed=1), reuse=reuse)
     assert len(promotions) == 1 and len(builds) == first  # no new integrator, no new table
     assert _same(_arrays(second), _arrays(_reduce(_scan("second", (0.2, 0.2), seed=1))))
@@ -127,6 +140,7 @@ def test_each_incident_angle_keeps_its_own_tables_within_and_across_series(build
     reuse = WarmIntegrators(1, allowance=1 << 30)
     first = _reduce(_scan("first", CYCLE), reuse=reuse)
     per_angle = len(builds) / 3  # the first visit of each of the three angles built its tables
+    assert per_angle > 0
     assert len(promotions) == 3 and len(builds) == 3 * per_angle
     second = _reduce(_scan("second", CYCLE, seed=1), reuse=reuse)
     assert len(promotions) == 3 and len(builds) == 3 * per_angle  # every revisit borrowed its angle's tables
