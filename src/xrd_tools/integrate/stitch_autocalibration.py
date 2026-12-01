@@ -427,6 +427,7 @@ def extract_scan_ring_points(spec, geometry, *, source_motors=_SOURCE_MOTORS, im
             controls.append(ControlFrame(points[:, 0], points[:, 1],
                                          ring_index[points[:, 2].astype(int)], frame_motors))
             frames.append({'index': int(index), 'motors': frame_motors, 'points': int(len(points)),
+                           'raw_path': str(source.frame_for(index).source_path or exact.uri),
                            'image_sha256': calibration_image_identity(image)[1]})
     finally:
         close = getattr(source, 'close', None)

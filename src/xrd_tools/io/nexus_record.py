@@ -646,6 +646,21 @@ def write_thumbnail(
     _write_prepared_thumbnail(frame_grp, prepared, mask_baked=mask_baked)
 
 
+_FRAME_SOURCE_SNAPSHOT_ATTRS = {
+    "adapter_id": "adapter_id",
+    "size": "file_size",
+    "mtime_ns": "file_mtime_ns",
+    "frame_count": "frame_count",
+    "dataset_path": "dataset_path",
+    "self_contained": "self_contained",
+    "raw_shape": "raw_shape",
+    "raw_dtype": "raw_dtype",
+    "raw_header_bytes": "raw_header_bytes",
+    "rotation": "rotation",
+    "flip_horizontal": "flip_horizontal",
+}
+
+
 def write_frame_source_ref(
     frame_grp: h5py.Group,
     source_path,
@@ -664,23 +679,13 @@ def write_frame_source_ref(
 
     if not source_path:
         return
+    snapshot = dict(source_snapshot or {})
+    if "flip_horizontal" in snapshot and type(snapshot["flip_horizontal"]) is not bool:
+        raise ValueError("invalid horizontal source flip flag")
     sub = _nxcollection(frame_grp, "source")
     sub["path"] = relative_source_path(str(source_path), source_base)
     sub["frame_index"] = int(frame_index)
-    snapshot = dict(source_snapshot or {})
-    attr_names = {
-        "adapter_id": "adapter_id",
-        "size": "file_size",
-        "mtime_ns": "file_mtime_ns",
-        "frame_count": "frame_count",
-        "dataset_path": "dataset_path",
-        "self_contained": "self_contained",
-        "raw_shape": "raw_shape",
-        "raw_dtype": "raw_dtype",
-        "raw_header_bytes": "raw_header_bytes",
-        "rotation": "rotation",
-    }
-    for key, attr_name in attr_names.items():
+    for key, attr_name in _FRAME_SOURCE_SNAPSHOT_ATTRS.items():
         value = snapshot.get(key)
         if value is None:
             continue
@@ -689,7 +694,7 @@ def write_frame_source_ref(
                 value = int(value)
             elif key == "raw_shape":
                 value = tuple(int(n) for n in value)
-            elif key == "self_contained":
+            elif key in {"self_contained", "flip_horizontal"}:
                 value = bool(value)
             else:
                 value = str(value)
@@ -726,6 +731,17 @@ def write_point_source_ref(frame_grp, point_images, source_constituents, *, sour
         del record["source"]
 
 
+def read_frame_source_flip(source) -> bool | None:
+    """Read an optional, scalar boolean horizontal camera-mirror attribute."""
+    name = _FRAME_SOURCE_SNAPSHOT_ATTRS["flip_horizontal"]
+    if name not in source.attrs:
+        return None
+    attribute = source.attrs.get_id(name)
+    if attribute.shape != () or attribute.dtype.kind != "b":
+        raise ValueError("invalid horizontal source flip flag")
+    return bool(source.attrs[name])
+
+
 def read_point_source_ref(source):
     """Read the exact ordered point references without decoding any pixels."""
     from xrd_tools.sources.point_images import PointImagePolicy
@@ -740,7 +756,6 @@ def read_point_source_ref(source):
     if (not isinstance(members, h5py.Group) or set(source) != {"constituents"}
             or tuple(members) != tuple(f"{index:04d}" for index in range(expected))):
         raise ValueError("point source constituents are malformed")
-    snapshots = {"adapter_id": "adapter_id", "size": "file_size", "mtime_ns": "file_mtime_ns", "frame_count": "frame_count", "dataset_path": "dataset_path", "self_contained": "self_contained", "raw_shape": "raw_shape", "raw_dtype": "raw_dtype", "raw_header_bytes": "raw_header_bytes", "rotation": "rotation"}
     constituents = []
     for name, member in members.items():
         if not isinstance(member, h5py.Group) or set(member) != {"path", "frame_index"}:
@@ -756,7 +771,14 @@ def read_point_source_ref(source):
         index = int(member["frame_index"][()])
         if not path or index < 0:
             raise ValueError("point source constituent is malformed")
-        snapshot = {key: tuple(int(part) for part in value) if key == "raw_shape" else value.item() if hasattr(value, "item") else value for key, attr in snapshots.items() if (value := member.attrs.get(attr)) is not None}
+        flip = read_frame_source_flip(member)
+        snapshot = {
+            key: tuple(int(part) for part in value) if key == "raw_shape" else value.item() if hasattr(value, "item") else value
+            for key, attr in _FRAME_SOURCE_SNAPSHOT_ATTRS.items()
+            if key != "flip_horizontal" and (value := member.attrs.get(attr)) is not None
+        }
+        if flip is not None:
+            snapshot["flip_horizontal"] = flip
         constituents.append({"source_path": path, "source_frame_index": index, "source_snapshot": snapshot})
     return policy.to_dict(), tuple(constituents)
 

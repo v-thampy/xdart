@@ -48,7 +48,7 @@ class StitchMaskReceipt:
         ))
 
 
-def capture_mask(path):
+def capture_mask(path, *, expected_sha256=None):
     """Capture the shared mask decoder's bool result and its exact file revision."""
     from xrd_tools.io.image import load_mask, read_detector_image_layout
     lexical = Path(path).expanduser().absolute()
@@ -59,6 +59,9 @@ def capture_mask(path):
         before = _state(resolved)
         if not stat.S_ISREG(before[0]) or not 0 < before[3] <= 64 << 20:
             _refuse("MASK_SIZE_UNSUPPORTED", "mask must be a bounded regular file")
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            _refuse("MASK_IDENTITY_MISMATCH", f"Mask {lexical.name} changed since calibration or capture")
         if resolved.suffix.lower() == ".npy":
             header = np.load(resolved, mmap_mode="r", allow_pickle=False)
             shape, size = header.shape, header.nbytes
@@ -69,7 +72,6 @@ def capture_mask(path):
             size = math.prod(shape) * np.dtype(layout.dtype).itemsize
         if len(shape) != 2 or min(shape) < 1 or size > 64 << 20:
             _refuse("MASK_SIZE_UNSUPPORTED", "decoded mask exceeds the bound")
-        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
         mask = load_mask(resolved)
         after = _state(resolved)
         if before != after or lexical.resolve(strict=True) != resolved:

@@ -49,7 +49,7 @@ def _shape(page):
 
 
 @pytest.mark.parametrize("partner", [False, True], ids=["pyfai-file-alone", "with-partner"])
-def test_stitch_rows_columns_follow_the_calibration_chosen_saved_and_at_preview(qapp, tmp_path, partner):
+def test_stitch_rows_columns_follow_new_calibration_and_keep_same_file_draft(qapp, tmp_path, partner):
     locator = _pilatus_raw_source(tmp_path, partner=partner)
     page = StitchPage(empty_host_services(_Status()))
     try:
@@ -59,11 +59,10 @@ def test_stitch_rows_columns_follow_the_calibration_chosen_saved_and_at_preview(
         assert _shape(page) == ("195", "487")
         page.set_field("detector_rows", "512"); page.set_field("detector_cols", "1028")
         page._calibration_project = str(page._value("project_root"))
-        page._adopt_calibration(str(tmp_path / locator), None)  # the window saves under the name the row holds
-        assert _shape(page) == ("195", "487")
-        page.set_field("detector_rows", "512"); page.set_field("detector_cols", "1028")
-        page.begin_preview()  # a partner saved later under the same name: Preview reads it first
-        assert _shape(page) == ("195", "487")
+        page._adopt_calibration(str(tmp_path / locator), None)  # an unchanged save notification
+        assert _shape(page) == ("512", "1028")
+        page.begin_preview()  # the same calibration keeps D1's draft
+        assert _shape(page) == ("512", "1028")
     finally:
         _dispose(page, qapp)
 
@@ -131,8 +130,11 @@ def test_stitch_restore_admits_raw_and_preview_keeps_the_forms_decoder(qapp, tmp
         settings["fields"].update(detector_rows="512", detector_cols="1028")
         page.apply_settings(settings)
         wait_until(qapp, lambda: not page._source_observer.computing)
-        assert _shape(page) == tuple(map(str, form.detector_shape))
-        assert page.run_bar.startButton.isEnabled(), page.run_bar.readinessLabel.full_text()
+        assert _shape(page) == ("512", "1028")
+        assert not page.run_bar.startButton.isEnabled()
+        page.set_field("detector_rows", str(form.detector_shape[0]))
+        page.set_field("detector_cols", str(form.detector_shape[1]))
+        wait_until(qapp, lambda: page.run_bar.startButton.isEnabled())
     finally:
         _dispose(page, qapp)
 

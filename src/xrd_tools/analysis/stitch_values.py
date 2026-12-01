@@ -9,7 +9,7 @@ silently change the scientific input.
 
 from __future__ import annotations
 
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 import math
 import os
 from pathlib import Path
@@ -42,6 +42,7 @@ from xrd_tools.analysis.stitch_operation import (
     StitchOperationRequest,
     XuStitchOperationPlan,
     capture_stitch_geometry,
+    format_camera_mismatch,
     prepare_stitch_operation,
 )
 from xrd_tools.integrate.frame_screen import EXCLUDE_CHOICES
@@ -50,6 +51,8 @@ from xrd_tools.analysis.xu_stitch_calibration import (
     XuStitchCalibrationRefused,
     capture_xu_stitch_calibration,
 )
+from xrd_tools.core.geometry import ImageOrientation
+from xrd_tools.core.geometry.camera import stitch_camera
 from xrd_tools.core.geometry.xu_runtime import (
     XuRuntimeUnsupported,
     xu_runtime_session,
@@ -69,6 +72,7 @@ from xrd_tools.io.analysis_artifact import (
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_CALIBRATION_ASSET_ROLES = ("primary", "primary_provenance", "partner", "partner_provenance")
 _SCAN = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _PREFLIGHT_FACTORY = object()
 _MAX_SELECTED_FRAMES = 4096
@@ -295,6 +299,9 @@ class StitchToolForm:
     foil_normalization: StitchFoilNormalization | None = None
     #: Explicitly permit XU frames outside the poses validated at calibration export.
     allow_extrapolation: bool = False
+    #: Content pins are independent of Project path so a recipe can relocate its data root.
+    expected_calibration_assets: tuple[tuple[str, str | None], ...] = ()
+    expected_mask_sha256: str | None = None
     fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -325,6 +332,12 @@ class StitchToolForm:
             raise ValueError("native processing requires a native source selection")
         if self.mask_path is not None:
             object.__setattr__(self, "mask_path", _absolute_path(self.mask_path, "mask path"))
+        if self.expected_mask_sha256 is not None and (
+            self.mask_path is None or type(self.expected_mask_sha256) is not str
+            or _SHA256.fullmatch(self.expected_mask_sha256) is None
+        ):
+            raise ValueError("the expected mask digest requires a mask path and a lowercase SHA-256")
+        self._validate_calibration_assets()
         self._native_options(native)
         if self.gi is not None and (type(self.gi) is not StitchGI or not native or self.unit != "q_A^-1"):
             raise ValueError("a GI cut needs a native Stitch in Q")
@@ -569,7 +582,29 @@ class StitchToolForm:
                                      foil.absorption_lengths))
         if self.allow_extrapolation:
             canonical = (canonical, ("xu-allow-extrapolation", True))
+        if self.expected_calibration_assets or self.expected_mask_sha256 is not None:
+            canonical = (canonical, ("asset-bindings-v1", self.expected_calibration_assets, self.expected_mask_sha256))
         object.__setattr__(self, "fingerprint", analysis_canonical_fingerprint(domain, canonical))
+
+    def _validate_calibration_assets(self) -> None:
+        roles = []
+        bindings = self.expected_calibration_assets
+        if type(bindings) is not tuple:
+            raise TypeError("calibration asset pins must be a tuple")
+        if not bindings:
+            return
+        for pair in bindings:
+            if type(pair) is not tuple or len(pair) != 2 or type(pair[0]) is not str:
+                raise TypeError("calibration asset pins must be role-and-digest pairs")
+            role, digest = pair
+            if digest is not None and (type(digest) is not str or _SHA256.fullmatch(digest) is None):
+                raise ValueError("calibration asset pins must be lowercase SHA-256 digests")
+            roles.append(role)
+        if tuple(roles) not in (_CALIBRATION_ASSET_ROLES[:2], _CALIBRATION_ASSET_ROLES) or bindings[0][1] is None:
+            raise ValueError("calibration asset pins need a primary and the expected companion roles")
+        if (self.backend == "multigeometry" and self.expected_geometry_sha256 is not None
+                and self.expected_geometry_sha256 != bindings[0][1]):
+            raise ValueError("the native geometry digest disagrees with the bound primary")
 
     def _native_options(self, native: bool) -> None:
         if self.frame_screen not in EXCLUDE_CHOICES:
@@ -930,6 +965,55 @@ def _inside_project(path: str | Path, root: Path, name: str) -> str:
     return relative.as_posix()
 
 
+def read_stitch_form_calibration(form: StitchToolForm):
+    """Read the backend's setup and check its accepted identity and known native camera."""
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup, validate_calibration_motor_aliases
+
+    expected = dict(form.expected_calibration_assets)
+    purpose = "native" if form.backend == "multigeometry" else "xu"
+    try:
+        setup = read_calibration_setup(form.geometry_path, form.project_root, purpose=purpose)
+    except (OSError, TypeError, ValueError) as error:
+        if expected:
+            asset = "Calibration or its XU partner" if purpose == "xu" else "Calibration"
+            raise StitchToolPreflightRefused(
+                "CALIBRATION_BINDING_CHANGED", f"{asset} changed or cannot be read: {error}",
+            ) from error
+        raise
+    if expected and setup.content_identity != form.expected_calibration_assets:
+        observed = dict(setup.content_identity)
+        if (set(expected) != set(observed) or
+                any(expected.get(role) != observed.get(role) for role in ("partner", "partner_provenance"))):
+            asset = "Calibration XU partner or its provenance"
+        else:
+            asset = "Calibration geometry or its provenance"
+        raise StitchToolPreflightRefused("CALIBRATION_BINDING_CHANGED", f"{asset} changed since setup capture")
+    if purpose == "native" and setup.camera is not None:
+        selected = ImageOrientation(rotation=form.image_rotation, flip_horizontal=form.image_flip)
+        if setup.native_orientation != selected:
+            raise StitchToolPreflightRefused(
+                "GEOMETRY_CAMERA_MISMATCH", format_camera_mismatch(setup.camera, stitch_camera(selected)),
+            )
+    if purpose == "native":
+        try:
+            validate_calibration_motor_aliases(setup, form.source_motors)
+        except ValueError as error:
+            raise StitchToolPreflightRefused("CALIBRATION_MOTOR_ALIAS_CONFLICT", str(error)) from error
+    return setup
+
+
+def bind_stitch_form_assets(form: StitchToolForm) -> StitchToolForm:
+    """Freeze the effective form's asset bytes for Live or a new workflow recipe."""
+    from xrd_tools.analysis.stitch_native import capture_mask
+
+    if type(form) is not StitchToolForm:
+        raise TypeError("asset binding requires exact StitchToolForm")
+    setup = read_stitch_form_calibration(form)
+    mask = None if form.mask_path is None else capture_mask(form.mask_path, expected_sha256=form.expected_mask_sha256)
+    return replace(form, expected_calibration_assets=setup.content_identity,
+                   expected_mask_sha256=None if mask is None else mask.sha256)
+
+
 def prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_token=None) -> StitchToolPreflight:
     """The preparation as one SPEC capture scope (each SPEC file read once; NEXT-1219-SPEC-OCCURRENCE)."""
     from xrd_tools.io.spec import spec_capture_scope
@@ -957,6 +1041,7 @@ def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_toke
         return prepare_native_stitch_tool(form, project, live_handoff=live_handoff, cancel_token=cancel_token)
     if live_handoff is not None:
         raise StitchToolPreflightRefused("LIVE_HANDOFF_CHANGED", "Live requires a native Stitch selection")
+    setup = read_stitch_form_calibration(form) if form.expected_calibration_assets else None
     output_relative = _inside_project(form.output_path, project, "output")
     if not Path(form.output_path).parent.is_dir():
         raise StitchToolPreflightRefused(
@@ -1029,7 +1114,7 @@ def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_toke
                 StitchGeometryInput(
                     form.geometry_path,
                     form.geometry_kind,
-                    expected_sha256=form.expected_geometry_sha256,
+                    expected_sha256=setup.primary_sha256 if setup else form.expected_geometry_sha256,
                     source_motors=form.source_motors,
                     reference_motor_positions=form.poni_references,
                     image_rotation=form.image_rotation,
@@ -1051,6 +1136,8 @@ def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_toke
                 XuStitchCalibrationInput(xu_calibration_path(form.geometry_path, project)),
                 project_root=project,
             )
+            if setup is not None and calibration.raw_sha256 != (setup.partner_sha256 or setup.primary_sha256):
+                raise StitchToolPreflightRefused("CALIBRATION_BINDING_CHANGED", "XU calibration asset changed")
             runtime_owner = xu_runtime_session()
             with runtime_owner as session:
                 effective = resolve_xu_stitch_effective_geometry(

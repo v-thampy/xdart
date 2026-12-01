@@ -117,7 +117,8 @@ def test_live_retries_stitch_preflight_after_calibration_is_repaired(qapp, tmp_p
         start_live(page)
         geometry.write_text("broken calibration", encoding="utf-8")
         tick_live(page, qapp)
-        wait_until(qapp, lambda: "goniometer JSON could not be parsed" in page.run_bar.readinessLabel.toolTip()
+        wait_until(qapp, lambda: "Calibration changed or cannot be read: invalid calibration JSON"
+                   in page.run_bar.readinessLabel.toolTip()
                    and not page._owner.busy)
         assert not list(Path(form.output_path).parent.glob("*.nexus"))
 

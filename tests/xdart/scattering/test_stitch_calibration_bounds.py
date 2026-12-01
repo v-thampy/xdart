@@ -190,6 +190,157 @@ def test_refine_starts_from_the_seed_calibrations_zeros_unless_one_is_typed(qapp
         _dispose(page)
 
 
+def test_guided_fit_records_linked_and_saved_zeros_as_seed_values(qapp, tmp_path, monkeypatch):
+    from tests.xdart.scattering.test_stitch_calibration_fit_dialog import _save_to
+
+    seed_path = tmp_path / 'seed.json'
+    seed_path.write_text(json.dumps(_five_parameter_seed(_ROW_ANGLES)))
+    (tmp_path / 'frames').mkdir()
+    frames = _guided_frames(tmp_path)
+    page, dialog = _page_with_dialog(tmp_path, seed_path=seed_path)
+    try:
+        _stage_native_pairs(dialog, frames, tmp_path / 'source')
+        linked = dialog.geometry_editor.value().arm_zeros()
+        assert linked == pytest.approx(
+            Diffractometer.from_pyfai_goniometer(seed_path, source_motors=SOURCES).stacked_arm.motor_zeros()
+        )
+        _type_zeros(dialog, {'del': linked['del'] + .25})
+        # Returning to the identical value by editing is still a deliberate input.
+        _type_zeros(dialog, {'del': linked['del']})
+        dialog.fit_button.click()
+        _wait(dialog)
+        assert dialog.fit is not None, dialog.status.text()
+        estimates = dialog.fit.asset['provenance']['fit_bounds']['estimates']
+        assert estimates['zeros_deg'] == linked and estimates['zero_freedom_deg'] == 2.
+        assert estimates['zero_sources'] == {'del': 'typed', 'nu': 'seed'}
+        summary = dialog.fit_summary.toPlainText()
+        assert 'del zero as typed under 1 · Instrument' in summary
+        assert 'nu zero from a calibration seed' in summary
+
+        output = tmp_path / 'calibration' / 'guided.json'
+        _save_to(monkeypatch, output)
+        dialog.save_button.click()
+        _wait(dialog)
+        assert page._value('geometry_path') == str(output)
+        saved = Diffractometer.from_pyfai_goniometer(output, source_motors=SOURCES).stacked_arm.motor_zeros()
+        bounds = dialog._bounds()
+        assert dict(bounds.zeros_deg) == pytest.approx(saved)
+        assert bounds.zero_freedom_deg == 2.
+        assert dict(bounds.zero_sources) == {'del': 'seed', 'nu': 'seed'}
+        assert dialog.bounds_note.text().count('from a calibration seed') == 2
+    finally:
+        _dispose(page)
+
+
+def test_closing_a_sparse_link_ignores_local_camera_and_starting_zero_edits(qapp, tmp_path):
+    from pyqtgraph.Qt import QtCore
+    from xrd_tools.core.geometry.camera import STITCH_CAMERA
+
+    seed_path = tmp_path / 'seed.json'
+    seed_path.write_text(json.dumps(_five_parameter_seed(_ROW_ANGLES)))
+    page, dialog = _page_with_dialog(tmp_path, seed_path=seed_path)
+    prompts = []
+    timer = QtCore.QTimer(dialog)
+
+    def refuse_unexpected_prompt():
+        modal = qapp.activeModalWidget()
+        if isinstance(modal, QtWidgets.QMessageBox):
+            prompts.append(modal.windowTitle())
+            modal.reject()
+
+    timer.timeout.connect(refuse_unexpected_prompt)
+    try:
+        assert dialog._text('refine_seed_path') == str(seed_path)
+        assert dialog.camera.value() != STITCH_CAMERA
+        dialog.camera.set_value(STITCH_CAMERA)
+        _type_zeros(dialog, {'del': 2.5})
+        _wait(dialog)
+        timer.start(10)
+        closed = dialog.close()
+        timer.stop()
+        assert (closed, dialog.isVisible(), prompts) == (True, False, [])
+    finally:
+        timer.stop()
+        _dispose(page)
+
+
+def test_closing_a_preframe_link_ignores_its_local_camera(qapp, tmp_path):
+    """A pre-frame file records a turn but no camera, so the window's camera stays its own control: editing it alone
+    never asks to save a new calibration on close."""
+    from pyqtgraph.Qt import QtCore
+    from tests.core.test_calibration_setup_rows_core import _copied_preframe_data
+    from xrd_tools.core.geometry.camera import DetectorCamera
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
+
+    _copied_preframe_data(tmp_path)
+    seed_path = tmp_path / 'LaB6_11p27keV_dist_p33m_scan7.json'
+    assert read_calibration_setup(seed_path, tmp_path).preframe
+    page, dialog = _page_with_dialog(tmp_path, seed_path=seed_path)
+    prompts = []
+    timer = QtCore.QTimer(dialog)
+
+    def refuse_unexpected_prompt():
+        modal = qapp.activeModalWidget()
+        if isinstance(modal, QtWidgets.QMessageBox):
+            prompts.append(modal.windowTitle())
+            modal.reject()
+
+    timer.timeout.connect(refuse_unexpected_prompt)
+    try:
+        assert dialog._text('refine_seed_path') == str(seed_path)
+        upright, turned = DetectorCamera('x-', 'z+'), DetectorCamera('x+', 'z-')
+        dialog.camera.set_value(turned if dialog.camera.value() == upright else upright)
+        _wait(dialog)
+        timer.start(10)
+        closed = dialog.close()
+        timer.stop()
+        assert (closed, dialog.isVisible(), prompts) == (True, False, [])
+    finally:
+        timer.stop()
+        _dispose(page)
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_older_session_recovers_zero_origins_from_a_verified_link(qapp, tmp_path, monkeypatch, cached):
+    from xrd_tools.integrate.calibration_seed import calibration_file_identity
+    from xrd_tools.integrate.stitch_calibration import CalibrationSessionResume, save_calibration_session
+
+    seed_path = tmp_path / 'seed.json'
+    seed_path.write_text(json.dumps(_five_parameter_seed(_ROW_ANGLES)))
+    page, dialog = _page_with_dialog(tmp_path, seed_path=seed_path)
+    reopened_page, reopened = _page_with_dialog(tmp_path)
+    try:
+        _type_zeros(dialog, {'del': 2.5})
+        settings = {key: value for key, value in dialog.settings().items() if key in {
+            'fields', 'choices', 'instrument_geometry', 'camera', 'loaded_calibration',
+            'loaded_energy', 'beam_pixel_from_geometry',
+        }}
+        policy = dialog._fit_policy()
+        policy['bounds']['zero_sources'] = {}
+        starts = dict(policy['bounds']['zeros_deg'])
+        if not cached:
+            settings['loaded_calibration'] = calibration_file_identity(seed_path)
+        folder = tmp_path / 'older-session'
+        folder.mkdir()
+        session = save_calibration_session(folder, (), arm=('del', 'nu'), fit_policy=policy,
+                                           resume=CalibrationSessionResume(settings))
+        monkeypatch.setattr('xdart.gui.widgets.file_dialogs.browse', lambda *_args, **_kwargs: [str(session)])
+        target = dialog if cached else reopened
+        _open(target)
+        assert dict(target._bounds().zeros_deg) == starts
+        if not cached:
+            assert dict(target._bounds().zero_sources) == {'del': 'session', 'nu': 'session'}
+            target.load_calibration(seed_path)
+            _wait(target)
+        assert dict(target._bounds().zeros_deg) == starts
+        assert dict(target._bounds().resolved(('del', 'nu')).zero_sources) == {
+            'del': 'typed', 'nu': 'seed',
+        }
+    finally:
+        _dispose(reopened_page)
+        _dispose(page)
+
+
 def _captured(dialog):
     """The jobs the window starts, captured instead of run; opening a session stays the window's own job (C-5)."""
     started, real = [], dialog._start

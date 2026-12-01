@@ -26,6 +26,7 @@ from xdart.gui.tabs.scattering.results_table import ResultsTable
 from xrd_tools.core.scan import SourceKind, SourceSpec
 from xrd_tools.sources.point_images import PointImagesRequired, PointImageDetection, inspect_point_images
 from xdart.gui.tabs.scattering.point_images_editor import PointImagesSettings
+from xrd_tools.integrate.calibration_setup import UNSET
 from xrd_tools.integrate.calibration_seed import (
     DETECTOR_ORIENTATIONS, detector_choices, detector_shape, direct_beam_motion_mismatch, ring_summary,
     rough_arm_record,
@@ -48,6 +49,7 @@ from .fit_windows import (
 
 if TYPE_CHECKING:
     from xrd_tools.core.geometry.camera import DetectorCamera
+    from xrd_tools.integrate.calibration_setup import RawLayout
 
 _LOG = logging.getLogger(__name__)
 
@@ -307,10 +309,17 @@ def _dispatch_job(request, cancelled, publish):
         return fit_calibration(frames, cancelled=cancelled,
                                progress=_staged_progress(publish, _TRANSFER_STAGES), **options)
     if kind == 'save':  # the pyFAI file, then its xrayutilities partner beside it
-        fit, path, angles, *overwrite = arguments
-        return save_calibration_pair(fit, path, validation_angles=angles, cancelled=cancelled,
-                                     progress=_staged_progress(publish, _TRANSFER_STAGES),
-                                     overwrite=overwrite[0] if overwrite else True)
+        from xrd_tools.integrate.calibration_setup import read_calibration_setup
+        fit, path, angles, overwrite, project, mask, raw_layout = arguments
+        saved = save_calibration_pair(fit, path, validation_angles=angles, cancelled=cancelled,
+                                      progress=_staged_progress(publish, _TRANSFER_STAGES),
+                                      overwrite=overwrite, project_root=project, mask=mask, raw_layout=raw_layout)
+        return saved, read_calibration_setup(saved.pyfai_path, project)
+    if kind == 'copy':
+        from xrd_tools.integrate.calibration_setup import read_calibration_setup, save_descriptive_calibration
+        source, path, project, options = arguments
+        saved = save_descriptive_calibration(source, path, project_root=project, cancelled=cancelled, **options)
+        return saved, read_calibration_setup(saved.pyfai_path, project)
     if kind in ('beam_detect', 'distance'):
         from xrd_tools.integrate.direct_beam import calibrate_direct_beam, infer_direct_beam_motion
         from xrd_tools.core.geometry import ImageOrientation
@@ -399,8 +408,8 @@ def fit_summary_text(fit):
 
 
 #: Where a fit's starting zero came from (ArmFitBounds.zero_sources), in the window's words.
-_ZERO_SOURCES = {'typed': 'as typed under 1 · Instrument', 'seed': "the starting geometry's",
-                 'default': '0, none typed'}
+_ZERO_SOURCES = {'typed': 'as typed under 1 · Instrument', 'seed': 'from a calibration seed',
+                 'default': '0, none typed', 'session': 'from the saved session'}
 
 
 def fit_bounds_lines(record):
@@ -427,6 +436,8 @@ def saved_pair_text(saved):
     if saved.xu_path is None:
         return f'Saved {saved.pyfai_path}; {saved.xu_refusal}'
     transfer = saved.xu_transfer
+    if not transfer:
+        return f'Saved {saved.pyfai_path} and its verified xrayutilities file {Path(saved.xu_path).name}'
     return (f"Saved {saved.pyfai_path} and its xrayutilities file {Path(saved.xu_path).name} "
             f"(|Δq| {transfer['stitch_path_max_abs_dq_A^-1']:.2g} Å⁻¹, polarization "
             f"{transfer['polarization_max_relative']:.2g} relative, over every pixel of "
@@ -503,6 +514,20 @@ class CalibrationContext:
                 raise TypeError("a calibration window's starting camera is a DetectorCamera")
 
 
+@dataclass(frozen=True)
+class CalibrationSaveAsDraft:
+    """Page edits offered when the user explicitly starts a descriptive copy."""
+
+    path: str | Path
+    identity: tuple | None = None
+    camera: DetectorCamera | None = None
+    instrument: InstrumentGeometry | None = None
+    source_motors: tuple[tuple[str, str], ...] | None = None
+    raw_layout: RawLayout | None = UNSET
+    mask_path: str | Path | None = UNSET
+    raw_shape: tuple[int, int] | None = None
+
+
 class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     """Retained window. ``calibrationSaved(path, backend)`` adopts a saved pyFAI calibration
     (``backend`` 'multigeometry'); its xrayutilities partner, when one was made, is beside it
@@ -553,6 +578,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._job = None
         self._row_identity = None
         self._close_pending = False
+        self._shutting_down = False
         self._session_open_request = None
         self.orientation_panel = None
         self.instrument_schematic = None
@@ -587,13 +613,23 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._calibrant_source_problem = ''
         self._restoring_fields = False
         self._loaded_calibration_identity = None
+        self._pending_calibration = None
+        self._save_as_draft = None
+        self._linked_copy_defaults = None
+        self._saving_setup = None
+        self._copy_camera = None
         self._loaded_energy = None
         self._beam_pixel_from_geometry = False
         self._saved_setup = None
+        self._saved_camera_recorded = False
+        self._saved_instrument_recorded = False
+        self._zero_estimate_sources = {}
         self._loaded_calibration_kind = None
         self._fit_setup = None
         self._close_after_save = False
         self._finish_after_save = False
+        #: the fit window whose "Save ... and use" started the current finish: its picker parent and refusal surface
+        self._finish_window = None
         self._pending_session_resume = None
         #: The arm the staged frames read: (del, nu), or (2θ, None) for fourc/twoc.
         self._frame_motors = ('del', 'nu')
@@ -656,6 +692,13 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.schematic_button.clicked.connect(self.show_instrument_schematic)
         footer.addWidget(self.orientation_button)
         footer.addWidget(self.schematic_button)
+        self.save_as_button = action('Save calibration as…',
+            'Save edited run defaults under a new calibration name, preserving the fitted geometry. '
+            'Changes that affect the fit need a new fit first.', self)
+        self.save_as_button.clicked.connect(self._save_as)
+        self.save_as_button.setEnabled(False)
+        self.save_as_button.setVisible(context.page == 'Stitch')
+        footer.addWidget(self.save_as_button)
         self.cancel_button = QtWidgets.QPushButton('Cancel operation')
         self.cancel_button.clicked.connect(self._cancel)
         self.cancel_button.setEnabled(False)
@@ -1798,7 +1841,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             # folding Config only refreshes the view; it must not invalidate the unchanged scientific key again.
             self.geometry_editor.zero_edit(circle).editingFinished.connect(
                 lambda: self._render_frames(invalidate_orientation=False))
-            self.geometry_editor.zero_edit(circle).textChanged.connect(self._bounds_edited)
+            self.geometry_editor.zero_edit(circle).textChanged.connect(
+                lambda _text, circle=circle: self._zero_edited(circle))
             self.geometry_editor.axis_box(circle).currentIndexChanged.connect(self._render_frames)
 
     def _diffractometer_title(self, *_args):
@@ -1826,8 +1870,9 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         from .orientation_views import action
         self.quick_card = SectionCard('Quick calibration')
         tip = ('Fit direct-beam distance (2 · Rough geometry), Read metadata (3 · Calibrant scan), then Refine '
-               'automatically from the rough geometry (4 · Calibrate and fit), one after another. It stops at the '
-               'first problem and shows that step; inspect the fit and save it by hand.')
+               'automatically from the rough geometry (4 · Calibrate and fit), one after another. With no calibrant '
+               'scan it ends after the direct-beam fit. It stops at the first problem and shows that step; inspect '
+               'the fit, then save it from its window.')
         self.quick_card.setToolTip(tip)
         self.quick_card.title.setToolTip(tip)
         self.quick_card.status.setToolTip('The step Quick calibration is on, where it stopped, or that it finished.')
@@ -2564,11 +2609,14 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     _QUICK_METADATA_STALE = "Reading the calibrant scan's metadata changed the instrument. "
     _QUICK_CANCELLED = 'Cancelled; the steps completed before it are kept.'
     _QUICK_NO_FRAMES = 'the calibrant scan lists no frames (3 · Calibrant scan).'
+    _QUICK_BEAM_NO_ENERGY = ('with no calibrant scan the direct-beam geometry is the calibration, and it needs an '
+                             'energy: type Energy (keV) in 3 · Calibrant scan')
     _QUICK_TIP = ('Fits the direct-beam scan, reads the calibrant scan\'s metadata, then refines automatically from the '
-                  'rough geometry. Starting Quick selects Direct-beam scan in the shared Rough geometry setting; '
+                  'rough geometry. With no calibrant scan it ends after the direct-beam fit, whose window saves that '
+                  'geometry. Starting Quick selects Direct-beam scan in the shared Rough geometry setting; '
                   'every other setting is the same as the tabs. It stops at the '
                   'first problem and changes no camera, motor sense or zero. A resumable session is recorded; '
-                  'geometry is exported only with Save geometry and use.')
+                  'geometry is exported only with a fit window\'s Save ... and use.')
 
     #: The freedom every fit keeps about its estimates (maintainer, 2026-09-29), with defaults.
     _BOUND_DEFAULTS = {'zero_freedom': '2', 'mount_freedom': '2', 'displacement_limit': '0.05',
@@ -2608,6 +2656,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             'calibration_threshold': asdict(self._threshold_state),
             'point_images': self.point_images.document(),
             'loaded_calibration': self._loaded_calibration_identity,
+            'zero_estimate_sources': dict(self._zero_estimate_sources),
             'loaded_energy': self._loaded_energy,
             'beam_pixel_from_geometry': self._beam_pixel_from_geometry,
         }
@@ -2621,9 +2670,12 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if not isinstance(values, dict):
             return
         loaded = values.get('loaded_calibration')
+        previous_link = self._loaded_calibration_identity
         self._loaded_calibration_identity = (tuple(loaded) if isinstance(loaded, (list, tuple))
-                                            and len(loaded) == 3 and all(isinstance(v, str) for v in loaded)
-                                            else None)
+            and len(loaded) >= 3 and isinstance(loaded[0], str)
+            and all(v is None or isinstance(v, str) for v in loaded) else None)
+        if self._loaded_calibration_identity != previous_link:
+            self._saved_setup = None
         self._beam_pixel_from_geometry = values.get('beam_pixel_from_geometry') is True
         self._loaded_energy = None
         energy = values.get('loaded_energy')
@@ -2698,31 +2750,79 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._sync_raw_layout()
         # after the del/nu fields an older file names its arm with: its normal-incidence zero
         self.geometry_editor.set_value(migrated_instrument(self.geometry_editor.value(), values))
+        sources = values.get('zero_estimate_sources')
+        if sources is None and self._loaded_calibration_identity is not None:
+            sources = self._instrument_zero_sources(self.geometry_editor.value(), 'session')
+        self._set_zero_estimate_sources(sources)
         self._sync_arm_model()
         self._pending_source_details = ''
         self._beam_probe_timer.start()
 
-    def load_calibration(self, path):
-        """Link the selected committed geometry to these shared controls, preserving same-file drafts.
+    def set_save_as_draft(self, provider):
+        """Read the host page's effective edits only on an explicit Save As."""
+        self._save_as_draft = provider
 
-        Staged frames and their saved session remain available; changing geometry
-        invalidates derived fits rather than presenting the imported file as a fit.
-        """
+    @staticmethod
+    def _linked_identity(setup):
+        # Keep the path first for existing session and close/discard consumers.
+        return (str(setup.path), *setup.identity)
+
+    def retire_linked_calibration(self):
+        """Drop a queued host selection while leaving the current editor session in place."""
+        self._pending_calibration = None
+
+    def _set_saved_setup_authority(self, setup):
+        # A pre-frame file records a turn but no camera: its seed camera is this window's own (calibration_seed).
+        self._saved_camera_recorded = not setup.preframe and (
+            setup.camera is not None or setup.native_orientation is not None)
+        self._saved_instrument_recorded = setup.instrument is not None
+
+    @staticmethod
+    def _displayed_instrument(instrument):
+        zeros = tuple((circle, float(f'{zero:.12g}')) for circle, zero in instrument.zeros)
+        return replace(instrument, zeros=zeros)
+
+    def load_calibration(self, path, *, setup=None):
+        """Link shared setup facts while retaining same-file drafts and staged frames."""
         from xrd_tools.integrate.calibration_seed import calibration_file_identity, calibration_seed_inputs
-        if self.active() or not path:
+        from xrd_tools.integrate.calibration_setup import read_calibration_setup
+        if not path:
+            self.retire_linked_calibration()
+            self.save_as_button.setEnabled(False)
             return
+        if self.active():
+            self._pending_calibration = (path, setup)
+            return
+        self.retire_linked_calibration()
         path = Path(path).expanduser()
         if not path.is_absolute():
             path = self.project_root / path
         try:
-            identity = calibration_file_identity(path)
-            if identity == self._loaded_calibration_identity:
-                if self._saved_setup is None:
-                    seed = calibration_seed_inputs(path, fallback_instrument=self.geometry_editor.value())
-                    self._saved_setup = (seed['instrument'], seed['camera'], seed['detector'], str(seed['orientation']))
-                    self._loaded_calibration_kind = seed['calibration_kind']
+            setup = setup or read_calibration_setup(path, self.project_root)
+            if setup.path != path.resolve() or setup.project_root != self.project_root or setup.purpose != 'native':
+                raise ValueError('the selected calibration changed; select it again')
+            identity = self._linked_identity(setup)
+            same_file = identity == self._loaded_calibration_identity
+            if not same_file and self._loaded_calibration_identity and len(self._loaded_calibration_identity) == 3:
+                # Older editor sessions store a primary and primary-provenance digest only.
+                same_file = self._loaded_calibration_identity == calibration_file_identity(path)
+            if same_file and self._saved_setup is not None:
+                self._loaded_calibration_identity = identity
+                self._recover_session_zero_sources()
+                self._sync_job_buttons()
                 return
-            seed = calibration_seed_inputs(path, fallback_instrument=self.geometry_editor.value())
+            seed = calibration_seed_inputs(path, fallback_instrument=self.geometry_editor.value(),
+                                           fallback_camera=self.camera.value(), setup=setup)
+            if same_file:
+                self._loaded_calibration_identity = identity
+                self._saved_setup = (self._displayed_instrument(seed['instrument']), seed['camera'],
+                                     seed['detector'], str(seed['orientation']))
+                self._set_saved_setup_authority(setup)
+                self._recover_session_zero_sources()
+                self._linked_copy_defaults = self._copy_defaults()
+                self._loaded_calibration_kind = seed['calibration_kind']
+                self._sync_job_buttons()
+                return
         except (OSError, ValueError, TypeError, KeyError, NotImplementedError) as error:
             self.status.setText(f'Cannot load calibration {path.name}: {error}')
             return
@@ -2738,18 +2838,27 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             rough_distance=f"{seed['distance_m'] * 1000:.12g}",
             beam_pixel=', '.join(f'{v:.12g}' for v in seed['beam_px']),
             rough_mount=', '.join(f'{v:.12g}' for v in seed['mount_deg']),
-            refine_seed_path=identity[0])
+            refine_seed_path=str(setup.path))
         values.update(instrument_geometry=seed['instrument'].to_record(), camera=list(seed['camera'].to_xu()),
-                      loaded_calibration=identity, loaded_energy=seed['energy_record'], beam_pixel_from_geometry=True)
+                      zero_estimate_sources=self._instrument_zero_sources(seed['instrument'], 'seed'),
+                      loaded_calibration=identity,
+                      loaded_energy=seed['energy_record'], beam_pixel_from_geometry=True)
         values['choices'].update(rough_mode={'data': 'manual'}, refine_seed={'data': 'file'})
         self.apply_settings(values)
         self._prediction = None
         self._forget_rings()
         self._saved_setup = self._setup_state()
+        self._set_saved_setup_authority(setup)
+        self._linked_copy_defaults = self._copy_defaults()
         self._loaded_calibration_kind = seed['calibration_kind']
+        self._sync_job_buttons()
         self.setWindowTitle(f'{self.context.page} calibration · {path.name}')
-        self.setToolTip(f'Loaded calibration: {identity[0]}. The file is the refinement seed; edits are inputs for a new fit.')
-        self.status.setText(f'Loaded calibration: {path.name}. Calibrant source and fitting preferences retained.')
+        self.setToolTip(f'Loaded calibration: {setup.path}. The file is the refinement seed; edits are inputs for a new fit.')
+        text = f'Loaded calibration: {path.name}. Calibrant source and fitting preferences retained.'
+        if setup.warning:
+            text += f' {setup.warning}'
+        self.status.setText(text)
+        self.status.setToolTip(text)
 
     def _zeros(self):
         """The Diffractometer panel's motor zeros by arm circle ('del', 'nu'); a malformed box is
@@ -2758,6 +2867,44 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if malformed:
             raise ValueError(f"type {malformed[0]}'s motor zero as a number of degrees, or leave it blank")
         return self.geometry_editor.value().arm_zeros()
+
+    @staticmethod
+    def _instrument_zero_sources(instrument, source):
+        return {circle: (zero, source) for circle, zero in instrument.zeros}
+
+    def _set_zero_estimate_sources(self, records):
+        sources = {}
+        for circle, record in (records.items() if isinstance(records, dict) else ()):
+            if (circle not in ('del', 'nu', 'tth') or not isinstance(record, (list, tuple))
+                    or len(record) != 2 or type(record[0]) not in (float, int)
+                    or record[1] not in ('seed', 'default', 'session')):
+                continue
+            try:
+                # Match the value displayed by the shared Instrument editor.
+                value = float(f'{record[0]:.12g}')
+            except OverflowError:
+                continue
+            if math.isfinite(value):
+                sources[circle] = (value, record[1])
+        self._zero_estimate_sources = sources
+        self._bounds_edited()
+
+    def _recover_session_zero_sources(self):
+        if self._saved_setup is None or not any(
+                source == 'session' for _, source in self._zero_estimate_sources.values()):
+            return
+        # An older session stored the controls without their origins. Only a verified
+        # link can tell us which restored estimates still match the calibration.
+        saved = dict(self._saved_setup[0].zeros)
+        self._set_zero_estimate_sources({
+            circle: (value, 'seed' if source == 'session' else source)
+            for circle, (value, source) in self._zero_estimate_sources.items()
+            if source != 'session' or saved.get(circle) == value
+        })
+
+    def _zero_edited(self, circle):
+        self._zero_estimate_sources.pop(circle, None)
+        self._bounds_edited()
 
     def _bounds(self):
         """The fits' estimates and freedom: each moving circle's zero from the Diffractometer panel
@@ -2771,6 +2918,13 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             except ValueError:
                 raise ValueError(f'type {label} as a positive number') from None
         zeros = self._zeros()
+        instrument = self.geometry_editor.value()
+        roles = instrument.as_psic()
+        sources = {}
+        for circle, (value, source) in self._zero_estimate_sources.items():
+            role = roles.get(circle, circle)
+            if instrument.zero(circle) == value and zeros.get(role) == value:
+                sources[role] = source
         try:
             mount = tuple(float(v) for v in (self._text('rough_mount') or '0, 0').split(','))
         except ValueError:
@@ -2778,7 +2932,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if len(mount) != 2:
             raise ValueError('type the mount tilt and roll as two numbers, e.g. 0, 0')
         try:
-            return ArmFitBounds(zeros_deg=zeros, mount_deg=mount,
+            return ArmFitBounds(zeros_deg=zeros, zero_sources=sources, mount_deg=mount,
                                 zero_freedom_deg=values['zero_freedom'], mount_freedom_deg=values['mount_freedom'],
                                 sample_offset_mm=values['displacement_limit'],
                                 distance_fraction=values['distance_freedom'] / 100)
@@ -2845,11 +2999,12 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                    if beam is not None else None)
         setup = self.settings()
         if validate_only:
-            # Size only: committed identities have a path and two 64-character hashes. These placeholders
-            # are never adopted or written; the post-save session records the actual committed identity.
+            # Size only: a complete native pair can contribute four digests. The saved session
+            # uses the actual identity after publication.
             # Before the picker, omit the old identity: a shorter new path may fit where it did not.
+            path = str(selected_path)
             setup['loaded_calibration'] = (None if selected_path is None else
-                                          (str(selected_path), '0' * 64, '0' * 64))
+                                          (path, str(self.project_root), path, 'native', *('0' * 64,) * 4))
         resume = CalibrationSessionResume(setup, self.fit,
             self._fit_source if self.fit is not None else None, beam, context)
         arm = self._frame_motors if self.frames else self.geometry_editor.value().stitch_arm()
@@ -2871,10 +3026,19 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._show_threshold()
         bounds = ArmFitBounds.from_record(policy['bounds'])
         geometry, zeros = self.geometry_editor.value(), dict(bounds.zeros_deg)
+        sources = dict(bounds.zero_sources)
+        restored_sources = {}
+        previous_sources = self._zero_estimate_sources.copy()
         for role, motor in zip(('del', 'nu'), geometry.stitch_arm()):
             if motor is not None:  # the arm's circles: psic's own, or a single arm's 2θ
                 circle = role if geometry.geometry == 'psic' else 'tth'
                 self.geometry_editor.zero_edit(circle).setText('' if role not in zeros else f'{zeros[role]:.12g}')
+                if role in zeros:
+                    value, source = previous_sources.get(circle, (None, None))
+                    source = sources.get(role, source if value == zeros[role] else None)
+                    if source is not None:
+                        restored_sources[circle] = (zeros[role], source)
+        self._set_zero_estimate_sources(restored_sources)
         self._set_field_text('zero_freedom', f'{bounds.zero_freedom_deg:g}')
         self._set_field_text('mount_freedom', f'{bounds.mount_freedom_deg:g}')
         self._set_field_text('displacement_limit', f'{bounds.sample_offset_mm:g}')
@@ -2904,9 +3068,10 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self.bounds_note.setText('Fit bounds: a value above is not a number; Fit and Refine say which.')
             return
         geometry = self.geometry_editor.value()
-        zeros = geometry.arm_zeros()
+        zeros, sources = dict(bounds.zeros_deg), dict(bounds.zero_sources)
         moving = [circle for circle, motor in zip(('del', 'nu'), geometry.stitch_arm()) if motor]
-        parts = [f'{circle} zero {zeros[circle]:g}°' for circle in moving if circle in zeros]
+        parts = [f"{circle} zero {zeros[circle]:g}° {_ZERO_SOURCES[sources.get(circle, 'typed')]}"
+                 for circle in moving if circle in zeros]
         untyped = [circle for circle in moving if circle not in zeros]
         if untyped:
             parts.append(f"{' and '.join(untyped)} zero{'s' if len(untyped) > 1 else ''} 0° (none typed; a Refine "
@@ -3012,7 +3177,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _save_refused(self, message, *, geometry_saved=False):
         """A "Save geometry and use" that was refused or failed, said on the fit window its click came from as well
         as on this window's status line beneath it (C-7)."""
-        window = self._calibration_fit_window
+        window = self._finish_window or self._calibration_fit_window
         if window is not None and window.isVisible():
             window.show_save_refusal(message, geometry_saved=geometry_saved)
 
@@ -3373,25 +3538,242 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                     raise ValueError('The fit changed while choosing a file. Review it before saving.')
                 if self._finish_after_save and self._save_session(validate_only=True, selected_path=selected) is None:
                     raise ValueError('Record a valid calibration session before closing.')
-                self._saving = fit
-                self._start('save', (fit, selected, pair_validation_angles(fit, scan_angles=self._scan_angles(fit))))
+                self._start_save(fit, selected, pair_validation_angles(fit, scan_angles=self._scan_angles(fit)))
                 return True
         return self._guard(go, refused=self._save_refused if self._finish_after_save else None)
 
+    def _capture_authoring_mask(self):
+        from xrd_tools.integrate.calibration_setup import capture_setup_mask
+        path = self._text('mask')
+        return capture_setup_mask(path, self.project_root) if path else None
+
+    def _start_save(self, fit, selected, angles, *, overwrite=True, mask=UNSET, raw_layout=None, saved_setup=None):
+        if mask is UNSET:
+            mask = self._capture_authoring_mask()
+        self._saving = fit
+        self._saving_setup = saved_setup or self._setup_state()
+        self._start('save', (fit, selected, angles, overwrite, self.project_root, mask, raw_layout))
+
+    def _copy_defaults(self):
+        return self._text('mask'), self._text('dtype'), self._text('header')
+
+    def _copy_defaults_conflict(self, draft, current, baseline):
+        """Compare edits in either surface without mistaking equivalent spellings for conflicts."""
+        from xrd_tools.integrate.calibration_setup import RawLayout
+
+        mask, dtype, header = current
+        old_mask, old_dtype, old_header = baseline
+        if draft.mask_path is not UNSET and mask != old_mask:
+            def locator(value):
+                return Path(os.path.normpath(self.project_root / os.path.expanduser(value))) if value else None
+
+            if locator(mask) not in (locator(old_mask), locator(draft.mask_path)):
+                return True
+        if draft.raw_layout is UNSET or (dtype, header) == (old_dtype, old_header):
+            return False
+        try:
+            layout = RawLayout(dtype, int(header))
+            if layout == draft.raw_layout:
+                return False
+            return layout != RawLayout(old_dtype, int(old_header))
+        except ValueError:
+            # An invalid dialog edit still needs consent to discard it in favor of the page's value.
+            return True
+
+    def _copy_conflict_choice(self):
+        """Use the normal unsaved-setup choices before replacing overlapping edits."""
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle('Unsaved calibration setup')
+        box.setText('This window and the page contain different edits to the same calibration controls.')
+        discard = box.addButton('Discard setup changes', QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        discard.setToolTip('Use the page’s edits for the overlapping controls. Keep the calibrant source and other inputs.')
+        cancel = box.addButton('Cancel', QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        cancel.setToolTip('Keep these edits and leave the selected calibration in use.')
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is discard
+
+    def _native_copy_choice(self, reason):
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle('Save native calibration only?')
+        box.setText(reason)
+        box.setInformativeText('The copy can be used by pyFAI. It will have no xrayutilities partner.')
+        save = box.addButton('Save native only', QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        save.setToolTip('Save a new pyFAI file and keep all original calibration files.')
+        cancel = box.addButton('Cancel', QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        cancel.setToolTip('Keep the original selection and write no calibration.')
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is save
+
+    def _save_as(self):
+        """Copy application defaults, or keep geometry edits for the existing fit route."""
+        from xrd_tools.core.geometry.camera import stitch_orientation
+        from xrd_tools.integrate.calibration_setup import RawLayout, capture_setup_mask, read_calibration_setup
+
+        def go():
+            if self.active():
+                raise ValueError(self._BUSY_WAIT)
+            draft = self._save_as_draft() if self._save_as_draft is not None else None
+            if draft is None and self._loaded_calibration_identity is not None:
+                draft = CalibrationSaveAsDraft(self._loaded_calibration_identity[0])
+            if draft is None:
+                raise ValueError('Select a calibration to save a descriptive copy.')
+            setup = read_calibration_setup(draft.path, self.project_root)
+            if draft.identity is not None and setup.identity != draft.identity:
+                raise ValueError('The selected calibration changed. Reload it before saving a copy.')
+            identity = self._linked_identity(setup)
+            if identity != self._loaded_calibration_identity or self._saved_setup is None:
+                self.load_calibration(setup.path, setup=setup)
+            if identity != self._loaded_calibration_identity or self._saved_setup is None:
+                raise ValueError('Load the page’s calibration before saving a copy.')
+            base_instrument, base_camera, detector, index = self._saved_setup
+            current_instrument, current_camera, current_detector, current_index = self._setup_state()
+            effective_camera = draft.camera or current_camera
+            effective_instrument = draft.instrument or current_instrument
+            defaults = self._copy_defaults()
+            baseline = self._linked_copy_defaults or defaults
+            if ((draft.camera is not None and current_camera not in (base_camera, draft.camera))
+                    or (draft.instrument is not None
+                        and current_instrument not in (base_instrument, draft.instrument))
+                    or self._copy_defaults_conflict(draft, defaults, baseline)):
+                if not self._copy_conflict_choice():
+                    return
+            orientation = setup.native_orientation
+            camera_changed = ((stitch_orientation(effective_camera) != orientation) if orientation is not None
+                              else effective_camera != base_camera)
+            instrument_changed = replace(effective_instrument, motors=base_instrument.motors) != base_instrument
+            frame_changed = (draft.raw_shape is not None and setup.detector is not None
+                             and draft.raw_shape != setup.detector.raw_shape)
+            if camera_changed or instrument_changed or frame_changed or (detector, index) != (current_detector, current_index):
+                self.camera.set_value(effective_camera)
+                self.set_instrument(effective_instrument)
+                if frame_changed:
+                    self.raw_layout.setCurrentIndex(self.raw_layout.findData('manual'))
+                    self._set_field_text('shape', ', '.join(map(str, draft.raw_shape)))
+                self.refine_seed.setCurrentIndex(self.refine_seed.findData('rough'))
+                self.status.setText('Fit the changed setup before saving a new calibration. '
+                                    'Refine can start from matching rough geometry.')
+                return
+
+            mask, dtype, header = defaults
+            old_mask, old_dtype, old_header = baseline
+            mask_path = draft.mask_path
+            if mask_path is UNSET and mask != old_mask:
+                mask_path = mask or None
+            if mask_path is not UNSET and mask_path:
+                mask_path = capture_setup_mask(mask_path, self.project_root)
+            raw_layout = draft.raw_layout
+            if raw_layout is UNSET and (dtype, header) != (old_dtype, old_header):
+                raw_layout = RawLayout(dtype, int(header))
+            # A legacy fit can lack a complete instrument record. A mask or RAW edit cannot
+            # establish geometry that was never recorded.
+            instrument = effective_instrument if effective_instrument != base_instrument else None
+            native_only = False
+            if setup.partner_problem:
+                native_only = self._native_copy_choice(setup.partner_problem)
+                if not native_only:
+                    return
+            selected = self._save_path(new_only=True)
+            if selected is None:
+                return
+            if self.active() or self._loaded_calibration_identity != identity:
+                raise ValueError('The selected calibration changed while choosing the destination.')
+            self._saving_setup = self._setup_state()
+            self._copy_camera = effective_camera
+            self._start('copy', (setup.path, selected, self.project_root,
+                dict(expected_identity=setup.identity, instrument=instrument, source_motors=draft.source_motors,
+                     raw_layout=raw_layout, mask_path=mask_path, native_only=native_only)))
+        self._guard(go)
+
+    def _adopt_saved_setup(self, saved, setup, kind):
+        """Project the committed bytes, rather than fields that can change during publication."""
+        self._loaded_calibration_identity = self._linked_identity(setup)
+        self._loaded_calibration_kind = setup.provenance.get('calibration_kind')
+        if kind == 'save' and self._saving is self.fit and self._loaded_calibration_kind != 'direct_beam_not_ring_fitted':
+            self._saved_ring_fit = self.fit
+        self.saved_source_motors = dict(setup.source_motors)
+        self.saved_instrument_geometry = setup.instrument.to_record() if setup.instrument is not None else None
+        orientation = setup.native_orientation
+        self.saved_image_rotation = orientation.rotation if orientation is not None else 0
+        self.saved_image_flip = orientation.flip_horizontal if orientation is not None else False
+        self.saved_mask = str(setup.mask.path) if setup.mask is not None and not setup.mask.problem else ''
+        self._saved_setup = self._saving_setup
+        self._set_saved_setup_authority(setup)
+        if kind == 'save' and setup.instrument is not None and self._setup_state() == self._saving_setup:
+            # A fit may move the instrument zeros from the seed controls. Accept its own
+            # projection before the host applies it, without invalidating the fit just saved.
+            with QtCore.QSignalBlocker(self.geometry_editor):
+                self.set_instrument(setup.instrument)
+            self._saved_setup = self._setup_state()
+            if self.fit is not None and self._saved_ring_fit is self.fit:
+                self._fit_instrument = self.geometry_editor.value().to_record()
+                self._fit_setup = self._saved_setup
+            self._sync_arm_model()
+        if kind == 'copy':
+            self._set_field_text('refine_seed_path', str(setup.path))
+            instrument, camera, detector, index = self._saving_setup
+            adopted_instrument = setup.instrument or instrument
+            if self.geometry_editor.value() == instrument:
+                self.set_instrument(adopted_instrument)
+            if self.camera.value() == camera:
+                self.camera.set_value(self._copy_camera)
+            self._saved_setup = (self._displayed_instrument(adopted_instrument), self._copy_camera, detector, index)
+        if setup.instrument is not None:
+            self._set_zero_estimate_sources(self._instrument_zero_sources(setup.instrument, 'seed'))
+        self._linked_copy_defaults = self._copy_defaults()
+        from xdart.utils.browse import remember_browse_path
+        remember_browse_path(Path(saved.pyfai_path))
+        self.fit_summary.appendPlainText('\n' + saved_pair_text(saved))
+
     def _save_and_close(self):
         """Finish through the existing pair writer; only a successful session and handoff close the windows."""
-        if self.active():  # said, never silent (C-7)
-            self.status.setText(self._BUSY_WAIT)
-            self._save_refused(self._BUSY_WAIT)
+        self._finish(self._calibration_fit_window, self._save)
+
+    def _save_rough_and_close(self):
+        """The direct-beam fit window's finish (maintainer, 2026-11-30: a Quick calibration without a calibrant scan
+        saves its direct-beam geometry and closes, as one with a calibrant scan does): Save as calibration…'s pair,
+        then the same session and handoff before the windows close."""
+        if self.rough_mode.currentData() != 'scan':
+            self._finish(self._direct_beam_fit_window, None)
+        else:
+            self._finish(self._direct_beam_fit_window, self._save_rough)
+
+    _NOT_THE_BEAM_FIT = 'This saves the direct-beam fit: choose "Direct-beam scan" in 2 · Rough geometry.'
+
+    def _finish(self, window, save):
+        """A fit window's "Save ... and use": its picker and refusals stay on ``window``; ``save`` returns True once
+        the writer started. Every other outcome clears the finish, so a later plain save never closes the window."""
+        self._finish_window = window
+        refusal = (self._BUSY_WAIT if self.active() else self._NOT_THE_BEAM_FIT if save is None else None)
+        if refusal is not None:  # said, never silent (C-7)
+            self.status.setText(refusal)
+            self._save_refused(refusal)
             return
         self._finish_after_save = True
-        if not self._save():  # Cancel in the picker, or a refusal before starting the writer
+        if not save():  # Cancel in the picker, or a refusal before starting the writer
             self._finish_after_save = False
 
     def _setup_state(self):
         """The instrument/detector setup that changes the meaning of a saved calibration."""
         return (self.geometry_editor.value(), self.camera.value(),
                 self._text('beam_detector'), self._text('beam_orientation'))
+
+    def _has_unsaved_setup(self):
+        if self._saved_setup is None:
+            return False
+        instrument, camera, detector, index = self._setup_state()
+        saved_instrument, saved_camera, saved_detector, saved_index = self._saved_setup
+        if not self._saved_instrument_recorded:
+            # A sparse fit can seed the local detector zero boxes without recording an
+            # Instrument setup. These estimates are inputs to a future fit.
+            def without_arm_zeros(value):
+                return replace(value, zeros=tuple((circle, zero) for circle, zero in value.zeros
+                                                  if value.role(circle) != 'detector'))
+            instrument = without_arm_zeros(instrument)
+            saved_instrument = without_arm_zeros(saved_instrument)
+        return ((instrument, detector, index) != (saved_instrument, saved_detector, saved_index)
+                or (self._saved_camera_recorded and camera != saved_camera))
 
     def _setup_edited(self, *_args):
         if self.fit is not None and self._fit_setup is not None and self._setup_state() != self._fit_setup:
@@ -3432,7 +3814,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             folder.mkdir(parents=True, exist_ok=True)  # Qt opens a Save panel whose start folder is missing elsewhere
             suggested = self._default_name(beam, folder=folder)
             offered = str(suggested)
-        window = self._calibration_fit_window
+        window = self._finish_window or self._calibration_fit_window
         parent = window if self._finish_after_save and window is not None and window.isVisible() else self
         picks = file_dialogs.browse(parent, 'Save calibrated geometry', save=True, file_filter='JSON (*.json)',
                                     current=str(suggested), fallback=str(self.project_root),
@@ -3458,23 +3840,39 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return selected
 
     def _save_rough(self):
-        """Save step 1's geometry as the calibration pair, without a ring fit."""
+        """Save step 1's geometry as the calibration pair, without a ring fit; True once the writer started. A
+        finish (the direct-beam fit window's) first checks that its session can be recorded, as Save does."""
+        from xrd_tools.integrate.calibration_setup import RawLayout
+
         def go():
             if self._owner.busy:  # before the file dialog: _start would drop the save once a name is chosen
                 raise ValueError(self._BUSY_WAIT)
             self._render_direct_beam_advice()  # what is saved is the arm the advice is about
             fit = self._rough_fit()
+            if self._finish_after_save and self._save_session(validate_only=True) is None:
+                raise ValueError('Record a valid calibration session before closing.')
+            mask = self._capture_authoring_mask()
+            raw_layout = (RawLayout(self._text('dtype'), int(self._text('header')))
+                          if self.raw_layout.currentData() == 'manual' else None)
+            saved_setup = self._setup_state()
+            beam_fit = self._distance_result
             selected = self._save_path(beam=self.rough_mode.currentData() == 'scan')
             if selected is not None:
+                if self.active():
+                    raise ValueError(self._BUSY_WAIT)
+                if self._distance_result is not beam_fit:
+                    raise ValueError('The direct-beam fit changed while choosing a file. Review it before saving.')
+                if self._finish_after_save and self._save_session(validate_only=True, selected_path=selected) is None:
+                    raise ValueError('Record a valid calibration session before closing.')
                 angles = self._scan_angles(fit)
                 if self.rough_mode.currentData() == 'scan' and self._distance_result is not None:
                     role = self._beam_role()
                     angles += [(angle, 0.) if role == 'del' else (0., angle)
                                for angle in self._distance_result.angles_deg.tolist()]
-                self._saving = fit
-                self._start('save', (fit, selected, pair_validation_angles(
-                    fit, scan_angles=angles)))
-        self._guard(go)
+                self._start_save(fit, selected, pair_validation_angles(fit, scan_angles=angles),
+                                 mask=mask, raw_layout=raw_layout, saved_setup=saved_setup)
+                return True
+        return self._guard(go, refused=self._save_refused if self._finish_after_save else None)
 
     def _rough_fit(self):
         """Step 1's geometry as a calibration the save job takes; its provenance says it is a
@@ -3713,13 +4111,15 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             return
         self._render_direct_beam_advice()  # about the controls as they are now
         if self._direct_beam_fit_window is None:
-            self._direct_beam_fit_window = DirectBeamFitWindow(self)
+            self._direct_beam_fit_window = DirectBeamFitWindow(self, page=self.context.page)
+            self._direct_beam_fit_window.saveRequested.connect(self._save_rough_and_close)
         self._direct_beam_fit_window.show_result(self._distance_result, self._distance_energy_eV,
                                                  self._distance_held, self._distance_warning)
         if show:
             self._direct_beam_fit_window.show()
             self._direct_beam_fit_window.raise_()
         self.show_fit_button.setEnabled(True)
+        self._sync_job_buttons()  # its save follows the fit and the worker
 
     def _direct_beam_motion_warning(self):
         """What disagrees, and the mounting to try, when step 1's geometry moves the direct beam another way than
@@ -3962,6 +4362,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self.apply_settings(resume.setup)
             if policy is not None:
                 self._apply_fit_policy(policy)
+            self._recover_session_zero_sources()
             self._prediction = None
             self._render_frames()
             self.status.setText('Restoring calibration inputs and checking source metadata…')
@@ -4038,11 +4439,18 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 button.setEnabled(not self._owner.busy)
         if hasattr(self, 'save_button'):  # it saves the adopted fit: enabled with one, as adoption sets it
             self.save_button.setEnabled(self.fit is not None and not self._owner.busy)
+        if hasattr(self, 'save_as_button'):
+            self.save_as_button.setEnabled(self._loaded_calibration_identity is not None and not self.active())
         if self._calibration_fit_window is not None:
             enabled = self.fit is not None and not self.active()
             self._calibration_fit_window.set_save_enabled(enabled,
                 '' if enabled else 'Wait for the current operation to finish.' if self.active()
                 else 'Fit or refine the current inputs before saving.')
+        if self._direct_beam_fit_window is not None:  # a stale fit is refused on the click, with its reason
+            enabled = self._distance_result is not None and not self.active()
+            self._direct_beam_fit_window.set_save_enabled(enabled,
+                '' if enabled else 'Wait for the current operation to finish.' if self.active()
+                else 'Fit the direct-beam scan before saving.')
 
     def _sync_quick_button(self):
         """Every start and end of a job comes here: the Quick button and the job buttons follow it."""
@@ -4134,6 +4542,17 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             if not self._distance_fresh():
                 self._quick_stop(1, self._STALE_DISTANCE)
                 return
+            if not self._text('source'):  # no calibrant scan: the direct-beam fit is the calibration
+                try:
+                    wavelength = self._rough_wavelength_A()
+                except ValueError as error:
+                    self._quick_stop(2, str(error))
+                    return
+                if wavelength is None:  # 3 · Calibrant scan holds the Energy field
+                    self._quick_stop(2, self._QUICK_BEAM_NO_ENERGY)
+                    return
+                self._quick_done_direct_beam()
+                return
         elif kind == 'enumerate':
             if not self._calibrant_source_ready() or not self._calibrant_frame_count:
                 self._quick_stop(2, self._QUICK_NO_FRAMES)
@@ -4179,6 +4598,17 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._show_tab('calibrate')
         self.status.setText(calibration_fit_text(self.fit, 'refine'))
         self.quick_card.set_readiness(True, 'Done: refined from the rough geometry; inspect the fit, then save it')
+
+    def _quick_done_direct_beam(self):
+        """Done with no calibrant scan (maintainer, 2026-11-30): the direct-beam fit's window, raised, saves that
+        geometry and uses it in the page, as the ring fit's window does after a calibrant scan."""
+        self._quick_clear()
+        self._show_tab('rough')
+        self._show_direct_beam_fit()
+        self.status.setText(direct_beam_fit_text(self._distance_result, self._distance_energy_eV,
+                                                 self._distance_held, self._distance_warning))
+        self.quick_card.set_readiness(True, 'Done: direct-beam fit, no calibrant scan; inspect it, then save it '
+                                            'from the Direct-beam fit window')
 
     def _quick_progress(self):
         name, _ = self._QUICK_STEPS[self._quick_stage]
@@ -4356,26 +4786,13 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                     if preview_adopted:
                         window.show_preview(result)  # its status line is the preview's own summary
                     self._preview_key = None
-                elif kind == 'save':  # the ring fit, or the direct-beam geometry (_save_rough)
+                elif kind in ('save', 'copy'):
+                    result, setup = result
                     finish, self._finish_after_save = self._finish_after_save, False
                     if self._close_after_save:
                         from xrd_tools.integrate.stitch_calibration import paired_xu_calibration
                         paired_xu_calibration(result.pyfai_path)
-                    from xrd_tools.integrate.calibration_seed import calibration_file_identity
-                    self._loaded_calibration_identity = calibration_file_identity(result.pyfai_path)
-                    provenance = self._saving.asset['provenance']
-                    if self._saving is self.fit and provenance.get('calibration_kind') != 'direct_beam_not_ring_fitted':
-                        self._saved_ring_fit = self.fit
-                    self.saved_source_motors = provenance['source_motors']
-                    self.saved_instrument_geometry = provenance.get('instrument_geometry')
-                    self.saved_image_rotation = provenance['image_rotation']
-                    self.saved_image_flip = provenance.get('image_flip', False)
-                    self.saved_mask = self._text('mask')  # becomes Stitch's Mask File when set
-                    self._saved_setup = self._setup_state()
-                    self._loaded_calibration_kind = provenance.get('calibration_kind')
-                    from xdart.utils.browse import remember_browse_path
-                    remember_browse_path(Path(result.pyfai_path))
-                    self.fit_summary.appendPlainText('\n' + saved_pair_text(result))
+                    self._adopt_saved_setup(result, setup, kind)
                 elif kind == 'distance':
                     result, self._distance_energy_eV, self._distance_held = result
                     self._distance_result, self._distance_key = result, self._distance_pending_key
@@ -4396,7 +4813,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                     pending = [frame for frame in self.frames if not frame.complete]
                     self.status.setText(f'Frame {result.index} saved. ' + (
                         'Next: Calibrate selected frame…' if pending else 'All frames calibrated: fit them below, then save.'))
-                elif kind == 'save':  # a direct-beam geometry saved against its scan's motion still says so
+                elif kind in ('save', 'copy'):  # publish one saved-file adoption
                     if finish and self._save_session() is None:
                         raise ValueError('Record a valid calibration session before closing.')
                     advice = (self._distance_warning
@@ -4462,6 +4879,9 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 self._tab_readiness()
         elif self._beam_detection is None and not self._close_pending:
             self._beam_probe_timer.start()
+        if self._pending_calibration is not None and not self._close_pending:
+            path, setup = self._pending_calibration
+            self.load_calibration(path, setup=setup)
         if self._pending_source_details is not None and not self._close_pending:
             prefix, self._pending_source_details = self._pending_source_details, None
             self._source_details(prefix)
@@ -4482,9 +4902,9 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             page.setEnabled(enabled or key == 'orientation')
 
     def closeEvent(self, event):
+        self._pending_calibration = None
         self._pending_session_resume = None
-        if (not self._owner.busy and self._saved_setup is not None
-                and self._setup_state() != self._saved_setup):
+        if not self._shutting_down and not self._owner.busy and self._has_unsaved_setup():
             box = QtWidgets.QMessageBox(self)
             box.setWindowTitle('Unsaved calibration setup')
             box.setText('Motor directions or detector orientation changed. RSM and Stitch still use the saved calibration.')
@@ -4511,7 +4931,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             path = self._loaded_calibration_identity[0]
             self._loaded_calibration_identity = None
             self.load_calibration(path)
-            if self._setup_state() != self._saved_setup:
+            if self._has_unsaved_setup():
                 event.ignore()
                 return
         self._beam_probe_timer.stop()
@@ -4537,10 +4957,10 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 fit = self._rough_fit()
             selected = self._save_path(new_only=True)
             if selected is not None:
-                self._saving = fit
+                mask = self._capture_authoring_mask()
                 self._close_after_save = True
-                self._start('save', (fit, selected, pair_validation_angles(
-                    fit, scan_angles=self._scan_angles(fit)), False))
+                self._start_save(fit, selected, pair_validation_angles(fit, scan_angles=self._scan_angles(fit)),
+                                 overwrite=False, mask=mask)
         self._guard(go)
 
     def _save_session_quietly(self, policy=None):
@@ -4559,6 +4979,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def shutdown(self):
         """Host Exit: cancel and return the existing retryable close receipt."""
         from xdart.gui.pages.values import PageCleanup
+        self._shutting_down = True
+        self._pending_calibration = None
         self._session_open_request = None
         self._point_request = None
         self._pending_session_resume = None

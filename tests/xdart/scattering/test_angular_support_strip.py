@@ -52,6 +52,13 @@ def _wait(qapp, predicate, seconds=30.):
     assert _pump(qapp, predicate, seconds), 'the strip never settled'
 
 
+def _every_trace_drawn(page, view):
+    """The strip holds one curve for each of Browse's native traces, all of them: both arrive asynchronously, a
+    run's later trace after its first (main CI 46088154328: D2's baseline lacked 'run_2')."""
+    traces = page._last_scientific_projection.traces
+    return bool(traces) and set(_curves(view)) == {trace.title for trace in traces}
+
+
 def _command(qapp, page, kind, value=None):
     from xdart.gui.tabs.scattering.shell_values import ShellCommand
     page._handle_shell_command(ShellCommand(kind, value))
@@ -121,7 +128,7 @@ def test_d1_option_and_real_int_run(qapp, tmp_path, mode, unit):
         _enable(qapp, view)
         # Browse's Int 2D curve is a saved cake cut, its own asynchronous slice: the strip can paint first
         # (hosted run 40289672559: strip {'escan_2'}, traces empty).
-        _wait(qapp, lambda: bool(_curves(view)) and bool(page._last_scientific_projection.traces))
+        _wait(qapp, lambda: _every_trace_drawn(page, view))
         assert view.angular_support_plot.isVisible()
         curves = _curves(view)
         traces = page._last_scientific_projection.traces
@@ -158,7 +165,7 @@ def test_d2_strip_alignment_and_transforms(qapp, tmp_path):
         _run(qapp, page, observed)
         _browsing(qapp, page)
         _enable(qapp, view)
-        _wait(qapp, lambda: bool(_curves(view)))
+        _wait(qapp, lambda: _every_trace_drawn(page, view))
         baseline = {title: data.copy() for title, (data, _profile) in _curves(view).items()}
         strip_box = view.angular_support_plot.getPlotItem().getViewBox()
         curve_box = view.curve.getPlotItem().getViewBox()

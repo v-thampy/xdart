@@ -22,7 +22,8 @@ from xdart.gui.tools.page_settings import (
 
 #: The document's kind and version, its key in the session file, and its own object section.
 STITCH_SETTINGS = SettingsKind("xdart-stitch-settings", 1, "stitch_settings", "Stitch",
-                               sections=("gi", "gi_corrections", "point_images", "phase_references"))
+                               sections=("gi", "gi_corrections", "point_images", "phase_references",
+                                         "calibration_setup"))
 SETTINGS_KIND = STITCH_SETTINGS.kind
 SETTINGS_VERSION = STITCH_SETTINGS.version
 #: Where the last session's settings live in the session file.
@@ -45,6 +46,7 @@ def page_settings(page) -> dict[str, Any]:
         gi=dict(page._gi),
         # GI-CORRECTIONS-1222 T1: the corrections group's applied spec, in its own schema ({}: none)
         gi_corrections={} if page._gi_corrections_spec is None else page._gi_corrections_spec.to_dict(),
+        calibration_setup=page._calibration_document(),
         point_images=page.point_images.document(),
         live_preview=page._live_preview.settings(),
         phase_references=phase_reference_document(options),
@@ -66,6 +68,37 @@ load_settings = STITCH_SETTINGS.load
 def apply_page_settings(page, document: Any) -> None:
     """Restore a settings document onto the page (see the module docstring)."""
     document = validate_settings(document)
+    before = tuple(page._value(key) for key in ("project_root", "geometry_path", "backend", "geometry_kind"))
+    binding = document.get("calibration_setup", {})
+    draft = binding.get("native_draft")
+    _validate_form_mask(binding)
+    if draft is not None:
+        from xrd_tools.session.instrument import InstrumentGeometry
+
+        if not isinstance(draft, dict) or set(draft.get("fields", ())) != {
+            "camera", "source_motors", "detector_rows", "detector_cols", "raw_dtype", "raw_header_skip", "mask_path",
+        } or not isinstance(draft.get("identity"), (list, type(None))):
+            raise ValueError("Stitch native calibration draft is malformed")
+        InstrumentGeometry.from_record(draft.get("instrument"))
+        _validate_form_mask(draft)
+    with page._defer_calibration_setup():
+        _apply_settings_fields(page, document)
+    after = tuple(page._value(key) for key in ("project_root", "geometry_path", "backend", "geometry_kind"))
+    if "geometry_path" in document.get("fields", {}) or before != after:
+        page._native_calibration_draft = draft
+        page._refresh_calibration_setup(restored=binding, strict=True)
+        page._sync_calibration_window()
+
+
+def _validate_form_mask(binding):
+    mask = binding.get("form_mask")
+    if mask is not None and (type(mask) is not list or len(mask) != 2
+            or not all(type(item) is str and item for item in mask)
+            or len(mask[1]) != 64 or any(char not in "0123456789abcdef" for char in mask[1])):
+        raise ValueError("Stitch saved form mask binding is malformed")
+
+
+def _apply_settings_fields(page, document):
     preview_enabled = page._live_preview.settings_enabled(document)
     formats, conflict = document_data_format(document)  # first: an older document's Source kind, migrated (or refused)
     phase_options = None
@@ -126,12 +159,7 @@ def apply_page_settings(page, document: Any) -> None:
             page._gi["tilt_angle"] = f"{tilt_angle_from_chi(float(gi['tilt_chi']), int(page._gi['orientation'])):g}"
         except (TypeError, ValueError, KeyError):
             pass  # an unreadable one: level
-    # the mapping follows the restored geometry, and readiness rechecks the calibration's arm
-    page._instrument_changed()
-    # As after load_form: the XU asset owns some fields, now that its paths are back.
     page._sync_advanced()
-    page._refresh_xu_geometry()
-    page._follow_calibration_shape()
     page._render_gi()
     from xdart.gui.tabs.stitch.page import _LEGACY_AXES
     for key in ("unit", "map_axis"):  # Grazing's axes exist once Grazing is back

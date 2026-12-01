@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field, replace
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
+import os
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1441,7 +1442,8 @@ def _restore_owned_entries(changed, prior, scratch, error):
 
 
 def save_calibration_pair(fit: CalibrationFit, path, *, validation_angles, cancelled=None,
-                          progress=None, overwrite=False) -> SavedCalibration:
+                          progress=None, overwrite=False, project_root=None, mask=None,
+                          raw_layout=None) -> SavedCalibration:
     """Save a pyFAI fit and its xrayutilities partner beside it (``xu_partner_path``).
 
     The pyFAI file is saved first and stays saved when the transfer is refused (fitted
@@ -1452,9 +1454,21 @@ def save_calibration_pair(fit: CalibrationFit, path, *, validation_angles, cance
     invalid input leaves the previous files intact; a refused transfer removes its
     old companion instead of leaving a stale pair.
     """
+    from xrd_tools.integrate.calibration_setup import SETUP_KEY, _admit_mask, setup_record_for_fit
     from xrd_tools.integrate.xu_transfer import XuTransferRefused, transfer_arm_to_xu
     if fit.backend != 'multigeometry':
         raise ValueError('a calibration pair starts from a pyFAI fit')
+    calibration, provenance = fit.asset['calibration'], fit.asset['provenance']
+    if mask is not None or raw_layout is not None or SETUP_KEY not in calibration:
+        setup = setup_record_for_fit(calibration, provenance, mask=mask)
+        if mask is not None:
+            root = Path(project_root or Path(path).parent).resolve()
+            admitted = _admit_mask(mask, root, tuple(setup['detector']['raw_shape']))
+            if admitted.problem:
+                raise ValueError(admitted.problem)
+        if raw_layout is not None:
+            setup['raw_layout'] = raw_layout.to_record()
+        fit = replace(fit, asset={**fit.asset, 'calibration': {**calibration, SETUP_KEY: setup}})
     if overwrite:
         from tempfile import TemporaryDirectory
         from xrd_tools.io.output_transaction import replace_into_place
@@ -1537,6 +1551,21 @@ def save_calibration_pair(fit: CalibrationFit, path, *, validation_angles, cance
     return SavedCalibration(saved, xu_saved, '', transfer)
 
 
+def check_xu_pair_pins(path, partner, provenance, primary_sha, partner_sha):
+    """Validate byte identities for the two exact assets in one acquired snapshot."""
+    advice = ('save the calibration again from the Calibration window, which writes both files '
+              '(a fit with motor scales, detector orientation 1/2/4 or a sensor model has no xrayutilities file)')
+    try:
+        recorded = provenance['pyfai_calibration']['sha256']
+        written = provenance['xu_calibration']['sha256']
+    except (KeyError, TypeError):
+        raise ValueError(f'{path.name} has no xrayutilities partner ({partner.name}): {advice}') from None
+    if primary_sha is None or partner_sha is None or recorded != primary_sha:
+        raise ValueError(f'{partner.name} was not made from this {path.name}: {advice}')
+    if written != partner_sha:
+        raise ValueError(f'{partner.name} is not the xrayutilities file saved with {path.name}: {advice}')
+
+
 def paired_xu_calibration(path) -> Path:
     """The xrayutilities partner saved with this pyFAI calibration, checked against its bytes.
 
@@ -1544,18 +1573,12 @@ def paired_xu_calibration(path) -> Path:
     """
     path = Path(path).resolve()
     partner = xu_partner_path(path)
-    advice = ('save the calibration again from the Calibration window, which writes both files '
-              '(a fit with motor scales, detector orientation 1/2/4 or a sensor model has no xrayutilities file)')
     try:
         provenance = json.loads(partner.with_suffix(partner.suffix + '.provenance.json').read_text(encoding='utf-8'))
-        recorded = provenance['pyfai_calibration']['sha256']
-        written = provenance['xu_calibration']['sha256']
-    except (OSError, ValueError, KeyError, TypeError):
-        raise ValueError(f'{path.name} has no xrayutilities partner ({partner.name}): {advice}') from None
-    if not partner.is_file() or recorded != _sha(path):
-        raise ValueError(f'{partner.name} was not made from this {path.name}: {advice}')
-    if written != _sha(partner):
-        raise ValueError(f'{partner.name} is not the xrayutilities file saved with {path.name}: {advice}')
+    except (OSError, ValueError):
+        provenance = {}
+    check_xu_pair_pins(path, partner, provenance, _sha(path) if path.is_file() else None,
+                       _sha(partner) if partner.is_file() else None)
     return partner
 
 
@@ -1575,3 +1598,55 @@ def xu_calibration_path(path, project_root=None):
     if isinstance(record, dict) and 'trans_function' in record:  # a pyFAI goniometer JSON
         return paired_xu_calibration(file)
     return given
+
+
+def _stage_descriptive_calibration(setup, target, documents, mapping, *, mask, cancelled):
+    """Validate a new calibration family privately, then publish its primary last."""
+    from tempfile import TemporaryDirectory
+    from xrd_tools.analysis.stitch_operation import StitchGeometryInput, StitchGeometryKind, capture_stitch_geometry
+    from xrd_tools.analysis.xu_stitch_calibration import XuStitchCalibrationInput, capture_xu_stitch_calibration
+    from xrd_tools.integrate.calibration_setup import _admit_mask, read_calibration_setup
+    from xrd_tools.core.geometry.diffractometer import ImageOrientation
+
+    partner = xu_partner_path(target)
+    family = (target, target.with_suffix(target.suffix + '.provenance.json'),
+              partner, partner.with_suffix(partner.suffix + '.provenance.json'))
+    if any(_file_identity(path) is not None for path in family):
+        raise FileExistsError('choose a new calibration filename; existing files are preserved')
+    if cancelled is not None and cancelled.is_set():
+        raise InterruptedError('calibration copy cancelled')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.xdart-calibration-', dir=target.parent) as directory:
+        scratch = Path(directory)
+        for path, raw in documents.items():
+            (scratch / path.name).write_bytes(raw)
+        staged = scratch / target.name
+        turn = setup.native_orientation or ImageOrientation()
+        record = setup.record
+        positions = record['trans_function'].get('pos_names') or record.get('pos_names', ())
+        capture_stitch_geometry(StitchGeometryInput(
+            staged, StitchGeometryKind.PYFAI_GONIOMETER_JSON,
+            source_motors=mapping or tuple((name, name) for name in positions),
+            image_rotation=turn.rotation, image_flip=turn.flip_horizontal,
+        ))
+        if partner in documents:
+            verified = paired_xu_calibration(staged)
+            capture_xu_stitch_calibration(XuStitchCalibrationInput(verified), project_root=scratch)
+        if read_calibration_setup(setup.path, setup.project_root).identity != setup.identity:
+            raise ValueError('source calibration changed during Save As')
+        if mask is not None:
+            mask = _admit_mask(mask, setup.project_root, setup.detector.raw_shape if setup.detector else None)
+            if mask.problem:
+                raise ValueError(mask.problem)
+        changed = {}
+        try:
+            for path in documents:
+                if cancelled is not None and cancelled.is_set():
+                    raise InterruptedError('calibration copy cancelled')
+                source = scratch / path.name
+                state = source.stat()
+                os.link(source, path)  # Publish the complete staged file, exclusively and without overwrite.
+                changed[path] = (state.st_dev, state.st_ino)
+        except OSError as error:
+            _restore_owned_entries(changed, dict.fromkeys(changed), scratch, error)
+            raise

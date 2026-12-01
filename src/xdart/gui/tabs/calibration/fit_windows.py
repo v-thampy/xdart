@@ -82,9 +82,15 @@ def calibration_fit_text(fit, kind='fit'):
 
 class FitWindow(QtWidgets.QDialog):
     """A fit in its own window: the shared fit display, its summary selectable above two panels.
-    ``summary``, ``plot`` and ``residuals`` are the display's own (read by the calibration rows)."""
+    ``summary``, ``plot`` and ``residuals`` are the display's own (read by the calibration rows).
+    ``save_label`` adds its "Save ... and use" action below them (C-7): ``saveRequested`` asks the calibration
+    window to save this fit, use it in the page and close both windows."""
 
-    def __init__(self, parent, name, title, *, stretch=(1, 1), lower_max_height=None, link_x=False):
+    saveRequested = QtCore.Signal()
+    _REFUSAL_PREFIXES = ('Not saved: ', 'Geometry saved, but not used: ')
+
+    def __init__(self, parent, name, title, *, stretch=(1, 1), lower_max_height=None, link_x=False,
+                 save_label=None, save_tip=''):
         super().__init__(parent)
         self.setObjectName(name)
         self.setWindowTitle(title)
@@ -95,18 +101,47 @@ class FitWindow(QtWidgets.QDialog):
                             lower_max_height=lower_max_height, link_x=link_x)
         layout.addWidget(self.view)
         self.summary, self.plot, self.residuals = self.view.summary, self.view.plot, self.view.residuals
+        self.save_button = None
+        if save_label is not None:
+            from .orientation_views import action
+            self.save_button = action(save_label, save_tip, self)
+            self.save_button.clicked.connect(lambda: self.saveRequested.emit())
+
+    def _place_save_button(self):
+        """The save action goes last, below whatever the window shows."""
+        if self.save_button is not None:
+            self.layout().addWidget(self.save_button)
+
+    def set_save_enabled(self, enabled, reason=''):
+        self.save_button.apply_spec(replace(self.save_button.spec, enabled=enabled, reason=reason))
+
+    def show_save_refusal(self, message, *, geometry_saved=False):
+        """Why a save did not happen, at the top of the summary (C-7); the next fit replaces the text."""
+        text = self._REFUSAL_PREFIXES[geometry_saved] + message
+        if self.summary is not None:
+            kept = [line for line in self.summary.text().splitlines() if not line.startswith(self._REFUSAL_PREFIXES)]
+            self.summary.setText('\n'.join([text, *kept]))
+        return text
 
 
 class DirectBeamFitWindow(FitWindow):
-    """The fit behind a direct-beam distance: centres, the model through the used frames, residuals."""
+    """The fit behind a direct-beam distance: centres, the model through the used frames, residuals. Its save
+    makes this geometry the calibration (maintainer, 2026-11-30: a Quick calibration without a calibrant scan
+    saves and closes as one with it does)."""
 
     _UPPER = FitPanel(y_label='Beam centre along the motion (px)')
     _LOWER = FitPanel(x_label='Motor angle (°)', y_label='Residual (px)', zero_line=True)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, page='Stitch'):
         super().__init__(parent, 'directBeamFitWindow', 'Direct-beam fit', stretch=(3, 1), lower_max_height=140,
-                         link_x=True)
+                         link_x=True, save_label=f'Save direct-beam geometry and use in {page}',
+                         save_tip='Save this fit\'s geometry as the calibration (the distance and beam pixel; not '
+                                  'ring-fitted, as Save as calibration… saves it) with the resumable calibration '
+                                  'session, use it in the page, then close both calibration windows. Cancel or a '
+                                  'save failure keeps the result open.')
         self.view.reconcile(FitProjection(self._UPPER, self._LOWER))
+        self._place_save_button()
+        self.set_save_enabled(False, 'Fit the direct-beam scan before saving.')
 
     def show_result(self, result, energy_eV=None, held=None, warning=None):
         """Plot ``result`` (a ``DirectBeamResult``) and say its distance, after any ``warning``."""
@@ -133,7 +168,6 @@ class CalibrationFitWindow(FitWindow):
 
     previewRequested = QtCore.Signal()
     previewClosed = QtCore.Signal()
-    saveRequested = QtCore.Signal()
     _IMAGE = PanelKey(PanelRole.SLICE_2D, 'calibrant')
     _TRACE = PanelKey(PanelRole.PROJ_1D, 'calibrant')
     _LAYOUT = ((_IMAGE,), (_TRACE,))
@@ -143,7 +177,10 @@ class CalibrationFitWindow(FitWindow):
                       x_label='Expected ring Q (Å⁻¹)', y_label='Δ|q| (10⁻³ Å⁻¹)', zero_line=True)
 
     def __init__(self, parent=None, *, page='Stitch'):
-        super().__init__(parent, 'calibrationFitWindow', 'Calibration fit')
+        super().__init__(parent, 'calibrationFitWindow', 'Calibration fit', save_label=f'Save geometry and use in {page}',
+                         save_tip='Save the validated geometry and resumable calibration session, use it in the page, '
+                                  'then close both calibration windows. Cancel or a save failure keeps the result '
+                                  'open.')
         self.view.reconcile(FitProjection(self._UPPER, self._LOWER))
         from xdart.gui.tabs.scattering.scientific_view import ScientificView
         self.resize(900, 720)
@@ -159,29 +196,16 @@ class CalibrationFitWindow(FitWindow):
         self.panels.addTab(self.pattern_view, 'Stitched calibrant')
         self.panels.addTab(self.view, 'Fit residuals')
         self.panels.currentChanged.connect(self._panel_changed)
-        from .orientation_views import action
-        self.save_button = action(f'Save geometry and use in {page}',
-            'Save the validated geometry and resumable calibration session, use it in the page, then close '
-            'both calibration windows. Cancel or a save failure keeps the result open.', self)
-        self.save_button.clicked.connect(lambda: self.saveRequested.emit())
-        self.layout().addWidget(self.save_button)
+        self._place_save_button()
         self.set_save_enabled(False, 'Fit or refine the current inputs before saving.')
         self._fit = None
         self._preview_busy = False
-
-    def set_save_enabled(self, enabled, reason=''):
-        self.save_button.apply_spec(replace(self.save_button.spec, enabled=enabled, reason=reason))
 
     def show_save_refusal(self, message, *, geometry_saved=False):
         """Why a "Save geometry and use" did not save, on this window whichever panel is shown (C-7): the Stitched
         calibrant panel's status line and the top of the Fit residuals summary. It switches no panel, since showing
         the Stitched calibrant panel starts its preview; the next fit or preview replaces the text."""
-        prefixes = ('Not saved: ', 'Geometry saved, but not used: ')
-        text = prefixes[geometry_saved] + message
-        self.pattern_view.status.setText(text)
-        if self.summary is not None:
-            kept = [line for line in self.summary.text().splitlines() if not line.startswith(prefixes)]
-            self.summary.setText('\n'.join([text, *kept]))
+        self.pattern_view.status.setText(super().show_save_refusal(message, geometry_saved=geometry_saved))
 
     def _panel_changed(self, index):
         if (self.panels.widget(index) is self.pattern_view

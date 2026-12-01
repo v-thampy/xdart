@@ -65,6 +65,7 @@ from xrd_tools.analysis.xu_stitch_calibration import (
 )
 from xrd_tools.core.containers import IntegrationResult1D, IntegrationResult2D
 from xrd_tools.core.geometry import AngleMapping, Diffractometer, ImageOrientation
+from xrd_tools.core.geometry.camera import DetectorCamera, mounting_description, stitch_camera, stitch_orientation
 from xrd_tools.core.geometry.stacked_arm import TURNED_DETECTOR_KEY
 from xrd_tools.core.scan import SourceKind
 from xrd_tools.core.staging import reduction_worker_cap
@@ -514,6 +515,34 @@ class StitchGeometryReceipt:
         raise TypeError("stitch geometry receipt is not serializable")
 
 
+def format_camera_mismatch(fitted: DetectorCamera, selected: DetectorCamera) -> str:
+    calibration = mounting_description(fitted)
+    chosen = mounting_description(selected)
+    return (f"Calibration camera: {calibration}. Selected camera: {chosen}. "
+            f"In Advanced ▸ Camera orientation, select {calibration}, or calibrate with this camera.")
+
+
+def _require_fitted_camera(record, request):
+    camera = None
+    if "xdart_setup" in record:
+        from xrd_tools.integrate.calibration_setup import parse_authored_setup
+        try:
+            camera = parse_authored_setup(record).camera
+        except (KeyError, TypeError, ValueError) as error:
+            raise StitchOperationRefused("CALIBRATION_SETUP_INVALID", str(error)) from error
+    turned = record.get(TURNED_DETECTOR_KEY)
+    if camera is None and turned is not None:
+        camera = stitch_camera(ImageOrientation(rotation=turned["image_rotation"],
+                                                flip_horizontal=turned["image_flip"]))
+    if camera is None:
+        return  # The legacy frame may only be known to the calibrated arm's operator.
+    selected = ImageOrientation(rotation=request.image_rotation, flip_horizontal=request.image_flip)
+    if stitch_orientation(camera) != selected:
+        raise StitchOperationRefused(
+            "GEOMETRY_CAMERA_MISMATCH", format_camera_mismatch(camera, stitch_camera(selected)),
+        )
+
+
 def capture_stitch_geometry(request: StitchGeometryInput) -> StitchGeometryReceipt:
     """Capture and validate one bounded, non-symlink geometry file."""
 
@@ -560,17 +589,7 @@ def capture_stitch_geometry(request: StitchGeometryInput) -> StitchGeometryRecei
         )
     if request.kind is StitchGeometryKind.PYFAI_GONIOMETER_JSON:
         record = _json_mapping(raw)
-        turned = record.get(TURNED_DETECTOR_KEY)  # admitted by _json_mapping as exactly the model turned
-        if turned is not None and (turned["image_rotation"], turned["image_flip"]) != (
-                request.image_rotation, request.image_flip):
-            # another camera's turn gives the same turned shape: the model's gaps would land where they are not
-            raise StitchOperationRefused(
-                "GEOMETRY_CAMERA_MISMATCH",
-                f"the calibration's detector was turned for another camera (turned {turned['image_rotation']}°"
-                f"{' and mirrored' if turned['image_flip'] else ''}) than this one's (turned "
-                f"{request.image_rotation}°{' and mirrored' if request.image_flip else ''}): calibrate with this "
-                "camera, or set the camera the calibration was made with",
-            )
+        _require_fitted_camera(record, request)
         declared_positions = _json_position_names(record)
         bound_positions = tuple(name for name, _source in request.source_motors)
         if set(bound_positions) != set(declared_positions):
@@ -1466,6 +1485,8 @@ class StitchOperationPlan:
     foil_normalization: StitchFoilNormalization | None = None
     #: Frozen base acquisition energy from admitted metadata; the fitted offset stays separate.
     metadata_energy_eV: float | None = None
+    #: The effective user mask must match the admitted setup or captured recipe bytes.
+    expected_mask_sha256: str | None = None
     _mask_receipt: object = field(init=False, default=None, repr=False)
     _dark_receipt: object = field(init=False, default=None, repr=False)
     _flat_receipt: object = field(init=False, default=None, repr=False)
@@ -1598,6 +1619,8 @@ class XuStitchOperationPlan:
     allow_extrapolation: bool = False
     #: Base acquisition energy, frozen from admitted metadata, before any fitted offset.
     metadata_energy_eV: float | None = None
+    #: The effective user mask must match the admitted setup or captured recipe bytes.
+    expected_mask_sha256: str | None = None
     _mask_receipt: object = field(init=False, default=None, repr=False)
     _dark_receipt: object = field(init=False, default=None, repr=False)
     _flat_receipt: object = field(init=False, default=None, repr=False)
@@ -1929,8 +1952,13 @@ def _native_plan_fields(plan):
         raise ValueError("native conditioning and mask require native_records")
     if plan.native_records and plan.conditioning is None:
         object.__setattr__(plan, "conditioning", StitchConditioning("off"))
+    expected_mask = plan.expected_mask_sha256
+    if expected_mask is not None:
+        _sha256(expected_mask, "expected mask digest")
+        if plan.mask_path is None:
+            raise ValueError("an expected mask digest requires a mask path")
     if plan.mask_path is not None:
-        receipt = capture_mask(plan.mask_path)
+        receipt = capture_mask(plan.mask_path, expected_sha256=expected_mask)
         object.__setattr__(plan, "mask_path", receipt.lexical_path)
         object.__setattr__(plan, "_mask_receipt", receipt)
 
@@ -3062,9 +3090,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
                                         full_raw=True, artifact_payload=payload)
     if view.raw is None:
         raise ValueError(view.extra.get("raw_unavailable_reason", "raw source unavailable"))
-    _wavelength, _shape, orientation = geometry_facts(plan)
-    # The shared raw reader applies its persisted rotation. Apply only the remaining camera mirror.
-    raw = ImageOrientation(flip_horizontal=orientation.flip_horizontal).apply(view.raw)
+    _wavelength, _shape, _orientation = geometry_facts(plan)
+    raw = view.raw
     recorded = (saved["conditioning"].get("saturation") or [None] * len(members))[member_index]
     saturation = None if recorded is None else {0: recorded}
     frame = ScanFrame(0, image=raw, metadata=metadata)
@@ -3073,7 +3100,6 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         from xrd_tools.sources.point_images import PointImageResult
         from xrd_tools.integrate.stitch_conditioning import condition_stitch_frame
         frame.metadata = {**metadata, 'point_images': row['point_images']}
-        mirror = ImageOrientation(flip_horizontal=orientation.flip_horizontal)
         def statistics(index, conditioning=None, saturation=None, *, poisson=False):
             cancelled()
             result = _point_raw_frame(payload.inspection.path, (row['point_images'], row['source_constituents']),
@@ -3081,8 +3107,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
                 native_transform=lambda native: condition_stitch_frame(native, conditioning, saturation))
             if not poisson:
                 result = PointImageResult(result, None, 0. if row['point_images']['operation'] == 'difference' else 1.)
-            return PointImageResult(mirror.apply(result.signal),
-                None if result.variance is None else mirror.apply(result.variance), result.exposure_multiplier)
+            return result
         frame.point_statistics_loader = statistics
     source = MemoryFrameSource([frame])
     if backend == "multigeometry":
