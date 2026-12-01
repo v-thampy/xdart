@@ -639,7 +639,7 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
     origins = {}
     if pyfai or purpose == "xu":
         instrument, origins["instrument"] = _legacy_value("instrument", authored, provenance, partner_provenance)
-        if isinstance(instrument, dict):
+        if instrument is not None and not isinstance(instrument, InstrumentGeometry):
             instrument = _instrument(instrument)
         if purpose == "xu":
             xu_receipt = capture_xu_stitch_calibration(
