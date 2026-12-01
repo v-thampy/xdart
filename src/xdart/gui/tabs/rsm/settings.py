@@ -27,7 +27,7 @@ from xdart.gui.tools.page_settings import (
 
 #: The document's kind and version, and its key in the session file.
 RSM_SETTINGS = SettingsKind("xdart-rsm-settings", 2, "rsm_settings", "RSM",
-                            sections=("point_images",))
+                            sections=("point_images", "gi_corrections"))
 SESSION_KEY = RSM_SETTINGS.session_key
 #: Not saved field by field: the SPEC files row shows the source selection, and the Threshold is one policy.
 _NOT_FIELDS = frozenset({"spec_path", "threshold_enabled", "threshold_min", "threshold"})
@@ -43,6 +43,8 @@ def page_settings(page) -> dict[str, Any]:
         write_mode=page.run_bar.write_mode(),
         point_images=page.point_images.document(),
         live_preview=page._live_preview.settings(),
+        # GI-CORRECTIONS-1222 M1: the corrections group's applied spec, in its own schema ({}: none)
+        gi_corrections={} if page._gi_corrections_spec is None else page._gi_corrections_spec.to_dict(),
     )
     if page._output_suggested:  # the Save Path follows the Project until a folder is chosen, and so it does restored
         document["fields"]["output_path"] = ""
@@ -60,6 +62,10 @@ def apply_page_settings(page, document: Any) -> None:
     formats, conflict = document_data_format(document)  # first: an older document's Source kind, migrated (or refused)
     if "point_images" in document:
         page.point_images.restore(document["point_images"])
+    if "gi_corrections" in document:  # absent from settings older than GI-CORRECTIONS-1222: unchanged
+        from xrd_tools.corrections.grazing import GICorrections
+        saved = document["gi_corrections"]
+        page._apply_gi_corrections(GICorrections.from_dict(saved) if saved else None)
     fields = saved_fields(page, document, _NOT_FIELDS)
     fields.update(formats)
     output = fields.get("output_path")

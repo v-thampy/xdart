@@ -194,7 +194,7 @@ def test_a_subclassed_editor_or_table_is_refused_like_a_constructed_one(tmp_path
 def test_only_the_shared_gi_corrections_group_builds_a_gi_corrections_row():
     """F (GI-CORRECTIONS-1222 T1, "the GUI reuse fence names it; no page owns a GI row"): the grazing-incidence
     corrections rows (their path, ``advanced_editor._GI_PATH``) are built by ``GICorrectionsGroup`` alone; Int's
-    dialog and Stitch's page mount the group, and no other GUI module spells the rows' path."""
+    dialog, Stitch's page and RSM's page (M1) mount the group, and no other GUI module spells the rows' path."""
     gui = ROOT / "src" / "xdart" / "gui"
     from xdart.gui.tabs.scattering.advanced_editor import _GI_PATH, GICorrectionsGroup  # noqa: F401
     spelled = sorted(str(path.relative_to(gui)) for path in gui.rglob("*.py")
@@ -202,3 +202,5 @@ def test_only_the_shared_gi_corrections_group_builds_a_gi_corrections_row():
     assert spelled == ["tabs/scattering/advanced_editor.py"], spelled
     stitch = (gui / "tabs" / "stitch" / "page.py").read_text(encoding="utf-8")
     assert "GICorrectionsGroup(" in stitch  # the page mounts the owner
+    rsm = (gui / "tabs" / "rsm" / "page.py").read_text(encoding="utf-8")
+    assert "GICorrectionsGroup(" in rsm  # M1: RSM mounts the same owner, with no Grazing toggle

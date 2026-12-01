@@ -382,6 +382,8 @@ class RSMPage(QtWidgets.QWidget):
         super().__init__(parent)
         self.setObjectName("rsmPage")
         self._services = services
+        self._gi_corrections_spec = None  # the GI corrections group's applied spec (GI-CORRECTIONS-1222 M1)
+        self._gi_corrections_error = None  # an incomplete row's reason: Run waits for it (never a stale spec)
         self._owner = RSMToolOwner.v2() if owner is None else owner
         self._reader = SingleWorkerOwner(_read_rsm_record) if reader is None else reader
         self._reading = None  # (identity, path, completion message) of the record being read
@@ -818,10 +820,13 @@ class RSMPage(QtWidgets.QWidget):
         def inside(key, what):
             text = str(self._value(key)).strip()
             return None if not text else str(self._inside(root, text, what))
+        if self._gi_corrections_error:
+            raise ValueError(f"Complete the GI corrections: {self._gi_corrections_error}")
         return RSMFrameCorrections(mask_path=self._mask_path(root), threshold=self._threshold_policy(),
                                    dark_path=inside("dark_path", "Dark"),
                                    flat_path=inside("flat_path", "Flat field"), flat_min_fraction=cutoff,
-                                   solid_angle=solid_angle, polarization_factor=factor)
+                                   solid_angle=solid_angle, polarization_factor=factor,
+                                   gi_corrections=self._gi_corrections_spec)
 
     def _build_experiment(self):
         """Stitch's Experiment rows, from Int's composer (no Grazing: the maintainer): Calibrate · Make Mask on
@@ -1062,6 +1067,43 @@ class RSMPage(QtWidgets.QWidget):
                   "frame of a scan and above this cutoff (counts plus Offset, before normalization). Each "
                   "scan is checked separately. Blank disables it; 0 is invalid. A constant reflection "
                   "can also be removed.")
+        # GI-CORRECTIONS-1222 M1: Int's grazing-incidence corrections group (the shared owner), with no Grazing toggle
+        # (RSM has none, the maintainer's 2026-10-01 rule): each frame's incidence comes from its sample circles. Its
+        # rows commit as they are edited, as Stitch's; Int's single-frame specular check is not an RSM option.
+        from xdart.gui.tabs.scattering.advanced_editor import GICorrectionsGroup
+        from xdart.gui.tools import gi_correction_values as gi_values
+        self._gi_corrections = GICorrectionsGroup(
+            self.advanced, keys=tuple(key for key in gi_values.GI_KEYS if key != "specular_check"),
+            on_change=self._gi_corrections_edited)
+        # its readouts: each scan's own energy binds the optics at Preview and Run, so none is shown before
+        self._gi_corrections.mode_1d = None
+        self._gi_corrections.energy_needed = "each scan's own energy (bound at Preview and Run)"
+        self._gi_corrections.context = (None, "each scan", None, 0.0)
+        self._gi_corrections.load(gi_values.gi_values_from_spec(self._gi_corrections_spec))
+        self._gi_corrections.card.setVisible(True)  # always offered: RSM has no Grazing toggle to show it
+
+    def _gi_corrections_edited(self):
+        """The corrections group's rows commit as they are edited: a complete spec joins the run's corrections; an
+        incomplete one keeps the spec last applied, and the group's status names the row (Run waits for it)."""
+        spec = self._gi_corrections.validate(focus=False)
+        self._gi_corrections_error = None if spec is not None else self._gi_corrections.card.status.text() or (
+            "a row is incomplete")
+        if spec is not None:
+            self._gi_corrections_spec = spec if spec.active else None
+        self._edited()
+
+    def _apply_gi_corrections(self, spec):
+        """Settings' GI corrections onto the page and the shared group (None: none, its defaults); Int's specular
+        check is not an RSM option, so a spec carrying it keeps the rest."""
+        from dataclasses import replace as _replace
+
+        from xdart.gui.tools.gi_correction_values import gi_values_from_spec
+        if spec is not None and spec.specular_check:
+            spec = _replace(spec, specular_check=False)
+        if spec is not None and not spec.active:
+            spec = None
+        self._gi_corrections_spec, self._gi_corrections_error = spec, None
+        self._gi_corrections.load(gi_values_from_spec(spec))
 
     def _tip(self, key, text):
         row = self._rows[key]
@@ -1491,7 +1533,8 @@ class RSMPage(QtWidgets.QWidget):
         except ValueError:
             return ""  # readiness names it
         corrections = RSMFrameCorrections(threshold=self._threshold_policy(), solid_angle=solid_angle,
-                                          polarization_factor=factor)  # the run's charge: Int's threshold too
+                                          polarization_factor=factor,  # the run's charge: Int's threshold too
+                                          gi_corrections=self._gi_corrections_spec)  # and the GI planes
         need = rsm_v2_chunk_bytes(shape, shape, 1, static_hot=static_hot, corrections=corrections,
                                   dark=bool(str(self._value("dark_path")).strip()),
                                   flat=bool(str(self._value("flat_path")).strip()))
@@ -1664,6 +1707,11 @@ class RSMPage(QtWidgets.QWidget):
             self._correction_values()
         except ValueError as error:
             need("processing", f"Advanced {error}")
+        if self._gi_corrections_error:  # an incomplete GI corrections row, named
+            need("processing", f"complete GI corrections ({self._gi_corrections_error})")
+        elif self._gi_corrections_spec is not None and self._gi_corrections_spec.refraction:
+            need("processing", "GI corrections without refraction (RSM applies the intensity corrections; "
+                               "refraction would move q in 3-D)")
         if root is not None and root.is_dir():  # Advanced's dark and flat, as the Mask File
             for key, what in (("dark_path", "Dark"), ("flat_path", "Flat field")):
                 text = str(self._value(key)).strip()

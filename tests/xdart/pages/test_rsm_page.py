@@ -779,8 +779,10 @@ def test_the_advanced_settings_are_ints_advanced_dialog_of_shared_rows(qapp, tmp
         _with_source(page, tmp_path)
         assert isinstance(page.advanced, AdvancedDialog) and not page.advanced.isModal()
         cards = {card.title.text(): card for card in page.advanced.findChildren(SubsectionCard)}
+        # GI-CORRECTIONS-1222 M1: Int's shared grazing-incidence corrections group, with no Grazing toggle
         assert set(cards) == {"Source and geometry", "Normalization column occurrences", "Corrections",
-                              "Chunk and memory", "Image conditioning", "Images per point"}
+                              "Chunk and memory", "Image conditioning", "Images per point",
+                              "Grazing-incidence corrections"}
         page.set_field("adv_foil_occurrence", "-1")  # a normalization occurrence is Processing's
         assert "Advanced Foil column occurrence" in page._headers["processing"].detail
         page.set_field("adv_foil_occurrence", "0")
