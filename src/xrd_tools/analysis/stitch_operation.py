@@ -3028,6 +3028,10 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
     backend = saved["backend"]
     corrections = saved.get("corrections", {})
     common = {name: saved[name] for name in ("mode", "npt_1d", "unit", "max_frame_bytes")}
+    energy = saved.get("energy_selection") or {}
+    # Replay the acquisition energy; the geometry owner applies the fitted offset to the mapping wavelength.
+    metadata_energy_eV = energy["source_energy_eV"] if energy.get("source") == "metadata" else None
+    common["metadata_energy_eV"] = metadata_energy_eV
     for name in ("radial_range", "azimuth_range_1d"):
         common[name] = None if saved.get(name) is None else tuple(saved[name])
     map_values = saved["map"] if backend == "xu_hist" else saved
@@ -3064,7 +3068,13 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         plan = StitchOperationPlan(receipt, **common, method=saved["method"], sample_position=saved["sample_position"],
             use_detector_mask=saved["use_detector_mask"], correct_solid_angle=corrections["solid_angle"],
             error_model=corrections["error_model"])
-        if _effective_poni_calibration(receipt, receipt.content) != geometry.get("effective_calibration"):
+        diffractometer, _ = _runtime_geometry(receipt, receipt.content, metadata_energy_eV=metadata_energy_eV)
+        effective_calibration = None
+        if receipt.request.kind is StitchGeometryKind.PONI:
+            from xrd_tools.integrate.calibration import detector_calibration_projection
+
+            effective_calibration = detector_calibration_projection(diffractometer.calibration)
+        if effective_calibration != geometry.get("effective_calibration"):
             raise ValueError("Frozen effective calibration changed since stitching")
     elif backend == "xu_hist":
         asset = provenance["asset"]
@@ -3073,7 +3083,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         if receipt.raw_sha256 != asset["raw_sha256"]:
             raise ValueError("Frozen calibration changed since stitching")
         with xu_runtime_session() as session:
-            effective = resolve_xu_stitch_effective_geometry(receipt, session).projection
+            effective = resolve_xu_stitch_effective_geometry(
+                receipt, session, metadata_energy_eV=metadata_energy_eV).projection
         if effective.fingerprint != saved["effective_geometry_fingerprint"]:
             raise ValueError("Frozen effective geometry changed since stitching")
         plan = XuStitchOperationPlan(receipt, effective, **common, allow_extrapolation=saved.get("allow_extrapolation", False))
@@ -3111,8 +3122,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         frame.point_statistics_loader = statistics
     source = MemoryFrameSource([frame])
     if backend == "multigeometry":
-        diff, _orientation = _runtime_geometry(receipt, receipt.content)
-        result = run_stitch(_runtime_plan(plan, diff, saturation), source, frame_indices=(0,),
+        result = run_stitch(_runtime_plan(plan, diffractometer, saturation), source, frame_indices=(0,),
                             cancel_token=cancel_token, collect_frame_records=False)
         one, two = (result.payload, None) if plan.mode == "1d" else (result.profile[0], result.payload)
     else:
@@ -3124,7 +3134,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
             flat=native_detector_image(plan, plan._flat_receipt), flat_min_fraction=plan.flat_min_fraction,
             cancel_token=cancel_token, gi=plan.gi, map_grid=None if plan.mode == "1d" else _xu_map_grid(plan),
             map_unit=plan.map_unit, map_radial_range=plan.map_radial_range, azimuth_range_1d=plan.azimuth_range_1d,
-            allow_extrapolation=plan.allow_extrapolation)
+            allow_extrapolation=plan.allow_extrapolation, metadata_energy_eV=metadata_energy_eV)
         one, two = result.payload, None if result.map is None else result.map[0]
     cancelled()
     _revalidate_geometry(receipt) if backend == "multigeometry" else revalidate_xu_stitch_calibration(receipt)

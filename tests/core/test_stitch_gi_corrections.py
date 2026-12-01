@@ -1636,6 +1636,49 @@ def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_an
     assert recorded["holds"] == ["2d-orientation-parity"]
 
 
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, backend):
+    import re
+    from dataclasses import replace
+
+    import numpy as np
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import read_stitch_contributor_view, run_stitch_operation
+    from xrd_tools.analysis.stitch_values import StitchFrameSelector, prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+
+    native = backend == "multigeometry"
+    energy = 13000.0 if native else 17010.0
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  sample_orientation=3 if native else 2, corrections=_refraction_spec().bound(energy))
+    form = replace(_gi_form(tmp_path, backend, gi), mode="2d", npt_1d=20, npt_rad_2d=24, npt_azim_2d=16,
+                   frame_selector=StitchFrameSelector(0, 0))
+    spec = Path(form.spec_path)
+    text = spec.read_text()
+    if native:
+        text = text.replace("#O0 del  nu", "#O0 del  nu  energy")
+        text = re.sub(r"^(#P0 \S+ \S+) 0\.3 0 90 -1\.7$", rf"\g<1> {energy} -0.3 0 -90 -1.7", text, flags=re.M)
+        text = text.replace("#N 2", "#N 3").replace("#L del  nu", "#L del  nu  energy")
+        text = re.sub(r"^(1[45] -10)$", rf"\g<1> {energy}", text, flags=re.M)
+    else:
+        text = text.replace("17000.018", str(energy))
+    spec.write_text(text, encoding="utf-8", newline="\n")
+
+    request = prepare_stitch_tool(form).request
+    assert request.plan.metadata_energy_eV == energy
+    result = run_stitch_operation(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    (row,) = result.payload.contributing_frames
+    scan = row["key"].split("/")[0][5:]
+    view = read_stitch_contributor_view(result.payload, 0, scan=scan)
+    np.testing.assert_allclose(view.axis_1d.values, result.payload.profile.axes[0][1], rtol=1e-7)
+    np.testing.assert_allclose(view.axis_2d_x.values, result.payload.axis("q"), rtol=1e-7)
+    np.testing.assert_allclose(view.intensity_1d, result.payload.profile.intensity, rtol=1e-7, equal_nan=True)
+    np.testing.assert_allclose(view.intensity_2d, result.payload.intensity.T, rtol=1e-7, equal_nan=True)
+    assert view.extra["wavelength_m"] == pytest.approx(request.provenance["wavelength_A"] * 1e-10, rel=1e-12, abs=0)
+
+
 def test_t3_xu_moves_its_lease_s_q_by_the_shared_kernel_and_zero_optics_are_bit_exact(tmp_path):
     """F (T3, XU): a refracting XU Stitch bins each frame's q vectors moved along an independently built circle normal
     by the shared kernel (from its own lease's measured q; 1e-12 above the horizon), and a zero-optics move of a lease
