@@ -133,13 +133,15 @@ def test_scan18_saved_direct_beam_calibration_runs_on_the_exact_planned_grid(tmp
     pins = {
         "STO_align": _SPEC_SHA256,
         "direct_beam_scan1.json": "a471ae8592daee9bf68431a0aac2b4932df36cd913102286863f0adbadd309d0",
+        "direct_beam_scan1.json.provenance.json": "08479bc194fbff0f4ab262001a7226175a2bd5b3a6e94c687c84939f353661a1",
         "direct_beam_scan1.xu.json": "5abc0726fca454117db9f237fbe2f2595f901e0fed4ddfb31062ae7c48067d67",
+        "direct_beam_scan1.xu.json.provenance.json": "accc444e1b9a1117922d8a4abf919e7b5f80764ca9367758e004d7d9be6b7c73",
     }
     for name, digest in pins.items():
         if not (source / name).exists():
             pytest.skip("native scan18 saved calibration is unavailable")
-        assert hashlib.sha256((source / name).read_bytes()).hexdigest() == digest
         shutil.copy2(source / name, tmp_path / name)
+        assert hashlib.sha256((tmp_path / name).read_bytes()).hexdigest() == digest
     images = tmp_path / "images"
     images.mkdir()
     stem = "b_thampy_STO_align_scan18_"

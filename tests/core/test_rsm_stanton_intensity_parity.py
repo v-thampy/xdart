@@ -27,16 +27,20 @@ def test_stanton_raw_to_published_volume_matches_explicit_notebook_grid(tmp_path
     if not configured:
         pytest.skip("XDART_TEST_DATA is not configured")
     source = Path(configured) / "RSM/2026_05_Stanton"
+    primary = "stanton_calib_270_pphi.json"
+    partner = primary.removesuffix(".json") + ".xu.json"
     pins = {
         "STO_align": "12e0d05219cb0309f7fb5f170c8fb12c507e7603dcd71b3954721d1b6e0c90b1",
-        "stanton_calib_270_pphi.json": "4ed8ecec1dc95683c616d336724d6bd93bf7fde31de79164c3049cacf2fbadae",
-        "stanton_calib_270_pphi.xu.json": "1bdb31daf6395845ba11e768b8efc1661f8a9f27d6f8d86a30f85ae7ab18b6a6",
+        primary: "4ed8ecec1dc95683c616d336724d6bd93bf7fde31de79164c3049cacf2fbadae",
+        partner: "1bdb31daf6395845ba11e768b8efc1661f8a9f27d6f8d86a30f85ae7ab18b6a6",
+        primary + ".provenance.json": "f9ce1bd3aab8dd378605247c278e476771d81be7aaa18929cb1a5b4391ccc6b9",
+        partner + ".provenance.json": "e87f0003a308a3e3054ed62af7802350d86d2fa1c3141fa4e396ab48ea85c896",
     }
     if not all((source / name).is_file() for name in pins):
         pytest.skip("Stanton source and saved calibration pair are unavailable")
     for name, digest in pins.items():
-        assert hashlib.sha256((source / name).read_bytes()).hexdigest() == digest
-        shutil.copy2(source / name, tmp_path / name)
+        copied = Path(shutil.copy2(source / name, tmp_path / name))
+        assert hashlib.sha256(copied.read_bytes()).hexdigest() == digest
     images = tmp_path / "images"
     images.mkdir()
     preset = rsm_tool_preset()
@@ -48,9 +52,9 @@ def test_stanton_raw_to_published_volume_matches_explicit_notebook_grid(tmp_path
         assert len(paths) == count
         raw = []
         for path in paths:
-            assert path.stat().st_size == 195 * 487 * 4
-            shutil.copy2(path, images / path.name)
-            raw.append(np.fromfile(path, dtype="<i4").reshape(195, 487))
+            copied = Path(shutil.copy2(path, images / path.name))
+            assert copied.stat().st_size == 195 * 487 * 4
+            raw.append(np.fromfile(copied, dtype="<i4").reshape(195, 487))
         data = np.asarray(raw, dtype=np.float64) + 1e-6
         data[data > 2e10] = np.nan
         hot = np.all(data > 100, axis=0) & np.all(data == data[0], axis=0)
@@ -71,7 +75,7 @@ def test_stanton_raw_to_published_volume_matches_explicit_notebook_grid(tmp_path
             preset.motor_selectors))
     for name, normalization in (("none", RSMNormalizationPolicy.identity()),
                                  ("foil-exposure", preset.normalization)):
-        form = RSMToolFormV2(tmp_path, rsm_calibration_geometry_input("stanton_calib_270_pphi.json"),
+        form = RSMToolFormV2(tmp_path, rsm_calibration_geometry_input(primary),
             tuple(members), preset.conditioning, normalization, (200, 200, 200),
             preset.chunk_size, preset.max_frame_bytes, None, tmp_path / f"{name}.nexus",
             corrections=None)

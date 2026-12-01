@@ -5,6 +5,7 @@ images; every record of it agrees (the pyFAI goniometer record, the xrayutilitie
 other camera keeps the model itself, record for record."""
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -139,6 +140,14 @@ def test_the_rough_record_of_a_camera_keeping_the_axes_is_byte_for_byte_the_mode
         assert TURNED_DETECTOR_KEY not in _rough(model, orientation) and _rough(model, orientation)["detector"] == model
 
 
+def _write_pair_pins(primary, partner):
+    sidecar = partner.with_suffix(".json.provenance.json")
+    record = json.loads(sidecar.read_bytes()) if sidecar.is_file() else {}
+    for key, path in (("pyfai_calibration", primary), ("xu_calibration", partner)):
+        record[key] = {"file": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+
+
 def _pair(root: Path, model, orientation, name="cal"):
     """The calibration pair the window saves for ``model`` under ``orientation`` (rough geometry, three validation
     frames), written beside each other in ``root``; its partner asset."""
@@ -148,8 +157,10 @@ def _pair(root: Path, model, orientation, name="cal"):
     asset, transfer = transfer_arm_to_xu(record, validation_angles=[(0.0, 0.0), (12.0, 0.0), (25.0, 4.0)],
                                          image_rotation=orientation.rotation, image_flip=orientation.flip_horizontal)
     assert transfer["max_abs_dq_A^-1"] <= 1e-8
-    (root / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
-    (root / f"{name}.xu.json").write_bytes(_canonical_bytes(asset))
+    primary, partner = (root / f"{name}{suffix}" for suffix in (".json", ".xu.json"))
+    primary.write_text(json.dumps(record), encoding="utf-8")
+    partner.write_bytes(_canonical_bytes(asset))
+    _write_pair_pins(primary, partner)
     return asset
 
 
@@ -213,6 +224,7 @@ def test_a_pair_the_old_window_saved_for_a_quarter_turned_camera_reads_as_it_did
     assert asset["detector"]["shape"] == [195, 487] and asset["acquisition"]["image_rotation_quarter_turns"] == 3
     (tmp_path / "old.json").write_text(json.dumps(record), encoding="utf-8")
     (tmp_path / "old.xu.json").write_bytes(_canonical_bytes(asset))
+    _write_pair_pins(tmp_path / "old.json", tmp_path / "old.xu.json")
     rebuilt, _mask = partner_detector(asset["detector"], asset["acquisition"])
     assert type(rebuilt).__name__ == "Pilatus100k"  # the old reading
     header = lower_rsm_effective_geometry(capture_rsm_calibration_geometry("old.json", project_root=tmp_path)

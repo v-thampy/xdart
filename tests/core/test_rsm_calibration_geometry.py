@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests.core.test_turned_detector import _rough, _write_pair_pins
 from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused,
     _raw_frame_pixel,
@@ -29,6 +30,15 @@ from xrd_tools.integrate.xu_stitch import XuPowderQProvider, resolve_xu_stitch_e
 
 ENERGY = 17000.004
 ANGLES = ((0.0, 0.0), (12.5, -3.0), (31.0, 7.25), (-18.0, 21.5))  # (del, nu)
+
+
+def _write_paired_pilatus100k(folder, name, orientation, asset):
+    """Bind the Pilatus-shaped fixture to an admitted native primary."""
+    primary, partner = (folder / f"{name}{suffix}" for suffix in (".json", ".xu.json"))
+    primary.write_text(json.dumps(_rough("Pilatus100k", orientation)), encoding="utf-8")
+    partner.write_bytes(json.dumps(asset, sort_keys=True, separators=(",", ":")).encode())
+    _write_pair_pins(primary, partner)
+    return primary
 
 
 def _write_partner(root: Path, *, rotation: int, cch: tuple[float, float], name: str = "cal",
@@ -49,12 +59,11 @@ def _write_partner(root: Path, *, rotation: int, cch: tuple[float, float], name:
     )
     partner = root / f"{name}.xu.json"
     partner.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
-    (root / f"{name}.json").write_text("{}")  # the pyFAI file's place on the Calibration row
-    return root / f"{name}.json"
+    return partner
 
 
 def test_a_pyfai_file_without_its_partner_is_refused(tmp_path):
-    (tmp_path / "lonely.json").write_text("{}")
+    (tmp_path / "lonely.json").write_text(json.dumps(_rough("Pilatus100k")), encoding="utf-8")
     with pytest.raises(RSMGeometryAssetRefused) as refused:
         capture_rsm_calibration_geometry("lonely.json", project_root=tmp_path)
     assert refused.value.code == "RSM_CALIBRATION_UNSUPPORTED" and "lonely.xu.json" in str(refused.value)
@@ -156,10 +165,7 @@ def _canonical_partner(project: Path) -> str:
     )
     folder = project / "calibration"
     folder.mkdir(exist_ok=True)
-    (folder / "rsm_canonical.xu.json").write_bytes(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
-    (folder / "rsm_canonical.json").write_text("{}")
-    return "calibration/rsm_canonical.json"
+    return _write_paired_pilatus100k(folder, "rsm_canonical", orientation, value).relative_to(project).as_posix()
 
 
 @pytest.mark.slow
@@ -244,9 +250,9 @@ def _v3_partner(root: Path, asset, quarter: int, flip: bool) -> tuple[Path, dict
     raw = _canonical_bytes(value)
     parse_xu_stitch_calibration_bytes(raw)
     name = f"arm_{quarter}_{int(flip)}"
-    (root / f"{name}.xu.json").write_bytes(raw)
-    (root / f"{name}.json").write_text("{}")
-    return root / f"{name}.json", value
+    partner = root / f"{name}.xu.json"
+    partner.write_bytes(raw)
+    return partner, value
 
 
 @pytest.mark.parametrize("quarter", [0, 1, 2, 3])
@@ -552,9 +558,9 @@ def test_the_calibrations_detector_mask_maps_back_to_the_raw_frame(tmp_path, rot
         energy_eV=ENERGY, xu_wavelength_A=wavelength, source_motors={"del": "del", "nu": "nu"},
         rotation=rotation, control_domain=domain, domain=domain, rms_q=.001, condition=10., n_frames=5,
         n_points=40)
-    (tmp_path / "p300k.xu.json").write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
-    (tmp_path / "p300k.json").write_text("{}")
-    raw = rsm_calibration_detector_mask(capture_rsm_calibration_geometry("p300k.json", project_root=tmp_path))
+    partner = tmp_path / "p300k.xu.json"
+    partner.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+    raw = rsm_calibration_detector_mask(capture_rsm_calibration_geometry(partner, project_root=tmp_path))
     turned = np.asarray(detector.calc_mask(), dtype=bool)
     assert raw.shape == (turned.shape[::-1] if rotation in (90, 270) else turned.shape)
     assert not raw.flags.writeable and 0 < int(raw.sum()) == int(turned.sum())
@@ -606,12 +612,15 @@ def test_rsm_checks_its_flat_against_the_calibrations_mask_and_the_run_recapture
     assert result.terminal.disposition is ModuleDisposition.COMMITTED
 
 
-def _with_record(pyfai: Path, reversed_circles) -> None:
+def _with_record(calibration: Path, reversed_circles) -> None:
     """The instrument record the calibration window saves in the partner's provenance."""
     from xrd_tools.session.instrument import InstrumentGeometry
     record = InstrumentGeometry("psic", reversed_circles=tuple(reversed_circles)).to_record()
-    partner = pyfai.with_suffix(".xu.json")
-    partner.with_suffix(partner.suffix + ".provenance.json").write_text(json.dumps({"instrument_geometry": record}))
+    partner = calibration if calibration.stem.endswith(".xu") else calibration.with_suffix(".xu.json")
+    sidecar = partner.with_suffix(".json.provenance.json")
+    provenance = json.loads(sidecar.read_bytes()) if sidecar.is_file() else {}
+    provenance["instrument_geometry"] = record
+    sidecar.write_text(json.dumps(provenance), encoding="utf-8")
 
 
 def test_the_calibrations_instrument_record_gives_every_circle_its_direction(tmp_path):
@@ -678,6 +687,7 @@ def test_scan_43_under_a_partial_reversal_of_mu_and_chi_misindexes_specs_labels(
     locator = _canonical_partner(rsm_r2_project)
     pyfai = rsm_r2_project / locator
     provenance = pyfai.with_suffix(".xu.json.provenance.json")
+    original_provenance = provenance.read_bytes()
     form = replace(_form(rsm_r2_project, (43,), 40), geometry_asset=rsm_calibration_geometry_input(locator))
     scan = SpecFile(str(rsm_r2_project / "STO_align"))["43.1"]
     fixed = dict(zip(("del", "eta", "chi", "phi", "nu", "mu"),
@@ -705,7 +715,7 @@ def test_scan_43_under_a_partial_reversal_of_mu_and_chi_misindexes_specs_labels(
             else:
                 assert any(line.startswith("  UB: #G3; recomputed") for line in lines)
     finally:
-        provenance.unlink(missing_ok=True)
+        provenance.write_bytes(original_provenance)
     print("scan 43 (113) |off|", off)
     assert off["standard"] <= 0.06 and off["17-2"] >= 0.10, off
 
@@ -751,10 +761,9 @@ def _mirror_partner(project: Path, asset, reversed_circles) -> str:
     folder = project / "calibration"
     folder.mkdir(exist_ok=True)
     name = "rsm_17_2_" + "_".join(reversed_circles)
-    (folder / f"{name}.xu.json").write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
-    (folder / f"{name}.json").write_text("{}")
-    _with_record(folder / f"{name}.json", reversed_circles)
-    return f"calibration/{name}.json"
+    primary = _write_paired_pilatus100k(folder, name, orientation, value)
+    _with_record(primary, reversed_circles)
+    return primary.relative_to(project).as_posix()
 
 
 def test_17_2s_whole_record_is_a_mirror_the_map_goes_through(tmp_path, v3_asset):
@@ -789,7 +798,10 @@ def test_17_2s_whole_record_is_a_mirror_the_map_goes_through(tmp_path, v3_asset)
                                           (0, -1, 0, -1))
         assert np.array_equal(through, physical)
     locator, mirrored = lowered[("mu", "chi", "nu")]
-    (tmp_path / locator).with_suffix(".xu.json.provenance.json").unlink()  # no record: the partner's own directions
+    sidecar = (tmp_path / locator).with_suffix(".xu.json.provenance.json")
+    provenance = json.loads(sidecar.read_bytes())
+    del provenance["instrument_geometry"]  # the verified partner's own directions
+    sidecar.write_text(json.dumps(provenance), encoding="utf-8")
     plain = lower_rsm_effective_geometry(capture_rsm_calibration_geometry(locator, project_root=tmp_path))
     assert not plain.mirror and plain.fingerprint != mirrored.fingerprint
     assert plain.diffractometer_projection.sample_circles == ("x+", "z-", "y+", "z-")
