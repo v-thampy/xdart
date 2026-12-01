@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
 import math
 from pathlib import Path
@@ -82,13 +82,14 @@ from xdart.gui.widgets.live_preview import LivePreviewOwner
 from xrd_tools.analysis.live_scans import LiveScanHandoff, LiveScanObserver, require_current_handoff
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
 from xrd_tools.analysis.rsm_geometry_asset import (
-    capture_rsm_calibration_geometry, rsm_calibration_detector, rsm_calibration_geometry_input,
+    RSMGeometryAssetRefused, capture_rsm_calibration_geometry, rsm_calibration_geometry_input,
 )
 from xrd_tools.analysis.rsm_operation import (
     RSMFrameCorrections, RSMImageConditioning, RSMNormalizationMode, RSMNormalizationPolicy, RSMOperationResultV2,
     RSMUBOverride,
 )
 from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
+from xrd_tools.integrate.calibration_setup import CalibrationSetup
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
 from xrd_tools.session.readiness import (
     ControlAction, ControlActionSpec, ControlFieldKind, ControlFormField, SectionId,
@@ -181,9 +182,29 @@ _RAW_DTYPES = (*_NATIVE_RAW_DTYPES, "|i1", "|u1", *(
 _SETUP_ROWS = ("geometry_path", "adv_rows", "adv_columns", "adv_dtype", "adv_header", "adv_angle_mapping", "mask_path")
 
 
+@dataclass(frozen=True)
+class _CalibrationSelection:
+    setup: CalibrationSetup
+    motor_aliases: tuple[tuple[str, str], ...] = ()
+    geometry_problem: str = ""
+
+
 def _read_calibration_selection(request, _cancel=None, _progress=None):
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
+
     path, root = request
-    return capture_rsm_calibration_geometry(path, project_root=root)
+    try:
+        receipt = capture_rsm_calibration_geometry(path, project_root=root)
+    except RSMGeometryAssetRefused as error:
+        try:
+            setup = read_calibration_setup(path, root, purpose="native")
+        except (OSError, ValueError, TypeError):
+            raise error from None
+        if setup.path != setup.project_root / path or setup.partner_path is not None:
+            raise
+        # The native record can decode frames and supply a mask while RSM geometry is unavailable.
+        return _CalibrationSelection(setup, geometry_problem=f"Calibration refused: {error}")
+    return _CalibrationSelection(receipt.setup, receipt.motor_aliases)
 #: The UB matrix group's choices (the maintainer, 2026-10-01: "For files with no ub matrix, a warning with a chance
 #: to enter the ub matrix manually or through a spec file can be offered"): the source's own, nine typed numbers,
 #: or a SPEC scan's ``#G3``; ``RSMToolFormV2.ub``, for an HKL map only.
@@ -469,7 +490,7 @@ class RSMPage(QtWidgets.QWidget):
         # the calibration window's saved inputs (File ▸ Load Settings, the last session, or the window a Project
         # change closed), applied when the window is created
         self._calibration_settings = None
-        self._calibration_receipt = None
+        self._calibration_selection = None
         self._calibration_problem = ""
         self._calibration_mask_default = None
         self._calibration_defaults = {}
@@ -724,9 +745,9 @@ class RSMPage(QtWidgets.QWidget):
         """Pixel-free calibrated-detector hint; Preview remains the source-bound authority."""
         from xrd_tools.core.invalid import resolve_detector_saturation
 
-        receipt = self._calibration_receipt
-        ceiling = (None if receipt is None or self._calibration_problem else
-                   resolve_detector_saturation(detector=rsm_calibration_detector(receipt)))
+        selection = self._calibration_selection
+        detector = None if selection is None or self._calibration_problem else selection.setup.detector
+        ceiling = None if detector is None else resolve_detector_saturation(detector=detector.model)
         self._show_auto_ceiling(() if ceiling is None else ((ceiling.value, "saturation"),))
 
     def _render_threshold(self):
@@ -1442,13 +1463,13 @@ class RSMPage(QtWidgets.QWidget):
                 return
             self._setup_observer.release()
             self._setup_edits.clear()
-            receipt = _read_calibration_selection(request) if request is not None else None
+            selection = _read_calibration_selection(request) if request is not None else None
         except (OSError, ValueError, TypeError) as error:
             self._setup_observer.release()
             self._setup_edits.clear()
             self._set_calibration_result(None, f"Calibration refused: {error}")
             return
-        self._set_calibration_result(receipt, restored=restored)
+        self._set_calibration_result(selection, restored=restored)
 
     def _calibration_setup_admitted(self, request, terminal):
         if self._closing or self._live_watcher.busy:
@@ -1462,30 +1483,30 @@ class RSMPage(QtWidgets.QWidget):
 
         edits, self._setup_edits = self._setup_edits, set()
         problem = ""
-        receipt = terminal.payload
+        selection = terminal.payload
         if terminal.status is OperationTerminalStatus.FAILED:
             problem = f"Calibration refused: {terminal.failure_message}"
         else:
             try:
-                revalidate_calibration_setup(receipt.setup)
+                revalidate_calibration_setup(selection.setup)
             except (OSError, ValueError, TypeError) as error:
                 problem = f"Calibration refused: {error}"
-        if not self._set_calibration_result(receipt if not problem else None, problem, edited=edits):
+        if not self._set_calibration_result(selection if not problem else None, problem, edited=edits):
             self._readiness = self._readiness_now()
             self._show_readiness()
             self._sync_actions()
         return not problem
 
-    def _set_calibration_result(self, receipt, problem="", *, restored=None, edited=()):
-        previous, previous_problem = self._calibration_receipt, self._calibration_problem
+    def _set_calibration_result(self, selection, problem="", *, restored=None, edited=()):
+        previous, previous_problem = self._calibration_selection, self._calibration_problem
         self._calibration_problem = problem
         if not problem:
-            self._calibration_receipt = receipt
+            self._calibration_selection = selection
         old_setup = None if previous is None else previous.setup
-        setup = None if receipt is None else receipt.setup
+        setup = None if selection is None else selection.setup
         if setup is not None:
             if old_setup is None or old_setup.identity != setup.identity or restored is not None:
-                self._apply_calibration_defaults(receipt, restored, edited)
+                self._apply_calibration_defaults(selection, restored, edited)
             elif previous_problem == problem and setup.mask == old_setup.mask:
                 return False
         elif problem:
@@ -1506,8 +1527,8 @@ class RSMPage(QtWidgets.QWidget):
         self._fields[key] = replace(self._fields[key], value=value)
         self._rows[key].apply_field(self._fields[key])
 
-    def _apply_calibration_defaults(self, receipt, restored, edited):
-        setup = receipt.setup
+    def _apply_calibration_defaults(self, selection, restored, edited):
+        setup = selection.setup
         defaults = {}
         if setup.detector is not None and setup.detector.raw_shape is not None:
             defaults["adv_rows"], defaults["adv_columns"] = map(str, setup.detector.raw_shape)
@@ -1515,7 +1536,7 @@ class RSMPage(QtWidgets.QWidget):
             dtype = np.dtype(setup.raw_layout.dtype)
             defaults["adv_dtype"] = dtype.name if dtype.isnative and dtype.name in _NATIVE_RAW_DTYPES else dtype.str
             defaults["adv_header"] = str(setup.raw_layout.header_bytes)
-        aliases = dict(receipt.motor_aliases)
+        aliases = dict(selection.motor_aliases)
         selectors = self._calibration_angle_selectors()
         if aliases and selectors:
             defaults["adv_angle_mapping"] = format_rsm_angle_mapping(tuple(
@@ -1545,31 +1566,37 @@ class RSMPage(QtWidgets.QWidget):
         except ValueError:
             return ()  # Let the existing row and readiness name the incomplete operator draft.
 
-    def _calibration_feedback(self):
+    def _calibration_feedback(self, *, require_geometry=True):
         if self._setup_observer.computing:
             return "Checking calibration setup…"
         if self._calibration_problem:
             return self._calibration_problem
-        receipt = self._calibration_receipt
-        mask = None if receipt is None else receipt.setup.mask
+        selection = self._calibration_selection
+        if selection is None or not require_geometry:
+            return ""
+        if selection.geometry_problem:
+            return selection.geometry_problem
+        mask = selection.setup.mask
         return (mask.problem if mask is not None and self._value("mask_path") == self._calibration_mask_default
                 else "")
 
     def _show_calibration_origins(self):
         from xrd_tools.core.geometry.camera import mounting_description
 
-        receipt = self._calibration_receipt if not self._calibration_problem else None
+        selection = self._calibration_selection if not self._calibration_problem else None
         for key, tip in self._setup_tips.items():
             origin = ""
-            if receipt is None:
+            if selection is None:
                 if key == "geometry_path":
                     origin = self._calibration_feedback()
             elif key == "geometry_path":
-                origin = f"From calibration {receipt.setup.path.name}."
-                if receipt.setup.camera is not None:
-                    origin += f" Camera: {mounting_description(receipt.setup.camera)}."
+                origin = f"From calibration {selection.setup.path.name}."
+                if selection.setup.camera is not None:
+                    origin += f" Camera: {mounting_description(selection.setup.camera)}."
+                if selection.geometry_problem:
+                    origin += f" {selection.geometry_problem}"
             elif key == "adv_angle_mapping":
-                aliases = dict(receipt.motor_aliases)
+                aliases = dict(selection.motor_aliases)
                 roles = [role for role, selector in self._calibration_angle_selectors()
                          if aliases.get(role) == selector.name]
                 origin = ("From calibration: " + ", ".join(roles) + "; remaining roles are local."
@@ -1578,31 +1605,32 @@ class RSMPage(QtWidgets.QWidget):
                 origin = ("Recorded default from calibration." if self._calibration_mask_default
                           and self._value(key) == self._calibration_mask_default else "Local mask choice.")
             elif key in self._calibration_defaults and self._value(key) == self._calibration_defaults[key]:
-                origin = f"From calibration {receipt.setup.path.name}."
+                origin = f"From calibration {selection.setup.path.name}."
             else:
                 origin = "Local value."
             self._tip(key, " ".join(filter(None, (tip, origin))))
 
-    def _calibration_for_capture(self):
+    def _calibration_for_capture(self, *, require_geometry=True):
         if self._closing or self._owner.busy or self._resolving is not None:
             raise ValueError("RSM is busy · try again once it is done")
         if not self._setup_observer.computing:
             self._load_calibration_selection(capture=True)
-        problem = self._calibration_feedback()
+        problem = self._calibration_feedback(require_geometry=require_geometry)
         if problem:
             self._prepared_fingerprint = None
             raise ValueError(problem)
 
     def _calibration_expectations(self, mask_path, *, freeze_mask=False):
-        receipt = self._calibration_receipt
-        mask = None if receipt is None else receipt.setup.mask
+        selection = self._calibration_selection
+        setup = None if selection is None or selection.geometry_problem else selection.setup
+        mask = None if setup is None else setup.mask
         expected = (mask.sha256 if mask_path and mask is not None
                     and self._value("mask_path") == self._calibration_mask_default else None)
         if freeze_mask and mask_path:
             from xrd_tools.analysis.stitch_native import capture_mask
             expected = capture_mask(mask_path, expected_sha256=expected).sha256
         return {
-            "expected_calibration_assets": () if receipt is None else receipt.content_identity,
+            "expected_calibration_assets": () if setup is None else setup.content_identity,
             "expected_mask_sha256": expected,
         }
 
@@ -1611,20 +1639,20 @@ class RSMPage(QtWidgets.QWidget):
         return replace(form, **self._calibration_expectations(mask_path))
 
     def _calibration_document(self):
-        receipt = self._calibration_receipt
+        selection = self._calibration_selection
         return {
-            "identity": (None if receipt is None or self._calibration_problem or self._setup_observer.computing
-                         else list(receipt.setup.identity)),
+            "identity": (None if selection is None or self._calibration_problem or self._setup_observer.computing
+                         else list(selection.setup.identity)),
             "mask_default": self._calibration_mask_default,
         }
 
     def _calibration_settings_snapshot(self):
-        return (self._calibration_receipt, self._calibration_problem, self._calibration_mask_default,
+        return (self._calibration_selection, self._calibration_problem, self._calibration_mask_default,
                 self._calibration_defaults, self._groups, self._form_revision, self._prepared_fingerprint,
                 self._setup_observer.wanted, self._setup_edits.copy())
 
     def _restore_calibration_settings_snapshot(self, snapshot):
-        (self._calibration_receipt, self._calibration_problem, self._calibration_mask_default,
+        (self._calibration_selection, self._calibration_problem, self._calibration_mask_default,
          self._calibration_defaults, self._groups, self._form_revision, self._prepared_fingerprint,
          pending, self._setup_edits) = snapshot
         self._setup_observer.release()
@@ -2303,7 +2331,7 @@ class RSMPage(QtWidgets.QWidget):
             return
         self._commit_typing()
         try:
-            self._calibration_for_capture()
+            self._calibration_for_capture(require_geometry=False)
             dialog = MaskDialog(str(self._value("project_root")), source=self._source_spec_for_tools(), rotation=0,
                                 reader_options=dict(self._reader_options(), rotation=0), parent=self)
             self._authoring_dialogs.append(dialog)

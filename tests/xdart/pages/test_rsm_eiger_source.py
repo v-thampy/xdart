@@ -269,17 +269,78 @@ def test_raw_rows_columns_follow_the_calibration_when_preview_starts(qapp, tmp_p
     the calibration is named while Rows/Columns still hold the Eiger's, the pyFAI file first, its partner saved later
     under the same name."""
     locator = _pilatus_raw_source(tmp_path, partner=False)
+    primary = tmp_path / locator
+    native = primary.read_bytes()
+    primary.unlink()
     page = _page(qapp)
     try:
         _on_raw_source(page, qapp, tmp_path, locator)
         page.set_field("adv_rows", "512"); page.set_field("adv_columns", "1028")  # the Eiger 2 500K's, left over
+        primary.write_bytes(native)
         refusal = _preview(page, qapp)
         assert "exact file size" not in refusal and "xrayutilities partner" in refusal, refusal
-        assert (page._value("adv_rows"), page._value("adv_columns")) == ("512", "1028")
+        assert (page._value("adv_rows"), page._value("adv_columns")) == ("195", "487")
+        page.set_field("adv_rows", "194")
+        assert "xrayutilities partner" in _preview(page, qapp)
+        assert page._value("adv_rows") == "194"
         _pilatus_raw_source(tmp_path, partner=True)  # the window saves the partner beside the same pyFAI file
         page.set_field("adv_rows", "512"); page.set_field("adv_columns", "1028")
         assert "Preview ready" in _preview(page, qapp)
         assert (page._value("adv_rows"), page._value("adv_columns")) == ("195", "487")
+    finally:
+        _close(page, qapp)
+
+
+def test_native_only_save_adopts_the_recorded_mask_and_raw_decoder_for_make_mask(qapp, tmp_path):
+    from threading import Event
+
+    import fabio
+
+    from xrd_tools.integrate.calibration_setup import RawLayout, save_descriptive_calibration
+
+    locator = _pilatus_raw_source(tmp_path, partner=True)
+    primary = tmp_path / locator
+    standalone = primary.with_name("native.json")
+    mask = tmp_path / "run-mask.npy"
+    excluded = np.zeros((195, 487), dtype=bool)
+    excluded[6, 7] = True
+    np.save(mask, excluded)
+    saved = save_descriptive_calibration(
+        primary, standalone, project_root=tmp_path, native_only=True, raw_layout=RawLayout(">i4", 8), mask_path=mask,
+    )
+    assert saved.xu_path is None
+    image = tmp_path / "source" / "images" / "RSM_synth_scan1_0000.raw"
+    pixels = np.zeros((195, 487), dtype=">i4")
+    pixels[24, 91] = 258
+    image.write_bytes(b"RAW-0001" + pixels.tobytes())
+    page = _page(qapp)
+    try:
+        _on_raw_source(page, qapp, tmp_path, locator)
+        page._calibration_project = str(tmp_path)
+        page._adopt_calibration(standalone)
+        page._make_mask()
+        assert page._authoring_dialogs, page.run_bar.readinessLabel.full_text()
+        dialog = page._authoring_dialogs[-1]
+        dialog.set_source_path(image)
+        cancelled = Event()
+        cancelled.set()  # Read and stage the frame with the real decoder, then skip the interactive editor.
+        staging = tmp_path / "mask-staging"
+        dialog._run((dialog._source, 0, str(staging), 0), cancelled, lambda *_: None)
+        staged, = staging.glob("frame-*/*.edf")
+        actual = fabio.open(staged).data
+        assert actual.shape == (195, 487) and actual[24, 91] == 258
+        assert int(page._value("adv_header")) == 8 and np.dtype(page._value("adv_dtype")).str == ">i4"
+        assert (tmp_path / page._value("mask_path")).resolve() == mask
+        refusal = "no xrayutilities partner"
+        assert refusal in _preview(page, qapp)
+        page.begin_run()
+        assert refusal in page.run_bar.readinessLabel.full_text()
+        page.run_bar.liveButton.click()
+        assert page.run_bar.is_live()
+        page.begin_run()
+        assert refusal in page.run_bar.readinessLabel.full_text() and not page._live_watcher.busy
+        with pytest.raises(ValueError, match=refusal):
+            page._capture_run_workflow()
     finally:
         _close(page, qapp)
 
