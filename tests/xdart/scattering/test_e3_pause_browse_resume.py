@@ -688,8 +688,9 @@ def test_real_executor_pauses_at_durable_store_boundary(
     def tiny_plan(configuration, *, energy_selection=None, **options):
         assert type(configuration) is FrozenRunConfiguration
         plan_configurations.append(configuration)
-        # An ordinary Run asks the translation to declare its companion maps.
-        assert options == {"companion_modes_2d": True}
+        # An ordinary Run asks the translation to declare its companion maps, and (since 2b5749fe) passes the
+        # target's GI binding: None for a new output, which binds afresh.
+        assert options == {"companion_modes_2d": True, "gi_binding": None}
         plan = native_plan(configuration, energy_selection=energy_selection, **options)
         assert plan.integration_1d is not None
         assert plan.integration_1d.npt == 2

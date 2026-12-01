@@ -123,9 +123,11 @@ def test_j3_651_frame_os_rss_remains_bounded_at_public_mount(
         assert type(configuration) is FrozenRunConfiguration
         plan_configurations.append(configuration)
         # An ordinary Run asks the translation to declare its companion maps, and (since 15250a49)
-        # passes the run's energy selection.
+        # passes the run's energy selection and (since 2b5749fe) the target's GI binding: None for a new
+        # output, which binds afresh.
         assert options["companion_modes_2d"] is True
-        assert set(options) == {"companion_modes_2d", "energy_selection"}
+        assert options["gi_binding"] is None
+        assert set(options) == {"companion_modes_2d", "energy_selection", "gi_binding"}
         plan = native_plan(configuration, **options)
         assert plan.integration_1d is not None
         assert plan.integration_1d.npt == 2
