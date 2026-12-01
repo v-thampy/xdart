@@ -27,7 +27,7 @@ from xdart.gui.tools.page_settings import (
 
 #: The document's kind and version, and its key in the session file.
 RSM_SETTINGS = SettingsKind("xdart-rsm-settings", 2, "rsm_settings", "RSM",
-                            sections=("point_images", "gi_corrections"))
+                            sections=("point_images", "gi_corrections", "calibration_setup"))
 SESSION_KEY = RSM_SETTINGS.session_key
 #: Not saved field by field: the SPEC files row shows the source selection, and the Threshold is one policy.
 _NOT_FIELDS = frozenset({"spec_path", "threshold_enabled", "threshold_min", "threshold"})
@@ -43,6 +43,7 @@ def page_settings(page) -> dict[str, Any]:
         write_mode=page.run_bar.write_mode(),
         point_images=page.point_images.document(),
         live_preview=page._live_preview.settings(),
+        calibration_setup=page._calibration_document(),
         # GI-CORRECTIONS-1222 M1: the corrections group's applied spec, in its own schema ({}: none)
         gi_corrections={} if page._gi_corrections_spec is None else page._gi_corrections_spec.to_dict(),
     )
@@ -58,6 +59,22 @@ def page_settings(page) -> dict[str, Any]:
 def apply_page_settings(page, document: Any) -> None:
     """Restore a settings document onto the page (see the module docstring)."""
     document = RSM_SETTINGS.validate(document)
+    before = tuple(page._value(key) for key in ("project_root", "geometry_path"))
+    binding = document.get("calibration_setup", {})
+    if (not isinstance(binding.get("identity"), (list, type(None)))
+            or not isinstance(binding.get("mask_default"), (str, type(None)))):
+        raise ValueError("RSM calibration setup identity is malformed")
+    with page._defer_calibration_setup():
+        _apply_settings_fields(page, document)
+    after = tuple(page._value(key) for key in ("project_root", "geometry_path"))
+    if "geometry_path" in document.get("fields", {}) or before != after:
+        page._load_calibration_selection(restored=binding)
+    else:
+        page._show_calibration_origins()
+        page._edited()
+
+
+def _apply_settings_fields(page, document):
     preview_enabled = page._live_preview.settings_enabled(document)
     formats, conflict = document_data_format(document)  # first: an older document's Source kind, migrated (or refused)
     if "point_images" in document:
@@ -102,7 +119,6 @@ def apply_page_settings(page, document: Any) -> None:
         page._set_calibration_settings(document["calibration"])
     restore_write_mode(page, document)
     page._live_preview.apply_settings(preview_enabled)
-    page._follow_calibration_shape()
     page._set_format_choice(conflict)  # and page._edited(), as before
 
 
