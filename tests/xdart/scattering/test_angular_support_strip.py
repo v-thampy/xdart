@@ -169,10 +169,19 @@ def test_d2_strip_alignment_and_transforms(qapp, tmp_path):
         baseline = {title: data.copy() for title, (data, _profile) in _curves(view).items()}
         strip_box = view.angular_support_plot.getPlotItem().getViewBox()
         curve_box = view.curve.getPlotItem().getViewBox()
+
+        def aligned(low, high):
+            return all(abs(strip_box.mapViewToScene(QtCore.QPointF(x, 0)).x()
+                           - curve_box.mapViewToScene(QtCore.QPointF(x, 0)).x()) <= 1.0
+                       for x in (low, .5 * (low + high), high))
+
         for low, high, width in ((10., 20., 900), (12.5, 13.5, 600), (5., 30., 1200)):
             page.resize(width, 900)
             curve_box.setXRange(low, high, padding=0)
             qapp.processEvents()
+            # a resize settles over several layout passes, more under load (it read 2 px apart once in a full
+            # suite): wait for the views to settle, never a fixed pause, then check them
+            _pump(qapp, lambda: aligned(low, high), 10.)
             assert strip_box.viewRange()[0] == pytest.approx(curve_box.viewRange()[0], abs=1e-9)
             for x in (low, .5 * (low + high), high):
                 strip_px = strip_box.mapViewToScene(QtCore.QPointF(x, 0)).x()
