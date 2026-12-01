@@ -340,10 +340,10 @@ def _refracted_chi_unit(refraction, incidence_rad, tilt_rad, orientation):
 
 
 def _refracted_map(integrator, image, angles, gi, refraction, npt_rad, npt_azim, radial_range, azimuth_range, *,
-                   mask, correct_solid_angle, polarization_factor, dark, flat, monitor, unit):
+                   mask, correct_solid_angle, polarization_factor, dark, flat, monitor, unit, exact_chi_bounds=True):
     """One frame's refracted q-chi map (T3): a no-split fiber pass on Int's refracted |q|' by the refracted detector
     chi, with the frame's corrected inputs; normalization in MultiGeometry's units, as the profile's."""
-    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator, exact_window_mask
     incidence, tilt = angles
     fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
                                    sample_orientation=gi.sample_orientation)
@@ -351,6 +351,8 @@ def _refracted_map(integrator, image, angles, gi, refraction, npt_rad, npt_azim,
     q_total = _posed_refracted(refraction, angle, tilt_rad, orientation).q_total
     chi = _refracted_chi_unit(refraction, angle, tilt_rad, orientation)
     fiber.reset_integrator(**q_total.get_config_shared())
+    if exact_chi_bounds:
+        mask = exact_window_mask(fiber, image.shape, ((chi, azimuth_range),), angle, tilt_rad, orientation, mask)
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
     result = fiber.integrate2d_fiber(
         image, npt_ip=npt_rad, unit_ip=q_total, ip_range=radial_range, npt_oop=npt_azim, unit_oop=chi,
@@ -377,7 +379,7 @@ def _refracted_profile(integrator, image, angles, gi, refraction, npt, radial_ra
     ``radial_range``) over every chi_GI' (one bin), or with ``chi_window`` (degrees) over that window of the refracted
     detector chi, with the frame's corrected inputs; its normalization in the measured MultiGeometry I(q)'s units
     (times pixel area / distance squared), as ``_gi_frame_sums``' cuts."""
-    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator, exact_window_mask
     incidence, tilt = angles
     fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
                                    sample_orientation=gi.sample_orientation)
@@ -385,6 +387,8 @@ def _refracted_profile(integrator, image, angles, gi, refraction, npt, radial_ra
     units = _posed_refracted(refraction, angle, tilt_rad, orientation)
     chi = (units.chi_gi if chi_window is None else _refracted_chi_unit(refraction, angle, tilt_rad, orientation))
     fiber.reset_integrator(**units.q_total.get_config_shared())
+    if chi_window is not None:
+        mask = exact_window_mask(fiber, image.shape, ((chi, chi_window),), angle, tilt_rad, orientation, mask)
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
     result = fiber.integrate2d_fiber(
         image, npt_ip=npt, unit_ip=units.q_total, ip_range=radial_range, npt_oop=1, unit_oop=chi,
@@ -743,7 +747,8 @@ def _streaming_multigeometry(
                         current_shape = (npt_rad,)
                     else:  # the map on |q|' by the refracted detector chi
                         result = _refracted_map(integrator, image, gi_angles[index], gi, refraction, npt_rad,
-                                                npt_azim, fixed_radial, fixed_azimuth, unit=unit, **passes)
+                                                npt_azim, fixed_radial, fixed_azimuth, unit=unit,
+                                                exact_chi_bounds=azimuth_range is not None, **passes)
                         current_shape = (npt_azim, npt_rad)
             elif mode == "1d":
                 result = multigeometry.integrate1d(

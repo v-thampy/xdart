@@ -1440,6 +1440,41 @@ def _oracle_chi_prime(spec, integrator, eta):
     return up, np.degrees(np.arctan2(k0 * y / r + shift * n[1], k0 * x / r + shift * n[0]))
 
 
+@pytest.mark.parametrize("output", ("1d", "map", "profile"))
+def test_t3_native_refracted_chi_windows_exclude_pixels_below_the_first_bin_edge(output):
+    import numpy as np
+
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+
+    spec = _refraction_spec()
+    series = _arm_series((1.0,), (0.5,))
+    integrator = next(iter(series))
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    up, chi = _oracle_chi_prime(spec, integrator, 0.3)
+    detector = integrator.detector.mask
+    valid = up if detector is None else up & ~detector.astype(bool)
+    low, high = np.quantile(chi[valid], [0.35, 0.65])
+    window = (float(low), float(high))
+    inside = valid & (chi >= low) & (chi <= high)
+    # The no-split engine can truncate a negative fractional bin index to zero.
+    assert np.any(valid & (chi < low) & (chi > low - (high - low) / 4))
+    image = np.random.default_rng(163).integers(1, 100, size=chi.shape)
+    companion = {} if output == "1d" else {
+        "profile_npt": 16, "gi_map_npt": (16, 4), "profile_radial_range": (0.0, 10.0),
+        "profile_azimuth_range": window if output == "profile" else None,
+    }
+    primary, _, profile = _streaming_multigeometry(
+        [image], 1, series.__iter__, mode="1d" if output == "1d" else "2d", npt_rad=16, npt_azim=4,
+        unit="q_A^-1", method="full", radial_range=(0.0, 10.0),
+        azimuth_range=window if output != "profile" else None, mask=None, normalization=None,
+        correct_solid_angle=False, error_model=None, polarization_factor=None,
+        gi=gi, gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal], **companion)
+    result = profile if output == "profile" else primary
+    assert np.sum(result.count) == np.count_nonzero(inside)
+    assert np.sum(result.sum_signal) == np.sum(image[inside])
+
+
 def test_t3_the_native_refracted_map_profile_and_chi_window_sum_their_fiber_passes_on_admitted_bounds():
     """F (T3, T5): a refracting native Stitch 2D's q-chi map and the I(q) beside it sum, bin for bin, the per-frame
     fiber passes on |q|' by the refracted detector chi (explicit bounds, 1e-12); with Auto bounds the map spans the
