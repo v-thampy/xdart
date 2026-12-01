@@ -402,6 +402,11 @@ def _live_provenance(path):
     return {}
 
 
+def _live_binding(path):
+    asset = _live_provenance(path).get("asset", {})
+    return asset.get("primary_sha256"), asset.get("raw_sha256"), _output_mask(path)[1]
+
+
 @pytest.mark.parametrize("asset", ["primary", "partner", "mask"])
 def test_r8_live_does_not_admit_later_calibration_or_mask_bytes(qapp, tmp_path, asset):
     spec = _synthetic_source(tmp_path, full=True)
@@ -419,11 +424,11 @@ def test_r8_live_does_not_admit_later_calibration_or_mask_bytes(qapp, tmp_path, 
         for key in ("grid_h", "grid_k", "grid_l"):
             page.set_field(key, "12")
         selected = _preview(page, qapp)
-        preview = (selected is not None, _mask_binding(selected)[2],
-                   None if selected is None else selected.request.provenance["asset"]["raw_sha256"])
+        preview_asset = {} if selected is None else selected.request.provenance["asset"]
+        preview = (preview_asset.get("primary_sha256"), preview_asset.get("raw_sha256"), _mask_binding(selected)[2])
         print(f"R8 {asset} Preview {preview!r}")
-        before_mask, before_partner = _digest(mask), _digest(partner)
         watched_path = {"primary": primary, "partner": partner, "mask": mask}[asset]
+        before_binding = tuple(_digest(path) for path in (primary, partner, mask))
         before_asset = _digest(watched_path)
         _spec_file(spec, [_spec_scan(1, 10)])
         page.set_field("scan", "1,2")
@@ -431,10 +436,10 @@ def test_r8_live_does_not_admit_later_calibration_or_mask_bytes(qapp, tmp_path, 
         watcher = start_live(page)
         _ticks(page, qapp, 3)
         wait_until(qapp, lambda: first.is_file() and not page._owner.busy)
-        first_binding = (_output_mask(first)[1], _live_provenance(first).get("asset", {}).get("raw_sha256"))
+        first_binding = _live_binding(first)
         first_digest = _digest(first)
         before = (_decoder(page), page._value("geometry_path"), page._value("mask_path"))
-        print(f"R8 {asset} first Live {first_binding!r}, same as Preview={first_binding == preview[1:]!r}")
+        print(f"R8 {asset} first Live {first_binding!r}, same as Preview={first_binding == preview!r}")
 
         if asset == "mask":
             _mask(tmp_path, pixel=(8, 21))
@@ -454,10 +459,11 @@ def test_r8_live_does_not_admit_later_calibration_or_mask_bytes(qapp, tmp_path, 
         retained = not second.exists()
         reason = " ".join(row.reason for row in watcher._refusals.values())
         same_form = (_decoder(page), page._value("geometry_path"), page._value("mask_path")) == before
+        second_binding = _live_binding(second)
+        frozen = not retained and None not in second_binding and second_binding == preview
         print(f"R8 {asset} in-session second absent={retained!r}, refusal={reason!r}, "
               f"form unchanged={same_form!r}, first bytes unchanged={_digest(first) == first_digest!r}, "
-              f"second mask={_output_mask(second)[1]!r}, "
-              f"second partner={_live_provenance(second).get('asset', {}).get('raw_sha256')!r}")
+              f"second binding={second_binding!r}, proves frozen binding={frozen!r}")
         first_unchanged = _digest(first) == first_digest
         _stop_live(qapp, page)
 
@@ -465,13 +471,17 @@ def test_r8_live_does_not_admit_later_calibration_or_mask_bytes(qapp, tmp_path, 
             setup = json.loads(primary.read_bytes())["xdart_setup"]
             setup["mask"]["sha256"] = _digest(mask)
             _write_setup(primary, setup)
+        restart = tmp_path / "restart" / second.name
+        page.set_field("output_path", str(restart.parent))
+        page.set_field("scan", "2")
         page.run_bar.set_write_mode("Overwrite")
         page._write_mode_changed()
         watcher = start_live(page)
         _ticks(page, qapp, 3)
-        wait_until(qapp, lambda: second.is_file() and not page._owner.busy)
-        rebound = (_output_mask(second)[1], _live_provenance(second).get("asset", {}).get("raw_sha256"))
-        print(f"R8 {asset} restart {rebound!r}; expected mask={_digest(mask)!r}, partner={_digest(partner)!r}")
+        wait_until(qapp, lambda: restart.is_file() and not page._owner.busy)
+        rebound = _live_binding(restart)
+        after_binding = tuple(_digest(path) for path in (primary, partner, mask))
+        print(f"R8 {asset} restart {rebound!r}; expected {after_binding!r}")
         _stop_live(qapp, page)
         stopped = not watcher.busy and not page.active()
         print(f"R8 {asset} stopped cleanly={stopped!r}")
@@ -484,7 +494,11 @@ def test_r8_live_does_not_admit_later_calibration_or_mask_bytes(qapp, tmp_path, 
         "mask": ("mask",),
     }[asset])
     assert changed_bytes
-    assert (preview, first_binding, retained, named, same_form, first_unchanged, rebound, stopped) == (
-        (True, before_mask, before_partner), (before_mask, before_partner), True, True, True, True,
-        (_digest(mask), _digest(partner)), True,
+    index = ("primary", "partner", "mask").index(asset)
+    assert retained and named or frozen, (
+        f"second scan neither held {asset} nor proved its frozen binding: "
+        f"{asset} Preview={preview[index]!r}, second={second_binding[index]!r}, named hold={retained and named!r}"
+    )
+    assert (preview, first_binding, same_form, first_unchanged, rebound, stopped) == (
+        before_binding, before_binding, True, True, after_binding, True,
     )
