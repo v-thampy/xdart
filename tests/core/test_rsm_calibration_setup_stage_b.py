@@ -99,6 +99,18 @@ def test_r5b_rsm_capture_refuses_a_bad_extension_on_a_verified_pair(compatibilit
     assert fault.split("-")[-1] in resolved[1].casefold() or "camera" in resolved[1].casefold()
 
 
+@pytest.mark.parametrize("route", ("named-primary", "direct-xu"))
+def test_r5b_rsm_refuses_a_malformed_instrument_in_legacy_provenance(compatibility_pair, route):
+    primary, _ = compatibility_pair
+    selected = primary if route == "named-primary" else xu_partner_path(primary)
+    sidecar = _provenance(selected)
+    provenance = _json(sidecar)
+    provenance["instrument_geometry"] = False
+    _write_json(sidecar, provenance)
+    with pytest.raises(RSMGeometryAssetRefused, match="instrument"):
+        capture_rsm_calibration_geometry(selected, project_root=selected.parent)
+
+
 def test_r4a_rsm_keeps_the_paired_raw_frame_in_both_fit_eras(tmp_path):
     _copied_preframe_data(tmp_path)
     stem = "LaB6_11p27keV_dist_p33m_scan7"

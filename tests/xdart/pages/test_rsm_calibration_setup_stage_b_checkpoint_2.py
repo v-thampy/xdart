@@ -8,6 +8,7 @@ from shutil import copytree
 from threading import Event, get_ident
 
 import numpy as np
+import pytest
 
 from tests.core.test_container_descriptor import _vendor_eiger_master
 from tests.core.test_rsm_calibration_setup_stage_b_geometry import real_setup_pair
@@ -29,6 +30,49 @@ from xrd_tools.io.image import read_detector_image_layout
 
 def _saved_identity(page):
     return page.settings()["calibration_setup"]["identity"]
+
+
+@pytest.mark.parametrize("changed", (False, True), ids=("same-binding", "edited-while-pending"))
+def test_r2b_rsm_settles_pending_setup_without_replacing_later_edits(qapp, tmp_path, changed):
+    original = real_setup_pair(tmp_path)
+    spec, original_relative, _ = _project_source(tmp_path, original)
+    (tmp_path / "finite").mkdir()
+    target = original
+    if changed:
+        target = original.with_name("other.json")
+        save_descriptive_calibration(original, target, project_root=tmp_path, raw_layout=RawLayout("<u2", 19))
+    target_relative = target.relative_to(tmp_path).as_posix()
+    target_identity = list(read_calibration_setup(target, tmp_path, purpose="xu").identity)
+    preparing, release = Event(), Event()
+
+    def held_prepare(form, **kwargs):
+        preparing.set()
+        assert release.wait(15), "test did not release the real Preview owner"
+        return prepare_rsm_tool_v2(form, **kwargs)
+
+    page = _page(qapp, owner=RSMToolOwner.v2(preflight_runner=held_prepare))
+    try:
+        _intent(page, tmp_path, original_relative, spec)
+        page.begin_preview()
+        _wait(page, qapp, preparing.is_set)
+        page.set_field("geometry_path", target_relative)
+        assert "Checking calibration setup" in page._readiness[0]
+        if changed:
+            page.set_field("adv_header", "21")
+            page.set_field("mask_path", "")
+            page.set_field("geometry_path", target_relative)
+        release.set()
+        _idle(page, qapp)
+        effective = (page._value("adv_header"), page._value("mask_path"))
+        print(f"R2b repeated async selection changed={changed!r}, ready={page._readiness[1]!r}, "
+              f"Run enabled={page.run_bar.startButton.isEnabled()!r}, header and mask={effective!r}")
+        assert _saved_identity(page) == target_identity
+        assert page._readiness[1] and page.run_bar.startButton.isEnabled()
+        assert effective == (("21", "") if changed else ("8", "mask.npy"))
+        assert np.dtype(page._value("adv_dtype")).str == ("<u2" if changed else ">i4")
+    finally:
+        release.set()
+        _close(page, qapp)
 
 
 def test_r2b_rsm_late_setup_result_cannot_replace_the_winning_binding(qapp, tmp_path, monkeypatch):
