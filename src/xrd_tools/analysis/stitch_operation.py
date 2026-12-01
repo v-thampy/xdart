@@ -1757,12 +1757,7 @@ def _gi_field(plan):
 
 
 
-#: The xrayutilities camera a calibration pair saved before Stitch's camera frame records (its frozen frame,
-#: ``XuPowderQFrameLease.chi``); a pair saved since records ``STITCH_CAMERA`` ('x+', 'z-').
-_PRE_FRAME_XU_CAMERA = ("x-", "z+")
-
-
-def _refuse_pre_frame_gi_calibration(plan) -> None:
+def _refuse_pre_frame_gi_calibration(plan, project_root) -> None:
     """GI-NATIVE-PRE-FRAME-CALIBRATION (his ruling 2026-11-29, "Guard corrected runs"): a corrected native GI Stitch
     refuses a pyFAI calibration whose xrayutilities half saved beside it (``<name>.xu.json``) records the frame of a
     pair fitted before Stitch's camera frame. That calibration's lab is turned 180 degrees about the beam from the one
@@ -1773,14 +1768,19 @@ def _refuse_pre_frame_gi_calibration(plan) -> None:
     if plan.geometry.request.kind is not StitchGeometryKind.PYFAI_GONIOMETER_JSON:
         return
     calibration = Path(plan.geometry.resolved_path)
-    partner = calibration.with_suffix(".xu.json")
-    try:
-        if not partner.is_file() or partner.stat().st_size > _MAX_GEOMETRY_BYTES:
-            return
-        camera = tuple(json.loads(partner.read_text(encoding="utf-8"))["xrayutilities"]["camera"])
-    except (OSError, ValueError, TypeError, KeyError):
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
+    from xrd_tools.integrate.stitch_calibration import xu_partner_path
+
+    if not xu_partner_path(calibration).is_file():
         return
-    if camera == _PRE_FRAME_XU_CAMERA:
+    try:
+        setup = read_calibration_setup(calibration, project_root)
+    except (OSError, ValueError, TypeError) as error:
+        raise StitchOperationRefused("GI_CALIBRATION_SETUP_INVALID", str(error)) from error
+    if setup.primary_sha256 != plan.geometry.sha256:
+        raise StitchOperationRefused("GEOMETRY_REVISION_CHANGED", "geometry changed during GI setup validation")
+    if setup.preframe:
+        partner = setup.partner_path
         raise StitchOperationRefused(
             "GI_CALIBRATION_PRE_FRAME",
             f"the calibration {calibration.name} was fitted before Stitch's camera frame (its xrayutilities half "
@@ -2635,7 +2635,7 @@ def prepare_stitch_operation(
     manifest = _capture_input_manifest(source, table, project_root, required)
     if type(plan) is StitchOperationPlan:
         _revalidate_geometry(plan.geometry)
-        _refuse_pre_frame_gi_calibration(plan)
+        _refuse_pre_frame_gi_calibration(plan, project_root)
         if plan.monitor_selector is not None:
             monitor_key = (
                 plan.monitor_selector.name,

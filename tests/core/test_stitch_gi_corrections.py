@@ -1975,6 +1975,7 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     pyFAI calibration has its xrayutilities half beside it in the frozen pre-frame frame (the canonical asset's camera
     x-, z+) refuses at preparation by name, naming the camera to calibrate with; with today's camera beside it, or no
     xrayutilities half, it prepares; an uncorrected GI Stitch beside the old half prepares (released behaviour)."""
+    import hashlib
     import json
     from dataclasses import replace
 
@@ -1992,7 +1993,13 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     old = canonical_surface_resource_bytes()
     assert json.loads(old)["xrayutilities"]["camera"] == ["x-", "z+"]
     refused = form(tmp_path / "old", spec)
-    Path(refused.geometry_path).with_suffix(".xu.json").write_bytes(old)
+    calibration = Path(refused.geometry_path)
+    partner = calibration.with_suffix(".xu.json")
+    partner.write_bytes(old)
+    partner.with_suffix(".json.provenance.json").write_text(json.dumps({
+        "pyfai_calibration": {"sha256": hashlib.sha256(calibration.read_bytes()).hexdigest()},
+        "xu_calibration": {"sha256": hashlib.sha256(old).hexdigest()},
+    }))
     with pytest.raises(StitchToolPreflightRefused, match="GI_CALIBRATION_PRE_FRAME") as caught:
         prepare_stitch_tool(refused)
     assert "x−, z+" in str(caught.value) and "geometry.xu.json" in str(caught.value)
@@ -2035,6 +2042,7 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     """Stage A x GI (the merge of v1.2.22, before event 4): a pyFAI calibration carrying stage A's ``xdart_setup``
     block, as a save from the calibration window writes it, still prepares and runs a corrected native GI Stitch to
     a committed record; the block parses as an authored setup."""
+    import hashlib
     import json
     import re
 
@@ -2042,6 +2050,7 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.analysis.xu_stitch_calibration import canonical_surface_resource_bytes
     from xrd_tools.integrate.calibration_setup import parse_authored_setup, setup_record_for_fit
     from xrd_tools.integrate.stitch_gi import StitchGI
     gi = StitchGI(("q_ip",), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE, sample_orientation=3,
@@ -2058,3 +2067,14 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     request = prepare_stitch_tool(form).request
     result = run_stitch_operation(request)
     assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+
+    # An old companion beside a current primary cannot establish that primary's
+    # camera frame when its pin identifies a different fit.
+    partner = calibration.with_suffix(".xu.json")
+    foreign = canonical_surface_resource_bytes()
+    partner.write_bytes(foreign)
+    partner.with_suffix(".json.provenance.json").write_text(json.dumps({
+        "pyfai_calibration": {"sha256": "0" * 64},
+        "xu_calibration": {"sha256": hashlib.sha256(foreign).hexdigest()},
+    }))
+    assert prepare_stitch_tool(form).request is not None
