@@ -474,6 +474,7 @@ class RSMPage(QtWidgets.QWidget):
         self._calibration_mask_default = None
         self._calibration_defaults = {}
         self._setup_deferred = False
+        self._setup_edits = set()
         self._setup_observer = LatestRequestOwner(
             _read_calibration_selection, self._calibration_setup_admitted, same=lambda a, b: a == b, parent=self,
         )
@@ -1213,6 +1214,8 @@ class RSMPage(QtWidgets.QWidget):
         if key in {"geometry_path", "project_root"} and not self._setup_deferred:
             self._load_calibration_selection()
         elif key in _SETUP_ROWS and not self._setup_deferred:
+            if self._setup_observer.computing:
+                self._setup_edits.add(key)
             self._show_calibration_origins()
         if key in {"project_root", "spec_path", "scan_mode", "scan", "normalization"} and "normalization" in self._rows:
             self._refresh_normalization()  # a kind's own files come through set_sources
@@ -1432,13 +1435,17 @@ class RSMPage(QtWidgets.QWidget):
             if restored is None and not capture and request and (
                     self._setup_observer.computing or self._owner.busy or self._resolving is not None
                     or str(request[1]).startswith(("//", "\\\\"))):
+                if request != self._setup_observer.wanted:
+                    self._setup_edits.clear()
                 self._setup_observer.forget()
                 self._setup_observer.ask(request)
                 return
             self._setup_observer.release()
+            self._setup_edits.clear()
             receipt = _read_calibration_selection(request) if request is not None else None
         except (OSError, ValueError, TypeError) as error:
             self._setup_observer.release()
+            self._setup_edits.clear()
             self._set_calibration_result(None, f"Calibration refused: {error}")
             return
         self._set_calibration_result(receipt, restored=restored)
@@ -1451,21 +1458,25 @@ class RSMPage(QtWidgets.QWidget):
                 return False
         except ValueError:
             return False
-        if terminal.status is OperationTerminalStatus.FAILED:
-            self._set_calibration_result(None, f"Calibration refused: {terminal.failure_message}")
-            return False
         from xrd_tools.integrate.calibration_setup import revalidate_calibration_setup
 
+        edits, self._setup_edits = self._setup_edits, set()
+        problem = ""
         receipt = terminal.payload
-        try:
-            revalidate_calibration_setup(receipt.setup)
-        except (OSError, ValueError, TypeError) as error:
-            self._set_calibration_result(None, f"Calibration refused: {error}")
-            return False
-        self._set_calibration_result(receipt)
-        return True
+        if terminal.status is OperationTerminalStatus.FAILED:
+            problem = f"Calibration refused: {terminal.failure_message}"
+        else:
+            try:
+                revalidate_calibration_setup(receipt.setup)
+            except (OSError, ValueError, TypeError) as error:
+                problem = f"Calibration refused: {error}"
+        if not self._set_calibration_result(receipt if not problem else None, problem, edited=edits):
+            self._readiness = self._readiness_now()
+            self._show_readiness()
+            self._sync_actions()
+        return not problem
 
-    def _set_calibration_result(self, receipt, problem="", *, restored=None):
+    def _set_calibration_result(self, receipt, problem="", *, restored=None, edited=()):
         previous, previous_problem = self._calibration_receipt, self._calibration_problem
         self._calibration_problem = problem
         if not problem:
@@ -1474,12 +1485,12 @@ class RSMPage(QtWidgets.QWidget):
         setup = None if receipt is None else receipt.setup
         if setup is not None:
             if old_setup is None or old_setup.identity != setup.identity or restored is not None:
-                self._apply_calibration_defaults(receipt, restored)
+                self._apply_calibration_defaults(receipt, restored, edited)
             elif previous_problem == problem and setup.mask == old_setup.mask:
-                return
+                return False
         elif problem:
             if previous_problem == problem:
-                return
+                return False
         else:
             if self._value("mask_path") == self._calibration_mask_default:
                 self._set_setup_row("mask_path", "")
@@ -1489,12 +1500,13 @@ class RSMPage(QtWidgets.QWidget):
         self._show_early_ceiling()
         self._sync_calibration_window()
         self._edited()
+        return True
 
     def _set_setup_row(self, key, value):
         self._fields[key] = replace(self._fields[key], value=value)
         self._rows[key].apply_field(self._fields[key])
 
-    def _apply_calibration_defaults(self, receipt, restored):
+    def _apply_calibration_defaults(self, receipt, restored, edited):
         setup = receipt.setup
         defaults = {}
         if setup.detector is not None and setup.detector.raw_shape is not None:
@@ -1521,9 +1533,10 @@ class RSMPage(QtWidgets.QWidget):
         if restored is not None and restored.get("identity") == list(setup.identity):
             return
         for key, value in defaults.items():
-            self._set_setup_row(key, value)
+            if key not in edited:
+                self._set_setup_row(key, value)
         current_mask = self._value("mask_path")
-        if not current_mask or current_mask == previous_mask:
+        if "mask_path" not in edited and (not current_mask or current_mask == previous_mask):
             self._set_setup_row("mask_path", self._calibration_mask_default or "")
 
     def _calibration_angle_selectors(self):
@@ -1608,11 +1621,12 @@ class RSMPage(QtWidgets.QWidget):
     def _calibration_settings_snapshot(self):
         return (self._calibration_receipt, self._calibration_problem, self._calibration_mask_default,
                 self._calibration_defaults, self._groups, self._form_revision, self._prepared_fingerprint,
-                self._setup_observer.wanted)
+                self._setup_observer.wanted, self._setup_edits.copy())
 
     def _restore_calibration_settings_snapshot(self, snapshot):
         (self._calibration_receipt, self._calibration_problem, self._calibration_mask_default,
-         self._calibration_defaults, self._groups, self._form_revision, self._prepared_fingerprint, pending) = snapshot
+         self._calibration_defaults, self._groups, self._form_revision, self._prepared_fingerprint,
+         pending, self._setup_edits) = snapshot
         self._setup_observer.release()
         self._setup_observer.ask(pending)
         self._show_calibration_origins()
