@@ -623,3 +623,15 @@ def test_t1_stitch_s_gi_corrections_readouts_take_its_calibration_energy_and_def
         assert page.shutdown().status is PageCleanup.CLEAN
         page.deleteLater()
         qapp.processEvents()
+
+
+def test_t1_stitch_refuses_unreadable_saved_gi_corrections_without_changing_the_page(tmp_path, qapp):
+    page = _page(tmp_path, "multigeometry")
+    try:
+        before = page_settings(page)
+        broken = {**before, "gi_corrections": {"version": 999}}
+        with pytest.raises(ValueError, match="GI corrections"):
+            apply_page_settings(page, broken)
+        assert page_settings(page) == before
+    finally:
+        _close(page, qapp)

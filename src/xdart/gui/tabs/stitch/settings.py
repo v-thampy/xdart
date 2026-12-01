@@ -99,6 +99,13 @@ def _validate_form_mask(binding):
 
 
 def _apply_settings_fields(page, document):
+    corrections, spec = document.get("gi_corrections") or {}, None
+    if corrections:
+        from xrd_tools.corrections.grazing import GICorrections
+        try:
+            spec = GICorrections.from_dict(corrections)
+        except (TypeError, ValueError, KeyError) as error:
+            raise ValueError(f"Stitch saved GI corrections are invalid: {error}") from error
     preview_enabled = page._live_preview.settings_enabled(document)
     formats, conflict = document_data_format(document)  # first: an older document's Source kind, migrated (or refused)
     phase_options = None
@@ -145,13 +152,6 @@ def _apply_settings_fields(page, document):
     gi = document.get("gi", {})
     page._gi.update({key: bool(value) if key == "enabled" else None if value is None else str(value)
                      for key, value in gi.items() if key in page._gi})
-    corrections, spec = document.get("gi_corrections") or {}, None
-    if corrections:
-        from xrd_tools.corrections.grazing import GICorrections
-        try:
-            spec = GICorrections.from_dict(corrections)
-        except (TypeError, ValueError, KeyError):
-            spec = None  # an unreadable one: none (the group shows its defaults)
     page._apply_gi_corrections(spec)
     if "tilt_chi" in gi and "tilt_angle" not in gi:  # older settings: a Manual χ, now Int's tilt angle
         from xrd_tools.integrate.stitch_gi import tilt_angle_from_chi
