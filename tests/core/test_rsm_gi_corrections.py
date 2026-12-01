@@ -125,6 +125,42 @@ def test_m1_the_notebook_replay_round_trips_the_corrections():
     assert _decode(_encode(corrected, project), project, output) == corrected
 
 
+@pytest.mark.slow
+def test_m1_a_corrected_rsm_replays_to_a_fresh_volume_with_the_applied_state(rsm_grazing_project):
+    import json
+
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, run_rsm_operation_v2
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    from xrd_tools.io.analysis_artifact import read_analysis_artifact
+    from xrd_tools.notebooks.operation_replay import capture_rsm_forms, run_operation_replay
+
+    project = rsm_grazing_project
+    spec = _acquisition_spec()
+    form = _grazing_form(project, "replay", RSMFrameCorrections(solid_angle=True, gi_corrections=spec))
+    original = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    assert original.terminal.disposition is ModuleDisposition.COMMITTED, original.terminal
+    output_root = project / "replayed"
+    configuration = json.loads(json.dumps(capture_rsm_forms((form,))))
+    replayed, = run_operation_replay("rsm", configuration, data_root=project, output_root=output_root)
+    assert replayed.terminal.disposition is ModuleDisposition.COMMITTED, replayed.terminal
+    assert Path(replayed.request.module.output.target).is_relative_to(output_root)
+    first, second = (read_analysis_artifact(run.request.module.output.target) for run in (original, replayed))
+    assert first.inspection.axes == second.inspection.axes
+    np.testing.assert_array_equal(first.intensity, second.intensity)
+    applied = []
+    for artifact in (first, second):
+        record = json.loads(artifact.provenance_json)["plan"]["frame_corrections"]
+        assert record["gi_corrections_digest"] == spec.digest()
+        applied.append(record["gi_applied"]["volume"]["state"])
+    assert applied[0] == applied[1]
+    assert applied[0]["spec_digest"] == spec.digest()
+    assert {key: applied[0][key] for key in ("footprint", "fresnel", "absorption", "horizon",
+                                            "refraction", "coordinates")} == {
+        "footprint": "applied", "fresnel": "applied", "absorption": "applied", "horizon": "applied",
+        "refraction": "disabled", "coordinates": "measured"}
+
+
 # ---- M4: refraction stays gated ---------------------------------------------------------------------------------------
 
 @pytest.mark.slow
@@ -490,15 +526,18 @@ def rsm_grazing_project(rsm_r2_project, tmp_path_factory):
     return _grazing_project(tmp_path_factory.mktemp("rsm-gi"), Path(rsm_r2_project))
 
 
-def _grazing_request(project, name, corrections, **changes):
+def _grazing_form(project, name, corrections, **changes):
     from dataclasses import replace
 
-    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
     base = _form(project, (43,), 40)
     member = replace(base.members[0], scan=f"{GRAZING_SCAN}.1", image_stem=f"b_thampy_STO_align_scan{GRAZING_SCAN}_")
-    form = replace(base, members=(member,), corrections=corrections, output_path=project / f"rsm-gi-{name}.nexus",
+    return replace(base, members=(member,), corrections=corrections, output_path=project / f"rsm-gi-{name}.nexus",
                    **changes)
-    return prepare_rsm_tool_v2(form).request
+
+
+def _grazing_request(project, name, corrections, **changes):
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    return prepare_rsm_tool_v2(_grazing_form(project, name, corrections, **changes)).request
 
 
 @pytest.mark.slow

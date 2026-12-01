@@ -433,7 +433,7 @@ class RSMBoundCorrections:
 
     def to_provenance(self) -> dict[str, object]:
         value = self.corrections
-        return {
+        record = {
             "mask": None if self.mask_receipt is None else {
                 "name": Path(self.mask_receipt.lexical_path).name, "sha256": self.mask_receipt.sha256,
                 "shape": list(self.mask_receipt.shape)},
@@ -448,11 +448,20 @@ class RSMBoundCorrections:
                 "min_fraction": value.flat_min_fraction},
             "solid_angle": value.solid_angle,
             "polarization_factor": value.polarization_factor,
-            # the GI corrections this RSM applies, only when it applies some (the spec and its digest)
-            **({} if value.gi_corrections is None else {
-                "gi_corrections": value.gi_corrections.to_dict(),
-                "gi_corrections_digest": value.gi_corrections.digest()}),
         }
+        spec = value.gi_corrections
+        if spec is not None:
+            from xrd_tools.io.gi_record import applied_state_text
+
+            applied = {"footprint": spec.footprint.model, "fresnel": spec.fresnel, "absorption": spec.absorption,
+                       "refraction": False, "horizon_excluded": spec.optical, "coordinates": "measured"}
+            record.update(
+                gi_corrections=spec.to_dict(),
+                gi_corrections_digest=spec.digest(),
+                gi_applied={"volume": {"state": json.loads(applied_state_text(applied, spec)),
+                                       "producer": "rsm_gridder"}},
+            )
+        return record
 
 
 @dataclass(frozen=True, slots=True)
