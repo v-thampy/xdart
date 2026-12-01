@@ -628,6 +628,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._fit_setup = None
         self._close_after_save = False
         self._finish_after_save = False
+        #: the fit window whose "Save ... and use" started the current finish: its picker parent and refusal surface
+        self._finish_window = None
         self._pending_session_resume = None
         #: The arm the staged frames read: (del, nu), or (2θ, None) for fourc/twoc.
         self._frame_motors = ('del', 'nu')
@@ -1868,8 +1870,9 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         from .orientation_views import action
         self.quick_card = SectionCard('Quick calibration')
         tip = ('Fit direct-beam distance (2 · Rough geometry), Read metadata (3 · Calibrant scan), then Refine '
-               'automatically from the rough geometry (4 · Calibrate and fit), one after another. It stops at the '
-               'first problem and shows that step; inspect the fit and save it by hand.')
+               'automatically from the rough geometry (4 · Calibrate and fit), one after another. With no calibrant '
+               'scan it ends after the direct-beam fit. It stops at the first problem and shows that step; inspect '
+               'the fit, then save it from its window.')
         self.quick_card.setToolTip(tip)
         self.quick_card.title.setToolTip(tip)
         self.quick_card.status.setToolTip('The step Quick calibration is on, where it stopped, or that it finished.')
@@ -2606,11 +2609,14 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     _QUICK_METADATA_STALE = "Reading the calibrant scan's metadata changed the instrument. "
     _QUICK_CANCELLED = 'Cancelled; the steps completed before it are kept.'
     _QUICK_NO_FRAMES = 'the calibrant scan lists no frames (3 · Calibrant scan).'
+    _QUICK_BEAM_NO_ENERGY = ('with no calibrant scan the direct-beam geometry is the calibration, and it needs an '
+                             'energy: type Energy (keV) in 3 · Calibrant scan')
     _QUICK_TIP = ('Fits the direct-beam scan, reads the calibrant scan\'s metadata, then refines automatically from the '
-                  'rough geometry. Starting Quick selects Direct-beam scan in the shared Rough geometry setting; '
+                  'rough geometry. With no calibrant scan it ends after the direct-beam fit, whose window saves that '
+                  'geometry. Starting Quick selects Direct-beam scan in the shared Rough geometry setting; '
                   'every other setting is the same as the tabs. It stops at the '
                   'first problem and changes no camera, motor sense or zero. A resumable session is recorded; '
-                  'geometry is exported only with Save geometry and use.')
+                  'geometry is exported only with a fit window\'s Save ... and use.')
 
     #: The freedom every fit keeps about its estimates (maintainer, 2026-09-29), with defaults.
     _BOUND_DEFAULTS = {'zero_freedom': '2', 'mount_freedom': '2', 'displacement_limit': '0.05',
@@ -3171,7 +3177,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _save_refused(self, message, *, geometry_saved=False):
         """A "Save geometry and use" that was refused or failed, said on the fit window its click came from as well
         as on this window's status line beneath it (C-7)."""
-        window = self._calibration_fit_window
+        window = self._finish_window or self._calibration_fit_window
         if window is not None and window.isVisible():
             window.show_save_refusal(message, geometry_saved=geometry_saved)
 
@@ -3722,12 +3728,30 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def _save_and_close(self):
         """Finish through the existing pair writer; only a successful session and handoff close the windows."""
-        if self.active():  # said, never silent (C-7)
-            self.status.setText(self._BUSY_WAIT)
-            self._save_refused(self._BUSY_WAIT)
+        self._finish(self._calibration_fit_window, self._save)
+
+    def _save_rough_and_close(self):
+        """The direct-beam fit window's finish (maintainer, 2026-11-30: a Quick calibration without a calibrant scan
+        saves its direct-beam geometry and closes, as one with a calibrant scan does): Save as calibration…'s pair,
+        then the same session and handoff before the windows close."""
+        if self.rough_mode.currentData() != 'scan':
+            self._finish(self._direct_beam_fit_window, None)
+        else:
+            self._finish(self._direct_beam_fit_window, self._save_rough)
+
+    _NOT_THE_BEAM_FIT = 'This saves the direct-beam fit: choose "Direct-beam scan" in 2 · Rough geometry.'
+
+    def _finish(self, window, save):
+        """A fit window's "Save ... and use": its picker and refusals stay on ``window``; ``save`` returns True once
+        the writer started. Every other outcome clears the finish, so a later plain save never closes the window."""
+        self._finish_window = window
+        refusal = (self._BUSY_WAIT if self.active() else self._NOT_THE_BEAM_FIT if save is None else None)
+        if refusal is not None:  # said, never silent (C-7)
+            self.status.setText(refusal)
+            self._save_refused(refusal)
             return
         self._finish_after_save = True
-        if not self._save():  # Cancel in the picker, or a refusal before starting the writer
+        if not save():  # Cancel in the picker, or a refusal before starting the writer
             self._finish_after_save = False
 
     def _setup_state(self):
@@ -3790,7 +3814,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             folder.mkdir(parents=True, exist_ok=True)  # Qt opens a Save panel whose start folder is missing elsewhere
             suggested = self._default_name(beam, folder=folder)
             offered = str(suggested)
-        window = self._calibration_fit_window
+        window = self._finish_window or self._calibration_fit_window
         parent = window if self._finish_after_save and window is not None and window.isVisible() else self
         picks = file_dialogs.browse(parent, 'Save calibrated geometry', save=True, file_filter='JSON (*.json)',
                                     current=str(suggested), fallback=str(self.project_root),
@@ -3816,7 +3840,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return selected
 
     def _save_rough(self):
-        """Save step 1's geometry as the calibration pair, without a ring fit."""
+        """Save step 1's geometry as the calibration pair, without a ring fit; True once the writer started. A
+        finish (the direct-beam fit window's) first checks that its session can be recorded, as Save does."""
         from xrd_tools.integrate.calibration_setup import RawLayout
 
         def go():
@@ -3824,12 +3849,21 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 raise ValueError(self._BUSY_WAIT)
             self._render_direct_beam_advice()  # what is saved is the arm the advice is about
             fit = self._rough_fit()
+            if self._finish_after_save and self._save_session(validate_only=True) is None:
+                raise ValueError('Record a valid calibration session before closing.')
             mask = self._capture_authoring_mask()
             raw_layout = (RawLayout(self._text('dtype'), int(self._text('header')))
                           if self.raw_layout.currentData() == 'manual' else None)
             saved_setup = self._setup_state()
+            beam_fit = self._distance_result
             selected = self._save_path(beam=self.rough_mode.currentData() == 'scan')
             if selected is not None:
+                if self.active():
+                    raise ValueError(self._BUSY_WAIT)
+                if self._distance_result is not beam_fit:
+                    raise ValueError('The direct-beam fit changed while choosing a file. Review it before saving.')
+                if self._finish_after_save and self._save_session(validate_only=True, selected_path=selected) is None:
+                    raise ValueError('Record a valid calibration session before closing.')
                 angles = self._scan_angles(fit)
                 if self.rough_mode.currentData() == 'scan' and self._distance_result is not None:
                     role = self._beam_role()
@@ -3837,7 +3871,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                                for angle in self._distance_result.angles_deg.tolist()]
                 self._start_save(fit, selected, pair_validation_angles(fit, scan_angles=angles),
                                  mask=mask, raw_layout=raw_layout, saved_setup=saved_setup)
-        self._guard(go)
+                return True
+        return self._guard(go, refused=self._save_refused if self._finish_after_save else None)
 
     def _rough_fit(self):
         """Step 1's geometry as a calibration the save job takes; its provenance says it is a
@@ -4076,13 +4111,15 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             return
         self._render_direct_beam_advice()  # about the controls as they are now
         if self._direct_beam_fit_window is None:
-            self._direct_beam_fit_window = DirectBeamFitWindow(self)
+            self._direct_beam_fit_window = DirectBeamFitWindow(self, page=self.context.page)
+            self._direct_beam_fit_window.saveRequested.connect(self._save_rough_and_close)
         self._direct_beam_fit_window.show_result(self._distance_result, self._distance_energy_eV,
                                                  self._distance_held, self._distance_warning)
         if show:
             self._direct_beam_fit_window.show()
             self._direct_beam_fit_window.raise_()
         self.show_fit_button.setEnabled(True)
+        self._sync_job_buttons()  # its save follows the fit and the worker
 
     def _direct_beam_motion_warning(self):
         """What disagrees, and the mounting to try, when step 1's geometry moves the direct beam another way than
@@ -4409,6 +4446,11 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self._calibration_fit_window.set_save_enabled(enabled,
                 '' if enabled else 'Wait for the current operation to finish.' if self.active()
                 else 'Fit or refine the current inputs before saving.')
+        if self._direct_beam_fit_window is not None:  # a stale fit is refused on the click, with its reason
+            enabled = self._distance_result is not None and not self.active()
+            self._direct_beam_fit_window.set_save_enabled(enabled,
+                '' if enabled else 'Wait for the current operation to finish.' if self.active()
+                else 'Fit the direct-beam scan before saving.')
 
     def _sync_quick_button(self):
         """Every start and end of a job comes here: the Quick button and the job buttons follow it."""
@@ -4500,6 +4542,17 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             if not self._distance_fresh():
                 self._quick_stop(1, self._STALE_DISTANCE)
                 return
+            if not self._text('source'):  # no calibrant scan: the direct-beam fit is the calibration
+                try:
+                    wavelength = self._rough_wavelength_A()
+                except ValueError as error:
+                    self._quick_stop(2, str(error))
+                    return
+                if wavelength is None:  # 3 · Calibrant scan holds the Energy field
+                    self._quick_stop(2, self._QUICK_BEAM_NO_ENERGY)
+                    return
+                self._quick_done_direct_beam()
+                return
         elif kind == 'enumerate':
             if not self._calibrant_source_ready() or not self._calibrant_frame_count:
                 self._quick_stop(2, self._QUICK_NO_FRAMES)
@@ -4545,6 +4598,17 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._show_tab('calibrate')
         self.status.setText(calibration_fit_text(self.fit, 'refine'))
         self.quick_card.set_readiness(True, 'Done: refined from the rough geometry; inspect the fit, then save it')
+
+    def _quick_done_direct_beam(self):
+        """Done with no calibrant scan (maintainer, 2026-11-30): the direct-beam fit's window, raised, saves that
+        geometry and uses it in the page, as the ring fit's window does after a calibrant scan."""
+        self._quick_clear()
+        self._show_tab('rough')
+        self._show_direct_beam_fit()
+        self.status.setText(direct_beam_fit_text(self._distance_result, self._distance_energy_eV,
+                                                 self._distance_held, self._distance_warning))
+        self.quick_card.set_readiness(True, 'Done: direct-beam fit, no calibrant scan; inspect it, then save it '
+                                            'from the Direct-beam fit window')
 
     def _quick_progress(self):
         name, _ = self._QUICK_STEPS[self._quick_stage]

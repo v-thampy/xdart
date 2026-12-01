@@ -974,6 +974,135 @@ def test_quick_preserves_rsm_defaults(qapp, tmp_path, monkeypatch, outcome):
         _close(qapp, page, dialog)
 
 
+def _configure_direct_beam_only(dialog, card, pair, *, camera=None, energy=True):
+    """As _configure, with the direct-beam scan alone: the calibrant scan stays blank."""
+    if camera is not None:
+        dialog.camera.set_value(camera)
+    beam_file, beam_scan = _card_rows(card, 'Direct-beam')
+    _commit(beam_file.editor, str(pair.beam))
+    _commit(beam_scan.editor, '1')
+    for circle, zero in ZEROS.items():
+        dialog.geometry_editor.zero_edit(circle).setText(f'{zero:g}')
+    if energy:
+        dialog._fields['rough_energy'].setText(f'{wavelength_m_to_energy_eV(WAVELENGTH) / 1000:.6f}')
+    _wait(dialog)
+    assert dialog._text('source') == '', 'the calibrant scan must stay blank'
+
+
+@pytest.mark.parametrize('page_name', ['Stitch', 'RSM'])
+def test_quick_without_a_calibrant_scan_saves_the_direct_beam_geometry_and_closes(qapp, tmp_path, monkeypatch,
+                                                                                 page_name):
+    """Q10. Maintainer, 2026-11-30: "when I run a quick calibration with a direct beam scan but without a calibrant
+    scan, I should get the option to save the result as a Calibration json file as well and exit the calibration window
+    like I do when I have the calibrant scan as well". Quick ends after the direct-beam fit; the Direct-beam fit
+    window's save makes that geometry the page's calibration (direct-beam, not ring-fitted, with its session) and
+    closes both windows. Cancel and a stale fit keep both open and save nothing."""
+    pair = (_rsm_pair if page_name == 'RSM' else _stitch_pair)(tmp_path / 'data')
+    page, dialog = _window(qapp, tmp_path / 'project', page_name)
+    saved = []
+    try:
+        card = _quick_card(dialog)
+        dialog.calibrationSaved.connect(lambda *args: saved.append(args))
+        _configure_direct_beam_only(dialog, card, pair, camera=UPRIGHT_CAMERA if page_name == 'Stitch' else None)
+        started = _starts(dialog, monkeypatch)
+        _run(dialog, card)
+        assert card.status.text().startswith('Done'), card.status.text()
+        assert [kind for kind in started if kind in ('distance', 'enumerate', 'refine')] == ['distance']
+        assert dialog.fit is None and dialog._distance_fresh() and dialog._distance_warning is None
+        assert _current_tab(dialog) == '2 · Rough geometry'
+        window = dialog._direct_beam_fit_window
+        assert window is not None and window.isVisible()
+        assert window.save_button.text() == f'Save direct-beam geometry and use in {page_name}'
+        assert window.save_button.isEnabled() and window.save_button.toolTip()
+        # Cancel in the picker keeps both windows and saves nothing, and the finish does not outlive it.
+        monkeypatch.setattr(QtWidgets.QFileDialog, 'getSaveFileName', staticmethod(lambda *args: ('', '')))
+        window.save_button.click()
+        assert dialog.isVisible() and window.isVisible() and not dialog.active() and not dialog._finish_after_save
+        # A fit that no longer matches its inputs is refused on the window, with its reason.
+        zero = dialog.geometry_editor.zero_edit('del')
+        zero.setText('2.5')
+        window.save_button.click()
+        assert window.summary.text().startswith('Not saved: '), window.summary.text()
+        assert 'fit the direct-beam distance again' in window.summary.text()
+        assert dialog.isVisible() and window.isVisible() and not dialog._finish_after_save
+        assert saved == [] and _calibration_files(tmp_path / 'project') == []
+        zero.setText(f"{ZEROS['del']:g}")
+        assert dialog._distance_fresh()
+        target = dialog.project_root / 'direct.json'
+        offered = []
+        monkeypatch.setattr(QtWidgets.QFileDialog, 'getSaveFileName',
+                            staticmethod(lambda parent, *args: offered.append(parent) or (str(target), '')))
+        window.save_button.click()
+        _wait(dialog, timeout=120)
+        _pump(qapp, lambda: not dialog.isVisible(), seconds=30)
+        assert offered == [window], 'the picker opens over the window its click came from'
+        assert len(saved) == 1 and Path(saved[0][0]) == target, dialog.status.text()
+        used = Path(page._value('geometry_path'))
+        assert (used if used.is_absolute() else dialog.project_root / used) == target
+        assert not dialog.isVisible() and not window.isVisible()
+        provenance = json.loads(target.with_suffix('.json.provenance.json').read_text())
+        assert provenance['calibration_kind'] == 'direct_beam_not_ring_fitted' and provenance['frames'] == []
+        assert (dialog.session_dir / 'calibration-session.json').is_file()
+    finally:
+        _close(qapp, page, dialog)
+
+
+def test_a_data_scan_in_the_calibrant_rows_still_lets_the_direct_beam_geometry_be_saved(qapp, tmp_path, monkeypatch):
+    """Q10: the page fills the calibrant rows with its own scan when the window first opens (set_source_context), so
+    "no calibrant scan" can arrive as a scan without rings. Quick then runs the calibrant steps and stops; the
+    Direct-beam fit window still saves the direct-beam geometry and closes both windows."""
+    pair = _stitch_pair(tmp_path / 'data')
+    page, dialog = _page_with_dialog(tmp_path / 'project')
+    saved = []
+    try:
+        card = _quick_card(dialog)
+        dialog.calibrationSaved.connect(lambda *args: saved.append(args))
+        dialog.camera.set_value(UPRIGHT_CAMERA)
+        beam_file, beam_scan = _card_rows(card, 'Direct-beam')
+        ring_file, ring_scan = _card_rows(card, 'Calibrant')
+        _commit(beam_file.editor, str(pair.beam))
+        _commit(beam_scan.editor, '1')
+        _commit(ring_file.editor, str(pair.beam))  # a scan with no rings where the calibrant scan goes
+        _commit(ring_scan.editor, '1')
+        for circle, zero in ZEROS.items():
+            dialog.geometry_editor.zero_edit(circle).setText(f'{zero:g}')
+        dialog._fields['rough_energy'].setText(f'{wavelength_m_to_energy_eV(WAVELENGTH) / 1000:.6f}')
+        _wait(dialog)
+        status = _run(dialog, card)
+        assert status.startswith(STOPPED), status
+        assert dialog.fit is None and dialog._distance_fresh(), dialog.status.text()
+        window = dialog._direct_beam_fit_window
+        assert window is not None and window.save_button.isEnabled()
+        target = dialog.project_root / 'direct.json'
+        monkeypatch.setattr(QtWidgets.QFileDialog, 'getSaveFileName', staticmethod(lambda *args: (str(target), '')))
+        window.save_button.click()
+        _wait(dialog, timeout=120)
+        _pump(qapp, lambda: not dialog.isVisible(), seconds=30)
+        assert len(saved) == 1 and Path(saved[0][0]) == target, dialog.status.text()
+        assert not dialog.isVisible() and not window.isVisible()
+        provenance = json.loads(target.with_suffix('.json.provenance.json').read_text())
+        assert provenance['calibration_kind'] == 'direct_beam_not_ring_fitted'
+    finally:
+        _close(qapp, page, dialog)
+
+
+def test_quick_without_a_calibrant_scan_needs_an_energy(qapp, tmp_path, monkeypatch):
+    """Q10: with no calibrant scan and no energy anywhere (none typed; the direct-beam scan records none), Quick stops at
+    the calibrant step, whose tab holds the Energy field, rather than ending on a geometry it cannot save."""
+    pair = _stitch_pair(tmp_path / 'data', write_ring_frames=False)
+    page, dialog = _page_with_dialog(tmp_path / 'project')
+    try:
+        card = _quick_card(dialog)
+        _configure_direct_beam_only(dialog, card, pair, camera=UPRIGHT_CAMERA, energy=False)
+        started = _starts(dialog, monkeypatch)
+        status = _run(dialog, card)
+        _assert_stopped(dialog, card, status, 2, 'type Energy (keV) in 3 · Calibrant scan')
+        assert started.count('distance') == 1 and 'enumerate' not in started and 'refine' not in started
+        assert dialog._distance_fresh() and dialog.fit is None
+    finally:
+        _close(qapp, page, dialog)
+
+
 @pytest.mark.parametrize('mode', ['manual', 'skip'])
 def test_quick_explicitly_selects_the_direct_beam_route(qapp, tmp_path, monkeypatch, mode):
     """LF-008 supersedes D1: Quick selects its beam route; manual inputs remain available in their tab."""
