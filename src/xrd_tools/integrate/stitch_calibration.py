@@ -1551,19 +1551,34 @@ def save_calibration_pair(fit: CalibrationFit, path, *, validation_angles, cance
     return SavedCalibration(saved, xu_saved, '', transfer)
 
 
+class UnverifiedXuCalibrationPair(ValueError):
+    """The acquired files do not establish a verified primary/partner association."""
+
+    def __init__(self, message, *, partner_present):
+        super().__init__(message)
+        self.partner_present = partner_present
+
+
 def check_xu_pair_pins(path, partner, provenance, primary_sha, partner_sha):
     """Validate byte identities for the two exact assets in one acquired snapshot."""
     advice = ('save the calibration again from the Calibration window, which writes both files '
               '(a fit with motor scales, detector orientation 1/2/4 or a sensor model has no xrayutilities file)')
+    present = partner_sha is not None
     try:
         recorded = provenance['pyfai_calibration']['sha256']
         written = provenance['xu_calibration']['sha256']
     except (KeyError, TypeError):
-        raise ValueError(f'{path.name} has no xrayutilities partner ({partner.name}): {advice}') from None
+        raise UnverifiedXuCalibrationPair(
+            f'{path.name} has no xrayutilities partner ({partner.name}): {advice}', partner_present=present,
+        ) from None
     if primary_sha is None or partner_sha is None or recorded != primary_sha:
-        raise ValueError(f'{partner.name} was not made from this {path.name}: {advice}')
+        raise UnverifiedXuCalibrationPair(
+            f'{partner.name} was not made from this {path.name}: {advice}', partner_present=present,
+        )
     if written != partner_sha:
-        raise ValueError(f'{partner.name} is not the xrayutilities file saved with {path.name}: {advice}')
+        raise UnverifiedXuCalibrationPair(
+            f'{partner.name} is not the xrayutilities file saved with {path.name}: {advice}', partner_present=present,
+        )
 
 
 def paired_xu_calibration(path) -> Path:

@@ -1241,7 +1241,7 @@ def capture_rsm_calibration_geometry(
 ) -> RSMCalibrationGeometryReceipt:
     """Capture the verified pair or explicitly selected XU asset and its recorded defaults."""
     from xrd_tools.integrate.calibration_setup import read_calibration_setup
-    from xrd_tools.integrate.stitch_calibration import xu_partner_path
+    from xrd_tools.integrate.stitch_calibration import UnverifiedXuCalibrationPair, xu_partner_path
 
     if type(refinement) is not bool:
         raise TypeError("RSM calibration refinement must be an exact bool")
@@ -1254,14 +1254,19 @@ def capture_rsm_calibration_geometry(
     except (OSError, TypeError, ValueError) as error:
         if expected_content_identity:
             _refuse("RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH", f"Calibration or its XU partner changed: {error}")
-        if named.stem.casefold().endswith(".xu"):
-            _refuse("RSM_CALIBRATION_UNSUPPORTED", f"{named.name}: {error}")
-        candidate = xu_partner_path(named)
-        _refuse(
-            "RSM_CALIBRATION_UNSUPPORTED",
-            f"{named.name} needs a verified xrayutilities partner ({candidate.name}): {error}. "
-            f"Select {candidate.name} directly or save a verified pair from Calibrate.",
-        )
+        if isinstance(error, UnverifiedXuCalibrationPair):
+            candidate = xu_partner_path(named)
+            if error.partner_present:
+                _refuse(
+                    "RSM_CALIBRATION_UNSUPPORTED",
+                    f"{named.name} needs a verified xrayutilities partner. Select {candidate.name} directly "
+                    "or save a verified pair from Calibrate.",
+                )
+            _refuse(
+                "RSM_CALIBRATION_UNSUPPORTED",
+                f"{named.name} has no xrayutilities partner ({candidate.name}). Save the calibration again from Calibrate.",
+            )
+        _refuse("RSM_CALIBRATION_UNSUPPORTED", f"{named.name}: {error}")
     check_rsm_calibration_identity(setup.content_identity, expected_content_identity)
     if setup.instrument is not None and setup.instrument.geometry != "psic":
         _refuse("RSM_CALIBRATION_UNSUPPORTED",

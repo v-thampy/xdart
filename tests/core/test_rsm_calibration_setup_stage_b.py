@@ -70,8 +70,12 @@ def test_r9_named_primary_requires_verified_association(compatibility_pair, faul
     assert (separate[0] is not None) == (fault != "missing-partner")
     assert named[0] is None, "RSM silently paired a calibration by basename"
     assert any(word in named[1].casefold() for word in ("partner", "pair", "xrayutilities"))
-    if fault != "missing-partner":
+    assert named[1].casefold().count("save ") == 1
+    if fault == "missing-partner":
+        assert f"Select {partner.name}" not in named[1]
+    else:
         assert any(word in named[1].casefold() for word in ("pin", "verified", "saved with", "made from"))
+        assert f"Select {partner.name} directly" in named[1]
 
 
 @pytest.mark.parametrize("fault", ("unsupported-version", "camera-conflict"))

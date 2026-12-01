@@ -587,7 +587,7 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
     from xrd_tools.analysis.xu_stitch_calibration import (
         XuStitchCalibrationInput, capture_xu_stitch_calibration, parse_xu_stitch_calibration_bytes,
     )
-    from xrd_tools.integrate.stitch_calibration import check_xu_pair_pins, xu_partner_path
+    from xrd_tools.integrate.stitch_calibration import UnverifiedXuCalibrationPair, check_xu_pair_pins, xu_partner_path
 
     if purpose not in ("native", "xu"):
         raise ValueError("invalid calibration setup purpose")
@@ -621,7 +621,10 @@ def read_calibration_setup(path, project_root, *, purpose="native"):
                       ("partner_provenance", candidate_sidecar, sidecar_digest, _MAX_PROVENANCE_BYTES)))
         if digest is not None or sidecar_digest is not None or purpose == "xu":
             try:
-                pins = _decode(sidecar) if sidecar else {}
+                try:
+                    pins = _decode(sidecar) if sidecar else {}
+                except ValueError as error:
+                    raise UnverifiedXuCalibrationPair(str(error), partner_present=digest is not None) from error
                 check_xu_pair_pins(path, candidate, pins, primary_sha, digest)
                 if purpose == "native":
                     partner = parse_xu_stitch_calibration_bytes(companion).value
