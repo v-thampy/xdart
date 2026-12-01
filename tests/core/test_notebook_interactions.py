@@ -27,6 +27,12 @@ def _execute_notebook(
     smoke: bool = True,
 ) -> dict[str, object]:
     """Execute clean cells in-process so visible widget callbacks can be exercised."""
+    # The notebooks call plt.show(). The module's matplotlib.use("Agg") runs at collection, and a test that runs
+    # later in the same process can select QtAgg (the GUI's startup does), whose show() runs Qt's event loop until
+    # its windows close, so an offscreen worker waits forever. Select Agg when the notebook runs.
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    plt.switch_backend("Agg")
     monkeypatch.setenv("XDART_NOTEBOOK_SMOKE", "1" if smoke else "0")
     monkeypatch.delenv("XDART_TEST_DATA", raising=False)
     namespace: dict[str, object] = {"__name__": "__notebook_test__"}
