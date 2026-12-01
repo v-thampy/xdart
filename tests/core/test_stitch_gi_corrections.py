@@ -1994,3 +1994,32 @@ def test_a_corrected_gi_frame_refuses_an_incidence_that_is_a_rounding_residue_of
     with pytest.raises(OpticalInputError, match="must lie strictly between 0 and 90 degrees"):
         gi_frame_terms_from_rays(spec, rays, normal, beam, theta_deg=gi.pyfai_angles(normal)[0], tilt_deg=0.0,
                                  energy_eV=12400.0, shape=(2, 2), geometry_lock=threading.Lock())
+
+
+def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorded_setup(tmp_path):
+    """Stage A x GI (the merge of v1.2.22, before event 4): a pyFAI calibration carrying stage A's ``xdart_setup``
+    block, as a save from the calibration window writes it, still prepares and runs a corrected native GI Stitch to
+    a committed record; the block parses as an authored setup."""
+    import json
+    import re
+
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import run_stitch_operation
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.calibration_setup import parse_authored_setup, setup_record_for_fit
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    gi = StitchGI(("q_ip",), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE, sample_orientation=3,
+                  corrections=_acquisition_spec())
+    form = _gi_form(tmp_path, "multigeometry", gi)
+    header = Path(form.spec_path).read_text()  # surface down, a reflection geometry with admitted pixels (T1 run)
+    Path(form.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header, flags=re.M))
+    calibration = Path(form.geometry_path)
+    record = json.loads(calibration.read_text())
+    record["xdart_setup"] = setup_record_for_fit(
+        record, {"image_rotation": 0, "source_motors": {"del_angle": "del", "nu_angle": "nu"}})
+    calibration.write_text(json.dumps(record), encoding="utf-8")
+    assert parse_authored_setup(json.loads(calibration.read_text())) is not None
+    request = prepare_stitch_tool(form).request
+    result = run_stitch_operation(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
