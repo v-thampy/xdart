@@ -4780,6 +4780,9 @@ def test_kernel_is_qt_free_and_has_only_headless_transaction_mounts() -> None:
         "xrd_tools/integrate/stitch_calibration.py",
         "xrd_tools/io/append.py",
         "xrd_tools/io/finite_artifact.py",
+        # Since b3cc43d0 (GI-APPEND-AXIS part 3) a GI Append's saved-grid read is fenced by two
+        # read-only target snapshots. Read-only: no stage, lease or publish.
+        "xrd_tools/io/gi_grid.py",
         "xrd_tools/io/record_writer.py",
         "xrd_tools/reduction/average.py",
         "xrd_tools/reduction/core.py",
@@ -4824,6 +4827,9 @@ def test_c2_headless_transaction_kernel_purity_and_mount_split() -> None:
         "xrd_tools/io/analysis_artifact.py",
         "xrd_tools/io/append.py",
         "xrd_tools/io/finite_artifact.py",
+        # Since b3cc43d0 (GI-APPEND-AXIS part 3) a GI Append's saved-grid read is fenced by two
+        # read-only target snapshots. Read-only: no stage, lease or publish.
+        "xrd_tools/io/gi_grid.py",
         "xrd_tools/io/record_writer.py",
         "xrd_tools/reduction/average.py",
         "xrd_tools/reduction/core.py",
