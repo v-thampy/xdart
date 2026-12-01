@@ -935,9 +935,11 @@ def test_t3_native_refracted_coordinates_are_the_shared_mapping_at_matched_rays_
     stock = {name: get_unit_fiber(name, incident_angle=angle, tilt_angle=tilt_rad, sample_orientation=orientation)
              for name in ("qtot_A^-1", "chigi_deg")}
     fiber.reset_integrator(**stock["qtot_A^-1"].get_config_shared())
+    stock_q = fiber.array_from_unit(shape, "center", stock["qtot_A^-1"], scale=True)
+    plain_mask = mask | (stock_q < 0.2) | (stock_q > 3.0)
     plain = fiber.integrate2d_fiber(
         image, npt_ip=40, unit_ip=stock["qtot_A^-1"], ip_range=(0.2, 3.0), npt_oop=1, unit_oop=stock["chigi_deg"],
-        oop_range=(-180.0, 180.0), correctSolidAngle=True, mask=mask, polarization_factor=0.99,
+        oop_range=(-180.0, 180.0), correctSolidAngle=True, mask=plain_mask, polarization_factor=0.99,
         method=("no", "histogram", "cython"), normalization_factor=1.0, incident_angle=angle, tilt_angle=tilt_rad,
         sample_orientation=orientation)
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2
@@ -1473,6 +1475,68 @@ def test_t3_native_refracted_chi_windows_exclude_pixels_below_the_first_bin_edge
     result = profile if output == "profile" else primary
     assert np.sum(result.count) == np.count_nonzero(inside)
     assert np.sum(result.sum_signal) == np.sum(image[inside])
+
+
+def test_t5_native_refracted_auto_q_follows_each_product_s_chi_window():
+    import numpy as np
+
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+
+    spec = _refraction_spec()
+    series = _arm_series((1.0,), (0.5,))
+    integrator = next(iter(series))
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    up, chi = _oracle_chi_prime(spec, integrator, 0.3)
+    _, _, q_prime, _ = _oracle_refracted(spec, integrator, 0.3)
+    detector = integrator.detector.mask
+    valid = up if detector is None else up & ~detector.astype(bool)
+    low, high = (float(value) for value in np.quantile(chi[valid], [0.35, 0.65]))
+    windowed = q_prime[valid & (chi >= low) & (chi <= high)]
+    full = q_prime[valid]
+    assert windowed.min() > full.min() or windowed.max() < full.max()
+
+    result, _, profile = _streaming_multigeometry(
+        [np.ones(chi.shape)], 1, series.__iter__, mode="2d", npt_rad=16, npt_azim=4,
+        unit="q_A^-1", method="full", radial_range=None, azimuth_range=(low, high), mask=None,
+        normalization=None, correct_solid_angle=False, error_model=None, polarization_factor=None,
+        gi=gi, gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal], profile_npt=16, gi_map_npt=(16, 4))
+    for radial, admitted in ((result.radial, windowed), (profile.radial, full)):
+        half_bin = (radial[-1] - radial[0]) / (2 * (radial.size - 1))
+        np.testing.assert_allclose((radial[0] - half_bin, radial[-1] + half_bin),
+                                   (admitted.min(), admitted.max()), rtol=1e-6)
+
+
+def test_t5_native_refracted_auto_chi_follows_the_maps_q_window():
+    import numpy as np
+
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+
+    spec = _refraction_spec()
+    series = _arm_series((1.0,), (0.5,))
+    integrator = next(iter(series))
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    up, chi = _oracle_chi_prime(spec, integrator, 0.3)
+    _, _, q_prime, _ = _oracle_refracted(spec, integrator, 0.3)
+    detector = integrator.detector.mask
+    valid = up if detector is None else up & ~detector.astype(bool)
+    low, high = (float(value) for value in np.quantile(q_prime[valid], [0.35, 0.65]))
+    inside = valid & (q_prime >= low) & (q_prime <= high)
+    windowed = chi[inside]
+    assert windowed.min() > chi[valid].min() or windowed.max() < chi[valid].max()
+
+    result, _, _ = _streaming_multigeometry(
+        [np.ones(chi.shape)], 1, series.__iter__, mode="2d", npt_rad=16, npt_azim=4,
+        unit="q_A^-1", method="full", radial_range=(low, high), azimuth_range=None, mask=None,
+        normalization=None, correct_solid_angle=False, error_model=None, polarization_factor=None,
+        gi=gi, gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal], profile_npt=16,
+        profile_unit="q_A^-1", gi_map_npt=(16, 4))
+    azimuth = result.azimuthal
+    half_bin = (azimuth[-1] - azimuth[0]) / (2 * (azimuth.size - 1))
+    np.testing.assert_allclose((azimuth[0] - half_bin, azimuth[-1] + half_bin),
+                               (windowed.min(), windowed.max()), rtol=1e-6)
+    assert np.sum(result.count) == np.count_nonzero(inside)
 
 
 def test_t3_the_native_refracted_map_profile_and_chi_window_sum_their_fiber_passes_on_admitted_bounds():
