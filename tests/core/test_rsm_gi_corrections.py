@@ -38,6 +38,15 @@ def _spec(**changes):
     return replace(spec, **changes) if changes else spec
 
 
+def _acquisition_spec():
+    """The HfO2-on-Si spec typed at the acquisition energy: each frame binds it at its own (as stage 6's rows)."""
+    from dataclasses import replace
+
+    from xrd_tools.corrections.optics import OpticalMaterial
+    return replace(_spec(), film=OpticalMaterial(delta=CXRO_HFO2[0], beta=CXRO_HFO2[1], energy_policy="acquisition"),
+                   substrate=OpticalMaterial(delta=CXRO_SI[0], beta=CXRO_SI[1], energy_policy="acquisition"))
+
+
 def _request(project, name, corrections=None, **form_changes):
     from dataclasses import replace
 
@@ -66,17 +75,18 @@ def test_m1_an_uncorrected_rsm_keeps_its_identity_provenance_and_holds(rsm_r2_pr
 
 
 @pytest.mark.slow
-def test_m1_the_corrections_reach_the_plan_identity_and_provenance_and_lift_the_intensity_hold(rsm_r2_project):
+def test_m1_the_corrections_reach_the_plan_identity_and_provenance_and_lift_the_intensity_hold(rsm_grazing_project):
     """F: a corrected RSM's plan identity carries the spec's digest, its provenance the spec and digest beside its
     other corrections; the "gi-intensity-corrections" hold is lifted and "gi-q-coordinate-correction" stays (M4). An
     inactive spec is no correction: the uncorrected plan."""
     from xrd_tools.analysis.rsm_operation import RSMFrameCorrections
     from xrd_tools.corrections.grazing import GICorrections
-    spec = _spec()
-    plain = _request(rsm_r2_project, "m1c-plain", RSMFrameCorrections(solid_angle=True))
-    corrected = _request(rsm_r2_project, "m1c-on", RSMFrameCorrections(solid_angle=True, gi_corrections=spec))
-    inactive = _request(rsm_r2_project, "m1c-inactive",
-                        RSMFrameCorrections(solid_angle=True, gi_corrections=GICorrections()))
+    spec = _acquisition_spec()
+    plain = _grazing_request(rsm_grazing_project, "m1c-plain", RSMFrameCorrections(solid_angle=True))
+    corrected = _grazing_request(rsm_grazing_project, "m1c-on",
+                                 RSMFrameCorrections(solid_angle=True, gi_corrections=spec))
+    inactive = _grazing_request(rsm_grazing_project, "m1c-inactive",
+                                RSMFrameCorrections(solid_angle=True, gi_corrections=GICorrections()))
     assert corrected.plan.fingerprint != plain.plan.fingerprint == inactive.plan.fingerprint
     record = corrected.provenance["plan"]["frame_corrections"]
     assert record["gi_corrections"] == spec.to_dict() and record["gi_corrections_digest"] == spec.digest()
@@ -312,3 +322,215 @@ def test_m2_a_geometry_without_psic_s_surface_frame_has_no_normal_and_refuses_by
         with pytest.raises(RSMOperationRefused) as refused:
             rsm_gi_normals(bad, sample)
         assert refused.value.code == "RSM_GI_SURFACE_NORMAL_UNDEFINED"
+
+
+# ---- M3: f.G in the gridder weight ---------------------------------------------------------------------------------
+
+def _gi_state(tmp_path, asset, spec):
+    """RSM's run state for a GI-corrected plan with a solid angle and a flat (no polarization: the poses alone make
+    the weights per frame), on the version-3 pair's detector; nonconstant flat and solid angle."""
+    from xrd_tools.analysis.rsm_operation import RSMBoundCorrections, RSMFrameCorrections, _RSMCorrectionState
+    mapper, _effective, receipt = _partner_mapper(tmp_path, asset)
+    shape = (int(mapper.header.Nch1), int(mapper.header.Nch2))
+    generator = np.random.default_rng(7)
+    flat = 0.8 + 0.4 * generator.random(shape)
+    solid = 0.9 + 0.1 * generator.random(shape)
+    corrections = RSMFrameCorrections(solid_angle=True, gi_corrections=spec)
+    state = _RSMCorrectionState(RSMBoundCorrections(corrections, None, None, object()), None, None, flat, solid, None)
+    return mapper, receipt, state, solid, flat
+
+
+#: mu, eta, chi, phi, nu, del: two distinct sample poses whose horizon crosses the detector, the first repeated
+GI_POSES = ((0.0, 0.30, 90.0, -1.7, 0.6, 0.25), (0.4, 0.55, 89.0, 2.0, 0.3, 0.50), (0.0, 0.30, 90.0, -1.7, 0.6, 0.25))
+
+
+def test_m3_each_frame_s_weight_is_its_weight_times_its_own_f_g_with_the_horizon_left_out(tmp_path, v3_asset):
+    """F: a GI-corrected chunk's weights are one array per frame: each pixel's existing weight (solid angle x flat)
+    times its frame's f.G from an independent surface normal and Stitch's xrayutilities rays at the same physical
+    pixel (Int's law at matched rays, 1e-12); pixels at or below the horizon are NaN (the gridder leaves them out of
+    signal and norm); a repeated pose is computed once."""
+    from xrd_tools.analysis.rsm_operation import _rsm_chunk_weights
+    from xrd_tools.core.geometry.diffractometer import ImageOrientation
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.corrections.grazing import gi_frame_terms_from_rays
+    from xrd_tools.integrate.xu_stitch import XuPowderQProvider, resolve_xu_stitch_effective_geometry
+    spec = _acquisition_spec()
+    mapper, receipt, state, solid, flat = _gi_state(tmp_path, v3_asset, spec)
+    acquisition = receipt.calibration.projection.value["acquisition"]
+    recorded = acquisition["source_energy_eV"]
+    calibrated = float(mapper.mapped_energy(recorded))
+    orientation = ImageOrientation(rotation=90)
+    angles = tuple(np.array([pose[index] for pose in GI_POSES]) for index in range(6))
+    with xu_runtime_session() as session:
+        weights = _rsm_chunk_weights(state, mapper, session, angles, recorded, None)
+        stitch = XuPowderQProvider(resolve_xu_stitch_effective_geometry(receipt.calibration, session), acquisition)
+        expected = []
+        for pose in GI_POSES:
+            with stitch.frame(nu=pose[4], del_=pose[5]) as lease:
+                rays = np.array(lease.scattered_rays(acquisition["xu_mapping_wavelength_A"], (0.0, 1.0, 0.0)))
+            normal = _oracle_normal(("x+", "z-", "y+", "z-"), pose[:4], (0.0, 0.0, 0.0, 0.0))
+            terms = gi_frame_terms_from_rays(spec.bound(calibrated), rays, normal, np.array((0.0, 1.0, 0.0)),
+                                             theta_deg=0.0,
+                                             tilt_deg=0.0, energy_eV=calibrated, role="oracle")
+            value = orientation.apply(solid * flat) * terms.footprint_factor * terms.optical
+            value[terms.horizon] = np.nan
+            expected.append(value)
+    assert weights.shape == (3, *solid.shape) and not weights.flags.writeable
+    for frame in range(3):
+        np.testing.assert_allclose(orientation.apply(weights[frame]), expected[frame], rtol=1e-12, atol=0,
+                                   equal_nan=True)
+    assert np.isnan(weights[0]).any() and np.isfinite(weights[0]).any(), "the horizon must cross the detector"
+    np.testing.assert_array_equal(weights[2], weights[0])
+    assert not np.allclose(weights[1], weights[0], equal_nan=True)
+
+
+def test_m3_a_shared_voxel_sums_each_frame_s_signal_over_its_divisor_and_its_weights_times_f_g(tmp_path, v3_asset):
+    """F: two poses sharing one voxel, unequal divisors, nonconstant f.G and an excluded horizon pixel: the voxel's
+    signal is the sum of each frame's image over its own divisor, its norm the sum of each pixel's weight times its
+    frame's f.G, both over the pixels above the horizon, and the voxel is their ratio (RSM's own accumulator)."""
+    from xrd_tools.analysis.rsm_operation import _rsm_chunk_weights
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.rsm.gridding import _feed_pair, _new_gridder, _pair_intensity
+    mapper, receipt, state, solid, flat = _gi_state(tmp_path, v3_asset, _acquisition_spec())
+    recorded = receipt.calibration.projection.value["acquisition"]["source_energy_eV"]
+    angles = tuple(np.array([pose[index] for pose in GI_POSES[:2]]) for index in range(6))
+    generator = np.random.default_rng(11)
+    images = (100.0 + 50.0 * generator.random((2, *solid.shape))) / np.array((2.0, 5.0))[:, None, None]
+    with xu_runtime_session() as session:
+        weights = _rsm_chunk_weights(state, mapper, session, angles, recorded, None)
+        qx, qy, qz = (np.asarray(value) for value in mapper.pixel_q(angles, recorded, UB=np.eye(3),
+                                                                    runtime_session=session))
+        bounds = tuple(value for axis in (qx, qy, qz) for value in (float(axis.min()) - 1.0, float(axis.max()) + 1.0))
+        raw, norm = (_new_gridder((1, 1, 1), bounds, runtime_session=session) for _ in range(2))
+        _feed_pair(raw, norm, qx, qy, qz, images, weights)
+        kept = np.isfinite(weights)
+        assert (~kept).any() and kept.any()
+        signal, denominator = float(np.sum(images[kept])), float(np.sum(weights[kept]))
+        assert float(np.asarray(raw.data).sum()) == pytest.approx(signal, rel=1e-12)
+        assert float(np.asarray(norm.data).sum()) == pytest.approx(denominator, rel=1e-12)
+        assert float(_pair_intensity(raw, norm).ravel()[0]) == pytest.approx(signal / denominator, rel=1e-12)
+        unweighted = solid * flat
+        assert denominator != pytest.approx(float(np.sum(np.broadcast_to(unweighted, weights.shape)[kept])), rel=1e-6)
+
+
+def test_m3_the_gi_planes_are_charged_and_a_cap_between_one_and_two_frames_takes_one_frame_a_chunk():
+    """F: the GI weights are one plane per frame (the pose changes them, polarization or not), charged through RSM's
+    own chunk memory estimator; a cap above one frame's charge and below two frames' leaves one frame a chunk."""
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, rsm_v2_auto_chunking, rsm_v2_chunk_bytes
+    shape = cropped = (195, 487)
+    plain = RSMFrameCorrections(solid_angle=True)
+    corrected = RSMFrameCorrections(solid_angle=True, gi_corrections=_spec())
+    charge = {(name, frames): rsm_v2_chunk_bytes(shape, cropped, frames, static_hot=False, corrections=value)
+              for name, value in (("plain", plain), ("gi", corrected)) for frames in (1, 2)}
+    plain_step, gi_step = charge["plain", 2] - charge["plain", 1], charge["gi", 2] - charge["gi", 1]
+    assert gi_step >= plain_step + 8 * shape[0] * shape[1]  # one more weight plane a frame
+    assert charge["gi", 1] > charge["plain", 1]  # the band's rays and terms
+    frames, cap = rsm_v2_auto_chunking((4000, 4000), (4000, 4000), 8, static_hot=False, corrections=corrected)
+    one = rsm_v2_chunk_bytes((4000, 4000), (4000, 4000), 1, static_hot=False, corrections=corrected)
+    two = rsm_v2_chunk_bytes((4000, 4000), (4000, 4000), 2, static_hot=False, corrections=corrected)
+    assert frames == 1 and one <= cap < two
+
+
+@pytest.mark.slow
+def test_m3_a_frame_whose_incidence_the_factors_do_not_hold_refuses_at_preview(rsm_r2_project, monkeypatch):
+    """F: scan 43 is a bulk alignment scan (mu -6.88, chi 200.29): its sample circles put the beam under the surface
+    (physical incidence about -6.9 degrees), so a GI-corrected request refuses by name at Preview, from the frames'
+    own circles, before any decode or output target (the shared law's incidence check)."""
+    from xrd_tools.analysis import rsm_operation
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
+
+    def no_decode(*_args, **_kwargs):
+        raise AssertionError("a refused request decoded a frame")
+    monkeypatch.setattr(rsm_operation, "_load_rsm_v2_raw_chunk", no_decode)
+    with pytest.raises(RSMToolPreflightRefused) as refused:
+        _request(rsm_r2_project, "m3-incidence", RSMFrameCorrections(gi_corrections=_acquisition_spec()))
+    assert refused.value.code == "RSM_GI_INCIDENCE_INVALID"
+    assert "frame 1" in str(refused.value) and "-6.8" in str(refused.value)
+    assert not (Path(rsm_r2_project) / "rsm-gi-m3-incidence.nexus").exists()
+
+
+GRAZING_SCAN = 4343
+
+
+def _grazing_project(tmp_path: Path, source: Path) -> Path:
+    """A project of its own holding scan 43 copied as scan 4343, its sample level and grazing (chi 90, mu 0, phi 0;
+    eta 0.34 to 0.44 degrees, scan 43's eta less 42), its frames and the rest of its pose scan 43's."""
+    import shutil
+
+    from xrd_tools.analysis.rsm_geometry_asset import install_canonical_rsm_geometry_asset
+    project = tmp_path / "grazing-project"
+    (project / "images").mkdir(parents=True)
+    text = (source / "STO_align").read_text()
+    assert f"#S {GRAZING_SCAN} " not in text
+    start = text.index("#S 43 ")
+    stop = text.find("\n#S ", start)
+    block = text[start:stop + 1] if stop != -1 else text[start:]
+    lines = []
+    for line in block.splitlines(keepends=True):
+        if line.startswith("#S 43 "):
+            line = line.replace("#S 43 ", f"#S {GRAZING_SCAN} ", 1)
+        elif line.startswith("#P0 "):  # #O0 del eta chi phi nu mu hx hy
+            values = line.split()[1:]
+            values[2], values[3], values[5] = "90", "0", "0"
+            line = "#P0 " + " ".join(values) + "\n"
+        elif line[:1].isdigit():
+            first, rest = line.split(" ", 1)
+            line = f"{float(first) - 42.0:.6f} {rest}"
+        lines.append(line)
+    (project / "STO_align").write_text(text + ("" if text.endswith("\n") else "\n") + "".join(lines))
+    for path in sorted((source / "images").glob("b_thampy_STO_align_scan43_*")):
+        shutil.copy2(path, project / "images" / path.name.replace("_scan43_", f"_scan{GRAZING_SCAN}_"))
+    install_canonical_rsm_geometry_asset(project_root=project)
+    return project
+
+
+@pytest.fixture(scope="module")
+def rsm_grazing_project(rsm_r2_project, tmp_path_factory):
+    return _grazing_project(tmp_path_factory.mktemp("rsm-gi"), Path(rsm_r2_project))
+
+
+def _grazing_request(project, name, corrections, **changes):
+    from dataclasses import replace
+
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    base = _form(project, (43,), 40)
+    member = replace(base.members[0], scan=f"{GRAZING_SCAN}.1", image_stem=f"b_thampy_STO_align_scan{GRAZING_SCAN}_")
+    form = replace(base, members=(member,), corrections=corrections, output_path=project / f"rsm-gi-{name}.nexus",
+                   **changes)
+    return prepare_rsm_tool_v2(form).request
+
+
+@pytest.mark.slow
+def test_m1_m3_a_corrected_grazing_run_commits_with_the_gi_weights_and_records_the_spec(rsm_grazing_project,
+                                                                                       monkeypatch):
+    """F: a real GI-corrected RSM run on a grazing scan (scan 43's frames with a level sample at 0.34-0.44 degrees)
+    takes each frame's GI weight through the gridder, commits, records the spec and digest without the intensity
+    hold, and its volume differs from the uncorrected run's over the voxels both fill."""
+    from xrd_tools.analysis import rsm_operation
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, run_rsm_operation_v2
+    project = rsm_grazing_project
+    calls = []
+    original = rsm_operation._rsm_gi_chunk_weights
+
+    def counted(*args, **kwargs):
+        calls.append(len(np.asarray(args[3][0])))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(rsm_operation, "_rsm_gi_chunk_weights", counted)
+    spec = _acquisition_spec()
+    requests = {name: _grazing_request(project, f"run-{name}", corrections) for name, corrections in (
+        ("plain", RSMFrameCorrections(solid_angle=True)),
+        ("gi", RSMFrameCorrections(solid_angle=True, gi_corrections=spec)))}
+    payloads = {}
+    for name, request in requests.items():
+        result = run_rsm_operation_v2(request)
+        assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+        payloads[name] = result.payload
+    assert sum(calls) == 61, calls  # every frame took its GI weight
+    record = requests["gi"].provenance["plan"]["frame_corrections"]
+    assert record["gi_corrections_digest"] == spec.effective().digest()
+    assert "gi-intensity-corrections" not in requests["gi"].provenance["holds"]
+    before, after = payloads["plain"].intensity, payloads["gi"].intensity
+    both = np.isfinite(before) & np.isfinite(after)
+    assert both.any() and not np.allclose(after[both], before[both], rtol=1e-6)

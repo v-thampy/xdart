@@ -3745,14 +3745,17 @@ def _rsm_v2_correction_charge(value, dark: bool, flat: bool, detector_shape, cro
     cropped = math.prod(cropped_shape)
     resident = full * (1 + 8 * (bool(dark) + bool(flat) + int(value.solid_angle)))
     polarized = value.polarization_factor is not None
+    gi = getattr(value, "gi_corrections", None) is not None
     # S2.3: the polarization's working set is one band of rows (``_rsm_weight_band_rows``), not the detector;
     # Int's threshold works on whole frames at another moment, so the larger of the two is charged
     rows, columns = cropped_shape
     band = min(int(rows), _rsm_weight_band_rows(columns)) * int(columns)
-    working = max(80 * band if polarized else 0, 9 * full if value.threshold is not None else 0)
-    weighted = value.solid_angle or polarized or bool(flat)
-    # the weights: one detector array, or one per frame when the polarization follows the pose
-    return resident + working + (8 * cropped * (frame_count if polarized else 1) if weighted else 0)
+    # GI-CORRECTIONS-1222 M3: a GI band's rays, exit angles, horizon and optical factor beside the polarization's
+    working = max(80 * band * (1 + int(gi)) if polarized else 80 * band * int(gi),
+                  9 * full if value.threshold is not None else 0)
+    weighted = value.solid_angle or polarized or bool(flat) or gi
+    # the weights: one detector array, or one per frame when the polarization or the GI factors follow the pose
+    return resident + working + (8 * cropped * (frame_count if polarized or gi else 1) if weighted else 0)
 
 
 def rsm_v2_chunk_bytes(detector_shape, cropped_shape, frame_count: int, *, static_hot: bool,
@@ -4135,6 +4138,9 @@ def _rsm_chunk_weights(state, mapper, session, angles, energy, roi):
     ``frame_weights``' order (solid × polarization, then × flat) is kept band by band, and each distinct pose
     is computed once."""
     from xrd_tools.corrections.frame_preparation import frame_weights, polarization_weight
+    gi = None if state is None else getattr(state.bound.corrections, "gi_corrections", None)
+    if gi is not None:
+        return _rsm_gi_chunk_weights(state, mapper, session, angles, energy, roi, gi)
     if state is None or (state.solid is None and state.axes is None and state.flat is None):
         return None
     rows, columns = int(mapper.header.Nch1), int(mapper.header.Nch2)
@@ -4191,6 +4197,90 @@ def _rsm_chunk_weights(state, mapper, session, angles, energy, roi):
             if flat is not None:
                 np.multiply(block, flat[start:stop], out=block)
             polarization = None
+    weights.setflags(write=False)
+    return weights
+
+
+def _require_rsm_gi_incidences(spec, preflight, mapper) -> None:
+    """GI-CORRECTIONS-1222 at Preview: the geometry defines a surface normal, and every frame's physical incidence
+    from its own sample circles is one the spec's factors hold at (the shared law's check), each refused by name
+    before any decode, gridder or output target."""
+    from xrd_tools.analysis.rsm_gi import rsm_gi_normals
+    from xrd_tools.corrections.grazing import _check_incidence
+    from xrd_tools.corrections.optics import OpticalInputError
+    beam = np.asarray(mapper.diff_config.r_i, dtype=np.float64)
+    beam = beam / float(np.linalg.norm(beam))
+    for member in preflight.members:
+        angles = _rsm_v2_contribution_angles(member, member.contributions)
+        incidences = np.arcsin(np.clip(-(rsm_gi_normals(mapper, angles[:4]) @ beam), -1.0, 1.0))
+        for index, incidence in enumerate(incidences):
+            try:
+                _check_incidence(spec, float(incidence))
+            except OpticalInputError as error:
+                raise RSMOperationRefused(
+                    "RSM_GI_INCIDENCE_INVALID",
+                    f"scan {member.ordinal + 1}, frame {index + 1}: {error} (from its sample circles)") from None
+
+
+def _rsm_gi_chunk_weights(state, mapper, session, angles, energy, roi, spec):
+    """A GI-corrected chunk's weights (GI-CORRECTIONS-1222 M3): each frame's existing weight (solid angle x
+    polarization x flat, 1 without them) times its f.G from its own surface normal and pixel rays (``rsm_gi``),
+    one array per frame, since f.G follows the sample's pose. Pixels at or below the horizon get NaN, which the
+    gridder leaves out of both the signal and the norm; a weight the factors made invalid on an eligible pixel
+    refuses. Typed optics at the acquisition energy bind at the calibrated energy. Each distinct pose is computed
+    once, its rays in bands of rows (``_rsm_weight_band_rows``)."""
+    from dataclasses import replace
+
+    from xrd_tools.analysis.rsm_gi import rsm_gi_normals, rsm_gi_rays
+    from xrd_tools.corrections.grazing import gi_frame_terms_from_rays
+    rows, columns = int(mapper.header.Nch1), int(mapper.header.Nch2)
+    r0, r1, c0, c1 = roi if roi is not None else (0, rows, 0, columns)
+    r1, c1 = rows + r1 if r1 < 0 else r1, columns + c1 if c1 < 0 else c1  # as DetectorHeader.with_roi
+    shape = (r1 - r0, c1 - c0)
+    frames = len(np.asarray(angles[0]))
+    plain = None if (state.solid is None and state.axes is None and state.flat is None) else _rsm_chunk_weights(
+        replace(state, bound=replace(state.bound, corrections=replace(state.bound.corrections, gi_corrections=None))),
+        mapper, session, angles, energy, roi)
+    weights = np.empty((frames, *shape), dtype=np.float64)
+    if plain is None:
+        weights.fill(1.0)
+    else:
+        weights[...] = plain  # one detector array for every frame, or one per frame (the polarization)
+    calibrated = float(mapper.mapped_energy(energy))
+    bound = spec.bound(calibrated) if spec.needs_reference_energy else spec
+    sample = tuple(np.asarray(angles[index], dtype=np.float64) for index in range(4))
+    detector = tuple(np.asarray(angles[index], dtype=np.float64) for index in (4, 5))
+    normals = rsm_gi_normals(mapper, sample)
+    beam = np.asarray(mapper.diff_config.r_i, dtype=np.float64)
+    band = _rsm_weight_band_rows(shape[1])
+    first = {}
+    for index in range(frames):
+        pose = tuple(float(values[index]) for values in (*sample, *detector))
+        if pose in first:
+            weights[index] = weights[first[pose]]
+            continue
+        first[pose] = index
+        normal = normals[index]
+        incidence = float(np.degrees(np.arcsin(np.clip(-float(beam @ normal) / float(np.linalg.norm(beam)), -1, 1))))
+        for start in range(0, shape[0], band):
+            stop = min(start + band, shape[0])
+            rays = (rsm_gi_rays(mapper, (detector[0][index:index + 1], detector[1][index:index + 1]), energy,
+                                roi=roi, runtime_session=session, rows=(start, stop))[0]
+                    if bound.needs_exit_angles else None)
+            terms = gi_frame_terms_from_rays(bound, rays, normal, beam, theta_deg=incidence, tilt_deg=0.0,
+                                             energy_eV=calibrated, shape=(stop - start, shape[1]), role="rsm")
+            rays = None
+            block = weights[index, start:stop]
+            eligible = np.isfinite(block) & (block > 0)
+            block *= float(terms.footprint_factor)
+            if terms.optical is not None:
+                block *= terms.optical
+            if terms.horizon is not None:
+                block[terms.horizon] = np.nan  # left out of the signal and the norm, never floored
+                eligible &= ~terms.horizon
+            if not np.all(np.isfinite(block[eligible]) & (block[eligible] > 0)):
+                raise RSMOperationRefused("RSM_GI_WEIGHT_INVALID",
+                                          "the GI corrections made a pixel's weight invalid above the horizon")
     weights.setflags(write=False)
     return weights
 
@@ -4871,6 +4961,8 @@ def prepare_rsm_operation_v2(
             common_grid=common_grid,
             plan=plan,
         )
+        if plan.corrections is not None and plan.corrections.corrections.gi_corrections is not None:
+            _require_rsm_gi_incidences(plan.corrections.corrections.gi_corrections, preflight, mapper)
 
     revalidate_rsm_geometry_source(geometry_asset_receipt)
     for source in source_group.members:
