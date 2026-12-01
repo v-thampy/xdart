@@ -161,9 +161,8 @@ def test_file_save_and_load_through_the_settings_port_and_what_is_refused(qapp, 
     document, a choice this version lacks, or a value its row cannot hold is refused with its reason, the inputs
     left as they were; a load while the page works is refused before any chooser. No confirmation is asked."""
     assert PageCapability.SETTINGS_PERSISTENCE in RSM_PAGE.capabilities
-    # GI-CORRECTIONS-1222 M1: the GI corrections group's applied spec joins the document's own sections
     assert RSM_SETTINGS == SettingsKind("xdart-rsm-settings", 2, "rsm_settings", "RSM",
-                                        sections=("point_images", "gi_corrections"))
+                                        sections=("point_images", "gi_corrections", "calibration_setup"))
     page = _page(qapp, owner=_Owner())
     handle = build_rsm_page(empty_host_services(_Status()), None)
     other = handle.widget

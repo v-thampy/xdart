@@ -275,7 +275,7 @@ def test_raw_rows_columns_follow_the_calibration_when_preview_starts(qapp, tmp_p
         page.set_field("adv_rows", "512"); page.set_field("adv_columns", "1028")  # the Eiger 2 500K's, left over
         refusal = _preview(page, qapp)
         assert "exact file size" not in refusal and "xrayutilities partner" in refusal, refusal
-        assert (page._value("adv_rows"), page._value("adv_columns")) == ("195", "487")
+        assert (page._value("adv_rows"), page._value("adv_columns")) == ("512", "1028")
         _pilatus_raw_source(tmp_path, partner=True)  # the window saves the partner beside the same pyFAI file
         page.set_field("adv_rows", "512"); page.set_field("adv_columns", "1028")
         assert "Preview ready" in _preview(page, qapp)
@@ -287,6 +287,8 @@ def test_raw_rows_columns_follow_the_calibration_when_preview_starts(qapp, tmp_p
 def test_raw_rows_columns_follow_a_calibration_chosen_and_one_saved_from_the_window(qapp, tmp_path):
     """Choosing a calibration sets Rows/Columns at once, and so does the window saving one under the name the row
     already holds (its row does not change)."""
+    from tests.core.test_turned_detector import _write_pair_pins
+
     locator = _pilatus_raw_source(tmp_path, partner=True)
     page = _page(qapp)
     try:
@@ -296,6 +298,11 @@ def test_raw_rows_columns_follow_a_calibration_chosen_and_one_saved_from_the_win
         assert (page._value("adv_rows"), page._value("adv_columns")) == ("195", "487")
         page.set_field("adv_rows", "512"); page.set_field("adv_columns", "1028")
         page._calibration_project = str(tmp_path)
+        page._adopt_calibration(locator)
+        assert (page._value("adv_rows"), page._value("adv_columns")) == ("512", "1028")
+        primary = tmp_path / locator
+        primary.write_bytes(primary.read_bytes() + b"\n")
+        _write_pair_pins(primary, primary.with_suffix(".xu.json"))
         page._adopt_calibration(locator)
         assert (page._value("adv_rows"), page._value("adv_columns")) == ("195", "487")
     finally:
@@ -310,13 +317,17 @@ def test_rsm_restores_the_raw_decoder_from_the_calibration_after_stale_settings(
         settings = page.settings()
         settings["fields"].update(adv_rows="512", adv_columns="1028")
         page.apply_settings(settings)
+        assert (page._value("adv_rows"), page._value("adv_columns")) == ("512", "1028")
+        settings.pop("calibration_setup")
+        page.apply_settings(settings)
         assert (page._value("adv_rows"), page._value("adv_columns")) == ("195", "487")
     finally:
         _close(page, qapp)
 
 
 def test_legacy_saved_pyfai_rotation_matches_its_later_partner(tmp_path):
-    from tests.core.test_turned_detector import _rough
+    import json
+    from tests.core.test_turned_detector import _rough, _write_pair_pins
     from xrd_tools.analysis.rsm_geometry_asset import rsm_calibration_raw_frame
     from xrd_tools.integrate.stitch_calibration import CalibrationFit, save_calibration_pair
 
@@ -329,6 +340,10 @@ def test_legacy_saved_pyfai_rotation_matches_its_later_partner(tmp_path):
     saved = save_calibration_pair(fit, path, validation_angles=[(0., 0.), (12., 0.), (25., 4.)])
     assert saved.xu_path is not None, saved.xu_refusal
     partner = Path(saved.xu_path)
+    legacy = json.loads(path.read_bytes())
+    del legacy["xdart_setup"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    _write_pair_pins(path, partner)
     expected = rsm_calibration_raw_frame(path, project_root=tmp_path)
     assert expected == (487, 195)
     partner.rename(tmp_path / "pending.json")

@@ -1375,6 +1375,7 @@ def test_calibrate_and_make_mask_open_the_shared_windows_with_rsms_context(qapp,
     own data ("reuse what was developed for stitch, not use the calibration that was done in stitch"): its title
     and save button name RSM, and its saved calibration (and the detector mask saved with it) fill the
     Calibration and the Mask File. Make Mask opens the shared mask window, whose saved mask fills the Mask File."""
+    from tests.xdart.pages.test_rsm_calibration_setup_stage_b import _fixture, _mask
     from xdart.gui.tabs.calibration.mask import MaskDialog
     from xrd_tools.session.readiness import ControlAction
     page = _page(qapp)
@@ -1387,10 +1388,13 @@ def test_calibrate_and_make_mask_open_the_shared_windows_with_rsms_context(qapp,
         from tests.xdart.scattering.test_stitch_calibration_fit_dialog import _wait as wait_calibration
         wait_calibration(dialog)
         assert dialog.save_button.text() == "Save geometry and use in RSM"
-        dialog.saved_mask = str(tmp_path / "cal_mask.npy")
-        dialog.calibrationSaved.emit(str(tmp_path / "calibration" / "new.json"), "multigeometry")
-        assert page._value("geometry_path") == str(tmp_path / "calibration" / "new.json")
-        assert page._value("mask_path") == str(tmp_path / "cal_mask.npy")
+        mask = _mask(tmp_path, name="cal_mask")
+        calibration = _fixture(tmp_path, name="new", mask=mask)
+        dialog.saved_mask = str(tmp_path / "unbound-mask.npy")
+        dialog.calibrationSaved.emit(str(calibration), "multigeometry")
+        assert page._value("geometry_path") == str(calibration)
+        assert (tmp_path / Path(page._value("mask_path"))).resolve() == mask
+        wait_calibration(dialog)
         dialog.hide()
         page._control_action(ControlAction.MAKE_MASK)
         mask_dialog = page._authoring_dialogs[-1]
@@ -2575,11 +2579,12 @@ def test_the_preview_names_the_solid_angle_the_detector_mask_and_a_given_ub_besi
         _close(page, qapp)
 
 
-def test_the_preview_names_the_calibrations_kind_from_its_provenance_outside_every_identity(qapp, tmp_path):
+def test_the_preview_names_the_calibrations_kind_from_its_bound_provenance(qapp, tmp_path):
     """Item 7 (row C's finding 2): under "Geometry: the calibration on the Calibration row" the Preview says what
     kind of calibration the pair is, from its provenance in plain words: the calibration window's
     ``calibration_kind`` for a rough (direct-beam) pair, the calibrant frames of a ring fit, or that none is
-    recorded. Display only: the three give the same summary, request, plan and output identities."""
+    recorded. The explicitly consulted sidecar is now part of the binding. Its bytes can change the binding
+    and request identity while the destination and reported fit kind retain their own meanings."""
     import json
     from xdart.gui.tools.rsm_values import prepare_rsm_tool_v2, rsm_preflight_summary_lines
     page = _page(qapp)
@@ -2587,22 +2592,25 @@ def test_the_preview_names_the_calibrations_kind_from_its_provenance_outside_eve
         _synthetic_source(tmp_path)
         _with_source(page, tmp_path)
         provenance = tmp_path / "calibration" / "rsm_canonical.xu.json.provenance.json"
+        pins = json.loads(provenance.read_bytes())
         seen = {}
-        for name, record in (("none", None),
+        for name, record in (("none", {}),
                              ("rough", {"calibration_kind": "direct_beam_not_ring_fitted", "frames": []}),
                              ("ring", {"frames": [{"index": 0}, {"index": 3}, {"index": 7}], "rms_q_A^-1": 0.0021})):
-            if record is not None:
-                provenance.write_text(json.dumps(record))
+            provenance.write_text(json.dumps({**pins, **record}), encoding="utf-8")
+            page.resolve_source()
             summary = prepare_rsm_tool_v2(page.build_form()).summary
             lines = rsm_preflight_summary_lines(summary)
             geometry = next(index for index, line in enumerate(lines) if line.startswith("Geometry: the calibration"))
-            seen[name] = (lines[geometry + 1], (summary.fingerprint, summary.request_fingerprint,
-                                                summary.plan_fingerprint, summary.output_fingerprint))
-        assert seen["none"][0] == "  calibration: its kind is not recorded (no provenance beside the pair)"
+            seen[name] = (lines[geometry + 1], summary.geometry_asset_receipt_fingerprint,
+                          summary.request_fingerprint, summary.output_fingerprint)
+        assert seen["none"][0] == "  calibration: its kind is not recorded"
         assert seen["rough"][0] == ("  calibration: direct-beam (rough): the distance and beam pixel, rotations "
                                     "held; not ring-fitted")
         assert seen["ring"][0] == "  calibration: ring-fitted on 3 calibrant frames (RMS |q| 0.0021 Å⁻¹)"
-        assert seen["none"][1] == seen["rough"][1] == seen["ring"][1]
+        assert len({value[1] for value in seen.values()}) == len(seen)
+        assert len({value[2] for value in seen.values()}) == len(seen)
+        assert len({value[3] for value in seen.values()}) == 1
         page.begin_preview()  # the page's own Preview shows it
         _wait(page, qapp, lambda: "Preview ready" in page.run_bar.readinessLabel.full_text())
         assert seen["ring"][0] in page.preview_text.toPlainText().splitlines()
