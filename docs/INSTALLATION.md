@@ -52,7 +52,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/v-t
 ## Updating an installer workspace
 
 The **one-line installer** creates a private Pixi workspace, so it is updated
-separately from global environments. Use **Help → Check for Updates…** (xdart
+separately from global environments: `pixi global update` does not touch it. Use **Help → Check for Updates…** (xdart
 closes, a progress window shows the update, and **Restart xdart** opens the new version; on Linux xdart
 reopens itself. At startup a scrollable changelog offers **Update** or **Cancel**, with no countdown), or close xdart
 and update the workspace directly (default installation paths shown):
@@ -66,6 +66,15 @@ and update the workspace directly (default installation paths shown):
 # Windows (PowerShell)
 & "$env:LOCALAPPDATA\xdart\pixi\bin\pixi.exe" update --manifest-path "$env:LOCALAPPDATA\xdart\pixi.toml"
 ```
+
+**A workspace made by the one-line installer before xdart 1.2 cannot update past 1.1.4.** Its
+manifest predates the NumPy pin that later versions need, so neither **Help → Check for Updates…**
+nor the `pixi update` command above moves it on. Re-run the
+[one-line installer](#one-line-installer-script-no-conda-or-pixi-needed): it rewrites the
+workspace's manifest and installs the current release, and later updates then work as described
+above. Or move to the recommended [Pixi global installation](../README.md#quick-start), then
+delete the old workspace folder (`~/.local/share/xdart`, or `%LOCALAPPDATA%\xdart` on Windows)
+and, on macOS/Linux, its `~/.local/bin/xdart` launcher, so that it cannot shadow the global one.
 
 ## Using conda / mamba
 
