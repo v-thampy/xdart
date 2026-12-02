@@ -15,8 +15,10 @@
   The group shows the critical angle and the penetration depth, and a
   summary line on the Grazing row says what is on. Corrections use the
   physical angles needed by their model, including for tilted samples.
-  A corrected result records its corrections, and Append, Reintegrate,
-  Live and the exported notebook and marimo files apply the same ones.
+  A corrected result records its corrections. Append and Live keep those
+  settings, and notebook and marimo exports carry them into a new run.
+  Reintegrate replays supported constant-energy GI runs. To repeat a GI
+  energy scan, run it again from the raw data.
 - **Specular incidence check:** an Int option searches each frame for a
   specular spot. When it finds one, it records the inferred incidence
   and the difference from the recorded angle. This check is advisory.
