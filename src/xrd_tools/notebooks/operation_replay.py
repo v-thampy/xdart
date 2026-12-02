@@ -4,7 +4,6 @@ Capture creates no output. RSM can resolve paths with a different spelling from 
 Run creates a fresh output namespace beneath DATA_ROOT; external inputs stay explicit.
 """
 from dataclasses import fields, replace
-from functools import partial
 from pathlib import Path
 import math
 import threading
@@ -90,7 +89,7 @@ def _path(value, project, *, output=False, resolve_aliases=False):
     return {"$path": relative.as_posix(), "root": "output" if output else "data"}
 
 
-def _encode(value, encode_path):
+def _encode(value, project, *, resolve_aliases=False):
     kind = type(value)
     if value is None or kind in {str, bool, int}:
         return value
@@ -118,15 +117,18 @@ def _encode(value, encode_path):
                 continue  # RSM corrections without GI keep the payload they had
             if kind is StitchSourceSelection and field.name == "point_image_choices":
                 settings[field.name] = {"$tuple": [{"$tuple": [
-                    encode_path(uri), scan, _encode(policy, encode_path)]} for uri, scan, policy in item]}
+                    _path(uri, project, resolve_aliases=resolve_aliases), scan,
+                    _encode(policy, project, resolve_aliases=resolve_aliases)]} for uri, scan, policy in item]}
                 continue
-            settings[field.name] = (encode_path(item, output=field.name == "output_path")
-                                    if field.name in _PATHS.get(kind, ()) else _encode(item, encode_path))
+            settings[field.name] = (_path(item, project, output=field.name == "output_path",
+                                          resolve_aliases=resolve_aliases) if field.name in _PATHS.get(kind, ())
+                                    else _encode(item, project, resolve_aliases=resolve_aliases))
         return {"$type": kind.__name__, "fields": settings}
     if kind is tuple:
-        return {"$tuple": [_encode(item, encode_path) for item in value]}
+        return {"$tuple": [_encode(item, project, resolve_aliases=resolve_aliases) for item in value]}
     if kind in {dict, MappingProxyType} and all(type(key) is str for key in value):
-        return {"$mapping": {key: _encode(item, encode_path) for key, item in value.items()}}
+        return {"$mapping": {key: _encode(item, project, resolve_aliases=resolve_aliases)
+                             for key, item in value.items()}}
     raise TypeError(f"WORKFLOW_TYPE_UNSUPPORTED: {kind.__name__} is not a concrete operator value")
 
 
@@ -184,7 +186,7 @@ def capture_stitch_form(form):
     """Capture current Stitch settings without preparation, source reads or output creation."""
     if type(form) is not StitchToolForm:
         raise TypeError("WORKFLOW_FORM_REQUIRED: exact StitchToolForm required")
-    return {"schema": _SCHEMA, "forms": [_encode(form, partial(_path, project=Path(form.project_root)))]}
+    return {"schema": _SCHEMA, "forms": [_encode(form, Path(form.project_root))]}
 
 
 def capture_rsm_forms(forms):
@@ -193,8 +195,8 @@ def capture_rsm_forms(forms):
             or any(type(form) is not RSMToolFormV2 for form in forms)
             or len({form.project_root for form in forms}) != 1):
         raise TypeError("WORKFLOW_FORM_REQUIRED: one bounded RSM v2 queue in one Project required")
-    encode_path = partial(_path, project=Path(forms[0].project_root), resolve_aliases=True)
-    return {"schema": _SCHEMA, "forms": [_encode(form, encode_path) for form in forms]}
+    project = Path(forms[0].project_root)
+    return {"schema": _SCHEMA, "forms": [_encode(form, project, resolve_aliases=True) for form in forms]}
 
 
 def _restore_forms(mode, configuration, *, data_root, output_root):
