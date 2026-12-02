@@ -8,9 +8,10 @@ the metadata type, then any frame without the txt sidecar should be skipped. The
 loop comes back to an image and there's a txt sidecar present it gets integrated"): it is processed when its .txt
 lands, and left out once a later frame of its series has its own (his pick "Leave N out"). A sidecar that never holds
 still, or a SPEC row that never comes (30 s), skips its scan from that frame on. A scan whose admission or
-construction fails is skipped and listed; the other scans continue ("Skip that scan, keep the Run"); an output that
-cannot be written still fails the Run ("Still fail the Run"). Real Runs over real TIFF + .txt or SPEC scans; the
-limits are shortened here."""
+construction fails is skipped and listed; the other scans continue ("Skip that scan, keep the Run"). An output that
+cannot be written is skipped the same way once its cleanup has settled (maintainer, 2026-12-01, C5: "All skip and go
+on", replacing his 2026-10-24 "Still fail the Run"); one whose cleanup cannot settle still stops the Run. Real Runs
+over real TIFF + .txt or SPEC scans; the limits are shortened here."""
 from __future__ import annotations
 
 import logging
@@ -302,7 +303,10 @@ def test_a_live_scan_that_cannot_be_admitted_is_skipped_and_the_run_goes_on(tmp_
     assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1,)
 
 
-def test_a_live_scan_whose_output_cannot_be_written_still_fails_the_run(tmp_path, monkeypatch):
+def test_a_live_scan_whose_output_cannot_be_built_is_skipped_and_the_run_goes_on(tmp_path, monkeypatch, caplog):
+    """C5 (maintainer, 2026-12-01): its writer could not be built (a full disk); nothing of it is kept and Live
+    processes the next scan."""
+    caplog.set_level(logging.INFO)
     real = StandardRunExecutor._construct
 
     def construct(self, run, **kwargs):
@@ -316,11 +320,16 @@ def test_a_live_scan_whose_output_cannot_be_written_still_fails_the_run(tmp_path
     events = []
     try:
         _frame(raw, "bad", 1, "txt", 1.0)
-        _wait(executor, events, _ended, timeout=20.)
+        _wait(executor, events, lambda values: _said(values, "bad_int1d.nexus stopped growing") or _ended(values))
+        _frame(raw, "good", 1, "txt", 2.0)
+        _wait(executor, events, lambda values: 1 in _labels(values, "good") or _ended(values))
+        _settle(executor, events, .5)
     finally:
         terminal = _stop(executor, identity, events)
-    assert [kind for kind, _detail in terminal] == ["FAILED"], terminal
-    assert "No space left on device (injected)" in terminal[0][1], terminal
+    assert [kind for kind, _detail in terminal] == ["STOPPED"], terminal
+    assert any(message.startswith("bad_int1d.nexus stops growing: it could not be processed") and
+               "No space left on device (injected)" in message for message in _messages(caplog))
+    assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1,)
 
 
 def _deny(monkeypatch, image):
@@ -437,34 +446,122 @@ def test_a_container_frame_that_cannot_be_read_stops_its_scan_and_the_run_goes_o
     assert _output(tmp_path, "bad")[0] in ((), (0,), (0, 1)) and _output(tmp_path, "good")[0] == (0, 1, 2)
 
 
-@pytest.mark.parametrize("live", [True, False])
-def test_an_output_write_failure_while_frames_are_reduced_still_fails_the_run(tmp_path, monkeypatch, live):
+def _fail_writes_of(monkeypatch, stem):
     """The sink-owner control (Codex N-69301b5f NW-R2): the NeXus record write of a real reduction fails."""
     real = NexusSink._write_records
 
     def write(self, writer, records):
-        if "bad_int1d" in str(self.path):
+        if f"{stem}_int1d" in str(self.path):
             raise OSError(28, "No space left on device (injected)")
         return real(self, writer, records)
     monkeypatch.setattr(NexusSink, "_write_records", write)
+
+
+def _two_scans(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()
     for stem in ("bad", "good"):
         for index in (1, 2):
             _frame(raw, stem, index, "txt", float(index))
+    return raw
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_an_output_write_failure_skips_its_scan_once_rolled_back_and_the_run_goes_on(
+        tmp_path, monkeypatch, caplog, live):
+    """C5 (maintainer, 2026-12-01: "All skip and go on"): its output's transaction rolls back, leaving nothing of it,
+    the scan is named, and the next scan is processed."""
+    caplog.set_level(logging.INFO)
+    _fail_writes_of(monkeypatch, "bad")
+    raw = _two_scans(tmp_path)
     if live:
         executor, identity = _live(tmp_path, raw, 8916)
         events = []
         try:
-            _wait(executor, events, _ended, timeout=20.)
+            _wait(executor, events, lambda values: 2 in _labels(values, "good") or _ended(values), timeout=20.)
+            _settle(executor, events, .5)
         finally:
             terminal = _stop(executor, identity, events)
+        assert [kind for kind, _detail in terminal] == ["STOPPED"], terminal
+        assert "bad_int1d.nexus stopped growing" in terminal[0][1], terminal
     else:
         executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8917)
         executor.close(identity)
-        terminal = [(event.kind.name, event.detail) for event in events if event.kind in _TERMINAL]
+        terminals = [event for event in events if event.kind in _TERMINAL]
+        assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
+        assert any("bad_int1d.nexus" in warning and "No space left on device (injected)" in warning
+                   for warning in terminals[0].warnings), terminals[0].warnings
+    assert any("bad_int1d.nexus" in message and "could not be processed" in message
+               and "No space left on device (injected)" in message for message in _messages(caplog))
+    assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1, 2)
+    assert not [path.name for path in (tmp_path / "processed").rglob("*bad*")]
+
+
+def test_an_output_whose_rollback_fails_still_stops_the_run(tmp_path, monkeypatch):
+    """Custody (C5): its write fails and its rollback fails too, so it is never skipped past; the next scan is not
+    started."""
+    _fail_writes_of(monkeypatch, "bad")
+    real = NexusSink._abort_composed
+
+    def abort(self):
+        if "bad_int1d" in str(self.path):
+            raise OSError("rollback failed (injected)")
+        return real(self)
+    monkeypatch.setattr(NexusSink, "_abort_composed", abort)
+    raw = _two_scans(tmp_path)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8922)
+    executor.close(identity)
+    terminal = [(event.kind.name, event.detail) for event in events if event.kind in _TERMINAL]
     assert [kind for kind, _detail in terminal] == ["FAILED"], terminal
-    assert "No space left on device (injected)" in terminal[0][1], terminal
+    assert _output(tmp_path, "good") is None
+
+
+def test_an_xye_scan_refused_while_its_writer_is_built_is_skipped_and_the_run_goes_on(tmp_path, monkeypatch, caplog):
+    """An XYE-only output's same-Run lineage refused as its writer is built (the late AppendRefused that escaped the
+    skip before): that scan is named and skipped, the next one written."""
+    from xdart.gui.tabs.scattering.adapters import dynamic_output
+    from xrd_tools.io.append import AppendDisposition, _decision
+
+    caplog.set_level(logging.INFO)
+    real, seen = dynamic_output.begin_same_run_lineage, []
+
+    def begin(intent):
+        seen.append(intent)
+        if len(seen) == 1:  # the first scan, bad (sorted before good)
+            return _decision(AppendDisposition.REFUSE, reason="labels exceed source extent (injected)")
+        return real(intent)
+    monkeypatch.setattr(dynamic_output, "begin_same_run_lineage", begin)
+    raw = _two_scans(tmp_path)
+    intent = _intent(tmp_path, raw, live=False)
+    intent.output_mode, intent.processing_mode = "Overwrite", "Int 1D (XYE)"
+    executor, identity, events = _run_to_terminal(intent, request_value=8923)
+    executor.close(identity)
+    terminals = [event for event in events if event.kind in _TERMINAL]
+    assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
+    assert any("bad" in warning and "labels exceed source extent (injected)" in warning
+               for warning in terminals[0].warnings), terminals[0].warnings
+    written = sorted(path.name for path in (tmp_path / "processed").rglob("*.xye"))
+    assert written and all(name.startswith("good") for name in written), written
+
+
+def test_a_scan_that_changes_before_its_turn_is_skipped_and_the_others_run(tmp_path, monkeypatch, caplog):
+    """A scan rewritten between admission and the Run's start (still being written) no longer fails the whole Run
+    at its start: it is checked at its turn, named and skipped (maintainer, 2026-12-01: "per scan checks as they are
+    processed")."""
+    caplog.set_level(logging.INFO)
+    raw = _two_scans(tmp_path)
+    real = run_executor.validate_admitted_receipt
+
+    def validate(receipt, session, **kwargs):
+        _frame(raw, "bad", 1, "txt", 9.0)  # its image rewritten: a new size or time
+        return real(receipt, session, **kwargs)
+    monkeypatch.setattr(run_executor, "validate_admitted_receipt", validate)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8924)
+    executor.close(identity)
+    terminals = [event for event in events if event.kind in _TERMINAL]
+    assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
+    assert any("bad_int1d.nexus" in warning for warning in terminals[0].warnings), terminals[0].warnings
+    assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1, 2)
 
 
 def _gi_frame(raw, stem, index, i0, th=None):
@@ -476,8 +573,8 @@ def _gi_frame(raw, stem, index, i0, th=None):
 
 
 def test_a_gi_directory_scan_missing_its_motor_is_skipped_and_the_other_scans_run(tmp_path, caplog):
-    """A GI directory Run admits every scan before it starts: one whose frame lacks the incidence motor is skipped and
-    named (it failed the whole Run before), the others run."""
+    """A GI directory scan whose frame lacks the incidence motor is skipped and named at its turn (it failed the whole
+    Run before), the others run."""
     caplog.set_level(logging.INFO)
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -501,6 +598,57 @@ def test_a_gi_directory_scan_missing_its_motor_is_skipped_and_the_other_scans_ru
     assert any(message.startswith("bad_gi_int1d.nexus skipped: it could not be processed") for message in
                _messages(caplog))
     assert _output(tmp_path, "bad_gi") is None and _output(tmp_path, "good_gi")[0] == (1, 2)
+
+
+def _gi_intent(tmp_path, raw, suffix, fmt):
+    poni = tmp_path / "cal.poni"
+    write_poni(poni)
+    return RunIntent(
+        source_spec=DirectorySourceSpec(raw, suffixes=(suffix,), metadata_format=fmt), poni_file=str(poni),
+        project_root=str(raw), save_path=str(tmp_path / "processed"), output_mode="Append",
+        processing_mode="Int 1D", live_mode=False, max_cores=1, bai_1d_args={"npt": 8, "method": "numpy"},
+        gi=GIIntent(enabled=True, incidence_motor="th"))
+
+
+def test_a_gi_directory_run_takes_each_scan_at_its_turn(tmp_path, monkeypatch):
+    """A GI Folder no longer qualifies every scan before its first output starts (maintainer, 2026-12-01: "per scan
+    checks as they are processed"): it takes the scan-by-scan cursor an ordinary Folder takes."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for stem in ("one", "two"):
+        _gi_frame(raw, stem, 1, 1.0, th=0.1)
+        _gi_frame(raw, stem, 2, 2.0, th=0.2)
+    real, cursors = StandardRunExecutor._execute_deferred_directory, []
+
+    def cursor(self, run, receipt, deferred):
+        cursors.append(len(deferred.entries))
+        return real(self, run, receipt, deferred)
+    monkeypatch.setattr(StandardRunExecutor, "_execute_deferred_directory", cursor)
+    executor, identity, events = _run_to_terminal(_gi_intent(tmp_path, raw, ".tif", "txt"), request_value=8925)
+    executor.close(identity)
+    terminals = [event for event in events if event.kind in _TERMINAL]
+    assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
+    assert cursors == [2]
+    assert _output(tmp_path, "one_gi")[0] == (1, 2) and _output(tmp_path, "two_gi")[0] == (1, 2)
+
+
+def test_a_gi_container_scan_without_the_selected_motor_is_skipped_and_the_others_run(tmp_path, caplog):
+    """C3: a container scan is checked for the selected motor at its turn, before its writer is built; one that records
+    no 'th' is skipped and named (the admitted catalog refused the whole Run before), the other runs."""
+    from tests.xdart.scattering._e2sd_support import write_motor_container
+
+    caplog.set_level(logging.INFO)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_motor_container(raw / "bad.nxs", "halpha")
+    write_motor_container(raw / "good.nxs", "th")
+    executor, identity, events = _run_to_terminal(_gi_intent(tmp_path, raw, ".nxs", None), request_value=8926)
+    executor.close(identity)
+    terminals = [event for event in events if event.kind in _TERMINAL]
+    assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
+    assert any("bad_gi_int1d.nexus" in warning and "GI metadata motor 'th'" in warning
+               for warning in terminals[0].warnings), terminals[0].warnings
+    assert _output(tmp_path, "bad_gi") is None and _output(tmp_path, "good_gi")[0] == (0,)
 
 
 @pytest.mark.parametrize("stage", ["admission", "construction"])
