@@ -10,6 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from xrd_tools.analysis.stitch_operation import StitchOperationRefused  # noqa: E402
+from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused  # noqa: E402
+
+#: GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). These rows pin
+#: Stitch refraction's science, held in 1.2.23 until per-output bounds give the measured q_ip cut its own coordinates.
+#: They are strict: once the hold lifts they pass, and the strict XPASS fails until the marker goes.
+_REFRACTION_HELD = pytest.mark.xfail(strict=True, raises=(StitchToolPreflightRefused, StitchOperationRefused),
+                                     reason="Stitch refraction is held in 1.2.23 (GI-CORRECTIONS-1222 event 4, B1)")
+
 CXRO_SI = (4.88892465e-06, 7.37899413e-08)
 CXRO_HFO2 = (1.51052745e-05, 1.90960441e-06)
 
@@ -1078,6 +1087,7 @@ def test_t3_refraction_reaches_a_native_stitch_2d_and_a_chi_window():
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+@_REFRACTION_HELD
 def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_before_any_read(tmp_path, backend):
     """F (T3's record): a refracted GI Stitch 1D publishes I(q) and its q_oop cut on refracted coordinates (producer
     fiber natively, XU's histogram on its moved q; no uncertainty; support refracted_projection) and its q_ip cut
@@ -1650,6 +1660,7 @@ def test_t3_the_native_refracted_map_profile_and_chi_window_sum_their_fiber_pass
                                    rtol=1e-6, atol=1e-9)
 
 
+@_REFRACTION_HELD
 def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_and_gi_map(tmp_path):
     """F (T3's record, 2-D): a refracting native GI Stitch 2D publishes the q-chi map (producer fiber, no uncertainty,
     support refracted_projection), the I(q) beside it and the q_ip-q_oop map on refracted coordinates; it holds no GI
@@ -1700,7 +1711,7 @@ def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, ba
     native = backend == "multigeometry"
     energy = 13000.0 if native else 17010.0
     gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
-                  sample_orientation=3 if native else 2, corrections=_refraction_spec().bound(energy))
+                  sample_orientation=3 if native else 2, corrections=_acquisition_spec().bound(energy))
     form = replace(_gi_form(tmp_path, backend, gi), mode="2d", npt_1d=20, npt_rad_2d=24, npt_azim_2d=16,
                    frame_selector=StitchFrameSelector(0, 0))
     spec = Path(form.spec_path)
@@ -1841,7 +1852,7 @@ def test_t1_a_corrected_gi_stitch_round_trips_through_the_notebook_replay_to_a_f
     from xrd_tools.notebooks.operation_replay import capture_stitch_form, run_operation_replay
     native = backend == "multigeometry"
     gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
-                  sample_orientation=3 if native else 2, corrections=_refraction_spec())
+                  sample_orientation=3 if native else 2, corrections=_acquisition_spec())
     form = _gi_form(tmp_path, backend, gi)
     if native:  # the native fixture's detector lies below its surface: the sample surface down
         header = Path(form.spec_path).read_text()
@@ -1860,7 +1871,7 @@ def test_t1_a_corrected_gi_stitch_round_trips_through_the_notebook_replay_to_a_f
         return target, recorded
     (first, mine), (second, theirs) = reopened(original), reopened(replayed)
     assert Path(second).is_relative_to(tmp_path / "replayed") and first != second
-    assert mine["corrections_digest"] == theirs["corrections_digest"] == _refraction_spec().digest()
+    assert mine["corrections_digest"] == theirs["corrections_digest"] == _acquisition_spec().digest()
     assert mine["applied"] == theirs["applied"]
     np.testing.assert_array_equal(read_frame_view(first, 1, mode_1d="q_total").intensity_1d,
                                   read_frame_view(second, 1, mode_1d="q_total").intensity_1d)
@@ -2047,6 +2058,7 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
 
 
 @pytest.mark.parametrize("mode", ("1d", "2d"))
+@_REFRACTION_HELD
 def test_t3_a_refracted_native_gi_stitch_with_poisson_errors_commits_without_sigma_on_its_refracted_outputs(
         tmp_path, mode):
     """F (T3 with pyFAI's error model): with Poisson errors a refracted native GI Stitch 1D or 2D commits; its
@@ -2236,3 +2248,31 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
         "xu_calibration": {"sha256": hashlib.sha256(foreign).hexdigest()},
     }))
     assert prepare_stitch_tool(form).request is not None
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_b1_a_stitch_holds_refraction_by_name_before_reading_any_frame(tmp_path, backend):
+    """GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). A Stitch on
+    either backend refuses refraction by name when it prepares (Preview), so no Run reads a frame under it. The same
+    Stitch with the same optics and refraction off prepares."""
+    import re
+    from dataclasses import replace
+
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+
+    native = backend == "multigeometry"
+
+    def gi(spec):
+        return StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                        sample_orientation=3 if native else 2, corrections=spec)
+
+    held = _gi_form(tmp_path, backend, gi(_refraction_spec()))
+    if native:  # the native fixture's detector lies below its surface: the sample surface down
+        header = Path(held.spec_path).read_text()
+        Path(held.spec_path).write_text(re.sub(r"^(#P0 .*) 0\.3 0 90 -1\.7$", r"\1 -0.3 0 -90 -1.7", header,
+                                               flags=re.M))
+    with pytest.raises(StitchToolPreflightRefused, match="STITCH_GI_REFRACTION_HELD"):
+        prepare_stitch_tool(held)
+    assert prepare_stitch_tool(replace(held, gi=gi(_acquisition_spec()))).requests

@@ -635,3 +635,29 @@ def test_t1_stitch_refuses_unreadable_saved_gi_corrections_without_changing_the_
         assert page_settings(page) == before
     finally:
         _close(page, qapp)
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_b1_stitch_keeps_the_refraction_row_and_run_waits_while_it_is_on(tmp_path, qapp, backend):
+    """GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). In 1.2.23 the
+    GI corrections group keeps its Refraction row, so a loaded spec can turn it off. While it is on, Run waits and the
+    readiness line says why (Preview refuses at preparation); turned off, that need goes."""
+    from xdart.gui.tools import gi_correction_values as gv
+    page = _page(tmp_path, backend)
+    try:
+        group = page._gi_corrections
+        _click(page, "Grazing")
+        for key, value in (("film_kind", gv.TYPED), ("film_delta", "15.1052745"), ("film_beta", "1.90960441"),
+                           ("typed_energy", ""), ("footprint", "Unbounded"), ("fresnel", True)):
+            _set_row(group.rows[key], value)
+        assert "refraction" in group.rows
+        assert "GI corrections without refraction" not in page._readiness[0]
+        _set_row(group.rows["refraction"], True)
+        assert page._gi_value().corrections.refraction
+        assert "GI corrections without refraction" in page._readiness[0] and not page._run_ready
+        _set_row(group.rows["refraction"], False)
+        assert "GI corrections without refraction" not in page._readiness[0]
+    finally:
+        page.shutdown()
+        page.deleteLater()
+        qapp.processEvents()

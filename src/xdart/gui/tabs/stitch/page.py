@@ -2273,6 +2273,11 @@ class StitchPage(QtWidgets.QWidget):
         if self._gi["enabled"] and self._gi_corrections_error:  # an incomplete corrections row, named
             needs["experiment"] = ", ".join(filter(None, (needs.get("experiment"),
                                                           f"complete GI corrections ({self._gi_corrections_error})")))
+        elif (self._gi["enabled"] and self._gi_corrections_spec is not None
+              and self._gi_corrections_spec.refraction):  # held in 1.2.23 (GI-CORRECTIONS-1222 event 4, B1)
+            needs["experiment"] = ", ".join(filter(None, (
+                needs.get("experiment"), "GI corrections without refraction (Stitch applies the intensity "
+                                         "corrections; refraction comes in a later release)")))
         if not source_ready:
             needs["source"] = source_problem or ({"Spec": "SPEC files", "NeXus": "NeXus files", "Directory": "a source folder"}
                                .get(kind, "a source") if not sources else f"{gone[0]} (not found)" if gone

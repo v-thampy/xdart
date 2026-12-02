@@ -419,11 +419,10 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       footprint factor and G once and leaves out its pixels below the horizon; the xrayutilities backend multiplies
       each pixel's weight by f·G instead and keeps the monitor or foil divisor on the signal. The specular check is
       Int's alone.</p>
-    <p>With refraction, a pyFAI Stitch bins its refracted outputs by fiber passes on the refracted |q|′ and q_oop′,
-      and a map or a χ window on the azimuth of the moved q vector on the detector; an xrayutilities Stitch moves
-      each pixel's q vector along n̂ before binning. Either way a refracted profile has no uncertainty, and its
-      angular coverage is not recorded (refracted projection). An automatic range spans the pixels the corrected
-      outputs admit, at every frame. The result records the spec, its digest and each output's applied state.</p>
+    <p>Refraction is not applied in Stitch yet. With the Refraction row on, Run waits and Preview refuses, so turn it
+      off to run the intensity corrections; Stitch's cuts first need their own grids for the measured and the
+      refracted coordinates. An automatic range spans the pixels the corrected outputs admit, at every frame. The
+      result records the spec, its digest and each output's applied state.</p>
     <p>A pyFAI calibration fitted before Stitch's detector camera frame, whose xrayutilities half saved beside it
       records the old frame, is refused with corrections: its detector would read turned 180° about the beam, so a
       frame across the horizon would be corrected on its blocked half. Calibrate it again with the detector's camera

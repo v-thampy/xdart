@@ -1757,6 +1757,22 @@ def _gi_field(plan):
 
 
 
+def _refuse_held_gi_refraction(plan) -> None:
+    """GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). In 1.2.23 a
+    Stitch, on either backend, applies the GI intensity corrections but not refraction. With refraction on, its
+    measured q_ip cut took the refracted q_oop window, eligibility and shared grid allocation, while its record said
+    refraction does not change q_ip; the per-output bounds that fix that come in a later release. Preparation is the
+    boundary every Preview, Run, Live and replay crosses. The GI card keeps its Refraction row, so a loaded spec
+    carrying it can be turned off there."""
+    corrections = None if plan.gi is None else getattr(plan.gi, "corrections", None)
+    if corrections is not None and corrections.refraction:
+        raise StitchOperationRefused(
+            "STITCH_GI_REFRACTION_HELD",
+            "Stitch applies the GI intensity corrections but not yet refraction: turn refraction off in the GI "
+            "corrections",
+        )
+
+
 def _refuse_pre_frame_gi_calibration(plan, project_root) -> None:
     """GI-NATIVE-PRE-FRAME-CALIBRATION (his ruling 2026-11-29, "Guard corrected runs"): a corrected native GI Stitch
     refuses a pyFAI calibration whose xrayutilities half saved beside it (``<name>.xu.json``) records the frame of a
@@ -2577,6 +2593,7 @@ def prepare_stitch_operation(
         or type(plan) not in {StitchOperationPlan, XuStitchOperationPlan}
     ):
         raise TypeError("stitch preparation requires exact Stitch module values")
+    _refuse_held_gi_refraction(plan)
     if any(member.analysis.resolved_kind not in {
         SourceKind.SPEC,
         SourceKind.TIFF_SERIES,
