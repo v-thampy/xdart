@@ -411,17 +411,17 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
 
   <section>
     <h2>In Stitch</h2>
-    <p>Stitch applies the same corrections, set in the same Grazing-incidence corrections group of its Advanced
+    <p>Stitch applies the same intensity corrections, set in the Grazing-incidence corrections group of its Advanced
       dialog (shown in Grazing). Each frame takes its physical angles from its own geometry: the sample surface
       normal n̂ of its four sample circles (eta, chi, mu and phi, with the Diffractometer panel's zeros and senses)
       and each pixel's scattered ray, αi = asin(−k̂_in·n̂) and αf = asin(k̂_out·n̂). Every output of a frame
-      (I(q), a Stitch 2D's map and the I(q) beside it, the GI cuts and the q_ip–q_oop map) divides by that frame's
-      footprint factor and G once and leaves out its pixels below the horizon; the xrayutilities backend multiplies
-      each pixel's weight by f·G instead and keeps the monitor or foil divisor on the signal. The specular check is
-      Int's alone.</p>
-    <p>Refraction is not applied in Stitch yet. With the Refraction row on, Run waits and Preview refuses, so turn it
-      off to run the intensity corrections; Stitch's cuts first need their own grids for the measured and the
-      refracted coordinates. An automatic range spans the pixels the corrected outputs admit, at every frame. The
+      (I(q), a Stitch 2D's map and the I(q) beside it, the GI cuts and the q_ip–q_oop map) uses that frame's
+      footprint factor and G once. In xrayutilities, f·G multiplies each pixel's weight and the monitor or foil
+      divisor applies to the signal. With Fresnel or absorption on, pixels at or below the horizon are excluded.
+      The specular check is Int's alone.</p>
+    <p>Refraction is on hold in Stitch. With the Refraction row on, Run waits and Preview refuses. Turn it off to
+      run the intensity corrections. Stitch's measured and refracted cuts need separate grids before refraction
+      can be enabled. An automatic range spans the pixels the corrected outputs admit at every frame. The
       result records the spec, its digest and each output's applied state.</p>
     <p>A pyFAI calibration fitted before Stitch's detector camera frame, whose xrayutilities half saved beside it
       records the old frame, is refused with corrections: its detector would read turned 180° about the beam, so a
