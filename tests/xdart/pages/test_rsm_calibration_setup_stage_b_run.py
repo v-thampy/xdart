@@ -326,3 +326,37 @@ def test_r9_exported_recipe_refuses_changed_calibration_and_mask_bytes(qapp, tmp
     assert changed and original.terminal.disposition.value == "committed"
     assert disposition != "committed" and not published, f"replay accepted changed {asset} bytes"
     assert any(word in refusal.casefold() for word in ("identity", "changed", "mismatch", "digest"))
+
+
+def test_rsm_replay_keeps_mixed_project_spellings_relocatable(qapp, tmp_path):
+    project = tmp_path / "original"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(project, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform makes no folder symlink here")
+    spec, locator, raw = _project_source(project, real_setup_pair(project))
+    page = _page(qapp)
+    try:
+        _intent(page, alias, str(project / locator), spec)
+        page.set_field("output_path", str(project / "finite"))
+        page.set_field("mask_path", str(project / "mask.npy"))
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        output = project / "finite" / "beamline_scan-1_rsm.nexus"
+        assert output.is_file(), page.run_bar.readinessLabel.full_text()
+        first, original = _stored_projection(output, raw)
+        recipe = workflow_from_json(workflow_to_json(page._capture_run_workflow()))
+    finally:
+        _close(page, qapp)
+
+    # Both original spellings now refer to absent paths. Replay must use its
+    # declared root for the source, calibration, mask, and fresh output.
+    relocated = tmp_path / "relocated"
+    project.rename(relocated)
+    result, = run_workflow(recipe, data_root=relocated, output_root=relocated / "replay")
+    assert result.terminal.disposition.value == "committed"
+    assert _request_projection(result.request, relocated / raw.relative_to(project)) == original
+    np.testing.assert_array_equal(result.payload.intensity, first.intensity)
+    assert (relocated / "replay" / "finite" / output.name).is_file()

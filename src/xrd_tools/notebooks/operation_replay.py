@@ -1,9 +1,10 @@
 """Portable operator intent replayed by the existing Stitch and RSM transaction owners.
 
-Capture is filesystem-free. Only explicit Run creates a fresh output namespace beneath DATA_ROOT;
-external input paths stay explicit, and no replay defaults to replacing an earlier result.
+Capture creates no output. RSM can resolve paths with a different spelling from Project. Only explicit
+Run creates a fresh output namespace beneath DATA_ROOT; external inputs stay explicit.
 """
 from dataclasses import fields, replace
+from functools import partial
 from pathlib import Path
 import math
 import threading
@@ -61,11 +62,11 @@ _PATHS = {
 }
 
 
-def _path(value, project, *, output=False):
+def _path(value, project, *, output=False, resolve_aliases=False):
     if value is None or value == "":
         return value
     if type(value) is tuple:
-        return {"$tuple": [_path(item, project, output=output) for item in value]}
+        return {"$tuple": [_path(item, project, output=output, resolve_aliases=resolve_aliases) for item in value]}
     path = Path(value).expanduser()
     if not path.is_absolute():
         relative = path
@@ -73,15 +74,23 @@ def _path(value, project, *, output=False):
         try:
             relative = path.relative_to(project)
         except ValueError:
-            if output:
-                raise ValueError("WORKFLOW_OUTPUT_OUTSIDE_PROJECT: the captured output must be in Project")
-            return {"$path": str(path), "root": "external"}
+            relative = None
+            if resolve_aliases:
+                try:
+                    resolved = path.parent.resolve() / path.name if output else path.resolve()
+                    relative = resolved.relative_to(project.resolve())
+                except (OSError, ValueError):
+                    pass
+            if relative is None:
+                if output:
+                    raise ValueError("WORKFLOW_OUTPUT_OUTSIDE_PROJECT: the captured output must be in Project") from None
+                return {"$path": str(path), "root": "external"}
     if ".." in relative.parts:
         raise ValueError("WORKFLOW_PATH_INVALID: Project paths cannot escape DATA_ROOT")
     return {"$path": relative.as_posix(), "root": "output" if output else "data"}
 
 
-def _encode(value, project):
+def _encode(value, encode_path):
     kind = type(value)
     if value is None or kind in {str, bool, int}:
         return value
@@ -109,15 +118,15 @@ def _encode(value, project):
                 continue  # RSM corrections without GI keep the payload they had
             if kind is StitchSourceSelection and field.name == "point_image_choices":
                 settings[field.name] = {"$tuple": [{"$tuple": [
-                    _path(uri, project), scan, _encode(policy, project)]} for uri, scan, policy in item]}
+                    encode_path(uri), scan, _encode(policy, encode_path)]} for uri, scan, policy in item]}
                 continue
-            settings[field.name] = (_path(item, project, output=field.name == "output_path")
-                                    if field.name in _PATHS.get(kind, ()) else _encode(item, project))
+            settings[field.name] = (encode_path(item, output=field.name == "output_path")
+                                    if field.name in _PATHS.get(kind, ()) else _encode(item, encode_path))
         return {"$type": kind.__name__, "fields": settings}
     if kind is tuple:
-        return {"$tuple": [_encode(item, project) for item in value]}
+        return {"$tuple": [_encode(item, encode_path) for item in value]}
     if kind in {dict, MappingProxyType} and all(type(key) is str for key in value):
-        return {"$mapping": {key: _encode(item, project) for key, item in value.items()}}
+        return {"$mapping": {key: _encode(item, encode_path) for key, item in value.items()}}
     raise TypeError(f"WORKFLOW_TYPE_UNSUPPORTED: {kind.__name__} is not a concrete operator value")
 
 
@@ -175,7 +184,7 @@ def capture_stitch_form(form):
     """Capture current Stitch settings without preparation, source reads or output creation."""
     if type(form) is not StitchToolForm:
         raise TypeError("WORKFLOW_FORM_REQUIRED: exact StitchToolForm required")
-    return {"schema": _SCHEMA, "forms": [_encode(form, Path(form.project_root))]}
+    return {"schema": _SCHEMA, "forms": [_encode(form, partial(_path, project=Path(form.project_root)))]}
 
 
 def capture_rsm_forms(forms):
@@ -184,7 +193,8 @@ def capture_rsm_forms(forms):
             or any(type(form) is not RSMToolFormV2 for form in forms)
             or len({form.project_root for form in forms}) != 1):
         raise TypeError("WORKFLOW_FORM_REQUIRED: one bounded RSM v2 queue in one Project required")
-    return {"schema": _SCHEMA, "forms": [_encode(form, Path(form.project_root)) for form in forms]}
+    encode_path = partial(_path, project=Path(forms[0].project_root), resolve_aliases=True)
+    return {"schema": _SCHEMA, "forms": [_encode(form, encode_path) for form in forms]}
 
 
 def _restore_forms(mode, configuration, *, data_root, output_root):
