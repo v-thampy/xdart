@@ -3724,7 +3724,7 @@ wheels = [
 
 [[package]]
 name = "xdart"
-version = "1.2.24"
+version = "1.2.25"
 source = { editable = "." }
 dependencies = [
     { name = "fabio" },
