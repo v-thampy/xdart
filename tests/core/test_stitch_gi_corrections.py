@@ -1698,15 +1698,18 @@ def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_an
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, backend):
+    import json
     import re
     from dataclasses import replace
 
+    import h5py
     import numpy as np
     from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import read_stitch_contributor_view, run_stitch_operation
     from xrd_tools.analysis.stitch_values import StitchFrameSelector, prepare_stitch_tool
     from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.io.analysis_artifact import canonical_analysis_provenance, read_analysis_artifact
 
     native = backend == "multigeometry"
     energy = 13000.0 if native else 17010.0
@@ -1737,6 +1740,21 @@ def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, ba
     np.testing.assert_allclose(view.intensity_1d, result.payload.profile.intensity, rtol=1e-7, equal_nan=True)
     np.testing.assert_allclose(view.intensity_2d, result.payload.intensity.T, rtol=1e-7, equal_nan=True)
     assert view.extra["wavelength_m"] == pytest.approx(request.provenance["wavelength_A"] * 1e-10, rel=1e-12, abs=0)
+
+    # A pre-hold development record can still be browsed, but its contributor
+    # must not be reduced again with the held coordinates.
+    provenance = json.loads(result.payload.provenance_json)
+    held = replace(gi, corrections=replace(gi.corrections, refraction=True))
+    provenance["plan"]["gi"] = held.to_provenance()
+    target = request.module.output.target
+    with h5py.File(target, "r+") as handle:
+        stitch = handle["entry/stitch"]
+        del stitch["provenance_json"]
+        stitch.create_dataset("provenance_json", data=np.bytes_(canonical_analysis_provenance(provenance)))
+    payload = read_analysis_artifact(target)
+    with pytest.raises(StitchOperationRefused, match="not yet refraction") as refused:
+        read_stitch_contributor_view(payload, 0, scan=scan)
+    assert refused.value.code == "STITCH_GI_REFRACTION_HELD"
 
 
 def test_t3_xu_moves_its_lease_s_q_by_the_shared_kernel_and_zero_optics_are_bit_exact(tmp_path):
