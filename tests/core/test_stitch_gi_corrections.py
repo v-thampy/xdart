@@ -610,7 +610,7 @@ def test_t1_a_corrected_gi_stitch_records_its_spec_applied_state_and_holds_and_t
 
     import h5py
     import numpy as np
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
@@ -1103,7 +1103,7 @@ def test_t3_a_refracted_gi_stitch_records_its_refracted_outputs_or_refuses_befor
     import re
 
     import h5py
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
@@ -1676,7 +1676,7 @@ def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_an
     from dataclasses import replace
 
     import h5py
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.angular_support import AngularSupportPolicy
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
@@ -1710,7 +1710,7 @@ def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, ba
 
     import h5py
     import numpy as np
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import read_stitch_contributor_view, run_stitch_operation
     from xrd_tools.analysis.stitch_values import StitchFrameSelector, prepare_stitch_tool
@@ -1867,7 +1867,7 @@ def test_t1_a_corrected_gi_stitch_round_trips_through_the_notebook_replay_to_a_f
 
     import h5py
     import numpy as np
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
@@ -2095,7 +2095,7 @@ def test_t3_a_refracted_native_gi_stitch_with_poisson_errors_commits_without_sig
 
     import h5py
     import numpy as np
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
@@ -2140,7 +2140,7 @@ def test_t5_an_all_below_corrected_gi_stitch_with_every_range_authored_refuses_b
     import re
     from dataclasses import replace
 
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
@@ -2173,7 +2173,7 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     import json
     from dataclasses import replace
 
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
     from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused, prepare_stitch_tool
     from xrd_tools.analysis.xu_stitch_calibration import canonical_surface_resource_bytes
@@ -2244,7 +2244,7 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     import json
     import re
 
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
@@ -2286,7 +2286,7 @@ def test_b1_a_stitch_holds_refraction_by_name_before_reading_any_frame(tmp_path,
     import re
     from dataclasses import replace
 
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
     from xrd_tools.integrate.stitch_gi import StitchGI
 
@@ -2308,7 +2308,7 @@ def test_b1_a_stitch_holds_refraction_by_name_before_reading_any_frame(tmp_path,
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_b1_provisional_live_stitch_refuses_held_refraction_at_science_admission(tmp_path, backend):
-    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from tests.core._stitch_gi_form import _SAMPLE, _gi_form
     from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
     from xrd_tools.integrate.stitch_gi import StitchGI
 

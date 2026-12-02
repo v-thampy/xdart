@@ -3,25 +3,14 @@ circles (the incidence as eta, the tilt as chi, mu and phi) bound per frame like
 both backends."""
 from dataclasses import replace
 from pathlib import Path
-import re
 
 import pytest
 
 from xdart.gui.tools.stitch_values import prepare_stitch_tool
 from xrd_tools.integrate.stitch_gi import GI_UNITS, StitchGI
 from tests.xdart.tools.test_stitch_native_values import _native_form
-
-_SAMPLE = (("mu", "mu"), ("phi", "phi"))
-
-
-def _gi_form(tmp_path, backend, gi):
-    """The native form's SPEC with psic's sample circles in its header, as 17-2's files have them
-    (#P: eta 0.3, mu 0, chi 90, phi -1.7), and the GI value."""
-    form = _native_form(tmp_path, backend, scans="1")
-    spec = Path(form.spec_path)
-    text = re.sub(r"^(#O0 .*)$", r"\1  eta  mu  chi  phi", spec.read_text(), flags=re.M)
-    spec.write_text(re.sub(r"^(#P0 .*)$", r"\1 0.3 0 90 -1.7", text, flags=re.M))
-    return replace(form, gi=gi)
+# defined in tests/core so the headless core suite can build it; page tests keep importing it from here
+from tests.core._stitch_gi_form import _SAMPLE, _gi_form  # noqa: F401
 
 
 def test_a_manual_tilt_is_ints_tilt_angle_in_every_orientation():
