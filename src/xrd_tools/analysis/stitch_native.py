@@ -50,6 +50,7 @@ class StitchMaskReceipt:
 
 def capture_mask(path, *, expected_sha256=None):
     """Capture the shared mask decoder's bool result and its exact file revision."""
+    from xrd_tools.analysis.stitch_operation import StitchOperationRefused
     from xrd_tools.io.image import load_mask, read_detector_image_layout
     lexical = Path(path).expanduser().absolute()
     try:
@@ -78,6 +79,10 @@ def capture_mask(path, *, expected_sha256=None):
             _refuse("MASK_IDENTITY_MISMATCH", "mask changed during capture")
     except OSError as error:
         _refuse("MASK_UNAVAILABLE", str(error))
+    except StitchOperationRefused:
+        raise
+    except ValueError as error:
+        raise StitchOperationRefused("MASK_UNAVAILABLE", f"Mask {lexical.name} could not be decoded") from error
     return StitchMaskReceipt(str(lexical), str(resolved), after, digest,
                              tuple(mask.shape), mask.tobytes(order="C"))
 

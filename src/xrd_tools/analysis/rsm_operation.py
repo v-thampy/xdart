@@ -4037,15 +4037,14 @@ def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=Non
         raise RSMOperationRefused("RSM_CORRECTION_IMAGE_INVALID",
                                   f"the calibration's detector is {detector_mask.shape}, the members' {shape}")
     mask = dark = flat = None
-    try:
-        if corrections.mask_path is not None:
+    if corrections.mask_path is not None:
+        try:
             mask = capture_mask(corrections.mask_path, expected_sha256=expected_mask_sha256)
-            if tuple(mask.shape) != shape:
-                raise RSMOperationRefused("RSM_MASK_INVALID", f"the mask is {mask.shape}, the detector {shape}")
-    except ValueError as error:
-        if type(error) is RSMOperationRefused:
-            raise
-        raise RSMOperationRefused("RSM_MASK_INVALID", str(error)) from None
+        except ValueError as error:
+            code = "RSM_CORRECTION_ASSET_CHANGED" if expected_mask_sha256 is not None else "RSM_MASK_INVALID"
+            raise RSMOperationRefused(code, str(error)) from None
+        if tuple(mask.shape) != shape:
+            raise RSMOperationRefused("RSM_MASK_INVALID", f"the mask is {mask.shape}, the detector {shape}")
     for role in ("dark", "flat"):
         path = getattr(corrections, f"{role}_path")
         if path is None:
@@ -4095,7 +4094,10 @@ def _rsm_correction_state(plan, header, diffractometer, asset=None, *,
     shape = (int(header.Nch1), int(header.Nch2))
     invalid = None
     if bound.mask_receipt is not None:
-        revalidate_mask(bound.mask_receipt)
+        try:
+            revalidate_mask(bound.mask_receipt)
+        except ValueError as error:
+            raise RSMOperationRefused("RSM_CORRECTION_ASSET_CHANGED", str(error)) from error
         invalid = np.frombuffer(bound.mask_receipt.pixels, dtype=bool).reshape(shape).copy()
         if separate_dark_invalid:
             invalid = invalid.astype(np.uint8)
@@ -4105,11 +4107,14 @@ def _rsm_correction_state(plan, header, diffractometer, asset=None, *,
         if receipt is None:
             images[role] = None
             continue
-        current, pixels = capture_detector_image(receipt.lexical_path, role, plan.max_frame_bytes,
-                                                 bound.corrections.flat_min_fraction,
-                                                 detector_mask=bound.detector_mask)
+        try:
+            current, pixels = capture_detector_image(receipt.lexical_path, role, plan.max_frame_bytes,
+                                                     bound.corrections.flat_min_fraction,
+                                                     detector_mask=bound.detector_mask)
+        except ValueError as error:
+            raise RSMOperationRefused("RSM_CORRECTION_ASSET_CHANGED", str(error)) from error
         if current != receipt:
-            raise RSMOperationRefused("RSM_CORRECTION_IMAGE_INVALID", f"the {role} no longer matches Preview")
+            raise RSMOperationRefused("RSM_CORRECTION_ASSET_CHANGED", f"the {role} no longer matches Preview")
         values, unusable = correction_image(pixels, role, min_fraction=bound.corrections.flat_min_fraction)
         images[role] = values
         if unusable is not None:

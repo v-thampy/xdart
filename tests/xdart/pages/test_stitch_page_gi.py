@@ -315,6 +315,69 @@ def test_two_corrected_outputs_at_their_own_incidence_prepare_as_each_alone(qapp
         _close(page, qapp)
 
 
+def test_two_corrected_stitch_outputs_save_the_same_science_in_a_queue_or_alone(qapp, tmp_path):
+    """Two incidences and active corrections reach identical persisted science through each Run path."""
+    import json
+
+    import numpy as np
+
+    from xdart.gui.tools import gi_correction_values as gv
+    from xrd_tools.io.analysis_artifact import read_analysis_artifact
+    from xrd_tools.io.output_path import resolve_finite_output_target
+
+    page = _two_files(tmp_path, "xu_hist")
+    try:
+        first, second = (Path(value) for value in page._source_paths)
+        second.write_text(second.read_text().replace(" 0.3 0 90 -1.7", " 0.5 0 90 -1.7"))
+        page.set_field("image_stem", "sample_scan{scan}_")
+        _click(page, "Grazing")
+        page.set_field("unit", "Qip (Å⁻¹)")
+        for key, value in (("film_kind", gv.TYPED), ("film_delta", "15.1052745"), ("film_beta", "1.90960441"),
+                           ("typed_energy", ""), ("footprint", "Unbounded"), ("fresnel", True)):
+            _set_row(page._gi_corrections.rows[key], value)
+        gi = page.build_form().gi
+        assert gi.incidence_motor == "eta" and gi.corrections is not None
+
+        def saved(folder, family):
+            target = resolve_finite_output_target(folder, family, operation_token="stitch-1d")
+            assert target.is_file(), page.run_bar.readinessLabel.full_text()
+            return read_analysis_artifact(target)
+
+        queued_folder = tmp_path / "queued"
+        page.set_field("output_path", str(queued_folder))
+        _wait(page, qapp)
+        page.begin_run()
+        _wait(page, qapp)
+        families = ("first", "second")
+        queued = [saved(queued_folder, family) for family in families]
+        assert [tuple(mode for mode, _projection in record.gi) for record in queued] == [gi.cuts, gi.cuts]
+        assert not np.array_equal(queued[0].intensity, queued[1].intensity, equal_nan=True)
+
+        for source, family, expected in zip((first, second), families, queued, strict=True):
+            page.set_sources((str(source),))
+            page.set_field("image_stem", "sample_scan{scan}_")
+            page.set_field("output_family", family)
+            alone_folder = tmp_path / f"alone-{family}"
+            page.set_field("output_path", str(alone_folder))
+            _wait(page, qapp)
+            assert page.build_form().gi == gi
+            page.begin_run()
+            _wait(page, qapp)
+            actual = saved(alone_folder, family)
+            np.testing.assert_array_equal(actual.axis("q"), expected.axis("q"))
+            for array in ("intensity", "coverage", "normalization"):
+                np.testing.assert_array_equal(getattr(actual, array), getattr(expected, array))
+            for (mode, actual_cut), (expected_mode, expected_cut) in zip(actual.gi, expected.gi, strict=True):
+                assert mode == expected_mode
+                assert actual_cut.result_fingerprint == expected_cut.result_fingerprint
+            assert actual.contributing_frames == expected.contributing_frames
+            actual_gi = json.loads(actual.provenance_json)["plan"]["gi"]
+            expected_gi = json.loads(expected.provenance_json)["plan"]["gi"]
+            assert actual_gi == expected_gi and actual_gi["corrections_digest"] == gi.corrections.digest()
+    finally:
+        _close(page, qapp)
+
+
 def test_unrecorded_circle_drops_its_zero_and_sense_for_only_that_output(qapp, tmp_path):
     from dataclasses import replace
 

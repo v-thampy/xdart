@@ -59,3 +59,22 @@ def test_page_exports_current_run_recipe_without_processing(qapp, tmp_path, mode
         assert receipt.status is PageCleanup.CLEAN
         page.deleteLater()
         qapp.processEvents()
+
+
+def test_rsm_does_not_export_a_queue_with_a_refused_selected_scan(qapp, tmp_path):
+    from tests.xdart.pages.test_rsm_page import _close, _page, _synthetic_source, _wait, _with_source
+
+    _synthetic_source(tmp_path, full=True, scans=(1, 3))
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,3")
+        page.set_field("scan", "1,99,3")
+        page.begin_preview()
+        _wait(page, qapp, lambda: not page.active())
+        preview = page.preview_text.toPlainText()
+        assert "RSM 2 of 3" in preview and "SPEC scan '99.1' is not present" in preview, preview
+        assert "RSM_synth-1_rsm.nexus" in preview and "RSM_synth-3_rsm.nexus" in preview, preview
+        with pytest.raises(ValueError, match="RSM 2.*99"):
+            page._capture_run_workflow()
+    finally:
+        _close(page, qapp)

@@ -2,6 +2,7 @@
 from dataclasses import replace
 from hashlib import sha256
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,7 +14,7 @@ from tests.xdart.pages.live_preview_support import disable_preview
 from tests.xdart.pages.test_live_per_scan_native import _stop_live, _ticks
 from tests.xdart.pages.test_rsm_page import _close, _page, _wait, qapp  # noqa: F401
 from xdart.gui.tabs.scattering.controls_inventory import THRESHOLD_ENABLED
-from xrd_tools.analysis.rsm_operation import run_rsm_operation_v2
+from xrd_tools.analysis.rsm_operation import RSMOperationExecutionV2, run_rsm_operation_v2
 from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
 from xrd_tools.integrate.calibration_setup import RawLayout, read_calibration_setup, save_descriptive_calibration
 from xrd_tools.io.analysis_artifact import read_analysis_artifact
@@ -67,6 +68,115 @@ def _intent(page, root, locator, spec):
     for key, value in zip(("grid_h", "grid_k", "grid_l"), ("12", "16", "20"), strict=True):
         page.set_field(key, value)
     page.set_field("geometry_path", locator)
+
+
+def _queue_source(root, primary):
+    spec, locator, raw = _project_source(root, primary)
+    text = spec.read_text().replace("-1.2 .35 88", "-1.2 -.35 88").replace(".4 .55 89", ".4 -.55 89")
+    first_scan = text[text.index("#S 1 "):]
+    spec.write_text(text + "\n" + first_scan.replace("#S 1 ", "#S 2 ", 1).replace("-.35 88", "-.45 88")
+                    + "\n" + first_scan.replace("#S 1 ", "#S 3 ", 1).replace("-.35 88", "-.65 88"),
+                    encoding="utf-8", newline="\n")
+    for image in raw.parent.glob("*scan1_*.raw"):
+        for scan in (2, 3):
+            image.with_name(image.name.replace("scan1_", f"scan{scan}_")).write_bytes(image.read_bytes())
+    return spec, locator, raw
+
+
+@pytest.mark.parametrize("when", ("before_turn", "before_run", "dark_before_run", "flat_before_run", "retry_calibration"))
+def test_rsm_queue_stops_after_a_shared_calibration_asset_changes(qapp, tmp_path, monkeypatch, when):
+    primary = real_setup_pair(tmp_path)
+    spec, locator, raw = _queue_source(tmp_path, primary)
+    mask = tmp_path / "mask.npy"
+    role = next((role for role in ("dark", "flat") if when == f"{role}_before_run"), None)
+    image = tmp_path / f"{role}.npy" if role else mask
+    if role is not None:
+        np.save(image, np.full(SHAPE, 1 if role == "flat" else 0, dtype=np.float32))
+    saved = tmp_path / "finite"
+    first, second, third = (saved / f"beamline_scan-{index}_rsm.nexus" for index in (1, 2, 3))
+    removed = {}
+    if when == "retry_calibration":
+        for path in raw.parent.glob("*scan2_*.raw"):
+            removed[path] = path.read_bytes()
+            path.unlink()
+
+    run = RSMOperationExecutionV2.run
+    called = []
+
+    def change_correction():
+        pixels = np.load(image)
+        pixels[17, 289] = 2 if role is not None else not pixels[17, 289]
+        np.save(image, pixels)
+
+    def exercise(execution, **kwargs):
+        target = Path(execution.request.module.output.target)
+        called.append(target)
+        if target == second and when.endswith("before_run"):
+            change_correction()
+        result = run(execution, **kwargs)
+        if target == first:
+            assert result.terminal.disposition.value == "committed"
+            if when == "before_turn":
+                change_correction()
+            elif when == "retry_calibration":
+                for path, data in removed.items():
+                    path.write_bytes(data)
+                primary.write_bytes(primary.read_bytes() + b"\n")
+                _repin(primary)
+        return result
+
+    monkeypatch.setattr(RSMOperationExecutionV2, "run", exercise)
+    page = _page(qapp)
+    try:
+        _intent(page, tmp_path, locator, spec)
+        if role is not None:
+            page.set_field(f"{role}_path", str(image))
+        page.set_field("scan", "1,2,3")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        status = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and not second.exists() and not third.exists(), status
+        assert called == ([first, second] if when.endswith("before_run") else [first]), status
+        if when == "retry_calibration":
+            assert "calibration" in status.lower() and "changed" in status.lower(), status
+        else:
+            assert (role or "mask") in status.lower() and "changed" in status.lower(), status
+        assert not status.startswith("Saved 1 of 3") and third.name not in status, status
+    finally:
+        _close(page, qapp)
+
+
+def test_gi_corrected_rsms_save_the_same_science_in_a_queue_or_alone(qapp, tmp_path):
+    from tests.xdart.pages.test_rsm_page_gi import _set_row
+
+    spec, locator, _ = _queue_source(tmp_path, real_setup_pair(tmp_path))
+    page = _page(qapp)
+    try:
+        _intent(page, tmp_path, locator, spec)
+        _set_row(page._gi_corrections.rows["footprint"], "Unbounded")
+        page.set_field("scan", "1,3")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert page.run_bar.readinessLabel.full_text() == "Saved 2 of 2 RSMs"
+        queued = []
+        for scan in (1, 3):
+            name = f"beamline_scan-{scan}_rsm.nexus"
+            payload = read_analysis_artifact(tmp_path / "finite" / name)
+            queued.append(payload)
+            page.set_field("output_path", str(tmp_path / "alone"))
+            page.set_field("scan", str(scan))
+            page.begin_run()
+            _wait(page, qapp, lambda: not page.active())
+            alone = read_analysis_artifact(tmp_path / "alone" / name)
+            np.testing.assert_array_equal(payload.intensity, alone.intensity)
+            for (axis, values), (other_axis, other_values) in zip(payload.axes, alone.axes, strict=True):
+                assert axis == other_axis
+                np.testing.assert_array_equal(values, other_values)
+            assert (json.loads(payload.provenance_json)["plan"]["frame_corrections"]["gi_corrections_digest"]
+                    == json.loads(alone.provenance_json)["plan"]["frame_corrections"]["gi_corrections_digest"])
+        assert queued[0].result_fingerprint != queued[1].result_fingerprint
+    finally:
+        _close(page, qapp)
 
 
 def _projection(plan, member, raw):

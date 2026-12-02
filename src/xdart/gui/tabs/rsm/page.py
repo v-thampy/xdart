@@ -339,9 +339,10 @@ _SHARED_REFUSALS = frozenset({
     "RSM_GEOMETRY_PROJECT_INVALID", "RSM_GEOMETRY_SYMLINK_REFUSED", "RSM_GEOMETRY_INSTALL_CONFLICT",
     "RSM_GEOMETRY_INSTALL_FAILED", "RSM_ALLOCATOR_PRESSURE_UNAVAILABLE", "XU_PLATFORM_UNVALIDATED",
     "XU_RUNTIME_UNSUPPORTED", "XU_RUNTIME_CONFIG_RESTORE_FAILED",
-    # 1.2.25's: refraction held for every RSM, the calibration's pinned assets changed, a geometry without a surface
-    # normal (RSM_MASK_INVALID stays local: one code for a changed shared mask and one RSM's detector shape)
+    # Refraction held for every RSM, changed pinned assets, or geometry without a surface normal.
+    # A mask whose shape disagrees with one RSM remains a local RSM_MASK_INVALID.
     "RSM_GI_REFRACTION_GATED", "RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH", "RSM_GI_SURFACE_NORMAL_UNDEFINED",
+    "RSM_CORRECTION_ASSET_CHANGED",
 })
 
 
@@ -3457,6 +3458,9 @@ class RSMPage(QtWidgets.QWidget):
         from xrd_tools.notebooks.operation_replay import capture_rsm_forms
         self._commit_typing()
         self._calibration_for_capture()
+        if refused := self._refused_groups():
+            place, _group, reason = refused[0]
+            raise ValueError(f"RSM {place + 1} cannot be exported: {reason}. Preview again after fixing the Source.")
         forms = self.build_forms()
         first = bind_rsm_form_assets(self._with_calibration_expectations(forms[0]))
         bound = (first, *(replace(form, expected_calibration_assets=first.expected_calibration_assets,

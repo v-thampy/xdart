@@ -1385,6 +1385,67 @@ def test_stitch_stops_on_a_shared_runtime_refusal_at_the_next_turn(qapp, tmp_pat
         _dispose(page, qapp)
 
 
+@pytest.mark.parametrize(("backend", "asset", "code"), [
+    ("xu_hist", "calibration", "XU_CALIBRATION_IDENTITY_MISMATCH"),
+    ("xu_hist", "missing calibration", "XU_CALIBRATION_UNAVAILABLE"),
+    ("multigeometry", "calibration", "GEOMETRY_HASH_MISMATCH"),
+    ("multigeometry", "missing calibration", "GEOMETRY_UNAVAILABLE"),
+    ("multigeometry", "mask", "MASK_IDENTITY_MISMATCH"),
+    ("multigeometry", "missing mask", "MASK_UNAVAILABLE"),
+    ("multigeometry", "unreadable mask", "MASK_UNAVAILABLE"),
+    ("multigeometry", "dark", "DARK_IDENTITY_MISMATCH"),
+    ("multigeometry", "flat", "FLAT_IDENTITY_MISMATCH"),
+])
+def test_a_stitch_asset_changed_after_preflight_stops_the_queue(qapp, tmp_path, monkeypatch, backend, asset, code):
+    page, targets = _three_outputs(tmp_path, backend)
+    run = StitchOperationExecution.run
+    seen = []
+    role = asset.split()[-1]
+    image = tmp_path / f"{role}.npy"
+    if role in {"mask", "dark", "flat"}:
+        np.save(image, np.ones((195, 487)) if role == "flat" else np.zeros((195, 487), dtype=bool))
+        page.set_field(f"{role}_path", str(image))
+
+    def exercise(execution, **kwargs):
+        target = Path(execution.request.module.output.target)
+        if target == targets[0]:
+            plan = execution.request.plan
+            if role == "calibration":
+                original = (tmp_path / plan.calibration.resolved_relative_path if backend == "xu_hist"
+                            else Path(plan.geometry.resolved_path))
+                if asset.startswith("missing"):
+                    original.unlink()
+                elif backend == "xu_hist":
+                    replacement = original.with_name("replacement.json")
+                    replacement.write_bytes(original.read_bytes())
+                    replacement.replace(original)
+                else:
+                    original.write_bytes(original.read_bytes() + b"\n")
+            elif asset.startswith("missing"):
+                image.unlink()
+            elif asset.startswith("unreadable"):
+                image.write_bytes(b"an unreadable mask")
+            else:
+                pixels = np.load(image)
+                pixels[40, 50] = 2 if role == "flat" else 1
+                np.save(image, pixels)
+        result = run(execution, **kwargs)
+        seen.append((target, result.terminal.code))
+        return result
+
+    monkeypatch.setattr(StitchOperationExecution, "run", exercise)
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        status = page.run_bar.readinessLabel.full_text()
+        assert seen and seen[0] == (targets[0], code), (status, seen)
+        assert seen == [(targets[0], code)] and not any(path.exists() for path in targets), (status, seen)
+        assert status.startswith(f"refused: {code}"), status
+        assert not any(path.name in status for path in targets[1:]), status
+    finally:
+        _dispose(page, qapp)
+
+
 @pytest.mark.parametrize("code", ["STITCH_GI_REFRACTION_HELD", "GI_CALIBRATION_SETUP_INVALID",
                                   "GI_CALIBRATION_PRE_FRAME", "GEOMETRY_REVISION_CHANGED"])
 def test_a_form_wide_refusal_added_in_1225_stops_the_stitch_queue_at_the_first(qapp, tmp_path, code):
