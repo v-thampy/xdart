@@ -12,7 +12,7 @@ import os
 import threading
 import time
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,7 +24,7 @@ from xrd_tools.sources.directory_index import (
     Snapshot,
     StaleCandidateError,
 )
-from xrd_tools.sources.discover import Candidate
+from xrd_tools.sources.discover import Candidate, is_walkable_directory
 from xrd_tools.sources.probe import ProbeResult, ProbeState
 from xrd_tools.sources.selection import SeriesBound
 from xrd_tools.core.filters import compile_filter
@@ -211,17 +211,19 @@ class DirectoryIndexSession:
                 self._request_generation += 1
             return self._request_generation
 
-    def observe_async(self, *, refresh: bool = True) -> Future:
+    def observe_async(
+        self, *, refresh: bool = True, check: Callable[[], None] | None = None,
+    ) -> Future:
         """Observe the configured directory.
 
         ``refresh=True`` performs the normal name/stat poll before draining a
         bounded probe batch.  ``refresh=False`` drains more candidates from the
         already-discovered immutable snapshot, so a large recursive tree is not
-        walked again for every eight-file batch.
+        walked again for every eight-file batch. An optional ``check`` can interrupt a recursive listing.
         """
         generation, config = self._request()
         return self._executor.submit(
-            self._observe_on_owner, generation, config, bool(refresh))
+            self._observe_on_owner, generation, config, bool(refresh), check)
 
     def observe(self, *, refresh: bool = True) -> DirectoryObservation:
         return self.observe_async(refresh=refresh).result()
@@ -295,6 +297,7 @@ class DirectoryIndexSession:
 
     def _observe_on_owner(
         self, generation: int, config: DirectorySessionConfig, refresh: bool,
+        check: Callable[[], None] | None = None,
     ) -> DirectoryObservation:
         started = time.perf_counter()
         reconfigured = self._index is None or self._active != config
@@ -321,7 +324,7 @@ class DirectoryIndexSession:
             if self._watched is not None:
                 directories = self._directories(index)
                 self._listed = (time.monotonic(), directories, self._watch(directories))
-            snapshot = index.poll()
+            snapshot = index.poll() if check is None else index.poll(check=check)
         else:
             snapshot = index.snapshot
         last = self._last
@@ -411,7 +414,7 @@ class DirectoryIndexSession:
         # A probe can race a file mutation or owner flip.  Re-poll before
         # publishing so no stale candidate identity reaches the GUI or Run.
         if stale_drops:
-            snapshot = raw_snapshot = index.poll()
+            snapshot = raw_snapshot = index.poll() if check is None else index.poll(check=check)
             candidates = tuple(filter(included, snapshot.candidates))
             snapshot = Snapshot(
                 snapshot.generation, candidates, snapshot.root,
@@ -578,7 +581,7 @@ class DirectoryIndexSession:
             return (index.root,)
         try:
             with os.scandir(index.root) as entries:  # the Save Path's writes do not force a listing
-                return (index.root, *sorted(entry.path for entry in entries if entry.is_dir()
+                return (index.root, *sorted(entry.path for entry in entries if is_walkable_directory(entry)
                                             and os.path.normcase(os.path.abspath(entry.path)) not in index.skip))
         except OSError:
             return (index.root,)

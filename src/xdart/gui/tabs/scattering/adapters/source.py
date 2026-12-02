@@ -14,6 +14,7 @@ from natsort import os_sorted
 from xrd_tools.core.filters import compile_filter
 from xrd_tools.core.scan import SourceKind, SourceSpec
 from xrd_tools.sources.adapters import candidate_owner, get_adapter
+from xrd_tools.sources.discover import is_walkable_directory
 from xrd_tools.sources.probe import ProbeState
 from xrd_tools.sources.selection import DirectorySourceSpec
 from xrd_tools.sources.directory_session import DirectoryIndexSession
@@ -680,10 +681,8 @@ class FilesystemSourceAdapter:
                         return self._directory_cancelled(
                             request, path, source
                         )
-                    # pathlib's recursive discovery does not descend through
-                    # directory symlinks.  Keep readiness/counting on that
-                    # same exact candidate universe and do not escape root.
-                    if child.is_symlink() or not child.is_dir() or _skipped(child, request.skip):
+                    # Count the same real children that recursive discovery can enter.
+                    if not is_walkable_directory(child) or _skipped(child, request.skip):
                         continue
                     for member in child.iterdir():
                         if self._is_cancelled(request.observation_id):
@@ -798,7 +797,7 @@ class FilesystemSourceAdapter:
             if child.is_file() and include(child.name):
                 direct.append(child)
                 continue
-            if child.is_symlink() or not child.is_dir() or _skipped(child, skip):
+            if not is_walkable_directory(child) or _skipped(child, skip):
                 continue
             for member in child.iterdir():
                 if cancelled():

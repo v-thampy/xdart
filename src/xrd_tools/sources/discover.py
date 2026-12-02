@@ -35,6 +35,11 @@ from xrd_tools.core.scan import SourceKind, SourceSpec, coerce_source_kind
 _NEXUS_EXTS = {".nxs", ".h5", ".hdf5", ".nexus", ".cxi"}
 
 
+def is_walkable_directory(entry: os.DirEntry[str] | Path) -> bool:
+    """A child directory that stays in the selected tree, excluding links and Windows junctions."""
+    return entry.is_dir(follow_symlinks=False) and not entry.is_junction()
+
+
 def _walk_files(directory: Path, recursive: bool, *, check=None) -> list[Path]:
     return list(os_sorted(_iter_files_unordered(directory, recursive, check=check)))
 
@@ -44,6 +49,8 @@ def _iter_file_entries_unordered(directory: Path, recursive: bool, skip: frozens
     ``os.path.normcase`` folds them, spelled from *directory*) a recursive walk does not enter, a Run's Save Path
     (``output_safety.scan_skip_dirs``)."""
     def read_entries(path: Path):
+        if check is not None:
+            check()
         with os.scandir(path) as entries:
             if check is None:
                 return list(entries)
@@ -63,11 +70,14 @@ def _iter_file_entries_unordered(directory: Path, recursive: bool, skip: frozens
             pending.pop()
             continue
         try:
-            if recursive and entry.is_dir(follow_symlinks=False):
+            if recursive and is_walkable_directory(entry):
                 if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
                     continue
                 try:
                     pending.append(iter(read_entries(Path(entry.path))))
+                except PermissionError:
+                    # An inaccessible child must not hide its readable siblings.
+                    continue
                 except OSError as error:
                     if error.errno not in _NOT_A_FILE_ERRNOS:
                         raise
@@ -268,7 +278,7 @@ def _scandir_files(directory: Path):
 
 
 def collect_owned_candidates(directory, *, recursive: bool = False, name_filter: str | None = None,
-                             memo: dict | None = None, skip: tuple[str, ...] = ()) -> list[Candidate]:
+                             memo: dict | None = None, skip: tuple[str, ...] = (), check=None) -> list[Candidate]:
     """:func:`collect_candidates` for one DirectoryIndex poll, against one registry copy.
 
     ``memo`` (the index's) keeps each listed path's owner while only name-pure
@@ -292,7 +302,7 @@ def collect_owned_candidates(directory, *, recursive: bool = False, name_filter:
     owners = memo.get("owners", {}) if pure and memo.get("registry") == registry else {}
     previous = memo.get("candidates", {})
     listed = (((entry.path, entry.name, entry.stat)
-               for entry in _iter_file_entries_unordered(directory, True, frozenset(skip)))
+               for entry in _iter_file_entries_unordered(directory, True, frozenset(skip), check=check))
               if recursive else _scandir_files(directory))
     kept_owners: dict = {}
     kept: dict[str, Candidate] = {}
@@ -314,6 +324,8 @@ def collect_owned_candidates(directory, *, recursive: bool = False, name_filter:
             candidate = Candidate(Path(key), owner.id, state.st_size, state.st_mtime_ns)
         kept[key] = candidate
         out.append(candidate)
+    if check is not None:
+        check()
     memo.clear()
     memo.update(candidates=kept, **({"registry": registry, "owners": kept_owners} if pure else {}))
     return out
@@ -344,5 +356,6 @@ __all__ = [
     "collect_candidates",
     "discover_scans",
     "enumerate_candidates",
+    "is_walkable_directory",
     "sort_candidates",
 ]

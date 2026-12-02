@@ -2879,9 +2879,12 @@ class StitchPage(QtWidgets.QWidget):
         if self.active():
             return
         try:
+            from xrd_tools.analysis.stitch_operation import _refuse_held_gi_refraction
             from xrd_tools.analysis.stitch_values import bind_stitch_form_assets
 
-            form = bind_stitch_form_assets(self._form_with_calibration())
+            form = self._form_with_calibration()
+            _refuse_held_gi_refraction(form.gi)
+            form = bind_stitch_form_assets(form)
             selection = form.source_selection
             if not Path(form.project_root).is_dir() or not Path(form.geometry_path).is_file():
                 raise ValueError("Choose an existing Project and Calibration")

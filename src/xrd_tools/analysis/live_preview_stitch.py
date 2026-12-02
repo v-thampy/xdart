@@ -65,12 +65,15 @@ class _StitchPreviewKernel:
     """Bind the finite form's science and project verified point data into it."""
 
     def __init__(self, form):
+        native._refuse_held_gi_refraction(form.gi)
         form = replace(form, npt_1d=min(form.npt_1d, _MAX_PREVIEW_PROFILE_BINS),
                        npt_rad_2d=min(form.npt_rad_2d, _MAX_PREVIEW_RADIAL_BINS),
                        npt_azim_2d=min(form.npt_azim_2d, _MAX_PREVIEW_AZIMUTHAL_BINS))
         self.form = form
-        self.base, self.motors, self.energy_name = capture_native_stitch_plan(
-            form, Path(form.project_root).resolve(strict=True), form.gi)
+        project = Path(form.project_root).resolve(strict=True)
+        self.base, self.motors, self.energy_name = capture_native_stitch_plan(form, project, form.gi)
+        if type(self.base) is native.StitchOperationPlan:
+            native._refuse_pre_frame_gi_calibration(self.base, project)
         self.plan = None
 
     def context(self, group):

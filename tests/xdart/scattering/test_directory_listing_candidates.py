@@ -12,6 +12,9 @@ import sys
 import pytest
 
 from xdart.gui.tabs.scattering import output_preflight
+from xdart.gui.tabs.scattering.adapters.source import FilesystemSourceAdapter
+from xdart.gui.tabs.scattering.contracts import SourceObservationRequest
+from xrd_tools.sources.directory_session import DirectoryIndexSession
 from xrd_tools.sources.selection import DirectorySourceSpec
 
 
@@ -115,3 +118,67 @@ def test_the_listing_reports_an_unreadable_matching_file(tmp_path):
             output_preflight._directory_matching_paths(source, cancelled=lambda: False)
     finally:
         inaccessible.chmod(0o700)
+
+
+
+def test_a_cancelled_recursive_listing_does_not_read_the_remaining_siblings(tmp_path, monkeypatch):
+    root = tmp_path / "samples"
+    for name in ("a", "b", "c"):
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / "frame.tif").write_bytes(b"frame")
+    source = DirectorySourceSpec(root, recursive=True, suffixes=(".tif",))
+    opened = []
+    scandir = os.scandir
+
+    def cancel_during_first_child(path):
+        opened.append(Path(path))
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", cancel_during_first_child)
+        with pytest.raises(RuntimeError, match="admission cancelled"):
+            output_preflight._directory_matching_paths(source, cancelled=lambda: len(opened) > 1)
+    assert len(opened) == 2
+    assert opened[0] == root and opened[1].parent == root
+
+
+
+def test_only_real_directories_are_scanned_counted_and_watched(tmp_path):
+    root = tmp_path / "samples"
+    (root / "real").mkdir(parents=True)
+    frame = root / "real" / "frame.tif"
+    frame.write_bytes(b"frame")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "alias_frame.tif").write_bytes(b"outside the selected root")
+    alias = root / "alias"
+    try:
+        if sys.platform == "win32":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(alias))
+        else:
+            alias.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"folder aliases unavailable: {error}")
+
+    source = DirectorySourceSpec(root, recursive=True, suffixes=(".tif",))
+    session = DirectoryIndexSession(probe_candidates=False)
+    try:
+        assert output_preflight._directory_matching_paths(source, cancelled=lambda: False) == (frame,)
+        observation = FilesystemSourceAdapter().observe(SourceObservationRequest(137, 0, source))
+        assert observation.one_level_file_count == 1
+        session.configure(root, recursive=True, suffixes=(".tif",))
+        session.defer_listing(())
+        listed = session.observe(refresh=True)
+        assert tuple(candidate.path for candidate in listed.discovered_snapshot.candidates) == (frame,)
+
+        original = outside.stat()
+        # Change only the target's identity; root and the real child are unchanged.
+        os.utime(outside, ns=(original.st_atime_ns, original.st_mtime_ns + 100_000_000_000))
+        session.observe(refresh=True)
+        assert session.listing_deferred
+    finally:
+        session.close()
+        if sys.platform == "win32":
+            alias.rmdir()

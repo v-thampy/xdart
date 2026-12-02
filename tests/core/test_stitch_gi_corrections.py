@@ -16,8 +16,14 @@ from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused  # noqa:
 #: GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). These rows pin
 #: Stitch refraction's science, held in 1.2.23 until per-output bounds give the measured q_ip cut its own coordinates.
 #: They are strict: once the hold lifts they pass, and the strict XPASS fails until the marker goes.
-_REFRACTION_HELD = pytest.mark.xfail(strict=True, raises=(StitchToolPreflightRefused, StitchOperationRefused),
-                                     reason="Stitch refraction is held in 1.2.23 (GI-CORRECTIONS-1222 event 4, B1)")
+_REFRACTION_HELD = pytest.mark.xfail(
+    strict=True,
+    raises=pytest.RaisesExc(
+        (StitchToolPreflightRefused, StitchOperationRefused),
+        check=lambda error: error.code == "STITCH_GI_REFRACTION_HELD",
+    ),
+    reason="Stitch refraction is held (GI-CORRECTIONS-1222 event 4, B1)",
+)
 
 CXRO_SI = (4.88892465e-06, 7.37899413e-08)
 CXRO_HFO2 = (1.51052745e-05, 1.90960441e-06)
@@ -1698,15 +1704,18 @@ def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_an
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, backend):
+    import json
     import re
     from dataclasses import replace
 
+    import h5py
     import numpy as np
     from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import read_stitch_contributor_view, run_stitch_operation
     from xrd_tools.analysis.stitch_values import StitchFrameSelector, prepare_stitch_tool
     from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.io.analysis_artifact import canonical_analysis_provenance, read_analysis_artifact
 
     native = backend == "multigeometry"
     energy = 13000.0 if native else 17010.0
@@ -1737,6 +1746,21 @@ def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, ba
     np.testing.assert_allclose(view.intensity_1d, result.payload.profile.intensity, rtol=1e-7, equal_nan=True)
     np.testing.assert_allclose(view.intensity_2d, result.payload.intensity.T, rtol=1e-7, equal_nan=True)
     assert view.extra["wavelength_m"] == pytest.approx(request.provenance["wavelength_A"] * 1e-10, rel=1e-12, abs=0)
+
+    # A pre-hold development record can still be browsed, but its contributor
+    # must not be reduced again with the held coordinates.
+    provenance = json.loads(result.payload.provenance_json)
+    held = replace(gi, corrections=replace(gi.corrections, refraction=True))
+    provenance["plan"]["gi"] = held.to_provenance()
+    target = request.module.output.target
+    with h5py.File(target, "r+") as handle:
+        stitch = handle["entry/stitch"]
+        del stitch["provenance_json"]
+        stitch.create_dataset("provenance_json", data=np.bytes_(canonical_analysis_provenance(provenance)))
+    payload = read_analysis_artifact(target)
+    with pytest.raises(StitchOperationRefused, match="not yet refraction") as refused:
+        read_stitch_contributor_view(payload, 0, scan=scan)
+    assert refused.value.code == "STITCH_GI_REFRACTION_HELD"
 
 
 def test_t3_xu_moves_its_lease_s_q_by_the_shared_kernel_and_zero_optics_are_bit_exact(tmp_path):
@@ -2150,6 +2174,7 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     from dataclasses import replace
 
     from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
     from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused, prepare_stitch_tool
     from xrd_tools.analysis.xu_stitch_calibration import canonical_surface_resource_bytes
     from xrd_tools.integrate.stitch_gi import StitchGI
@@ -2173,6 +2198,9 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     with pytest.raises(StitchToolPreflightRefused, match="GI_CALIBRATION_PRE_FRAME") as caught:
         prepare_stitch_tool(refused)
     assert "x−, z+" in str(caught.value) and "geometry.xu.json" in str(caught.value)
+    with pytest.raises(StitchOperationRefused, match="fitted before Stitch's camera frame") as caught:
+        _StitchPreviewKernel(refused)
+    assert caught.value.code == "GI_CALIBRATION_PRE_FRAME"
     today = form(tmp_path / "today", spec)
     Path(today.geometry_path).with_suffix(".xu.json").write_text(json.dumps({"xrayutilities": {"camera": ["x+", "z-"]}}))
     assert prepare_stitch_tool(today).request is not None
@@ -2276,6 +2304,19 @@ def test_b1_a_stitch_holds_refraction_by_name_before_reading_any_frame(tmp_path,
     with pytest.raises(StitchToolPreflightRefused, match="STITCH_GI_REFRACTION_HELD"):
         prepare_stitch_tool(held)
     assert prepare_stitch_tool(replace(held, gi=gi(_acquisition_spec()))).requests
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_b1_provisional_live_stitch_refuses_held_refraction_at_science_admission(tmp_path, backend):
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
+    from xrd_tools.integrate.stitch_gi import StitchGI
+
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  corrections=_refraction_spec())
+    with pytest.raises(StitchOperationRefused, match="not yet refraction") as refused:
+        _StitchPreviewKernel(_gi_form(tmp_path, backend, gi))
+    assert refused.value.code == "STITCH_GI_REFRACTION_HELD"
 
 
 def test_b1_a_headless_stitch_plan_holds_refraction_too():

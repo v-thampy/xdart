@@ -1757,14 +1757,9 @@ def _gi_field(plan):
 
 
 
-def _refuse_held_gi_refraction(plan) -> None:
-    """GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). In 1.2.23 a
-    Stitch, on either backend, applies the GI intensity corrections but not refraction. With refraction on, its
-    measured q_ip cut took the refracted q_oop window, eligibility and shared grid allocation, while its record said
-    refraction does not change q_ip; the per-output bounds that fix that come in a later release. Preparation is the
-    boundary every Preview, Run, Live and replay crosses. The GI card keeps its Refraction row, so a loaded spec
-    carrying it can be turned off there."""
-    corrections = None if plan.gi is None else getattr(plan.gi, "corrections", None)
+def _refuse_held_gi_refraction(gi) -> None:
+    """Hold operation refraction until the measured q_ip cut has its own eligibility and bounds (event 4, B1)."""
+    corrections = None if gi is None else gi.corrections
     if corrections is not None and corrections.refraction:
         raise StitchOperationRefused(
             "STITCH_GI_REFRACTION_HELD",
@@ -2593,7 +2588,7 @@ def prepare_stitch_operation(
         or type(plan) not in {StitchOperationPlan, XuStitchOperationPlan}
     ):
         raise TypeError("stitch preparation requires exact Stitch module values")
-    _refuse_held_gi_refraction(plan)
+    _refuse_held_gi_refraction(plan.gi)
     if any(member.analysis.resolved_kind not in {
         SourceKind.SPEC,
         SourceKind.TIFF_SERIES,
@@ -3020,6 +3015,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         raise ValueError("Contributor cake unavailable: this Stitch1D result has no frozen 2D inspection settings")
     if not saved.get("native_records"):
         raise ValueError("Frozen contributor settings unavailable; stitch this result again")
+    gi = StitchGI.from_provenance(saved["gi"]) if saved.get("gi") is not None else None
+    _refuse_held_gi_refraction(gi)
     manifest = provenance["source"]["input_manifest"]
     members = manifest.get("members", (manifest,))
     member_index = next(i for i, item in enumerate(members)
@@ -3072,8 +3069,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         foil = saved["foil_normalization"]
         common["foil_normalization"] = StitchFoilNormalization(selector(foil["foil_selector"]),
             tuple(foil["absorption_lengths"]), selector(foil["exposure_selector"]))
-    if saved.get("gi") is not None:
-        common["gi"] = StitchGI.from_provenance(saved["gi"])
+    if gi is not None:
+        common["gi"] = gi
     if backend == "multigeometry":
         geometry = provenance["geometry"]
         orientation = geometry["image_orientation"]

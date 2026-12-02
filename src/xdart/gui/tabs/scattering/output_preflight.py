@@ -43,7 +43,7 @@ from xrd_tools.session.run_configuration import FrozenRunConfiguration, RunInten
 from xrd_tools.io.stat_identity import identity_ctime_ns
 from xrd_tools.sources.adapters import candidate_owner, get_adapter, registry_identity
 from xrd_tools.sources.descriptor import ContainerDescriptor
-from xrd_tools.sources.discover import Candidate
+from xrd_tools.sources.discover import Candidate, is_walkable_directory
 from xrd_tools.sources.directory_index import StaleCandidateError
 from xrd_tools.sources.directory_session import DirectoryIndexSession
 from xrd_tools.sources.probe import ProbeState
@@ -488,13 +488,16 @@ def _directory_matching_paths(
     paths: list[Path] = []
     # The names are filtered before any file is asked about, and "is it a file" comes from the listing's own entry:
     # on a network share every separate stat is a round trip, once per listed file, sidecars included
-    # (NEXT-1215-SHARE-LOOKUPS). With Include subdirectories the Run takes every level of real subfolders (a folder
-    # symlink is not followed, an unreadable subfolder and the Save Path's folder left out); only the Source count
+    # (NEXT-1215-SHARE-LOOKUPS). With Include subdirectories the Run takes every level of real subfolders (folder
+    # links, Windows junctions, unreadable subfolders and the Save Path's folder are left out); only the Source count
     # stops at one level (maintainer, 2026-12-01: "It should go all the way down. The one level down limit was only
     # for calculating the number of images").
-    for entry in _listed_entries(root, recursive=source.recursive, skip=skip):
+    def check_cancelled() -> None:
         if cancelled():
             raise RuntimeError("admission cancelled")
+
+    for entry in _listed_entries(root, recursive=source.recursive, skip=skip, check=check_cancelled):
+        check_cancelled()
         path = Path(entry.path)
         if skip and _under_skipped(path, skip):
             continue
@@ -519,33 +522,30 @@ def _directory_matching_paths(
     return tuple(sorted(dict.fromkeys(paths)))
 
 
-def _listed_entries(root: Path, *, recursive: bool, skip: tuple[str, ...] = ()):
-    """List the folder's entries and, when ``recursive``, those of every real subfolder beneath it, as rglob would
-    (its directory test: a folder symlink is not followed; an unreadable subfolder is left out). A folder in ``skip``
-    (the Save Path's, spelled as ``_under_skipped`` compares) is not entered."""
-    if not recursive:
-        with os.scandir(root) as listing:
-            yield from tuple(listing)
-        return
-    try:
-        with os.scandir(root) as listing:
-            entries = tuple(listing)
-    except OSError:
-        return
-    pending = [entries]
+def _listed_entries(root: Path, *, recursive: bool, skip: tuple[str, ...], check: Callable[[], None]):
+    """List the folder's entries and those of real subfolders when recursive, excluding the Save Path."""
+    pending = [root]
     while pending:
-        entries = pending.pop()
-        yield from entries
-        for entry in entries:
-            try:
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
-                    continue
-                with os.scandir(entry.path) as listing:
-                    pending.append(tuple(listing))
-            except OSError:
-                continue
+        check()
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as listing:
+                for entry in listing:
+                    yield entry
+                    if not recursive:
+                        continue
+                    try:
+                        if not is_walkable_directory(entry):
+                            continue
+                    except OSError:
+                        continue
+                    if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
+                        continue
+                    pending.append(entry.path)
+        except OSError:
+            if not recursive:
+                raise
+        check()
 
 
 def _under_skipped(path: Path, skip: tuple[str, ...]) -> bool:
@@ -596,8 +596,12 @@ def prepare_output(
     automatic = intent.threshold.mask_saturation and not intent.threshold.apply_threshold
     saturation, signed = None, False
     directory_discovered_paths: tuple[Path, ...] = ()
-    if cancelled():
-        raise RuntimeError("admission cancelled")
+
+    def check_cancelled() -> None:
+        if cancelled():
+            raise RuntimeError("admission cancelled")
+
+    check_cancelled()
     # A Folder, or in Live an Image Series bound to its members, is watched by one session.
     if (watch := live_selection(source)) is not None and (type(source) is DirectorySourceSpec or intent.live_mode):
         session = DirectoryIndexSession(
@@ -608,7 +612,8 @@ def prepare_output(
         session.configure(watch.root, recursive=watch.recursive, name_filter=watch.name_filter,
                           suffixes=watch.suffixes, series=watch.series,
                           skip=_run_scan_skip(source, intent))
-        observation = session.observe(refresh=True)
+        observation = (session.observe_async(check=check_cancelled).result()
+                       if watch.recursive else session.observe(refresh=True))
         discovered = observation.discovered_snapshot
         complete_plan = RunCandidatePlan.from_snapshot(discovered)
         # every level of subfolders (maintainer, 2026-12-01); only the Source count stops at one
