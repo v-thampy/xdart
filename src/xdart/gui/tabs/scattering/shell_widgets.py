@@ -1127,12 +1127,12 @@ def source_header_projection(
         is SourceCountScope.SELECTED_PLUS_IMMEDIATE
     ):
         detail = (
-            f"{detail} Only the selected folder and immediate subfolders are "
-            "processed. Deeper subfolders are outside the supported Run scope."
+            f"{detail} The count covers the selected folder and its immediate "
+            "subfolders; a Run processes every subfolder level."
         )
     elif observation.subdirectories_deferred:
         detail = (
-            f"{detail} Run is limited to immediate subfolders."
+            f"{detail} Subfolders are not counted yet; a Run processes every subfolder level."
         )
     return SectionHeaderProjection(" · ".join(parts), ready, detail)
 

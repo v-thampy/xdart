@@ -571,7 +571,9 @@ class DirectoryIndexSession:
 
     @staticmethod
     def _directories(index) -> tuple:
-        """The watched directories: the root, and with Subdirs its immediate subfolders (the bounded plan)."""
+        """The directories whose identities decide whether a Live poll may keep its last listing: the root, and with
+        Subdirs its immediate subfolders. A change deeper down appears at the next real listing (``LISTING_AGE_S``),
+        which walks every level."""
         if not index.snapshot.recursive:
             return (index.root,)
         try:

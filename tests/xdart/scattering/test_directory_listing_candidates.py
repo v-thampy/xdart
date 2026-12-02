@@ -1,8 +1,10 @@
-"""The Folder listing gives the same candidates as before it stopped asking about every file (NEXT-1215-SHARE-LOOKUPS).
+"""The Folder listing gives rglob's candidates without asking about every file (NEXT-1215-SHARE-LOOKUPS).
 
 ``_directory_matching_paths`` used ``rglob`` plus ``Path.is_file()`` for every entry, one stat each, sidecars included;
-it now filters names first and asks the listing's own entries. The reference below is the 1.2.14 algorithm, run over
-the same tree in both modes."""
+it now filters names first and asks the listing's own entries. The reference below is the 1.2.14 algorithm without its
+one-level bound, run over the same tree in both modes: Include subdirectories reaches every level (maintainer,
+2026-12-01: "It should go all the way down. The one level down limit was only for calculating the number of
+images")."""
 import os
 from pathlib import Path
 import sys
@@ -14,7 +16,7 @@ from xrd_tools.sources.selection import DirectorySourceSpec
 
 
 def _reference(source, skip=()):
-    """1.2.14's ``_directory_matching_paths``, verbatim but for the cancel check."""
+    """1.2.14's ``_directory_matching_paths`` without its one-level bound, verbatim but for the cancel check."""
     root = Path(source.root).expanduser().absolute()
     suffixes = tuple(str(value).casefold() for value in source.suffixes)
     name_ok = output_preflight.compile_filter(source.name_filter)
@@ -22,11 +24,6 @@ def _reference(source, skip=()):
     paths = []
     for path in iterator:
         if not path.is_file():
-            continue
-        try:
-            if len(path.absolute().relative_to(root).parts) > 2:
-                continue
-        except ValueError:
             continue
         if skip and output_preflight._under_skipped(path, skip):
             continue
@@ -80,7 +77,7 @@ def test_the_listing_keeps_the_candidates_rglob_found(tmp_path, recursive, name_
     if name_filter is None:
         assert (root / "a.tif") in found and (root / "B.TIF") in found and (root / "folder.tif") not in found
         assert ((root / "scanA" / "c.tif") in found) is recursive
-        assert (root / "scanA" / "deeper" / "d.tif") not in found
+        assert ((root / "scanA" / "deeper" / "d.tif") in found) is recursive  # every level, not one
         if links:
             assert (root / "linked_file.tif") in found and (root / "dangling.tif") not in found
             assert (root / "linked_folder" / "f.tif") not in found

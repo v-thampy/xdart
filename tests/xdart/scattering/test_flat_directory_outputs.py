@@ -165,3 +165,37 @@ def test_a_folder_named_in_many_byte_characters_still_names_an_output_one_compon
     written = _written(tmp_path / "processed")
     assert written == ["sample_lab6_int1d.nexus", f"{rocket * 40}_lab6_int1d.nexus"]
     assert all(len(name.encode("utf-8")) <= 255 for name in written)
+
+
+def test_a_directory_run_processes_every_subfolder_level(tmp_path) -> None:
+    """Include subdirectories reaches every level, not only the immediate subfolders (maintainer, 2026-12-01: "the
+    include subdirectories in directory mode is only working till one level down. It should go all the way down. The
+    one level down limit was only for calculating the number of images"). Scans two and three folders down are
+    processed, and a clashing name takes its folders' names as an immediate subfolder's does."""
+    raw = tmp_path / "samples"
+    (raw / "a" / "b" / "c").mkdir(parents=True)
+    _frame(raw, "lab6", 1, "txt", 1.0)
+    _frame(raw / "a" / "b", "lab6", 1, "txt", 2.0)        # two levels down, a clashing name
+    _frame(raw / "a" / "b" / "c", "deep", 1, "txt", 3.0)  # three levels down, its own name
+    executor, identity, events = _run_to_terminal(_recursive(tmp_path, raw, live=False), request_value=9971)
+    executor.close(identity)
+    assert [event.kind.name for event in events if event.kind in _TERMINAL] == ["FINISHED"]
+    assert _written(tmp_path / "processed") == ["a_b_lab6_int1d.nexus", "deep_int1d.nexus", "lab6_int1d.nexus"]
+
+
+def test_live_processes_a_scan_two_folders_down(tmp_path) -> None:
+    """A Live Run's Include subdirectories reaches every level too (the maintainer's words above)."""
+    raw = tmp_path / "samples"
+    (raw / "a" / "b").mkdir(parents=True)
+    _frame(raw / "a" / "b", "lab6", 1, "txt", 1.0)
+    executor = StandardRunExecutor(join_timeout=2.)
+    identity = _start(executor, _recursive(tmp_path, raw, live=True), request_value=9972)
+    events = []
+    try:
+        _wait(executor, events, lambda values: 1 in _labels(values, "lab6") or any(
+            event.kind in _TERMINAL for event in values))
+        _settle(executor, events, 1.)
+    finally:
+        terminal = _stop(executor, identity, events)
+    assert [kind for kind, _detail in terminal] == ["STOPPED"], terminal
+    assert _written(tmp_path / "processed") == ["lab6_int1d.nexus"]
