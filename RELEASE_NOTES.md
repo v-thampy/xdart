@@ -1,5 +1,26 @@
 # Release notes
 
+## 1.2.27 (2026-12-02)
+
+### Fixes
+
+- **A changed correction file stops the whole queue:** if a shared mask,
+  dark, flat or calibration file changes while an RSM queue or a Stitch
+  Run is going, the queue now stops at that point with the reason. Before,
+  only the current RSM or output was skipped, and the later ones could be
+  saved with the changed file.
+- **RSM notebook export includes every selected scan:** while Preview
+  lists a refused RSM, exporting a notebook now refuses and names that RSM
+  and its reason. Before, the notebook was written without it. Fix the
+  Source and Preview again, then export.
+
+### Notes
+
+- **Keep correction files unchanged during a Run:** a mask, dark or flat
+  chosen by hand, rather than recorded by the calibration, is checked when
+  each output reads it. A file replaced exactly between two outputs can
+  still be read afresh for the later outputs.
+
 ## 1.2.26 (2026-12-02)
 
 ### Changes
@@ -35,8 +56,9 @@
     motor skips its scan.
   - A scan that changed after the Run started is checked when its turn
     comes, and no longer stops the whole Run.
-  - In a Folder, the GI motor list in Controls shows every motor seen in
-    the Folder preview, and the Run checks each scan for the chosen one.
+  - In a finite Folder Run (not Live), the GI motor list in Controls
+    shows every motor seen in the Folder preview, and the Run checks each
+    scan for the chosen one.
 
 ### Fixes
 
