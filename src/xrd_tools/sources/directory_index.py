@@ -257,7 +257,7 @@ class DirectoryIndex:
         self._discovery.clear()
         return True
 
-    def poll(self) -> Snapshot:
+    def poll(self, *, check: Callable[[], None] | None = None) -> Snapshot:
         """Scan candidates now (name-only, zero HDF5 opens) and return the
         resulting :class:`Snapshot`.
 
@@ -277,7 +277,7 @@ class DirectoryIndex:
         """
         fresh_list = collect_owned_candidates(
             self._root, recursive=self._recursive, name_filter=self._name_filter, memo=self._discovery,
-            skip=self._skip)
+            skip=self._skip, check=check)
         fresh_by_path = {c.path: c for c in fresh_list}
         prior = self._snapshot
         prior_by_path = prior.by_path()

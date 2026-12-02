@@ -139,9 +139,9 @@ class _Work:
         real_owner, real_capture, real_to_scan = (DirectoryIndexSession._observe_on_owner,
                                                   SourceFileState.capture, BaseFrameSource.to_scan)
 
-        def observe_owner(session, generation, config, refresh):
+        def observe_owner(session, generation, config, refresh, check=None):
             record('observation', refresh)
-            return real_owner(session, generation, config, refresh)
+            return real_owner(session, generation, config, refresh, check)
 
         def capture(cls, path):
             record('capture')
