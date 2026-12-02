@@ -9,47 +9,45 @@
   default. It holds Fresnel transmission and absorption for a film,
   optionally on a substrate, from its formula and density or typed δ and
   β; the beam footprint, unbounded or finite (a top-hat or Gaussian beam
-  on a sample of given length); and refraction, which moves peaks to
-  their true q in the q modes (q_total, q_oop, q_ip–q_oop, q–χ and χ_GI).
+  on a sample of given length); and refraction, which adjusts q using
+  the film's refractive index in supported q modes (q_total, q_oop,
+  q_ip–q_oop, q–χ and χ_GI).
   The group shows the critical angle and the penetration depth, and a
-  summary line on the Grazing row says what is on. Each correction uses
-  the physical incidence and exit angles, so a tilted sample is handled.
+  summary line on the Grazing row says what is on. Corrections use the
+  physical angles needed by their model, including for tilted samples.
   A corrected result records its corrections, and Append, Reintegrate,
   Live and the exported notebook and marimo files apply the same ones.
-- **Specular incidence check:** an Int option finds the specular spot in
-  each frame and records the incidence angle it implies and its offset
-  from the recorded one. It is advisory and changes no intensities.
+- **Specular incidence check:** an Int option searches each frame for a
+  specular spot. When it finds one, it records the inferred incidence
+  and the difference from the recorded angle. This check is advisory.
 - **Illustrated guide to the GI corrections:** Help's Illustrated guide
   explains each correction's physics and formulae, the assumptions, and
   how Int and Stitch apply it.
 - **Stitch and RSM apply the GI intensity corrections:** the same
   footprint, Fresnel and absorption corrections are in Stitch's Advanced
   dialog (shown in Grazing) and RSM's Advanced dialog, each frame at the
-  incidence its sample circles give. Refraction is not available in
-  either yet. In Stitch, with Refraction on, Run waits and Preview
-  refuses (STITCH_GI_REFRACTION_HELD) until it is turned off; RSM refuses
-  refraction because it would move q in 3-D. With corrections on, Stitch
-  refuses a pyFAI calibration fitted before xdart's detector camera frame
-  and asks for a new calibration with the detector's camera.
+  incidence its sample circles give. Refraction is on hold in Stitch
+  and RSM. Turn it off to Preview or Run these operations. Corrected
+  Stitch with the pyFAI backend asks you to recalibrate if the verified
+  calibration pair records an earlier detector camera frame.
 - **RSM applies the calibration's recorded setup:** choosing a
-  calibration in RSM now applies the RAW layout (Rows/Columns, pixel type
-  and header), motor bindings and mask it was made with, as Stitch does
-  since 1.2.22. Each value shows where it came from. Edits stay when the
-  same calibration is chosen again, and a different calibration applies
-  its own setup. Runs, Live and exported workflows pin the calibration,
-  its partner and the mask by content, so changed files are refused by
-  name.
+  calibration in RSM now loads the RAW layout (rows and columns, pixel
+  type and header), motor aliases and mask when the calibration records
+  them. RSM uses the detector geometry from the xrayutilities calibration.
+  Edits stay when you choose the same calibration again. Runs, Live and
+  exported workflows check the calibration files and mask they use for
+  changes.
 - **Double-click a result to open it in NeXpy:** on Int, Stitch and RSM,
   a double-click on a .nexus row in the Data Browser opens that file in
   NeXpy, and its first click still opens it in xdart. The Tools column's
   "Open Selected in NeXpy" entry is gone; the silx viewer stays. A
   refusal (NeXpy not found, a Run writing, the file gone) opens a message
   box.
-- **Metadata during a Run:** while a Run runs or is paused, the Metadata
+- **Metadata during an Int Run:** while a Run runs or is paused, the Metadata
   window shows the current scan's frames from the Run's memory, and Plot
-  Metadata works on them. It never opens the file the Run writes. Frames
-  the Run no longer holds show after it stops, and the status line gives
-  the count.
+  Metadata works on them. It reads those frames without opening the file
+  being written. Once the Run finishes, the saved table includes earlier
+  frames and, for corrected results, GI correction details.
 
 ### Fixes
 
@@ -62,8 +60,10 @@
   their saved energies until a Replace.
 - **GI Append on an automatic grid:** a GI Int Append of a grown scan
   whose 1-D axis the GI grid computes (such as q_oop with automatic
-  ranges) failed with "axis/unit or row shape differs". It now appends on
-  the saved grid and reports any clipping by mode and frame; Overwrite
+  ranges) failed with "axis/unit or row shape differs". It now reuses the
+  saved grid. A finite Append to a corrected automatic grid asks for
+  Overwrite if new frames exceed it. Live and older grids can clip data
+  outside their saved bounds and report it by mode and frame. Overwrite
   rebuilds the grid.
 - **Reintegrate of a TIFF series with a sidecar incidence motor:** it was
   refused because the saved angle's rounding differed from the sidecar's
@@ -71,30 +71,28 @@
 - **Exported notebooks on a TIFF series:** an exported Int notebook or
   marimo file run on a TIFF series no longer fails before reducing; it
   reads the frame shape from the first image, as a Run does.
-- **Updating an old installer workspace:** the installation guide now
-  explains that a workspace made by the one-line installer before 1.2
-  cannot update past 1.1.4, by Check for Updates or pixi update, and that
-  re-running the installer fixes it.
+- **Updating an old installer workspace:** the installation guide explains
+  how rerunning the installer refreshes an older workspace manifest when
+  an in-place update stops at 1.1.4.
 
 ### Notes
 
-- **One-time RSM regrid:** an RSM map made with a paired calibration
-  (.poni plus .xu.json) regrids once on its first Append after upgrading,
-  because results now record the calibration's content, and then skips
-  as before. The file is rewritten. Maps made with built-in geometry are
-  unaffected. On a real 61-frame scan (GI and polarization off), the
-  rewritten map's axes and intensity were identical to the old one's.
+- **One-time RSM regrid:** the first Append after upgrading rebuilds a
+  map made with a paired calibration (a pyFAI JSON and its verified
+  `.xu.json` partner). Maps made with standalone xrayutilities files can
+  also be rebuilt. That Append rewrites the file. Later Appends skip
+  unchanged maps as before. Built-in geometry keeps its existing behavior.
 - **RSM polarization with sample-circle zero offsets:** with polarization
   on, nonzero sample-circle zero offsets can affect RSM intensity
   weights. This is unchanged from earlier versions and is left for a
   later release.
-- **Scripted GI corrections follow the new model:** scripts that use the
-  headless GI correction stack, or Stitch's older GI refraction setting,
-  now get the same film-on-substrate model as Int. Values change near the
-  critical angle; with absorption on, the film factor is per nanometre of
-  effective scattering thickness, so the absolute scale changes; and
-  pixels at or below the sample horizon are left out instead of folded
-  up.
+- **Scripted GI corrections:** the legacy headless correction stack now
+  uses Int's single-film intensity model. Results can change near the
+  critical angle. With absorption on, corrected intensity is normalized
+  per nanometre of effective scattering thickness. The older headless
+  Stitch histogram still supports refraction. It now uses the corrected
+  q projection and excludes pixels at or below the sample horizon when
+  optical factors or refraction are enabled.
 
 ## 1.2.24 (2026-12-01)
 
