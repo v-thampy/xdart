@@ -1368,8 +1368,8 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         dialog.status.setText(
             f"Read from the Run's memory: {frames_text} so far. Press Metadata again to add later frames."
             if not others else
-            f"Read from the Run's memory: {frames_text} of {shown + others}. The other {others} show after the Run "
-            "stops; then press Metadata again.")
+            f"Read from the Run's memory: {frames_text} so far. After the Run stops, press Metadata again to see "
+            f"{others} other listed frame{'' if others == 1 else 's'}.")
         return True
 
     def _dispatch_deferred_metadata(self) -> WorkspaceRefreshEffect:

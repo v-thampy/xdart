@@ -17,6 +17,8 @@ from tests.xdart.scattering.test_p1b_output_graph import _TERMINAL, _run_to_term
 from tests.xdart.scattering.test_predicted_ring_overlays import qapp  # noqa: F401
 from xdart.gui.tabs.scattering.state_machine import RunPhase
 from xdart.gui.tabs.scattering.workspace_shell import ScatteringWorkspaceShell
+from xrd_tools.corrections.grazing import Footprint, GICorrections
+from xrd_tools.session.run_configuration import GIIntent
 
 
 @pytest.fixture
@@ -36,12 +38,13 @@ def _shown(dialog):
     return None if source is None else source.table
 
 
-def _rows(table):
+def _rows(table, *, include_gi=True):
     def cell(value):
         return None if value is None or isinstance(value, float) and math.isnan(value) else value
-    return (table.labels, [(column.name, column.kind) for column in table.columns],
+    columns = [column for column in table.columns if include_gi or not column.name.startswith("GI ")]
+    return (table.labels, [(column.name, column.kind) for column in columns],
             [[cell(value) for value in (column.numeric.tolist() if column.numeric is not None else column.text)]
-             for column in table.columns],
+             for column in columns],
             table.selected_scanned_positioner)
 
 
@@ -49,12 +52,12 @@ def _column(table, name):
     return next(column for column in table.columns if column.name == name).numeric.tolist()
 
 
-def _start_live(qapp, page, observed, raw, labels):
+def _start_live(qapp, page, observed, raw, labels, *, stem="grow"):
     shell = page.findChild(ScatteringWorkspaceShell)
     shell.run_controls.startButton.click()
     for index in labels:
         _frame(raw, "grow", index, 16.0)
-    assert _pump(qapp, lambda: set(_labels(observed, "grow")) >= set(labels)
+    assert _pump(qapp, lambda: set(_labels(observed, stem)) >= set(labels)
                  and page._context_controller.navigation.current is not None), page._notice_text
     assert page._lifecycle.phase is RunPhase.RUNNING
     return shell
@@ -66,16 +69,24 @@ def _stop(qapp, page, observed, shell):
                  and page._lifecycle.phase is RunPhase.IDLE), page._notice_text
 
 
-def test_metadata_during_a_live_run_is_read_from_memory_and_matches_the_saved_table(qapp, tmp_path, file_reads):
+@pytest.mark.parametrize("corrected", (False, True))
+def test_metadata_during_a_live_run_is_read_from_memory_and_matches_the_saved_table(qapp, tmp_path, file_reads,
+                                                                                   corrected):
     raw = tmp_path / "raw"
-    with _page(qapp, _directory(tmp_path, live=True, output_mode="Append")) as (page, _view, observed):
-        shell = _start_live(qapp, page, observed, raw, (1, 2, 3))
+    intent = _directory(tmp_path, live=True, output_mode="Append", unit="q_A^-1" if corrected else "2th_deg")
+    if corrected:
+        intent.gi = GIIntent(enabled=True, th_val=0.2)
+        intent.gi_corrections = GICorrections(footprint=Footprint("unbounded"))
+    stem = "grow_gi" if corrected else "grow"
+    with _page(qapp, intent) as (page, _view, observed):
+        shell = _start_live(qapp, page, observed, raw, (1, 2, 3), stem=stem)
         assert shell.browser.metadata.isEnabled()
         shell.browser.metadata.click()
         dialog = page._metadata_dialog
         memory = _shown(dialog)
         assert dialog.table.rowCount() == 3 and memory is not None and memory.labels == (1, 2, 3)
         assert _column(memory, "I0") == [1.0, 2.0, 3.0]
+        assert not any(column.name.startswith("GI ") for column in memory.columns)
         assert dialog.status.text() == (
             "Read from the Run's memory: 3 frames so far. Press Metadata again to add later frames.")
         assert file_reads == [] and page._metadata_result is None
@@ -94,8 +105,10 @@ def test_metadata_during_a_live_run_is_read_from_memory_and_matches_the_saved_ta
         assert _pump(qapp, lambda: _shown(dialog) is not None and _shown(dialog).receipt is not None), (
             dialog.status.text())
         saved = _shown(dialog)
-        assert file_reads == [str(tmp_path / "processed" / "grow_int1d.nexus")]
-        assert _rows(saved) == _rows(memory)
+        assert file_reads == [str(tmp_path / "processed" / f"{stem}_int1d.nexus")]
+        if corrected:
+            assert _column(saved, "GI footprint") == pytest.approx([1 / math.sin(math.radians(0.2))] * 3)
+        assert _rows(saved, include_gi=not corrected) == _rows(memory)
 
 
 def test_an_appending_run_shows_the_frames_it_holds_and_says_the_rest_show_after_it(qapp, tmp_path, file_reads):
@@ -112,7 +125,7 @@ def test_an_appending_run_shows_the_frames_it_holds_and_says_the_rest_show_after
         dialog = page._metadata_dialog
         assert _shown(dialog) is not None and _shown(dialog).labels == (3,)
         assert dialog.status.text() == (
-            "Read from the Run's memory: 1 frame of 3. The other 2 show after the Run stops; then press Metadata "
-            "again.")
+            "Read from the Run's memory: 1 frame so far. After the Run stops, press Metadata again to see "
+            "2 other listed frames.")
         assert file_reads == []
         _stop(qapp, page, observed, shell)
