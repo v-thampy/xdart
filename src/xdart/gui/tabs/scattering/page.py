@@ -1347,15 +1347,15 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         current = controller.navigation.current
         context = controller.acquisition_context
         display = None if context is None else getattr(context, "publication_store", None)
-        reader = getattr(display, "resident_frame_views", None)
+        reader = getattr(display, "resident_frame_metadata", None)
         if (dialog is None or identity.target != "metadata" or current is None or not callable(reader)
                 or current.run_identity is not controller.run_identity):
             return False
         frames = reader(current.artifact)
         if not frames:
             return False
-        from xrd_tools.analysis.scan_operations import AnalysisDisposition, metadata_table_from_frame_views
-        table = metadata_table_from_frame_views(frames)
+        from xrd_tools.analysis.scan_operations import AnalysisDisposition, metadata_table_from_frames
+        table = metadata_table_from_frames(frames)
         if table.disposition is not AnalysisDisposition.COMPLETED:
             dialog.clear_result()
             dialog.status.setText(f"{self._METADATA_HELD} ({table.code})")

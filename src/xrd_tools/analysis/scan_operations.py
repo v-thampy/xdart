@@ -1637,9 +1637,7 @@ def metadata_table_from_frames(frames) -> MetadataTableResult:
 
 
 def metadata_table_from_frame_views(frames) -> MetadataTableResult:
-    """RUN-METADATA-IN-MEMORY: :func:`metadata_table_from_frames` from (label, frame view) pairs, each view's raw
-    metadata as its row. The display catalog hands over the views it holds and reads no metadata itself, so its
-    normalization census stays free of the raw channel."""
+    """Build a metadata table from (label, frame view) pairs already in memory."""
     return metadata_table_from_frames(tuple((label, view.metadata_raw) for label, view in frames))
 
 

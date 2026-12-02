@@ -800,9 +800,10 @@ def test_census_single_fold_sites_one_browse_pass_no_forbidden_routes():
             "pandas",
             "DataFrame",
             "iterrows",
-            "metadata_raw",
         ):
             assert token not in source, (name, token)
+        if name != "display_runtime":
+            assert "metadata_raw" not in source, name
 
     context_tree = ast.parse(sources["display_context"])
     for node in ast.walk(context_tree):
@@ -840,6 +841,14 @@ def test_census_single_fold_sites_one_browse_pass_no_forbidden_routes():
         return owners
 
     display_tree = ast.parse(sources["display_runtime"])
+    # Only the separate Metadata window's resident-row snapshot reads raw
+    # metadata. Keep token coverage so getattr-based reads cannot evade it.
+    raw_metadata_reads = [
+        node for node in ast.walk(display_tree)
+        if isinstance(node, ast.Attribute) and node.attr == "metadata_raw" and isinstance(node.ctx, ast.Load)
+    ]
+    assert sources["display_runtime"].count("metadata_raw") == len(raw_metadata_reads) == 1
+    assert _enclosing_functions(display_tree, raw_metadata_reads) == ["resident_frame_metadata"]
     browse_tree = ast.parse(sources["browse_loader"])
     display_folds = _fold_calls(display_tree)
     browse_folds = _fold_calls(browse_tree)

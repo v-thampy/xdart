@@ -10,7 +10,7 @@ from enum import Enum
 from pathlib import Path
 from threading import Lock, RLock, Thread
 from time import monotonic, sleep
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
@@ -1140,21 +1140,22 @@ class RunDisplayState:
     def catalog_snapshot(self) -> DisplayFrameCatalog:
         return self.catalog.snapshot()
 
-    def resident_frame_views(self, artifact: str) -> tuple[tuple[int, Any], ...]:
-        """RUN-METADATA-IN-MEMORY: one published frame view of each frame of ``artifact`` whose record this Run
-        holds, as (label, view) in label order. A memory read only: it never hydrates (``get_or_hydrate`` reads the
-        output the Run writes), so a frame whose record was released, or one an earlier Run saved, is not listed.
-        The display catalog reads no metadata itself; the headless table owner
-        (``scan_operations.metadata_table_from_frame_views``) does."""
+    def resident_frame_metadata(self, artifact: str) -> tuple[tuple[int, Mapping[str, Any]], ...]:
+        """Snapshot a Run's resident metadata rows for its Metadata window.
+
+        Only labels and read-only metadata mappings leave this owner. Released records
+        stay absent and no hydration or normalization fold is performed.
+        """
         with self._lock:
             owner = self.artifacts.get(str(artifact))
-        if owner is None:
-            return ()
+            if owner is None:
+                return ()
+            records = owner.records.snapshot()
         rows = []
-        for label, record in owner.records.snapshot().items():
-            views = (*record.results_1d.values(), *record.results_2d.values())
+        for label, record in records.items():
+            views = record.results_1d or record.results_2d
             if type(label) is int and views:
-                rows.append((label, views[0]))
+                rows.append((label, next(iter(views.values())).metadata_raw))
         return tuple(sorted(rows, key=lambda row: row[0]))
 
     def put_payload(self, payload: StandardDisplayPayload) -> None:
