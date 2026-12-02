@@ -1,5 +1,23 @@
 # Release notes
 
+## 1.2.24 (2026-12-01)
+
+### Fixes
+
+- **Stop works during a deep Folder listing:** in Int, Stop now takes
+  effect between folders while a deep Folder tree is still being listed,
+  instead of after the whole tree has been read.
+- **An unreadable subfolder no longer stops a Folder Run:** a subfolder
+  that cannot be read is skipped, and the scans beside it are processed.
+  Before, one unreadable subfolder anywhere in the tree stopped the Run
+  with a permission error ("Permission denied", or "Access is denied" on
+  Windows). Folder sources in Int, Stitch and RSM share this listing.
+- **Folder listings stay inside the selected folder on Windows:** a
+  Windows junction (a folder link) is no longer followed, just as a folder
+  shortcut (symlink) already was not, so a listing cannot loop back on
+  itself or leave the selected folder. Int's Source count and Live, Stitch
+  and RSM follow the same rule.
+
 ## 1.2.23 (2026-12-01)
 
 ### Fixes
