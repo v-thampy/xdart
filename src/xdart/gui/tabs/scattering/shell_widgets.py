@@ -1132,7 +1132,7 @@ def source_header_projection(
         )
     elif observation.subdirectories_deferred:
         detail = (
-            f"{detail} Subfolders are not counted yet; a Run processes every subfolder level."
+            f"{detail} A Run processes every subfolder level."
         )
     return SectionHeaderProjection(" · ".join(parts), ready, detail)
 
