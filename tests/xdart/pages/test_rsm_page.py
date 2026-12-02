@@ -3620,3 +3620,36 @@ def test_a_grouped_scan_still_recording_is_skipped_then_gridded_grouped_once_com
     finally:
         timer.stop()
         _close(page, qapp)
+
+
+def test_a_queued_run_passes_its_own_rsm_through_another_spelling_of_the_project(qapp, tmp_path, monkeypatch):
+    """Beamline, 2026-12-01 (Windows; the Folder on a mapped drive, X:/bl17-2/..., and the share's \\\\server path in
+    the Run's log; the maintainer: "I get these errors when I try to process all scans"). The queue's output check
+    read each output in the form's X: spelling, while the RSM an earlier Run wrote records its resolved name. An
+    all-scans Run in Append then refused its own result: "Run refused (RSM 5 of 8): OUTPUT_NOT_PREVIOUS_ANALYSIS: ...
+    records a private candidate path ... · nothing was gridded". A symlinked folder spells one Project two ways:
+    RSM 1's output, written and recorded through the real folder, passes the check from the alias, and the Run goes
+    on."""
+    import os
+    grids = _counting_grids(monkeypatch)
+    alias = tmp_path.with_name(f"{tmp_path.name}-alias")
+    try:
+        alias.symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform makes no folder symlink here")
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path)
+        _with_source(page, alias, scans="1,2")
+        first, second = (Path(form.output_path) for form in page.build_forms())
+        assert str(first).startswith(str(alias))
+        _rsm_result_at(Path(os.path.realpath(first)))  # recorded through the real folder, as a resolved Run records it
+        assert page.run_bar.write_mode() == "Append"
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and ("Saved" in label.full_text()
+                                                         or "refused" in label.full_text()))
+        assert "refused" not in label.full_text(), label.full_text()
+        assert second.name in grids
+    finally:
+        _close(page, qapp)

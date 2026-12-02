@@ -327,7 +327,10 @@ def _queue_refusals(queue, groups, cancel):
         if cancel.is_set():
             raise OperationCancelled("the scan search was stopped")
         output = _output_key(output)
-        checked[output] = analysis_output_refusal(output, AnalysisArtifactKind.RSM)
+        # the target the Run writes and records in its result, the resolved one: on Windows a mapped drive's X:\...
+        # is the share's \\server\share\... there, and checking the X: spelling refused the Run's own earlier
+        # result as "a private candidate path" (beamline, 2026-12-01)
+        checked[output] = analysis_output_refusal(Path(output).resolve(), AnalysisArtifactKind.RSM)
     if cancel.is_set():
         raise OperationCancelled("the scan search was stopped")
     return checked

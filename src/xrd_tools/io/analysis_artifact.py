@@ -167,6 +167,20 @@ def _absolute_path(value: object) -> str:
         raise TypeError("analysis artifact target must be path-like") from error
 
 
+def _names_the_file_read(recorded: str, shown: str) -> bool:
+    """Whether a result's recorded file name names the file read at ``shown`` (absolute and normcased): the same
+    spelling, or the resolved one. A run records its resolved target, and on Windows a mapped drive's X:\\... is the
+    share's \\\\server\\share\\... path there (beamline, 2026-12-01). Only ``shown`` is resolved, never the recorded
+    text, so a file's own contents never make xdart open another path. A private candidate's name (a staging file
+    beside the target) still differs."""
+    if recorded == shown:
+        return True
+    try:
+        return recorded == os.path.normcase(os.path.realpath(shown))
+    except (OSError, ValueError):
+        return False
+
+
 def _normalize_target(value: object) -> str:
     target = _absolute_path(value)
     if Path(target).suffix.casefold() != ".nexus":
@@ -2199,9 +2213,9 @@ def _inspect_stitch_record(
         fingerprints[attr] = _sha256(_bounded_attr_text(stitch, attr), attr)
         if expected_request is not None and fingerprints[attr] != getattr(expected_request, attr):
             raise AnalysisArtifactInvalid(f"stitched record {attr} changed")
-    if _bounded_attr_text(stitch, "file_name") != (
+    if not _names_the_file_read(_bounded_attr_text(stitch, "file_name"), (
         expected_request.target if expected_request is not None else shown
-    ):
+    )):
         raise AnalysisArtifactInvalid("stitched record records a private candidate path")
     if _bounded_attr_text(stitch, "NX_class") != "NXcollection":
         raise AnalysisArtifactInvalid("stitched record envelope is not an NXcollection")
@@ -2503,7 +2517,7 @@ def inspect_analysis_artifact(
                 if expected_request is not None
                 else shown
             )
-            if final_name != expected_name:
+            if not _names_the_file_read(final_name, expected_name):
                 raise AnalysisArtifactInvalid("analysis artifact records a private candidate path")
             expected_entry_children = 2 + int(
                 contract_version in {ANALYSIS_SCHEMA_VERSION_V2, ANALYSIS_SCHEMA_VERSION_V3}
@@ -2913,7 +2927,7 @@ def inspect_analysis_artifact_header(
                 attr: _sha256(_bounded_attr_text(envelope, attr), attr)
                 for attr in ("request_fingerprint", "source_fingerprint", "plan_fingerprint", "provenance_digest")
             }
-            if _bounded_attr_text(envelope, "file_name") != shown:
+            if not _names_the_file_read(_bounded_attr_text(envelope, "file_name"), shown):
                 raise AnalysisArtifactInvalid("analysis artifact records a private candidate path")
             if (_opened_hdf_revision(handle) != admitted_revision
                     or _stat_revision(os.stat(shown)) != admitted_revision):

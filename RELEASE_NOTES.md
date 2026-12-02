@@ -1,5 +1,40 @@
 # Release notes
 
+## 1.2.24 (2026-12-01)
+
+### Fixes
+
+- **Stop works during a deep Folder listing:** in Int, Stop now takes
+  effect between folders while a deep Folder tree is still being listed,
+  instead of after the whole tree has been read.
+- **An unreadable subfolder no longer stops a Folder Run:** a subfolder
+  that cannot be read is skipped, and the scans beside it are processed.
+  Before, one unreadable subfolder anywhere in the tree stopped the Run
+  with a permission error ("Permission denied", or "Access is denied" on
+  Windows). Folder sources in Int, Stitch and RSM share this listing.
+- **Folder listings stay inside the selected folder on Windows:** a
+  Windows junction (a folder link) is no longer followed, just as a folder
+  shortcut (symlink) already was not, so a listing cannot loop back on
+  itself or leave the selected folder. Int's Source count and Live, Stitch
+  and RSM follow the same rule.
+
+## 1.2.23 (2026-12-01)
+
+### Fixes
+
+- **Int: Include subdirectories reaches every folder level:** a Folder Run,
+  finite or Live, now processes scans in every subfolder, not only the
+  selected folder and its immediate subfolders. The Source count still
+  covers the selected folder and one level of subfolders, and its note now
+  says a Run processes every subfolder level. A folder shortcut (symlink)
+  is still not followed, and the Save Path's folder is still left out.
+- **RSM on a mapped network drive replaces its own results:** with the
+  Folder on a mapped drive (such as X:), RSM refused to regrid an RSM output
+  it had written itself ("OUTPUT_NOT_PREVIOUS_ANALYSIS: … records a private
+  candidate path"), so a Run over all scans stopped at the first such
+  output. RSM now checks the output it writes, and a saved result opens
+  through either spelling of its folder (X: or the share's \\server path).
+
 ## 1.2.22 (2026-11-30)
 
 ### Changes

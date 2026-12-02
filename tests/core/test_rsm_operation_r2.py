@@ -2595,7 +2595,10 @@ def test_v2_replace_accepts_its_own_result_through_another_spelling_of_the_proje
     the other, and a foreign file is still refused through either."""
     _runnable(monkeypatch)
     alias = tmp_path.with_name(f"{tmp_path.name}-alias")
-    alias.symlink_to(tmp_path, target_is_directory=True)
+    try:
+        alias.symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform makes no folder symlink here")
     form = _form(tmp_path, (_write_member(tmp_path, 0),))
     first = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
     assert first.terminal.disposition is ModuleDisposition.COMMITTED, first.terminal
