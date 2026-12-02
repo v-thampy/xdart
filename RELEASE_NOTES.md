@@ -1,5 +1,101 @@
 # Release notes
 
+## 1.2.25
+
+### New
+
+- **Grazing-incidence corrections in Int:** Int's Advanced editor gains a
+  Grazing-incidence corrections group, shown in Grazing and all off by
+  default. It holds Fresnel transmission and absorption for a film,
+  optionally on a substrate, from its formula and density or typed δ and
+  β; the beam footprint, unbounded or finite (a top-hat or Gaussian beam
+  on a sample of given length); and refraction, which moves peaks to
+  their true q in the q modes (q_total, q_oop, q_ip–q_oop, q–χ and χ_GI).
+  The group shows the critical angle and the penetration depth, and a
+  summary line on the Grazing row says what is on. Each correction uses
+  the physical incidence and exit angles, so a tilted sample is handled.
+  A corrected result records its corrections, and Append, Reintegrate,
+  Live and the exported notebook and marimo files apply the same ones.
+- **Specular incidence check:** an Int option finds the specular spot in
+  each frame and records the incidence angle it implies and its offset
+  from the recorded one. It is advisory and changes no intensities.
+- **Illustrated guide to the GI corrections:** Help's Illustrated guide
+  explains each correction's physics and formulae, the assumptions, and
+  how Int and Stitch apply it.
+- **Stitch and RSM apply the GI intensity corrections:** the same
+  footprint, Fresnel and absorption corrections are in Stitch's Advanced
+  dialog (shown in Grazing) and RSM's Advanced dialog, each frame at the
+  incidence its sample circles give. Refraction is not available in
+  either yet. In Stitch, with Refraction on, Run waits and Preview
+  refuses (STITCH_GI_REFRACTION_HELD) until it is turned off; RSM refuses
+  refraction because it would move q in 3-D. With corrections on, Stitch
+  refuses a pyFAI calibration fitted before xdart's detector camera frame
+  and asks for a new calibration with the detector's camera.
+- **RSM applies the calibration's recorded setup:** choosing a
+  calibration in RSM now applies the RAW layout (Rows/Columns, pixel type
+  and header), motor bindings and mask it was made with, as Stitch does
+  since 1.2.22. Each value shows where it came from. Edits stay when the
+  same calibration is chosen again, and a different calibration applies
+  its own setup. Runs, Live and exported workflows pin the calibration,
+  its partner and the mask by content, so changed files are refused by
+  name.
+- **Double-click a result to open it in NeXpy:** on Int, Stitch and RSM,
+  a double-click on a .nexus row in the Data Browser opens that file in
+  NeXpy, and its first click still opens it in xdart. The Tools column's
+  "Open Selected in NeXpy" entry is gone; the silx viewer stays. A
+  refusal (NeXpy not found, a Run writing, the file gone) opens a message
+  box.
+- **Metadata during a Run:** while a Run runs or is paused, the Metadata
+  window shows the current scan's frames from the Run's memory, and Plot
+  Metadata works on them. It never opens the file the Run writes. Frames
+  the Run no longer holds show after it stops, and the status line gives
+  the count.
+
+### Fixes
+
+- **An Append keeps the energy its earlier frames were reduced at:** in
+  Int, an Append into an output that already holds frames saves each of
+  them at the energy the output saved for it. Before, after a Live Run
+  grew an energy scan at its first point's energy, an Append listed those
+  frames at their recorded energies, so Reintegrate and the saved-output
+  rings read the wrong energy. Outputs appended by earlier versions keep
+  their saved energies until a Replace.
+- **GI Append on an automatic grid:** a GI Int Append of a grown scan
+  whose 1-D axis the GI grid computes (such as q_oop with automatic
+  ranges) failed with "axis/unit or row shape differs". It now appends on
+  the saved grid and reports any clipping by mode and frame; Overwrite
+  rebuilds the grid.
+- **Reintegrate of a TIFF series with a sidecar incidence motor:** it was
+  refused because the saved angle's rounding differed from the sidecar's
+  value. It now reintegrates.
+- **Exported notebooks on a TIFF series:** an exported Int notebook or
+  marimo file run on a TIFF series no longer fails before reducing; it
+  reads the frame shape from the first image, as a Run does.
+- **Updating an old installer workspace:** the installation guide now
+  explains that a workspace made by the one-line installer before 1.2
+  cannot update past 1.1.4, by Check for Updates or pixi update, and that
+  re-running the installer fixes it.
+
+### Notes
+
+- **One-time RSM regrid:** an RSM map made with a paired calibration
+  (.poni plus .xu.json) regrids once on its first Append after upgrading,
+  because results now record the calibration's content, and then skips
+  as before. The file is rewritten. Maps made with built-in geometry are
+  unaffected. On a real 61-frame scan (GI and polarization off), the
+  rewritten map's axes and intensity were identical to the old one's.
+- **RSM polarization with sample-circle zero offsets:** with polarization
+  on, nonzero sample-circle zero offsets can affect RSM intensity
+  weights. This is unchanged from earlier versions and is left for a
+  later release.
+- **Scripted GI corrections follow the new model:** scripts that use the
+  headless GI correction stack, or Stitch's older GI refraction setting,
+  now get the same film-on-substrate model as Int. Values change near the
+  critical angle; with absorption on, the film factor is per nanometre of
+  effective scattering thickness, so the absolute scale changes; and
+  pixels at or below the sample horizon are left out instead of folded
+  up.
+
 ## 1.2.24 (2026-12-01)
 
 ### Fixes

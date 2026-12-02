@@ -2274,7 +2274,7 @@ class StitchPage(QtWidgets.QWidget):
             needs["experiment"] = ", ".join(filter(None, (needs.get("experiment"),
                                                           f"complete GI corrections ({self._gi_corrections_error})")))
         elif (self._gi["enabled"] and self._gi_corrections_spec is not None
-              and self._gi_corrections_spec.refraction):  # held in 1.2.23 (GI-CORRECTIONS-1222 event 4, B1)
+              and self._gi_corrections_spec.refraction):  # held in 1.2.25 (GI-CORRECTIONS-1222 event 4, B1)
             needs["experiment"] = ", ".join(filter(None, (
                 needs.get("experiment"), "GI corrections without refraction (Stitch applies the intensity "
                                          "corrections; refraction comes in a later release)")))
