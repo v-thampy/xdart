@@ -35,6 +35,7 @@ __all__ = [
     "check_energy_consistency",
     "resolve_acquisition_energy",
     "extend_acquisition_energy",
+    "keep_held_frame_energies",
     "metadata_energy_values",
     # X1 Slice 3a0 (R3-P1): the one headless wavelength vocabulary.
     "WavelengthUnit",
@@ -320,6 +321,38 @@ def extend_acquisition_energy(saved, metadata_energy_eV, calibration_wavelength_
         previous = previous if value is None else value
         extended.append(previous)
     return {**saved, "frame_energies_eV": tuple(extended)}
+
+
+def keep_held_frame_energies(selection, saved, held_labels):
+    """``selection`` (a Run's energy selection over its whole scan) with each frame of ``held_labels`` (frames its
+    output already holds, which the Run does not reduce again) at the energy ``saved`` (that output's saved selection)
+    gives it: the frame's own entry, else the saved representative energy, which a frame a Live Run grew at its first
+    point's energy was reduced at (ENERGY-SCAN-APPEND-HISTORY). Every other frame's entry and the representative fields
+    stay as they are; eV values are copied, never converted. Without per-frame energies in ``selection``, or with a
+    ``saved`` that is not a valid selection, ``selection`` is returned unchanged."""
+    def positive(value):  # as a saved selection records an energy (session.readiness._valid_energy_selection)
+        return type(value) in (int, float) and bool(np.isfinite(value)) and value > 0
+
+    frames = selection.get("frame_energies_eV") if isinstance(selection, dict) else None
+    if not isinstance(frames, (list, tuple)) or not isinstance(saved, dict):
+        return selection
+    labels, energies = saved.get("frame_labels"), saved.get("frame_energies_eV")
+    if labels is None and energies is None:
+        listed = {}
+    elif (isinstance(labels, (list, tuple)) and isinstance(energies, (list, tuple)) and len(labels) == len(energies)
+          and all(type(label) is int for label in labels) and all(positive(energy) for energy in energies)):
+        listed = dict(zip(labels, energies))
+    else:
+        return selection
+    representative = saved.get("energy_eV")
+    if representative is not None and not positive(representative):
+        return selection
+    held = frozenset(held_labels)
+    kept = []
+    for label, energy in zip(selection["frame_labels"], frames, strict=True):
+        value = listed.get(label, representative) if label in held else None
+        kept.append(energy if value is None else float(value))
+    return {**selection, "frame_energies_eV": type(frames)(kept)}
 
 
 def calibration_recorded_energy_eV(record) -> float | None:

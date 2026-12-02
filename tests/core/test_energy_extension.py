@@ -51,3 +51,32 @@ def test_another_calibration_or_a_fitted_offset_is_never_extended():
     saved = _resolved([16000.0] * 3)
     assert extend_acquisition_energy(saved, [16000.0], 1.1e-10) is None
     assert extend_acquisition_energy({**saved, "fitted_energy_offset_eV": 1.0}, [16000.0], WAVELENGTH_M) is None
+
+
+def test_held_frames_keep_the_energy_their_output_saved():
+    """ENERGY-SCAN-APPEND-HISTORY: an Append's held frames take their saved entry, else the saved representative
+    energy (a frame a Live Run grew at its first point's); new frames and the representative fields are unchanged."""
+    from xrd_tools.core.energy import keep_held_frame_energies
+    fresh = {**_resolved([16000.0, 17000.0, 17000.0, 17000.0]), "frame_labels": [1, 2, 3, 4]}
+    common = _resolved([16000.0])  # the Live Run's record: no per-frame map
+    kept = keep_held_frame_energies(fresh, common, (1, 2, 3))
+    assert kept["frame_energies_eV"] == [16000.0, 16000.0, 16000.0, 17000.0]
+    assert {key: value for key, value in kept.items() if key != "frame_energies_eV"} == {
+        key: value for key, value in fresh.items() if key != "frame_energies_eV"}
+    listed = {**_resolved([16000.0, 16100.0, 16200.0]), "frame_labels": [1, 2, 3]}  # label 4 grown, unlisted
+    scan = {**_resolved([16000.0, 16100.0, 16200.0, 16100.0, 16100.0]), "frame_labels": [1, 2, 3, 4, 5]}
+    assert keep_held_frame_energies(scan, listed, (1, 2, 3, 4))["frame_energies_eV"] == [
+        16000.0, 16100.0, 16200.0, 16000.0, 16100.0]
+
+
+@pytest.mark.parametrize("saved", [
+    None, [], {"energy_eV": 0.0}, {"energy_eV": "16000"},
+    {"energy_eV": 16000.0, "frame_labels": [1, 2], "frame_energies_eV": [16000.0]},
+    {"energy_eV": 16000.0, "frame_labels": [1], "frame_energies_eV": [float("nan")]},
+])
+def test_a_saved_selection_it_cannot_trust_leaves_the_binding_as_it_is(saved):
+    from xrd_tools.core.energy import keep_held_frame_energies
+    fresh = {**_resolved([16000.0, 17000.0]), "frame_labels": [1, 2]}
+    assert keep_held_frame_energies(fresh, saved, (1,)) is fresh
+    common = _resolved([16000.0, 16000.0])  # no per-frame energies: nothing to keep
+    assert keep_held_frame_energies(common, _resolved([16000.0]), (1,)) is common
