@@ -419,3 +419,32 @@ def test_rsm_append_recognizes_corrected_output_across_project_spellings(qapp, t
         assert output.stat().st_ino != revision[0], page.run_bar.readinessLabel.full_text()
     finally:
         _close(page, qapp)
+
+
+def test_rsm_live_keeps_the_observed_source_paths_through_a_project_alias(qapp, tmp_path):
+    project = tmp_path / "original"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(project, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform makes no folder symlink here")
+    spec, locator, raw = _project_source(project, real_setup_pair(project))
+    (project / "live").mkdir()
+    page = _page(qapp)
+    try:
+        _intent(page, alias, str(project / locator), alias / spec.name)
+        page.set_field("output_path", str(alias / "live"))
+        disable_preview(page)
+        start_live(page)
+        _ticks(page, qapp)
+        output = project / "live" / "beamline_scan-1_rsm.nexus"
+        wait_until(qapp, lambda: output.is_file() or bool(page._live_watcher._refusals))
+        assert output.is_file(), [refusal.reason for refusal in page._live_watcher._refusals.values()]
+        artifact, science = _stored_projection(output, raw)
+        assert science == (SHAPE, ">i4", 8, 258, ANGLES, sha256((project / "mask.npy").read_bytes()).hexdigest())
+        members = json.loads(artifact.provenance_json)["members"]
+        assert [member["source_relative_path"] for member in members] == [spec.name]
+        _stop_live(qapp, page)
+    finally:
+        _close(page, qapp)

@@ -1968,10 +1968,30 @@ def _prepare_rsm_tool_v2(
 
     require_live()
 
+    def witnessed_path(spelling, admitted, role):
+        # Project containment has already produced the admitted canonical path.
+        # Preserve the witness spelling for exact occurrence and raw-path checks.
+        path, expected = Path(spelling), Path(admitted)
+        try:
+            if path == expected or path.resolve(strict=True) == expected:
+                return spelling
+        except OSError as error:
+            raise LiveHandoffChanged(f"The Live {role} is no longer available") from error
+        raise LiveHandoffChanged(f"The Live {role} differs from the admitted source")
+
     def member_table(source_spec, ordinal):
         try:
+            witness = snapshot_member(live_handoff, ordinal)
+            if witness is not None and witness.source.kind is source_spec.kind:
+                seen = witness.source
+                uri = witnessed_path(seen.uri, source_spec.uri, "source path")
+                options = source_spec.options
+                if source_spec.kind is SourceKind.SPEC:
+                    options = {**options, "image_dir": witnessed_path(
+                        seen.options["image_dir"], options["image_dir"], "image directory")}
+                source_spec = replace(source_spec, uri=uri, options=options)
             return run_metadata_table(MetadataTablePlan(source_spec), cancel_token=cancel_token,
-                **({} if live_handoff is None else {"live_member": snapshot_member(live_handoff, ordinal)}))
+                **({} if witness is None else {"live_member": witness}))
         except PointImagesRequired:
             raise
         except LiveHandoffChanged as error:
