@@ -231,10 +231,10 @@ class FilesystemSourceAdapter:
                     and 0 < direct_count <= self._MOTOR_PREVIEW_LIMIT
                 ):
                     return passive
-                # Deeper recursive data remain outside Run admission.  The
-                # bounded preview may inspect only the already-observed direct
-                # children, provided their exact passive fingerprint still
-                # matches after reconfiguration.
+                # A Run admits every folder level and validates its full
+                # admitted source.  This bounded motor preview inspects only
+                # the already-observed direct children, provided their exact
+                # passive fingerprint still matches after reconfiguration.
                 session.configure(
                     source.root,
                     recursive=False,
@@ -423,7 +423,7 @@ class FilesystemSourceAdapter:
         request: SourceObservationRequest,
         passive: SourceObservation,
     ) -> SourceObservation:
-        """Inspect one bounded TIFF level; deeper data remain unsupported."""
+        """Inspect the bounded shallow TIFF motor preview. Run validates its full admitted source."""
 
         source = request.source
         if type(source) is not DirectorySourceSpec:
