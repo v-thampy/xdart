@@ -1913,9 +1913,13 @@ def test_an_rsm_its_gridding_refuses_is_skipped_and_named_and_the_queue_goes_on(
 
         def gridding(self, **kwargs):
             grids.append(Path(self.request.module.output.target).name)
-            if Path(self.request.module.output.target) == second:
-                return RSMOperationResultV2(self.request, ModuleTerminalResult(
-                    self.request.module, ModuleDisposition.REFUSED, "OUTPUT_EXISTS", "a file appeared at the output"))
+            if Path(self.request.module.output.target) == second:  # as the FAILED row builds its result
+                refused = _Committed()
+                refused.request = self.request
+                refused.terminal = ModuleTerminalResult(self.request.module, ModuleDisposition.REFUSED,
+                                                        "OUTPUT_EXISTS", diagnostic="a file appeared at the output")
+                refused.payload = None
+                return refused
             return committed(self, **kwargs)
         monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
         page.begin_run()
@@ -1929,26 +1933,28 @@ def test_an_rsm_its_gridding_refuses_is_skipped_and_named_and_the_queue_goes_on(
 
 
 def test_a_refusal_every_queued_rsm_shares_still_stops_the_queue(qapp, tmp_path, monkeypatch):
-    """A refusal of what every queued RSM shares (here the calibration, gone while RSM 1 is gridded) would refuse
+    """A refusal of what every queued RSM shares (here the Project folder, gone while RSM 1 is gridded) would refuse
     each later RSM in the same way: the queue stops there and says so, as before."""
     _commit_instead_of_gridding(monkeypatch, _values())
     committed, grids = RSMOperationExecutionV2.run, []
+    project = tmp_path / "project"
+    project.mkdir()
     page = _page(qapp)
     label = page.run_bar.readinessLabel
     try:
-        _synthetic_source(tmp_path, scans=(1, 2, 3))
-        _with_source(page, tmp_path, scans="1,2,3")
+        _synthetic_source(project, scans=(1, 2, 3))
+        _with_source(page, project, scans="1,2,3")
         first = Path(page.build_forms()[0].output_path)
-        calibration = tmp_path / "calibration" / "rsm_canonical.json"
 
         def gridding(self, **kwargs):
             grids.append(Path(self.request.module.output.target).name)
-            calibration.unlink(missing_ok=True)
+            if project.is_dir():  # RSM 1 is being gridded: the Project folder goes away
+                project.rename(tmp_path / "moved")
             return committed(self, **kwargs)
         monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
         page.begin_run()
         _wait(page, qapp, lambda: not page.active() and "refused" in label.full_text())
-        assert label.full_text().startswith("Preview refused (RSM 2 of 3): RSM_GEOMETRY_"), label.full_text()
+        assert label.full_text().startswith("Preview refused (RSM 2 of 3): PROJECT_UNAVAILABLE: "), label.full_text()
         assert grids == [first.name] and page._jobs == []
     finally:
         _close(page, qapp)
