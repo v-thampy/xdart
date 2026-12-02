@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 import time
 
@@ -206,6 +207,41 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
     for text in (mounted_text, projected_text):
         assert "the count covers the selected folder and its immediate subfolders" in text
         assert "a run processes every subfolder level" in text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory permissions")
+def test_recursive_admission_keeps_readable_scans_beside_an_unreadable_child(tmp_path):
+    root = tmp_path / "selected"
+    parent = root / "nested"
+    unreadable = parent / "unreadable"
+    unreadable.mkdir(parents=True)
+    visible = parent / "visible.nxs"
+    _write_stack(visible, 1)
+    _write_stack(unreadable / "invisible.nxs", 1)
+    poni = tmp_path / "cal.poni"
+    write_poni(poni)
+    source = DirectorySourceSpec(root, recursive=True, suffixes=(".nxs",))
+    intent = RunIntent(
+        source_spec=source, poni_file=str(poni), project_root=str(tmp_path),
+        save_path=str(tmp_path / "processed"), output_mode="Overwrite",
+    )
+    request = RequestId(1304)
+    capture = StartCapture(
+        request, 1, RunIntentStore(intent).snapshot(), SourceCapture(request, 1, source)
+    )
+    sessions = []
+    unreadable.chmod(0o000)
+    try:
+        if os.access(unreadable, os.R_OK | os.X_OK):
+            pytest.skip("the current user can list the unreadable child")
+        receipt = prepare_output(capture, cancelled=lambda: False, session_owner=sessions.append)
+        assert receipt.directory_discovered_paths == (visible,)
+        assert receipt.deferred_directory is not None
+        assert tuple(entry.candidates[0].path for entry in receipt.deferred_directory.entries) == (visible,)
+    finally:
+        unreadable.chmod(0o700)
+        for session in sessions:
+            session.close()
 
 
 def test_p1b_b14_status_separates_file_outcomes(
