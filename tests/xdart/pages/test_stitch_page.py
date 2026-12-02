@@ -932,10 +932,12 @@ def test_native_group_queue_skips_unimaged_scan_and_stops_before_next_output(qap
         _wait(page, qapp)
         targets = page._output_targets  # each output checked at its own turn (SKIP-REFUSED-SCANS-1224)
         assert len(targets) == 2, page.run_bar.readinessLabel.full_text()
-        assert len(page._plan_skipped) == 1
+        # scan 3, typed and with no images, is output 3's refusal (his pick, 2026-12-02: "Per-output inventory")
+        assert not page._plan_skipped
+        assert "\n3. scan 3 · Refused: " in page.preview_text.toPlainText()
         assert "No detector images" in page.preview_text.toPlainText()
-        status = page.run_bar.readinessLabel.full_text()  # skips and warnings stay on the status line
-        assert "· 1 scan skipped" in status and status.endswith("(Preview lists them)")
+        status = page.run_bar.readinessLabel.full_text()
+        assert status.startswith("3 outputs · ") and status.endswith("1 refused (Preview lists them)"), status
         # the calibration's PILATUS counter limit, a hint and never the field's value (decision 39)
         assert page._value("threshold") is None and page.build_form().threshold is None
         assert page.threshold_range._high.placeholderText() == "Auto · 1048575 (saturation)"
@@ -944,8 +946,9 @@ def test_native_group_queue_skips_unimaged_scan_and_stops_before_next_output(qap
         _wait(page, qapp, timeout=60)
         # the two outputs, whichever backend (XU-QUEUE: the results list also holds the browser's ".." row)
         assert len(set(page.browser.listed_results()) & set(page._listed)) == 2, page.run_bar.readinessLabel.full_text()
-        status = page.run_bar.readinessLabel.full_text()  # skips and warnings stay on the status line
-        assert "· 1 scan skipped" in status and status.endswith("(Preview lists them)")
+        status = page.run_bar.readinessLabel.full_text()
+        assert re.fullmatch(r"Complete · 2 of 3 outputs · [0-9.]+ s · Refused: scan 3: .*No detector images.*",
+                            status), status
         assert not page._queued_jobs
         grouped = read_analysis_artifact(targets[1])
         assert grouped.native_unit == "2th_deg"
@@ -993,6 +996,88 @@ def _three_outputs(tmp_path, backend="multigeometry"):
     folder = Path(form.output_path).parent
     return page, [resolve_finite_output_target(folder, name, operation_token="stitch-1d")
                   for name in ("first", "second", "third")]
+
+
+def test_a_present_but_incomplete_scan_is_its_outputs_refusal_and_the_others_run(qapp, tmp_path):
+    """Codex's terminal review, finite source plan: scan 2 is in the file but one of its images is missing. Output 2
+    is refused, named; outputs 1 and 3 are stitched. Before, the up-front search refused the whole Run."""
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        (Path(page.build_form().source_selection.image_dir) / "sample_scan2_0000.raw").unlink()
+        _wait(page, qapp)
+        page.run_bar.startButton.click()
+        _wait(page, qapp, timeout=90)
+        label = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and third.is_file() and not second.exists(), label
+        assert f"Refused: {second.name}: " in page.run_bar.readinessLabel.toolTip(), label
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_a_typed_scan_not_in_the_file_is_its_outputs_refusal_and_keeps_the_names_bound(qapp, tmp_path):
+    """Scans 1, 9 and 3, named first, second and third, where the file has no scan 9: output 2 (second) is refused
+    with the reason, and the third name stays on scan 3. Before, the whole Run was refused."""
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        page.set_field("scan", "1,9,3")
+        _wait(page, qapp)
+        page.run_bar.startButton.click()
+        _wait(page, qapp, timeout=90)
+        label = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and third.is_file() and not second.exists(), label
+        tooltip = page.run_bar.readinessLabel.toolTip()
+        assert f"Refused: {second.name}: " in tooltip and "scan 9 is not present" in tooltip, tooltip
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_a_combined_output_with_an_imageless_member_is_refused_whole_at_its_turn(qapp, tmp_path):
+    """Scans 1, [1,2] and 3 where scan 2 has no images: the combined output is refused whole, never stitched from scan
+    1 alone, and names why; outputs 1 and 3 are stitched."""
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        for path in Path(page.build_form().source_selection.image_dir).glob("sample_scan2_*.raw"):
+            path.unlink()
+        page.set_field("scan", "1,[1,2],3")
+        _wait(page, qapp)
+        page.run_bar.startButton.click()
+        _wait(page, qapp, timeout=90)
+        label = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and third.is_file() and not second.exists(), label
+        tooltip = page.run_bar.readinessLabel.toolTip()
+        assert f"Refused: {second.name}: " in tooltip and "No detector images named" in tooltip, tooltip
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_a_scan_that_fills_in_before_its_turn_is_stitched(qapp, tmp_path, monkeypatch):
+    """A growing folder: scan 3's images are missing when the Run plans its outputs and arrive while output 1 is
+    stitched. Output 3 is checked at its own turn, through the per-group resolver, and stitched."""
+    run, kept = StitchOperationExecution.run, {}
+    page, (first, second, third) = _three_outputs(tmp_path)
+    images = Path(page.build_form().source_selection.image_dir)
+    for path in images.glob("sample_scan3_*.raw"):
+        kept[path] = path.read_bytes()
+        path.unlink()
+
+    def stitched(self, **kwargs):
+        result = run(self, **kwargs)
+        for path, data in kept.items():  # output 1 stitched: scan 3's images arrive
+            path.write_bytes(data)
+        return result
+    monkeypatch.setattr(StitchOperationExecution, "run", stitched)
+    try:
+        _wait(page, qapp)
+        page.run_bar.startButton.click()
+        _wait(page, qapp, timeout=90)
+        label = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and second.is_file() and third.is_file(), label
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
 
 
 def test_a_stitch_run_checks_each_output_at_its_turn_and_skips_one_refused(qapp, tmp_path, monkeypatch):

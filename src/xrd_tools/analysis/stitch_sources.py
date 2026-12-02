@@ -89,6 +89,24 @@ class StitchSourceResolution:
     #: each group's planned group (``PlannedStitchGroup``), in step with ``groups``: what a Run's later turn
     #: prepares that output through (``planned_group``, the seam Live uses; SKIP-REFUSED-SCANS-1224)
     planned: tuple = ()
+    #: with ``collect_refusals``: each good group's place among the selection's outputs, in step with ``groups``,
+    #: and each output refused in the search as (place, planned group, reason), in order (the maintainer's
+    #: "Per-output inventory", 2026-12-02)
+    places: tuple = ()
+    refused: tuple = ()
+
+
+def planned_group_label(group) -> str:
+    """A planned group's identity in words (its scans, or its files and entries), for an output refused before it
+    could be given a name."""
+    spec = [member for member in group.members if member.kind is SourceKind.SPEC]
+    if spec and len(spec) == len(group.members):
+        scans = [member.key[:-2] if member.key.endswith(".1") else member.key for member in spec]
+        files = sorted({member.path.name for member in spec})
+        return (("scan " if len(scans) == 1 else "scans ") + ", ".join(scans)
+                + (f" of {', '.join(files)}" if len(files) > 1 else ""))
+    return ", ".join(member.path.name + ("" if member.key in {"", "entry"} else f" ({member.key})")
+                     for member in group.members) or "an empty group"
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,18 +314,25 @@ def planned_member_source(selection, read_image_kwargs, member):
 
 
 def resolve_stitch_sources(selection: StitchSourceSelection, read_image_kwargs, *, cancelled=None,
-                           progress=None, planned_group=None) -> StitchSourceResolution:
+                           progress=None, planned_group=None, collect_refusals=False) -> StitchSourceResolution:
     """Freeze discovery and skips once at Preview; never rediscover during Run.
 
     C-16: ``cancelled()`` is checked before each scan (``SourceSearchCancelled``); ``progress(done, total)`` follows the
-    scans searched; each image folder is listed once for the whole search (``shared_image_listings``)."""
+    scans searched; each image folder is listed once for the whole search (``shared_image_listings``).
+
+    ``collect_refusals`` (a finite Run's inventory, SKIP-REFUSED-SCANS-1224): with several planned groups, a typed
+    group that cannot be lowered whole (a scan not in the file, an unusable scan, a required member with no images) is
+    recorded with its place and reason in ``refused`` instead of raising or shrinking; ``places`` gives each good
+    group's place. All Scans' and Directory's skips stay skips. Live and notebook callers keep the strict default."""
     from xrd_tools.io.image import shared_image_listings
     from xrd_tools.io.spec import spec_capture_scope
     with shared_image_listings(), spec_capture_scope():  # and each SPEC file read once (NEXT-1219-SPEC-OCCURRENCE)
-        return _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group)
+        return _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group,
+                                       collect_refusals)
 
 
-def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group=None):
+def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group=None,
+                            collect_refusals=False):
     if type(selection) is not StitchSourceSelection:
         raise TypeError("exact Stitch source selection required")
     groups, skipped, names, pending, kept = [], [], {}, {}, []
@@ -419,14 +444,36 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
         if type(planned_group) is not PlannedStitchGroup or not planned_group.members:
             raise ValueError("An exact planned group with members is required")
         planned = (planned_group,)
+    if collect_refusals and planned_group is None:
+        planned = tuple(planned)
+    collect = collect_refusals and planned_group is None and len(planned) > 1
+    places, refused = [], []
     for group in planned:
-        group_sources = lower_group(group)
+        typed = not group.every_scan and selection.kind != "Directory"  # All Scans' and Directory's skips stay
+        before = len(skipped)
+        try:
+            group_sources = lower_group(group)
+        except SourceSearchCancelled:
+            raise
+        except (ValueError, LookupError, OSError) as error:
+            if not (collect and typed):
+                raise
+            refused.append((len(places) + len(refused), group, str(error)))
+            continue
+        if collect and typed and not pending and len(group_sources) < len(group.members):
+            # a required member with no images: the whole output is refused, never stitched without it
+            why = "; ".join(f"scan {scan}: {reason}" for _path, scan, reason in skipped[before:])
+            del skipped[before:]
+            refused.append((len(places) + len(refused), group, why or "a required member is unavailable"))
+            continue
         if planned_group is not None and len(group_sources) != len(group.members):
-            if not pending:
-                raise ValueError("An exact planned group member is unavailable")
+            if not pending:  # named with why, as the search's skips say it
+                why = "; ".join(f"scan {scan}: {reason}" for _path, scan, reason in skipped)
+                raise ValueError("An exact planned group member is unavailable" + (f": {why}" if why else ""))
         if group_sources:
             groups.append(group_sources)
             kept.append(group)
+            places.append(len(places) + len(refused))
     step()
     if len(groups) > 4096:
         raise ValueError("Selection exceeds 4096 result groups")
@@ -435,4 +482,4 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
         return StitchSourceResolution((), tuple(skipped), (), tuple(pending.values()))
     return StitchSourceResolution(tuple(group for group in groups if group), tuple(skipped),
                                   tuple(tuple(names[id(spec)] for spec in group) for group in groups if group),
-                                  planned=tuple(kept))
+                                  planned=tuple(kept), places=tuple(places), refused=tuple(refused))

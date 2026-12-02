@@ -256,12 +256,14 @@ def _resolve_rsm_groups(arguments, cancel, _progress):
     from xrd_tools.analysis.stitch_sources import SourceSearchCancelled
     if cancel.is_set():
         raise OperationCancelled("the scan search was stopped")
-    if len(arguments) == 5:
+    if len(arguments) == 5:  # one planned group: Live's handoff, or a finite Run's RSM at its turn
         selection, options, queue, values, handoff = arguments
+        live = isinstance(handoff, LiveScanHandoff)
         try:
-            require_current_handoff(handoff, cancelled=cancel.is_set)
+            if live:
+                require_current_handoff(handoff, cancelled=cancel.is_set)
             groups, _ = rsm_member_groups(selection, **options, cancelled=cancel.is_set,
-                                          planned_group=handoff.group)
+                                          planned_group=handoff.group if live else handoff)
             members, = groups
             (family, output), = queue_output_slots(*queue, groups, cancel=cancel)
             return RSMToolFormV2(members=members, output_path=output, output_family=family, **values)
@@ -269,8 +271,9 @@ def _resolve_rsm_groups(arguments, cancel, _progress):
             raise OperationCancelled("the Live scan search was stopped") from error
     selection, options, _queue = arguments
     try:  # C-16: Stop is checked between scans, and the scans searched are counted
-        groups, skipped = rsm_member_groups(selection, **options, cancelled=cancel.is_set,
-                                            progress=lambda done, total: _progress(_SEARCHING, done, total))
+        groups, skipped, places, refused = rsm_member_groups(
+            selection, **options, cancelled=cancel.is_set, collect_refusals=True,
+            progress=lambda done, total: _progress(_SEARCHING, done, total))
         ubs = _source_ubs(groups, cancel)
     except PointImagesRequired as error:
         if cancel.is_set():
@@ -278,10 +281,26 @@ def _resolve_rsm_groups(arguments, cancel, _progress):
         return _PendingGroupings(error.pending)  # every grouped scan, asked about together (C-13)
     except SourceSearchCancelled as error:
         raise OperationCancelled(str(error)) from error
-    return groups, skipped, ubs
+    return groups, skipped, ubs, places, refused
 
 
 _SEARCHING = "Finding the source's scans"
+
+
+class _RefusedRSM:
+    """An RSM the scan search could not lower whole (SKIP-REFUSED-SCANS-1224): its planned group, why, and its output's
+    name. At its turn it gets one more try through the one-group branch, the seam Live uses; still refused, it is
+    named and skipped."""
+
+    def __init__(self, planned, reason, name):
+        self.planned, self.reason, self.name = planned, reason, name
+
+
+class _QueueTurn:
+    """A finite queue's one-group search for a refused RSM at its turn (the resolver's action)."""
+
+    def __init__(self, job):
+        self.job = job
 
 
 class _PendingGroupings(tuple):
@@ -452,6 +471,7 @@ class RSMPage(QtWidgets.QWidget):
         self._job_refusals = []  # (output name, "CODE: reason") of each RSM refused and skipped
         self._job_ub_refusals = {}  # id(form) of each RSM a queue skips for want of a UB: the warning naming it
         self._search_target = None  # (Project, Save Path folder) as a queued Run's scan search began
+        self._job_turn = None  # the refused RSM whose own search runs at its turn
         self._form_revision = 0
         self._grouping_question = None
         self._active_revision = None
@@ -1411,15 +1431,16 @@ class RSMPage(QtWidgets.QWidget):
         from xdart.gui.tools.rsm_values import rsm_member_groups
         key = self._group_key()
         selection, options, _queue = self._resolution_request(outputs=False)
-        groups, skipped = rsm_member_groups(selection, **options)
-        self._found(key, groups, skipped, _source_ubs(groups))
+        groups, skipped, places, refused = rsm_member_groups(selection, **options, collect_refusals=True)
+        self._found(key, groups, skipped, _source_ubs(groups), places, refused)
         return groups, skipped
 
-    def _found(self, key, groups, skipped, ubs=()):
+    def _found(self, key, groups, skipped, ubs=(), places=(), refused=()):
         """Member groups found for ``key``: kept for ``build_form`` with the members' own UBs (the Source header's
-        warning, and the RSMs a queue skips for want of one); the suggested output follows them."""
+        warning, and the RSMs a queue skips for want of one), each good group's place among the outputs, and the
+        groups the search refused as (place, planned group, reason); the suggested output follows them."""
         key = self._follow_member_shape(key, groups)
-        self._groups = (key, tuple(groups), tuple(skipped), tuple(ubs))
+        self._groups = (key, tuple(groups), tuple(skipped), tuple(ubs), tuple(places), tuple(refused))
         self._render_ub()
         if self._apply_suggestion():
             self._edited()
@@ -1687,7 +1708,7 @@ class RSMPage(QtWidgets.QWidget):
         found = self._groups
         if found is None or found[0] != self._group_key():
             raise ValueError("the Source's scans are not found yet (Preview finds them)")
-        _key, groups, skipped, _ubs = found
+        _key, groups, skipped, _ubs, _places, _refused = found
         if not groups:
             reason = ""
             if skipped:  # the first skip's file, scan and why (Stitch's skips)
@@ -1817,7 +1838,7 @@ class RSMPage(QtWidgets.QWidget):
         records its family and has its own Append check; two RSMs naming one slot are refused (ValueError)."""
         project = self._form_project()
         groups = self._groups_members()
-        if len(groups) == 1:
+        if len(groups) == 1 and not self._refused_groups():  # one RSM; with a refused one beside it, a queue's slots
             return (self.build_form(),)
         folder = self._inside(project, str(self._value("output_path")).strip(), "Save Path")
         forms, slots = [], {}
@@ -2562,6 +2583,11 @@ class RSMPage(QtWidgets.QWidget):
                 self._resolving = None
                 self._live_resolved(action, update.terminal)
             return
+        if isinstance(action, _QueueTurn):
+            if update is not None and update.terminal is not None:
+                self._resolving = None
+                self._turn_resolved(action.job, update.terminal, key)
+            return
         if update is not None and update.terminal is None and update.progress is not None and action is not None:
             # C-16: the search says how far it has got (a SPEC file of many scans on a slow share takes a while)
             self._status(f"{_SEARCHING}… {update.progress.completed} of {update.progress.total}")
@@ -2603,11 +2629,11 @@ class RSMPage(QtWidgets.QWidget):
                     self._notice("Multiple images per point: grouping was not confirmed; scan unprocessed")
                 return
             self.point_images.finish_run()
-            groups, skipped, ubs = terminal.payload
+            groups, skipped, ubs, places, refused = terminal.payload
             if key != self._group_key():
                 self._notice("The scans were found, but the Source changed: Preview again")
                 return
-            self._found(key, groups, skipped, ubs)
+            self._found(key, groups, skipped, ubs, places, refused)
             self._continue(action)
         else:
             self.point_images.finish_run()
@@ -2622,21 +2648,24 @@ class RSMPage(QtWidgets.QWidget):
         if missing and self._ub_blocks():
             self._notice(no_ub_warning(missing))
             return
+        refused = self._refused_groups()
         try:
             problem = self._calibration_feedback()
             if problem:
                 raise ValueError(problem)
-            forms = tuple(self._with_calibration_expectations(form) for form in self.build_forms())
+            forms = tuple(self._with_calibration_expectations(form)
+                          for form in (self.build_forms() if not refused or self._groups[1] else ()))
+            jobs = self._refused_jobs(refused, forms)
         except (TypeError, ValueError, OverflowError) as error:
             self._notice(f"Invalid RSM request: {error}")
             return
-        if len(forms) > 1:
+        if len(jobs) > 1:
             if action == "run" and self._search_target is not None and self._search_target != self._queue_target(
                     self._form_project()):  # the Save Path moved while the scans were found: the forms are stale
                 self._notice("The output changed while the scans were found: Run again")
                 return
             self._clear_jobs()
-            self._jobs, self._job_action, self._job_total = list(forms), action, len(forms)
+            self._jobs, self._job_action, self._job_total = jobs, action, len(jobs)
             lacking = self._ub_missing_by_rsm()
             self._job_ub_refusals = {id(form): no_ub_warning(members)
                                      for form, members in zip(forms, lacking) if members}
@@ -2648,12 +2677,78 @@ class RSMPage(QtWidgets.QWidget):
         else:
             self._begin_preflight(run=action == "run", form=form)
 
+    def _refused_groups(self):
+        """The groups the search for the Source as it stands refused, as (place, planned group, reason)."""
+        found = self._groups
+        return found[5] if found is not None and found[0] == self._group_key() else ()
+
+    def _refused_jobs(self, refused, forms):
+        """Every intended RSM in its place: the forms of the groups found whole, and a ``_RefusedRSM`` for each group
+        the search refused, named for the slot it would write (its planned scans name it, as the slot policy does)."""
+        if not refused:
+            return list(forms)
+        from xrd_tools.core.scan import SourceKind
+        project = self._form_project()
+        folder = self._inside(project, str(self._value("output_path")).strip(), "Save Path")
+        places = self._groups[4] or tuple(range(len(forms)))
+        jobs = list(zip(places, forms, strict=True))
+        for place, planned, reason in refused:
+            pairs = tuple((member.path, member.key if member.kind is SourceKind.SPEC else None)
+                          for member in planned.members)
+            (_family, output), = queue_output_slots(project, folder, (pairs,))
+            jobs.append((place, _RefusedRSM(planned, reason, output.name)))
+        return [job for _place, job in sorted(jobs, key=lambda item: item[0])]
+
+    def _retry_refused(self, job):
+        """The refused RSM at its turn: its planned group searched again on the shared worker, through the one-group
+        branch Live uses (a scan may have filled in since); False when that search cannot start."""
+        try:
+            selection, options, queue = self._resolution_request()
+            values = self._form_values(self._form_project())
+        except (TypeError, ValueError, OverflowError):
+            return False
+        identity = self._resolver.begin((selection, options, queue, values, job.planned))
+        if identity is None:
+            return False
+        self._resolving = (identity, _QueueTurn(job), self._group_key())
+        self._status(f"Finding the scans of RSM {self._job_position()}…")
+        self._timer.start()
+        return True
+
+    def _turn_resolved(self, job, terminal, key):
+        """A refused RSM's own search at its turn returned: its form is prepared (and gridded) as any other; still
+        refused, it is named and skipped and the queue goes on."""
+        if self._job_turn is not job:  # Stop, or the queue retired meanwhile
+            return
+        if key != self._group_key():
+            self._clear_jobs()
+            self._notice("The Source changed while the queue ran: Run again")
+            return
+        if terminal.status is OperationTerminalStatus.RETURNED and terminal.payload is not None:
+            self._job_turn, self._job_form = None, terminal.payload
+            self._begin_preflight(run=self._job_action == "run", form=self._job_form)
+            if not self._owner.busy:
+                self._clear_jobs()
+            return
+        self._record_job_problem("Refused", terminal.failure_message or job.reason, name=job.name)
+        self._job_turn = None
+        self._next_job()
+
     def _next_job(self):
         """The queue's next RSM: prepared (Preview), or prepared and gridded (Run). An RSM whose member records no
-        UB an HKL map needs is skipped and named without a preflight. At the end, Preview shows every RSM's lines and
-        Run counts the saved RSMs and names each one refused or failed (the run bar's tooltip lists them all)."""
+        UB an HKL map needs is skipped and named without a preflight; one the search refused gets its own search at
+        its turn (``_retry_refused``). At the end, Preview shows every RSM's lines and Run counts the saved RSMs and
+        names each one refused or failed (the run bar's tooltip lists them all)."""
         while self._jobs:
-            self._job_form = self._jobs.pop(0)
+            job = self._jobs.pop(0)
+            if type(job) is _RefusedRSM:
+                self._job_form, self._job_turn = None, job
+                if self._retry_refused(job):
+                    return
+                self._record_job_problem("Refused", job.reason, name=job.name)
+                self._job_turn = None
+                continue
+            self._job_form = job
             reason = self._job_ub_refusals.get(id(self._job_form))
             if reason is None:
                 break
@@ -2676,7 +2771,7 @@ class RSMPage(QtWidgets.QWidget):
     def _finish_jobs(self):
         """The queue's end: Preview shows every RSM's lines; Run says how many RSMs were saved and names each one
         refused or failed, the whole list in the run bar's tooltip."""
-        done = self._job_form is not None
+        done = self._job_total > 0
         total, skipped, last_form = self._job_total, self._job_skipped, self._job_form
         action, lines, warned = self._job_action, self._job_lines, len(self._job_warnings)
         failures, refusals = tuple(self._job_failures), tuple(self._job_refusals)
@@ -2715,14 +2810,14 @@ class RSMPage(QtWidgets.QWidget):
 
     def _job_position(self):
         """This RSM's place in the queue ("2 of 3"), or "" outside one."""
-        if self._job_form is None:
+        if self._job_form is None and self._job_turn is None:
             return ""
         return f"{self._job_total - len(self._jobs)} of {self._job_total}"
 
     def _clear_jobs(self):
         self._jobs, self._job_action, self._job_form = [], None, None
         self._job_total, self._job_failures, self._job_lines, self._job_skipped, self._job_warnings = 0, [], [], 0, {}
-        self._job_refusals, self._job_ub_refusals = [], {}
+        self._job_refusals, self._job_ub_refusals, self._job_turn = [], {}, None
 
     def _begin_preflight(self, *, run, form=None):
         if self._owner.busy:  # a running result keeps its form

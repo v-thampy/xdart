@@ -15,7 +15,7 @@ from xrd_tools.analysis.stitch_operation import (
     StitchGeometryInput, StitchGeometryKind, StitchOperationPlan, XuStitchOperationPlan,
     capture_stitch_geometry, prepare_stitch_operation, stitch_output_current,
 )
-from xrd_tools.analysis.stitch_sources import resolve_stitch_sources
+from xrd_tools.analysis.stitch_sources import planned_group_label, resolve_stitch_sources
 from xrd_tools.analysis.xu_stitch_calibration import (
     XuStitchCalibrationInput, capture_xu_stitch_calibration,
 )
@@ -251,6 +251,10 @@ class StitchPlannedOutput:
     group: object
     family: str
     automatic_family: bool
+    #: why the source search could not lower this output whole ("" when it did); it is checked again at its turn,
+    #: or, with no family it could be given, refused there by ``label``, its scans (SKIP-REFUSED-SCANS-1224)
+    refusal: str = ""
+    label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,21 +289,80 @@ def plan_native_stitch_outputs(form, project, *, resolution=None, cancelled=None
     _check_native_paths(form, project)
     if resolution is None:
         resolution = resolve_stitch_sources(form.source_selection, _read_options(form), cancelled=cancelled,
-                                            progress=progress)
+                                            progress=progress, collect_refusals=True)
     if resolution.pending:
         from xrd_tools.sources.point_images import PointImagesRequired
         raise PointImagesRequired(resolution.pending[0])
-    if not resolution.groups:
-        return StitchOutputPlan((), resolution.skipped)
     if len(resolution.planned) != len(resolution.groups):
         raise ValueError("the source search did not keep each output's planned group")
-    families, automatic = _families(form, resolution, project)
+    # every intended output in its place: the good groups, and those the search refused (the maintainer's
+    # "Per-output inventory": each keeps its number, its required scans and its name)
+    places = resolution.places or tuple(range(len(resolution.groups)))
+    entries = sorted([(place, group, names, "") for place, group, names in zip(
+        places, resolution.planned, resolution.names, strict=True)]
+        + [(place, group, None, reason) for place, group, reason in resolution.refused], key=lambda entry: entry[0])
+    if not entries:
+        return StitchOutputPlan((), resolution.skipped)
+    families, automatic = _entry_families(form, entries, resolution.skipped, project)
     capture_native_stitch_plan(form, project, form.gi)  # the shared calibration, checked once before any output
-    total = len(families)
+    total = len(entries)
     return StitchOutputPlan(tuple(
-        StitchPlannedOutput(index, total, group, family, is_automatic)
-        for index, (group, family, is_automatic) in enumerate(
-            zip(resolution.planned, families, automatic, strict=True))), resolution.skipped)
+        StitchPlannedOutput(index, total, group, family, is_automatic, refusal=reason,
+                            label=planned_group_label(group))
+        for index, ((_place, group, _names, reason), family, is_automatic) in enumerate(
+            zip(entries, families, automatic, strict=True))), resolution.skipped)
+
+
+def _planned_combined(group):
+    """A planned group of more than one source (several scans, or several files): one output combining them."""
+    return len({(str(member.path.resolve()), member.key if member.kind.name == "SPEC" else None)
+                for member in group.members}) > 1
+
+
+def _entry_families(form, entries, skipped, project):
+    """Each intended output's family, bound to its place before any is prepared: an explicit name by its place among
+    the outputs (refused ones included, so a refused output never shifts the names after it), an automatic one from
+    its lowered group, and "" for a refused output with no name it can be given yet. Collisions are checked over every
+    named output before the first write. A naming refusal concerns every output and stops the Run, as before."""
+    from .stitch_values import StitchToolPreflightRefused
+
+    def refused(code, message):
+        if skipped:
+            message += ". Skipped scans: " + "; ".join(f"{Path(path).relative_to(project)} · scan {scan}: {reason}"
+                                                        for path, scan, reason in skipped)
+        return StitchToolPreflightRefused(code, message)
+
+    explicit = list(form.output_families or ("",) * len(entries))
+    if len(explicit) != len(entries):
+        raise refused("OUTPUT_FAMILY_COUNT_MISMATCH",
+            "Enter one result name per output, separated by ; (blank names are automatic)")
+    if form.output_family:
+        combined = [i for i, (_place, group, _names, _reason) in enumerate(entries) if _planned_combined(group)]
+        if len(entries) == 1:
+            explicit[0] = form.output_family
+        elif len(combined) == 1:
+            explicit[combined[0]] = form.output_family
+        else:
+            raise refused("OUTPUT_FAMILY_COUNT_MISMATCH",
+                "For multiple outputs, enter result names in output order separated by ;")
+    families, seen = [], set()
+    for index, ((_place, group, names, _reason), name) in enumerate(zip(entries, explicit), 1):
+        if not name and names is not None:  # as Int names a result: the scan's name, _gi for grazing incidence
+            name = _automatic_family(form, names)
+            if _planned_combined(group) and not is_artifact_family(name):
+                raise refused("OUTPUT_FAMILY_REQUIRED",
+                    f"Output {index} combines sources and its automatic name {name!r} is not a "
+                    "result name of at most 80 characters; enter one under Advanced · Result names")
+        if name:
+            if not is_artifact_family(name):
+                raise refused("OUTPUT_FAMILY_INVALID",
+                    f"Output {index} name {name!r} is invalid; choose a readable name of at most 80 characters")
+            if name.casefold() in seen:
+                raise refused("OUTPUT_FAMILY_COLLISION",
+                    f"Multiple outputs use {name!r}; choose distinct result names")
+            seen.add(name.casefold())
+        families.append(name)
+    return tuple(families), tuple(not name for name in explicit)
 
 
 def _plan_key(gi):
@@ -321,6 +384,18 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
     cancelled = None if cancel_token is None else cancel_token.is_set
     if planned_output is not None and (live_handoff is not None or type(planned_output) is not StitchPlannedOutput):
         raise TypeError("a planned Stitch output is prepared alone, outside Live")
+    if planned_output is not None and not planned_output.family:  # refused in the search before it had a name
+        raise StitchToolPreflightRefused("OUTPUT_NAME_UNAVAILABLE",
+                                         planned_output.refusal or "this output could not be named")
+    if planned_output is not None:  # a typed scan the search did not find is checked again: a SPEC file may grow
+        from .stitch_sources import _spec_key, list_spec_scans
+        absent = [token for token, present in planned_output.group.spec_searches if not present]
+        if absent:
+            path = planned_output.group.paths[0]
+            keys = set(list_spec_scans(path))
+            missing = [token for token in absent if _spec_key(token) not in keys]
+            if missing:
+                raise StitchToolPreflightRefused("SOURCE_GROUP_REFUSED", f"{path.name}: scan {missing[0]} is not present")
     try:
         require_current_handoff(live_handoff, cancelled=cancelled)
     except LiveHandoffChanged as error:
@@ -337,6 +412,8 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
     except InterruptedError:
         raise
     except (OSError, ValueError, LookupError) as error:
+        if planned_output is not None:  # this output's own group cannot be lowered whole at its turn: refused
+            raise StitchToolPreflightRefused("SOURCE_GROUP_REFUSED", str(error)) from error
         if live_handoff is None:
             raise
         raise StitchToolPreflightRefused("LIVE_HANDOFF_CHANGED", str(error)) from error

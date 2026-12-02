@@ -333,7 +333,8 @@ def _source_admission_job(request, _cancel, _progress):
     """The existing strict source binding, without image pixels, off the GUI thread."""
     from xrd_tools.analysis.stitch_sources import resolve_stitch_sources
     selection, options, _states = request
-    return resolve_stitch_sources(selection, dict(options))
+    # the Run's inventory: a typed group that cannot be lowered whole is recorded, not raised (SKIP-REFUSED-SCANS-1224)
+    return resolve_stitch_sources(selection, dict(options), collect_refusals=True)
 
 
 def _plan_stitch_job(request, cancel, progress):
@@ -2292,6 +2293,10 @@ class StitchPage(QtWidgets.QWidget):
                 if resolution is not None and resolution.skipped:
                     path, scan, reason = resolution.skipped[0]
                     source_problem = f"{Path(path).name} · scan {scan}: {reason}"
+                elif resolution is not None and resolution.refused:  # its output is refused at its turn; Run runs
+                    from xrd_tools.analysis.stitch_sources import planned_group_label
+                    _place, group, reason = resolution.refused[0]
+                    source_problem = f"{planned_group_label(group)}: {reason}"
         refused = next((f"{self._fields[key].label}: {self._rows[key].refusal()}" for key in _INTEGER_FIELDS
                         if key in self._rows and self._rows[key].refusal()), "")
         self.controls.source_card.set_status_text(text if sources else "")
@@ -2973,6 +2978,8 @@ class StitchPage(QtWidgets.QWidget):
     def _output_name(self, output):
         """An output's file name, as its request will name it (its family's stable slot in the Save Path's folder)."""
         from xrd_tools.io.output_path import resolve_finite_output_target
+        if not output.family:
+            return output.label
         try:
             return resolve_finite_output_target(Path(self._job_form.output_path).parent, output.family,
                                                 operation_token=f"stitch-{self._job_form.mode}").name
@@ -3004,6 +3011,9 @@ class StitchPage(QtWidgets.QWidget):
             return
         output = self._queued_jobs.pop(0)
         self._job_output = output
+        if not output.family:  # refused in the search before it could be named: refused at its turn, by its scans
+            self._record_output_problem("Refused", output.refusal, name=output.label)
+            return
         self._prepared_notes = self._queue_notes()
         if not self._start(f"Checking · {self._mode} · {output.index + 1}/{self._job_total}{self._skip_note()}"
                            f"{self._prepared_notes}",

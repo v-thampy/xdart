@@ -2067,6 +2067,56 @@ def test_an_rsm_that_cannot_start_stops_the_queue_cleanly(qapp, tmp_path, monkey
         _close(page, qapp)
 
 
+def test_a_combined_rsm_with_a_member_gone_is_refused_whole_and_the_next_is_gridded(qapp, tmp_path, monkeypatch):
+    """Codex's terminal review: [1-2],3 where scan 2's images are gone by the Run. The combined RSM is refused whole,
+    named, never gridded from scan 1 alone; RSM 3 is gridded. Before, a scan-1-only map was saved as "Saved 2 of 2"."""
+    grids = _counting_grids(monkeypatch)
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="[1-2],3")
+        combined, third = (Path(form.output_path) for form in page.build_forms())
+        for path in (tmp_path / "source" / "images").glob("RSM_synth_scan2_*.tif"):
+            path.unlink()
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        assert grids == [third.name], label.full_text()
+        assert label.full_text().startswith(f"Saved 1 of 2 RSMs · Refused: {combined.name}: "), label.full_text()
+        assert "No detector images" in label.full_text()
+    finally:
+        _close(page, qapp)
+
+
+def test_an_rsm_whose_scan_fills_in_before_its_turn_is_gridded(qapp, tmp_path, monkeypatch):
+    """A growing folder: scan 3's images are missing when the scans are found and arrive while RSM 1 is gridded. RSM 3
+    gets its own try at its turn, through the per-group resolver Live uses, and is gridded."""
+    _commit_instead_of_gridding(monkeypatch, _values())
+    committed, grids, kept = RSMOperationExecutionV2.run, [], {}
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+        for path in (tmp_path / "source" / "images").glob("RSM_synth_scan3_*.tif"):
+            kept[path] = path.read_bytes()
+            path.unlink()
+
+        def gridding(self, **kwargs):
+            grids.append(Path(self.request.module.output.target).name)
+            for path, data in kept.items():  # RSM 1 is being gridded: scan 3's images arrive
+                path.write_bytes(data)
+            return committed(self, **kwargs)
+        monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        assert grids == [first.name, second.name, third.name], label.full_text()
+        assert label.full_text() == "Saved 3 of 3 RSMs", label.full_text()
+    finally:
+        _close(page, qapp)
+
+
 def test_a_queued_preview_lists_a_refused_rsm_and_goes_on(qapp, tmp_path, monkeypatch):
     """Preview has no early check (each RSM's own preflight checks its output): a refused RSM is listed under its own
     heading with its reason, the RSMs after it are still prepared and listed, and the status counts it. Nothing is

@@ -372,6 +372,7 @@ def rsm_member_groups(
     cancelled=None,
     progress=None,
     planned_group=None,
+    collect_refusals=False,
 ):
     """Stitch's source selection, resolved by Stitch's own owner (``resolve_stitch_sources``: discovery, the
     Selection syntax, Directory mode and its skips), as RSM member groups: one RSM per group, each SPEC scan one
@@ -379,59 +380,82 @@ def rsm_member_groups(
     three scans, ``42,43`` two). Returns (groups, skipped). A raw NeXus stack is a member too (stage 2b C5c:
     ``RSMNexusMemberForm``, its path, kind and entry), in an explicit selection and in Directory mode; any other
     kind is refused, or skipped in Directory mode. C-16: ``cancelled`` and ``progress`` reach the scan search, and the
-    whole call lists each image folder once."""
+    whole call lists each image folder once. ``collect_refusals`` (a finite Run's inventory, SKIP-REFUSED-SCANS-1224):
+    returns (groups, skipped, places, refused), where a typed group that cannot be lowered or converted whole is
+    recorded as (place, planned group, reason) instead of raising or shrinking."""
     from xrd_tools.io.image import shared_image_listings
     with shared_image_listings():
         return _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw_header_skip,
-                                  motor_selectors, cancelled, progress, planned_group)
+                                  motor_selectors, cancelled, progress, planned_group, collect_refusals)
 
 
 def _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw_header_skip, motor_selectors,
-                       cancelled, progress, planned_group):
+                       cancelled, progress, planned_group, collect_refusals=False):
     from xrd_tools.analysis.stitch_sources import SourceSearchCancelled, StitchSourceSelection, resolve_stitch_sources
     if type(selection) is not StitchSourceSelection:
         raise TypeError("RSM members come from an exact Stitch source selection")
     read_image_kwargs = {"detector_shape": tuple(detector_shape), "raw_dtype": np.dtype(raw_dtype).str,
                          "raw_header_skip": int(raw_header_skip), "threshold": None, "rotation": 0}
     resolution = resolve_stitch_sources(selection, read_image_kwargs, cancelled=cancelled, progress=progress,
-                                        planned_group=planned_group)
+                                        planned_group=planned_group, collect_refusals=collect_refusals)
     if resolution.pending:
         raise PointImagesRequired(resolution.pending[0], resolution.pending)  # every one, for one question (C-13)
-    groups, skipped = [], list(resolution.skipped)
-    for group in resolution.groups:
-        members = []
-        for spec in group:
-            if cancelled is not None and cancelled():
-                raise SourceSearchCancelled("the scan search was stopped")
-            if spec.kind in {SourceKind.NEXUS_STACK, SourceKind.EIGER_MASTER}:  # a raw NeXus stack (C5c)
-                entry = spec.entry or "entry"
-                members.append(RSMNexusMemberForm(Path(spec.uri), spec.kind, entry,
-                                                  frame_selector, _container_frame_shape(
-                                                      (Path(spec.uri),), entry, detector_shape, read_image_kwargs),
-                                                  motor_selectors, point_images=spec.options.get("point_images")))
-                continue
-            if spec.kind is not SourceKind.SPEC:
-                reason = "RSM reads SPEC scans and raw NeXus stacks"
-                if selection.kind == "Directory":
-                    skipped.append((str(spec.uri), str(spec.entry or ""), reason))
-                    continue
-                raise RSMToolPreflightRefused("SOURCE_KIND_UNSUPPORTED", f"{Path(spec.uri).name}: {reason}")
-            from xrd_tools.sources.spec import find_spec_image_files, spec_image_stem
-            path, key = Path(spec.uri), spec.options["scan"]
-            stem = spec.options.get("image_stem")
-            files = find_spec_image_files(spec.options["image_dir"], path.stem, key, stem)
-            if not stem:
-                stem = (spec_image_stem(files[0], path.stem, key) if files
-                        else f"{path.stem}_scan{key.split('.')[0]}_")
-            shape = _container_frame_shape(files, spec.options.get("nexus_entry") or None, detector_shape,
-                                           read_image_kwargs)
-            members.append(RSMScanMemberForm(path, key, spec.options["image_dir"], stem, frame_selector,
-                                             shape, raw_dtype, raw_header_skip,
-                                             motor_selectors, point_images=spec.options.get("point_images"),
-                                             nexus_entry=spec.options.get("nexus_entry", "")))
+    groups, skipped, places, refused = [], list(resolution.skipped), [], list(resolution.refused)
+    count = len(resolution.groups)  # each group's place and planned group, when the search kept them in step
+    places_in_step = resolution.places if len(resolution.places) == count else tuple(range(count))
+    planned_in_step = resolution.planned if len(resolution.planned) == count else (None,) * count
+    for place, planned, group in zip(places_in_step, planned_in_step, resolution.groups, strict=True):
+        try:
+            members = _rsm_group_members(group, selection, frame_selector, detector_shape, raw_dtype,
+                                         raw_header_skip, motor_selectors, read_image_kwargs, cancelled, skipped)
+        except RSMToolPreflightRefused as error:  # a group's own source kind: its output is refused at its turn
+            if not (resolution.places and planned is not None):
+                raise
+            refused.append((place, planned, str(error)))
+            continue
         if members:
             groups.append(tuple(members))
+            places.append(place)
+    if collect_refusals:
+        return tuple(groups), tuple(skipped), tuple(places), tuple(sorted(refused, key=lambda item: item[0]))
     return tuple(groups), tuple(skipped)
+
+
+def _rsm_group_members(group, selection, frame_selector, detector_shape, raw_dtype, raw_header_skip,
+                       motor_selectors, read_image_kwargs, cancelled, skipped):
+    """One resolved group's RSM member forms (a SPEC scan, or a raw NeXus stack)."""
+    from xrd_tools.analysis.stitch_sources import SourceSearchCancelled
+    members = []
+    for spec in group:
+        if cancelled is not None and cancelled():
+            raise SourceSearchCancelled("the scan search was stopped")
+        if spec.kind in {SourceKind.NEXUS_STACK, SourceKind.EIGER_MASTER}:  # a raw NeXus stack (C5c)
+            entry = spec.entry or "entry"
+            members.append(RSMNexusMemberForm(Path(spec.uri), spec.kind, entry,
+                                              frame_selector, _container_frame_shape(
+                                                  (Path(spec.uri),), entry, detector_shape, read_image_kwargs),
+                                              motor_selectors, point_images=spec.options.get("point_images")))
+            continue
+        if spec.kind is not SourceKind.SPEC:
+            reason = "RSM reads SPEC scans and raw NeXus stacks"
+            if selection.kind == "Directory":
+                skipped.append((str(spec.uri), str(spec.entry or ""), reason))
+                continue
+            raise RSMToolPreflightRefused("SOURCE_KIND_UNSUPPORTED", f"{Path(spec.uri).name}: {reason}")
+        from xrd_tools.sources.spec import find_spec_image_files, spec_image_stem
+        path, key = Path(spec.uri), spec.options["scan"]
+        stem = spec.options.get("image_stem")
+        files = find_spec_image_files(spec.options["image_dir"], path.stem, key, stem)
+        if not stem:
+            stem = (spec_image_stem(files[0], path.stem, key) if files
+                    else f"{path.stem}_scan{key.split('.')[0]}_")
+        shape = _container_frame_shape(files, spec.options.get("nexus_entry") or None, detector_shape,
+                                       read_image_kwargs)
+        members.append(RSMScanMemberForm(path, key, spec.options["image_dir"], stem, frame_selector,
+                                         shape, raw_dtype, raw_header_skip,
+                                         motor_selectors, point_images=spec.options.get("point_images"),
+                                         nexus_entry=spec.options.get("nexus_entry", "")))
+    return members
 
 
 def _container_frame_shape(files, entry, detector_shape, read_image_kwargs) -> tuple[int, int]:
