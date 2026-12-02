@@ -794,6 +794,7 @@ class DynamicOutputAdapter:
         self._pending_preflights: list[Any] = []
         self._pending_nexus: list[NexusSink] = []
         self._pending_xye: list[TransactionalXYESink] = []
+        self._activation_cleanup_failed = False
         self._science_identity: str | None = None
         self._current: dict[str, Any] | None = None
         self._command_lock = RLock()
@@ -838,9 +839,8 @@ class DynamicOutputAdapter:
             self._discard_identity(self._pending_xye, xye)
 
     def construction_settled(self) -> bool:
-        """No writer, transaction or Append preflight that a construction left: :meth:`activate` settles them when it
-        refuses, and one it could not settle stays here. A refused output's scan is skipped only when this holds (C5)."""
-        return not (self._pending_preflights or self._pending_nexus or self._pending_xye)
+        """Whether a refused activation settled its session, display and pending output custody."""
+        return not (self._activation_cleanup_failed or self._pending_preflights or self._pending_nexus or self._pending_xye)
 
     def _settle_construction_custody(self) -> None:
         primary: BaseException | None = None
@@ -1814,13 +1814,15 @@ class DynamicOutputAdapter:
                         }:
                             terminal = state
                 if coordinated:
-                    display_state.release_light_1d(
-                        display_owner, reason="construction",
-                        terminal=terminal,
+                    released = display_state.release_light_1d(
+                        display_owner, reason="construction", terminal=terminal,
                     )
+                    if not released:
+                        self._activation_cleanup_failed = True
             except BaseException as error:
                 cleanup = cleanup or error
             if cleanup is not None:
+                self._activation_cleanup_failed = True
                 raise primary from cleanup
             raise
 

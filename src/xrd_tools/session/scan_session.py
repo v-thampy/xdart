@@ -632,6 +632,7 @@ class ScanSession:
         self._dynamic_stop_requested = False
         self._dynamic_frozen_result: ReductionResult | None = None
         self._dynamic_primary_error: BaseException | None = None
+        self._dynamic_flush_error: BaseException | None = None
         self._dynamic_finish_seal = None
         self._dynamic_epoch_seal = None
         self._dynamic_epoch_anchor = None
@@ -1538,7 +1539,11 @@ class ScanSession:
                     self._dynamic_nexus_sink is not None
                     and self._dynamic_nexus_sink.finalization_started
                 ):
-                    self._event_sink.flush(force=True)
+                    try:
+                        self._event_sink.flush(force=True)
+                    except BaseException as error:
+                        self._dynamic_flush_error = error
+                        raise
                 if _cancel_requested(self._session.cancel_token) and (self._dynamic_nexus_sink is None or self._dynamic_nexus_sink._transaction is None or not self._dynamic_nexus_sink._transaction.snapshot().writer_succeeded): stopped = True; result = replace(result, cancelled=True); self._dynamic_frozen_result = result
                 # Completed arithmetic can still await the writer's terminal
                 # readback and receipts. Reject unfinished attempts here, but
@@ -1997,6 +2002,12 @@ class ScanSession:
         """The first failure of this dynamic session (its terminal result carries it only as text), or None. Before the
         session finishes, the first failure its reduction recorded (a frame's read or write); finishing freezes it."""
         return self._dynamic_primary_error or self._session._current_failure()
+
+    def is_output_write_failure(self, error: BaseException) -> bool:
+        """Whether the recorded failure came from writing or flushing the sink."""
+        return error is not None and (
+            error is self._dynamic_flush_error or self._session._is_sink_write_failure(error)
+        )
 
     @property
     def is_paused(self) -> bool:

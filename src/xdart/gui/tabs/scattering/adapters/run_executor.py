@@ -21,10 +21,10 @@ from xrd_tools.core.scan import SourceKind, SourceReadError
 from xrd_tools.io.append import AppendRefused, committed_image_members, saved_energy_selection
 from xrd_tools.io.frame_view import read_frame_scalar_catalog
 from xrd_tools.io.metadata import MetadataSourceChanged, auto_sidecar_format
-from xrd_tools.io.record_writer import MetadataColumnsAbsent
+from xrd_tools.io.record_writer import MetadataColumnsAbsent, WriterIncomplete
 from xrd_tools.io.stat_identity import identity_ctime_ns
 from xrd_tools.reduction import FrameBackgroundPlan, resolve_frame_background
-from xrd_tools.reduction.core import EnergyGridWidened, WarmIntegrators, energy_scan_grid_changes
+from xrd_tools.reduction.core import EnergyGridWidened, GIFrameMotorError, WarmIntegrators, energy_scan_grid_changes
 from xrd_tools.reduction.background import (
     _PreparedSeriesFrameBackground,
     _PreparedSingleFrameBackground,
@@ -52,6 +52,7 @@ from xrd_tools.sources.adapters import registry_identity
 from xrd_tools.sources.base import source_metadata_energy_eV
 from xrd_tools.sources.point_images import PointImagesRequired, PointImagesStale
 from xrd_tools.sources.cursor import open_container_cursor
+from xrd_tools.sources.directory_index import Snapshot
 from xrd_tools.sources.execution_graph import (
     LivePrefixProof, published_metadata_drift, validate_consumed_metadata,
 )
@@ -216,9 +217,8 @@ def _scan_failure_reason(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
-def _construction_settled(run) -> bool:
-    """Whether a refused construction left no writer, transaction or Append preflight unsettled: an output that could
-    not be built is skipped only then (C5)."""
+def _construction_settled(run: _StandardRun) -> bool:
+    """Whether a refused construction settled its output and display custody."""
     return run.output is None or run.output.construction_settled()
 
 
@@ -267,6 +267,22 @@ class _OutputWriteFailed(Exception):
 
 
 _SCAN_FAILURES = (SourceReadError, MetadataColumnsAbsent, _OutputWriteFailed)
+_FOLDER_SCAN_FAILURES = (*_SCAN_FAILURES, GIFrameMotorError)
+
+
+def _write_io_error(error: BaseException | None) -> OSError | None:
+    if isinstance(error, WriterIncomplete):
+        if error.outcome.pending_owner not in {"begin", "write", "flush"}:
+            return None
+        error = error.__cause__
+    return error if isinstance(error, OSError) and not isinstance(error, SourceReadError) else None
+
+
+def _session_write_io_error(session, error: BaseException | None) -> OSError | None:
+    io_error = _write_io_error(error)
+    return io_error if io_error is not None and session is not None and session.is_output_write_failure(error) else None
+
+
 _METADATA_WAIT_LIMIT_S = {"sidecar": 150.0, "spec": 30.0}
 # Auto asks whether the Run expects sidecars once its first frame has waited this long for one: a .txt can land seconds
 # after its image (5.1 s on the share, beamline 2026-10-26), so one on its way raises no question.
@@ -1883,7 +1899,8 @@ class StandardRunExecutor:
             self._close_scan(run, owner.artifact)
             self._finish_display_projection(run)
             self._project_new_durable(run, output)
-            if getattr(result, "failed", False) and not isinstance(primary, (*_SCAN_FAILURES, OSError)):
+            if (getattr(result, "failed", False) and not isinstance(primary, _FOLDER_SCAN_FAILURES)
+                    and _session_write_io_error(session, primary) is None):
                 raise RuntimeError(result.error or "scan settlement failed")
             commit = _session_terminal_commit_identity(session, owner.artifact) if own else None
             if commit is not None and getattr(result, "n_processed", 0) and run.current_completed:
@@ -2780,7 +2797,7 @@ class StandardRunExecutor:
         validation_started = monotonic()
         try:
             with _run_effect(run):
-                validate_admitted_receipt(
+                startup_snapshot = validate_admitted_receipt(
                     receipt,
                     None if resources is None else resources.directory_session,
                     cancelled=lambda: run.stop_requested,
@@ -2800,7 +2817,7 @@ class StandardRunExecutor:
                 return self._execute_live_directory(run, receipt, deferred)
             logger.debug("[DIRECTORY-START] receipt revalidated (%.0f ms)",
                          1000 * (monotonic() - validation_started))
-            return self._execute_deferred_directory(run, receipt, deferred)
+            return self._execute_deferred_directory(run, receipt, deferred, startup_snapshot=startup_snapshot)
         run.pending_partition_count = max(1, len(outputs))
         run.total = sum(output.item.source_stamp.frame_count for output in outputs)
         run.files_discovered = receipt.directory_discovered_file_count
@@ -3113,7 +3130,7 @@ class StandardRunExecutor:
                     processed_paths.update(group.physical_paths)
                     publish(force=True)
                     continue
-                constructing = False
+                constructing = settling_predecessor = False
                 try:
                     with _run_effect(run):
                         reprobe = (
@@ -3255,7 +3272,9 @@ class StandardRunExecutor:
                         # Only an output that runs now takes over: a scan still waiting, refused or stopped above
                         # leaves the current one open, and its next frame extends it in place (Codex N-0243a1bb F1:
                         # settled to look at a neighbour, it failed that frame on its own repopulated display store).
+                        settling_predecessor = True
                         self._release_predecessor_before_target(run, group.target)
+                        settling_predecessor = False
                         item = decision.item
                         run.current_file_total = len(group.physical_paths)
                         run.current_files_accounted = sum(path in processed_paths for path in group.physical_paths)
@@ -3274,6 +3293,8 @@ class StandardRunExecutor:
                             )
                             times.add("construct", started)
                         except EnergyGridWidened as widened:
+                            if not _construction_settled(run):
+                                raise
                             # An earlier Run's output whose new frames widen the q grid it was reduced on (the output
                             # this Run grows is never checked): it stops growing, named; a directory Run reduces it
                             # again whole (maintainer, 2026-10-25: "Rebuild it whole").
@@ -3283,6 +3304,8 @@ class StandardRunExecutor:
                             publish(force=True)
                             continue
                         except SourceRevisionChanged:
+                            if not _construction_settled(run):
+                                raise
                             self._abandon_construction(run)
                             retry_revisions[target_key] = revision
                             publish(force=True)
@@ -3295,6 +3318,8 @@ class StandardRunExecutor:
                         run.total += len(output.write_labels)
                         publish(force=True)
                 except AppendRefused as error:
+                    if settling_predecessor or (constructing and not _construction_settled(run)):
+                        raise
                     # One scan's Append refusal skips that scan: Live keeps watching the others and the end of the
                     # Run lists it, as a directory Run does (beamline 2026-10-23: a first image rewritten after it
                     # was reduced failed the whole Live Run).
@@ -3308,13 +3333,14 @@ class StandardRunExecutor:
                     )
                     publish(force=True)
                     continue
-                except (ValueError, OSError, LeaseUnavailable) as error:
+                except (ValueError, OSError, LeaseUnavailable, WriterIncomplete) as error:
+                    if settling_predecessor or (constructing and not _construction_settled(run)):
+                        raise
+                    if isinstance(error, WriterIncomplete) and (not constructing or _write_io_error(error) is None):
+                        raise
                     if isinstance(error, SourceRevisionChanged):
                         retry_revisions[target_key] = revision  # its files changed while it was read: again
                         continue
-                    if (constructing and isinstance(error, OSError) and not isinstance(error, SourceReadError)
-                            and not _construction_settled(run)):
-                        raise  # its output's cleanup did not settle: never skipped past (C5)
                     # One scan's own problem (a GI motor missing in a frame, an energy-scan refusal, a read error, an
                     # output collision, an unreadable image) skips that scan; the Run goes on (maintainer, 2026-10-24:
                     # "Skip that scan, keep the Run").
@@ -3375,7 +3401,7 @@ class StandardRunExecutor:
                         settle=settle_live,
                         folder=True,
                     )
-                except _SCAN_FAILURES as error:
+                except _FOLDER_SCAN_FAILURES as error:
                     # One scan's own failure while it was reduced: that scan stops growing, what it published before
                     # is kept, and the Run goes on (Codex N-69301b5f NW-R2).
                     with _run_effect(run):
@@ -3490,6 +3516,8 @@ class StandardRunExecutor:
         run: _StandardRun,
         receipt: AdmissionReceipt,
         deferred: DeferredDirectoryPlan,
+        *,
+        startup_snapshot: Snapshot | None = None,
     ) -> bool:
         resources = run.resources
         session = None if resources is None else resources.directory_session
@@ -3501,13 +3529,17 @@ class StandardRunExecutor:
         count_started = monotonic()
         claims = _DirectoryFileClaims(deferred.discovered_paths, tuple(
             entry.physical_paths for entry in deferred.entries))
+        startup_candidates = None if startup_snapshot is None else startup_snapshot.by_path()
+        counted_processed: dict[int, int] = {}
         # Files admission already found processed count as processed from the start, not pending until each scan is
         # shown (maintainer, 2026-10-23: "it says there are 24 images or so remaining and then goes through them in a
         # couple of seconds"); claimed here, their presentation counts nothing again.
         for output_index, entry in enumerate(deferred.entries):
             if entry.completed is not None:
-                run.files_processed += min(len(entry.completed.labels), claims.claim(
+                counted = min(len(entry.completed.labels), claims.claim(
                     tuple(candidate.path for candidate in entry.candidates), output_index=output_index))
+                counted_processed[output_index] = counted
+                run.files_processed += counted
         logger.debug("[DIRECTORY-START] counted %d already processed of %d files (%.0f ms)",
                      run.files_processed, run.files_discovered, 1000 * (monotonic() - count_started))
         self._events.put(StandardRunEvent(
@@ -3540,14 +3572,16 @@ class StandardRunExecutor:
                 stopped = True
                 break
             started = monotonic()
+            self._release_predecessor_before_target(run, entry.target)
             try:
-                self._release_predecessor_before_target(
-                    run, entry.target,
-                )
                 if output_index not in retried and not deferred_target_current(entry):
                     # checked at its turn, no longer before the first scan (the receipt's start check)
                     raise ValueError(f"its output {Path(entry.target).name} changed after the Run was admitted; "
                                      "run again")
+                if startup_candidates is not None:
+                    # The existing listing covers saved frames whose data and sidecars Append never reopens.
+                    for candidate in entry.candidates:
+                        deferred.candidates.validate(startup_candidates.get(candidate.path), path=candidate.path)
                 if entry.completed is not None:  # admitted as already processed, its source never captured
                     stopped = self._present_already_processed(
                         run, entry, entry.completed, claims, output_index=output_index,
@@ -3560,7 +3594,8 @@ class StandardRunExecutor:
                         break
                     continue
                 admitted_by = receipt
-                if sidecar_format is not None:
+                # Keep the finite GI group's membership for the exact motor check (or the deliberate fixed angle).
+                if sidecar_format is not None and not run.configuration.gi.enabled:
                     filtered = self._without_unsidecarred(run, entry, sidecar_format)
                     if filtered is None:  # nothing new left of it that has its own sidecar
                         continue
@@ -3643,7 +3678,9 @@ class StandardRunExecutor:
                 skipped_claims = claims.claim(
                     tuple(state.path for state in entry.protected_states), output_index=output_index,
                 )
-                run.files_skipped += max(skipped_files, skipped_claims)
+                counted = counted_processed.pop(output_index, 0)
+                run.files_processed -= counted
+                run.files_skipped += counted + max(skipped_files, skipped_claims)
                 self._events.put(StandardRunEvent(
                     run.identity,
                     StandardEventKind.DISCOVERY,
@@ -3681,6 +3718,8 @@ class StandardRunExecutor:
                         remaining_frames=remaining_frames,
                     )
                 except EnergyGridWidened as widened:
+                    if not _construction_settled(run):
+                        raise
                     # Its new frames widen the q grid its energy scan was reduced on: the whole scan is reduced again
                     # on the wider one, into its output (maintainer, 2026-10-25: "Rebuild it whole"). Construction
                     # refused before it changed anything but its source, which it closed.
@@ -3690,11 +3729,12 @@ class StandardRunExecutor:
                     run.rebuild_widened = True
                     self._construct(run, item=item, labels=decision.labels, decision=decision,
                                     remaining_frames=remaining_frames)
-            except (ValueError, OSError, LeaseUnavailable, AppendRefused) as error:
+            except (ValueError, OSError, LeaseUnavailable, AppendRefused, WriterIncomplete) as error:
                 # Its output could not be built (C5), or its XYE lineage was refused: skipped once that construction's
                 # cleanup settled; otherwise the Run stops.
-                if isinstance(error, (OSError, AppendRefused)) and not isinstance(error, ValueError) and \
-                        not _construction_settled(run):
+                if not _construction_settled(run):
+                    raise
+                if isinstance(error, WriterIncomplete) and _write_io_error(error) is None:
                     raise
                 if isinstance(error, SourceRevisionChanged):  # its files changed while they were read: once more
                     if output_index not in retried:
@@ -3723,7 +3763,7 @@ class StandardRunExecutor:
             ))
             try:
                 stopped = self._execute_current(run, construct=False, folder=True) or stopped
-            except _SCAN_FAILURES as error:  # one scan's own failure: it is skipped, the rest runs
+            except _FOLDER_SCAN_FAILURES as error:  # one scan's own failure: it is skipped, the rest runs
                 self._skip_failed_directory_scan(run, item.target, _scan_failure_reason(error), constructed=True)
                 continue
             if run.pending_rebuild is not None:  # said at the end only when the scan was reduced again whole
@@ -3985,13 +4025,12 @@ class StandardRunExecutor:
                 )
             _perf_add(run, "finish_wait", monotonic() - finish_started)
             if session_error is not None:
-                if (folder and not finished_current and isinstance(session_error, OSError)
-                        and not isinstance(session_error, _SCAN_FAILURES)
-                        and session_error is getattr(session, "primary_error", None)):
+                if (folder and not finished_current and session_error is getattr(session, "primary_error", None)
+                        and (io_error := _session_write_io_error(session, session_error)) is not None):
                     # A frame's write failed in this epoch, as its reduction recorded (C5): its caller settles the
                     # output, the proof that its cleanup settled, before it skips the scan. A failure of the epoch's
                     # commit itself keeps the transition for its retry, and stops the Run as before.
-                    raise _OutputWriteFailed(session_error) from session_error
+                    raise _OutputWriteFailed(io_error) from session_error
                 raise session_error.with_traceback(session_error.__traceback__)
             if projection_error is not None:
                 try:
@@ -4018,10 +4057,11 @@ class StandardRunExecutor:
                     for key, elapsed in snapshot().items():
                         _perf_add(run, key, elapsed)
             if getattr(result, "failed", False):
-                if isinstance(primary := getattr(session, "primary_error", None), _SCAN_FAILURES):
+                scan_failures = _FOLDER_SCAN_FAILURES if folder else _SCAN_FAILURES
+                if isinstance(primary := getattr(session, "primary_error", None), scan_failures):
                     raise primary  # one scan's own failure (_SCAN_FAILURES): its caller skips that scan
-                if folder and isinstance(primary, OSError):  # its writer failed, its session settled (C5): skipped
-                    raise _OutputWriteFailed(primary) from primary
+                if folder and (io_error := _session_write_io_error(session, primary)) is not None:
+                    raise _OutputWriteFailed(io_error) from primary
                 raise RuntimeError(
                     result.error or "scattering reduction failed"
                 )

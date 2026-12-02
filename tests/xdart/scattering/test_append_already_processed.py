@@ -185,6 +185,43 @@ def test_a_completed_scan_does_not_capture_its_source_before_skipping(tmp_path, 
     assert not any(name.startswith("scana_") for name in captured), captured
 
 
+@pytest.mark.parametrize("change", ("finished source", "prefix source", "finished target"))
+def test_a_saved_scan_changed_after_admission_is_skipped_at_its_turn(tmp_path, monkeypatch, change):
+    raw = _completed_and_new(tmp_path)
+    output = tmp_path / "processed" / "scana_int1d.nexus"
+    before = output.read_bytes()
+    if change == "prefix source":
+        _scan(raw, "scana", 1, start=3)
+    validate = run_executor.validate_admitted_receipt
+
+    def change_before_start(receipt, session, **kwargs):
+        entry, *_ = receipt.deferred_directory.entries
+        if change == "prefix source":
+            assert entry.committed_prefix is not None
+        else:
+            assert entry.completed is not None and not entry.protected_states
+        if change == "finished target":
+            output.unlink()
+        else:
+            raw.joinpath("scana_0001.tif").unlink()
+        return validate(receipt, session, **kwargs)
+
+    monkeypatch.setattr(run_executor, "validate_admitted_receipt", change_before_start)
+    seams = _Seams(monkeypatch)
+    events, catalog = _run(tmp_path, raw, 9133)
+    [terminal] = [event for event in events if event.kind in _TERMINAL]
+    assert terminal.kind.name == "FINISHED", terminal.detail
+    reason = "changed after the Run was admitted" if change == "finished target" else "was removed"
+    assert any("scana_int1d.nexus" in warning and reason in warning for warning in terminal.warnings)
+    assert (terminal.files_processed, terminal.files_pending) == (2, 0)
+    assert terminal.files_skipped == (4 if change == "prefix source" else 3)
+    assert {key.source_scan for key in catalog.entries} == {"scanb"}
+    assert seams.materialized == ["scanb_int1d.nexus"] and seams.writers == 1
+    assert _labels(tmp_path, "scanb") == (1, 2)
+    if change != "finished target":
+        assert output.read_bytes() == before
+
+
 @pytest.mark.parametrize("change", ("renamed", "raw-rewritten", "settings", "modes"))
 def test_what_is_not_already_processed_goes_the_full_way(tmp_path, monkeypatch, change):
     """Other files under the same count, a TIFF whose size or time changed, other processing settings or other modes

@@ -1,4 +1,5 @@
-"""Real eager-GI admission and producer-error continuation checks."""
+"""GI Folder refusal and reduction failure continuation checks."""
+import h5py
 import pytest
 from tests.xdart.scattering._e2sd_support import write_poni
 from tests.xdart.scattering.test_live_never_waits import _gi_frame, _stack
@@ -71,3 +72,27 @@ def test_an_eager_gi_container_decode_failure_skips_its_scan_and_runs_the_next(t
     assert [event.kind.name for event in terminal] == ["FINISHED"], terminal
     assert any("bad_gi_int1d.nexus" in note for note in terminal[0].warnings)
     assert (tmp_path / "processed" / "good_gi_int1d.nexus").exists()
+
+
+def test_a_gi_container_frame_without_a_finite_angle_skips_its_scan_at_reduction(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for stem, angles in (("bad", [0.2, float("nan"), 0.2]), ("good", [0.2, 0.2, 0.2])):
+        path = raw / f"{stem}.nxs"
+        _stack(path, len(angles))
+        with h5py.File(path, "r+") as stack:
+            stack.create_dataset("entry/instrument/positioners/th/value", data=angles)
+    intent = _intent(tmp_path, raw, containers=True)
+    intent.gi = GIIntent(enabled=True, incidence_motor="th")
+
+    terminal = _run(intent, 9837)
+
+    assert [event.kind.name for event in terminal] == ["FINISHED"], [
+        (event.kind.name, event.detail) for event in terminal
+    ]
+    assert any("bad_gi_int1d.nexus" in note and "Frame 1" in note and "th" in note
+               for note in terminal[0].warnings)
+    processed = tmp_path / "processed"
+    assert not (processed / "bad_gi_int1d.nexus").exists()
+    with h5py.File(processed / "good_gi_int1d.nexus", "r") as output:
+        assert tuple(output["entry/integrated_1d/frame_index"][()]) == (0, 1, 2)

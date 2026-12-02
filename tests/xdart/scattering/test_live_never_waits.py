@@ -31,6 +31,8 @@ from tests.xdart.scattering.test_p1b_output_graph import _TERMINAL, _run_to_term
 from xdart.gui.tabs.scattering import output_preflight
 from xdart.gui.tabs.scattering.adapters import run_executor
 from xdart.gui.tabs.scattering.adapters.run_executor import StandardRunExecutor
+from xrd_tools.io.append import AppendSourceGraphRefused
+from xrd_tools.io.record_writer import NexusRecordWriter, WriterIncomplete, WriterPhase
 from xrd_tools.reduction.core import NexusSink
 from xrd_tools.session.run_configuration import GIIntent, RunIntent
 from xrd_tools.sources.image import TiffSeriesSource
@@ -467,12 +469,32 @@ def _two_scans(tmp_path):
 
 
 @pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("native", [False, True])
 def test_an_output_write_failure_skips_its_scan_once_rolled_back_and_the_run_goes_on(
-        tmp_path, monkeypatch, caplog, live):
+        tmp_path, monkeypatch, caplog, live, native):
     """C5 (maintainer, 2026-12-01: "All skip and go on"): its output's transaction rolls back, leaving nothing of it,
     the scan is named, and the next scan is processed."""
     caplog.set_level(logging.INFO)
-    _fail_writes_of(monkeypatch, "bad")
+    wrapped_errors = []
+    if native:
+        support, write_batch = NexusRecordWriter._write_angular_support, NexusRecordWriter.write_batch
+
+        def fail_support(self, *args, **kwargs):
+            if self.target.name == "bad_int1d.nexus":
+                raise OSError(28, "No space left on device (injected)")
+            return support(self, *args, **kwargs)
+
+        def observe_write(self, *args, **kwargs):
+            try:
+                return write_batch(self, *args, **kwargs)
+            except WriterIncomplete as error:
+                wrapped_errors.append(error)
+                raise
+
+        monkeypatch.setattr(NexusRecordWriter, "_write_angular_support", fail_support)
+        monkeypatch.setattr(NexusRecordWriter, "write_batch", observe_write)
+    else:
+        _fail_writes_of(monkeypatch, "bad")
     raw = _two_scans(tmp_path)
     if live:
         executor, identity = _live(tmp_path, raw, 8916)
@@ -482,12 +504,16 @@ def test_an_output_write_failure_skips_its_scan_once_rolled_back_and_the_run_goe
             _settle(executor, events, .5)
         finally:
             terminal = _stop(executor, identity, events)
+        if native:
+            assert wrapped_errors and isinstance(wrapped_errors[0].__cause__, OSError)
         assert [kind for kind, _detail in terminal] == ["STOPPED"], terminal
         assert "bad_int1d.nexus stopped growing" in terminal[0][1], terminal
     else:
         executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8917)
         executor.close(identity)
         terminals = [event for event in events if event.kind in _TERMINAL]
+        if native:
+            assert wrapped_errors and isinstance(wrapped_errors[0].__cause__, OSError)
         assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
         assert any("bad_int1d.nexus" in warning and "No space left on device (injected)" in warning
                    for warning in terminals[0].warnings), terminals[0].warnings
@@ -517,7 +543,7 @@ def test_an_output_whose_rollback_fails_still_stops_the_run(tmp_path, monkeypatc
     assert _output(tmp_path, "good") is None
 
 
-def _fail_activation_of(monkeypatch, stem):
+def _fail_activation_of(monkeypatch, stem, failure=None):
     """Its writer is built and held (pending construction custody), then its activation fails: the step after it,
     the stage ledger, meets a full disk."""
     from xdart.gui.tabs.scattering.adapters import dynamic_output
@@ -526,7 +552,7 @@ def _fail_activation_of(monkeypatch, stem):
 
     def ledger(*args, **kwargs):
         if f"{stem}_int1d" in str(kwargs.get("targets_by_mode")):
-            raise OSError(28, "No space left on device (injected)")
+            raise failure if failure is not None else OSError(28, "No space left on device (injected)")
         return real(*args, **kwargs)
     monkeypatch.setattr(dynamic_output, "StageLedger", ledger)
 
@@ -548,6 +574,36 @@ def test_a_writer_whose_activation_fails_is_settled_and_its_scan_skipped(tmp_pat
     assert not [path for path in processed.rglob("*") if path.is_file() and "bad" in str(path.relative_to(processed))]
 
 
+def test_a_native_writer_begin_io_failure_is_skipped_after_cleanup(tmp_path, monkeypatch):
+    authorize = NexusRecordWriter._authorize_transaction_mutation
+    begin = NexusRecordWriter.begin
+    seen = []
+
+    def fail_open(self):
+        if self.phase is WriterPhase.NEW and self.target.name == "bad_int1d.nexus":
+            raise OSError("writer open failed (injected)")
+        return authorize(self)
+
+    def observe_begin(self, *args, **kwargs):
+        try:
+            return begin(self, *args, **kwargs)
+        except WriterIncomplete as error:
+            seen.append(error)
+            raise
+
+    monkeypatch.setattr(NexusRecordWriter, "_authorize_transaction_mutation", fail_open)
+    monkeypatch.setattr(NexusRecordWriter, "begin", observe_begin)
+    raw = _two_scans(tmp_path)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8937)
+    executor.close(identity)
+    [error] = seen
+    assert error.outcome.pending_owner == "begin" and isinstance(error.__cause__, OSError)
+    [terminal] = [event for event in events if event.kind in _TERMINAL]
+    assert terminal.kind.name == "FINISHED", terminal.detail
+    assert any("bad_int1d.nexus" in note and "writer open failed" in note for note in terminal.warnings)
+    assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1, 2)
+
+
 def test_a_writer_whose_activation_cleanup_fails_still_stops_the_run(tmp_path, monkeypatch):
     """Custody (C5): its activation fails and the writer it built cannot be aborted, so construction custody stays
     pending; the scan is never skipped past and the next one is not started."""
@@ -564,6 +620,118 @@ def test_a_writer_whose_activation_cleanup_fails_still_stops_the_run(tmp_path, m
     executor.close(identity)
     terminal = [(event.kind.name, event.detail) for event in events if event.kind in _TERMINAL]
     assert [kind for kind, _detail in terminal] == ["FAILED"], terminal
+    assert _output(tmp_path, "good") is None
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("error_type", [ValueError, AppendSourceGraphRefused])
+def test_a_construction_refusal_cannot_advance_with_a_pending_writer_abort(
+        tmp_path, monkeypatch, live, error_type):
+    _fail_activation_of(monkeypatch, "bad", error_type("activation refused (injected)"))
+    real = NexusSink.abort
+    attempts = []
+
+    def abort(self, result):
+        if "bad_int1d" in str(self.path):
+            attempts.append(self.path)
+            raise OSError("abort failed (injected)")
+        return real(self, result)
+
+    monkeypatch.setattr(NexusSink, "abort", abort)
+    raw = _two_scans(tmp_path)
+    if live:
+        executor, identity = _live(tmp_path, raw, 8932)
+        events = []
+        try:
+            _wait(executor, events, lambda values: _ended(values) or 2 in _labels(values, "good"), timeout=15.)
+        finally:
+            terminal = _stop(executor, identity, events)
+        assert [kind for kind, _detail in terminal] == ["FAILED"], terminal
+    else:
+        executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8932)
+        executor.close(identity)
+        [terminal] = [event for event in events if event.kind in _TERMINAL]
+        assert terminal.kind.name == "FAILED", terminal.detail
+    assert attempts and _output(tmp_path, "good") is None
+
+
+def test_a_construction_refusal_cannot_advance_with_pending_display_cleanup(tmp_path, monkeypatch):
+    from xdart.gui.tabs.scattering.adapters import dynamic_output
+    from xdart.gui.tabs.scattering.display_runtime import RunDisplayState
+
+    _fail_activation_of(monkeypatch, "bad")
+    release_grant = dynamic_output.SessionResourceAuthority._release
+    release_display = RunDisplayState.release_light_1d
+    tokens = []
+
+    def fail_once(self, grant_id, *, owner, generation):
+        if "bad_int1d.nexus" in owner and not tokens:
+            raise OSError("display grant release failed (injected)")
+        return release_grant(self, grant_id, owner=owner, generation=generation)
+
+    def observe_release(self, owner, *, reason, terminal=None):
+        settled = release_display(self, owner, reason=reason, terminal=terminal)
+        if reason == "construction" and not settled:
+            assert owner.light_retry_token is owner.light_lease.cleanup_receipt.retry_token
+            tokens.append(owner.light_retry_token)
+        return settled
+
+    monkeypatch.setattr(dynamic_output.SessionResourceAuthority, "_release", fail_once)
+    monkeypatch.setattr(RunDisplayState, "release_light_1d", observe_release)
+    raw = _two_scans(tmp_path)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8934)
+    executor.close(identity)
+    assert tokens
+    [terminal] = [event for event in events if event.kind in _TERMINAL]
+    assert terminal.kind.name == "FAILED", terminal.detail
+    assert _output(tmp_path, "good") is None
+
+
+def test_live_cannot_skip_a_ready_scan_when_its_predecessor_fails_to_finish(tmp_path, monkeypatch):
+    from xdart.gui.tabs.scattering.adapters.dynamic_output import DynamicOutputAdapter
+
+    finish = DynamicOutputAdapter.finish_predecessor
+    failures = []
+
+    def fail_once(self, owner):
+        if Path(owner.artifact).name == "bad_int1d.nexus" and not failures:
+            failures.append(owner.artifact)
+            raise OSError("predecessor finish failed (injected)")
+        return finish(self, owner)
+
+    monkeypatch.setattr(DynamicOutputAdapter, "finish_predecessor", fail_once)
+    raw = _two_scans(tmp_path)
+    executor, identity = _live(tmp_path, raw, 8935)
+    events = []
+    try:
+        _wait(executor, events, lambda _: bool(failures), timeout=15.)
+        _settle(executor, events, .5)
+    finally:
+        terminal = _stop(executor, identity, events)
+    assert [kind for kind, _detail in terminal] == ["FAILED"], terminal
+    assert "predecessor finish failed" in terminal[0][1]
+    assert _output(tmp_path, "bad")[0] == (1, 2) and _output(tmp_path, "good") is None
+
+
+def test_a_reduction_oserror_outside_the_writer_is_not_a_writer_refusal(tmp_path, monkeypatch):
+    from xrd_tools.session.scan_session import _EventSink
+
+    post_write = _EventSink._post_write
+    failures = []
+
+    def fail_projection(self, frame, reduction):
+        if Path(frame.source_path).name.startswith("bad_"):
+            failures.append(frame.index)
+            raise OSError("post-write projection failed (injected)")
+        return post_write(self, frame, reduction)
+
+    monkeypatch.setattr(_EventSink, "_post_write", fail_projection)
+    raw = _two_scans(tmp_path)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8936)
+    executor.close(identity)
+    [terminal] = [event for event in events if event.kind in _TERMINAL]
+    assert failures
+    assert terminal.kind.name == "FAILED" and "post-write projection failed" in terminal.detail, terminal
     assert _output(tmp_path, "good") is None
 
 
@@ -623,7 +791,9 @@ def _gi_frame(raw, stem, index, i0, th=None):
     _frame(raw, stem, index, "txt", i0, sidecar=False)
 
 
-def test_a_gi_directory_scan_missing_its_motor_is_skipped_and_the_other_scans_run(tmp_path, caplog):
+@pytest.mark.parametrize("missing_sidecar", [False, True])
+def test_a_gi_directory_scan_missing_its_motor_is_skipped_and_the_other_scans_run(tmp_path, quick, caplog,
+                                                                              missing_sidecar):
     """A GI directory scan whose frame lacks the incidence motor is skipped and named at its turn (it failed the whole
     Run before), the others run."""
     caplog.set_level(logging.INFO)
@@ -631,6 +801,9 @@ def test_a_gi_directory_scan_missing_its_motor_is_skipped_and_the_other_scans_ru
     raw.mkdir()
     _gi_frame(raw, "bad", 1, 1.0, th=0.1)
     _gi_frame(raw, "bad", 2, 2.0)  # no th
+    if missing_sidecar:
+        (raw / "bad_0001.txt").unlink()
+        _gi_frame(raw, "bad", 2, 2.0, th=0.2)
     _gi_frame(raw, "good", 1, 3.0, th=0.1)
     _gi_frame(raw, "good", 2, 4.0, th=0.2)
     poni = tmp_path / "cal.poni"
@@ -671,9 +844,9 @@ def test_a_gi_directory_run_takes_each_scan_at_its_turn(tmp_path, monkeypatch):
         _gi_frame(raw, stem, 2, 2.0, th=0.2)
     real, cursors = StandardRunExecutor._execute_deferred_directory, []
 
-    def cursor(self, run, receipt, deferred):
+    def cursor(self, run, receipt, deferred, **kwargs):
         cursors.append(len(deferred.entries))
-        return real(self, run, receipt, deferred)
+        return real(self, run, receipt, deferred, **kwargs)
     monkeypatch.setattr(StandardRunExecutor, "_execute_deferred_directory", cursor)
     executor, identity, events = _run_to_terminal(_gi_intent(tmp_path, raw, ".tif", "txt"), request_value=8925)
     executor.close(identity)

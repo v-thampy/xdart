@@ -283,6 +283,10 @@ class GIFreezeCancelled(RuntimeError):
     Let the current native calculation finish, then stop before starting another one or opening the writer")."""
 
 
+class GIFrameMotorError(ValueError):
+    """A reached frame cannot supply the configured incidence motor."""
+
+
 def _gi_freeze_check(cancelled: Callable[[], bool] | None) -> None:
     """Stop the GI freeze between its native calculations when ``cancelled`` says so."""
     if cancelled is not None and cancelled():
@@ -3576,6 +3580,7 @@ class ReductionSession:
     _written_labels: set[int] = field(default_factory=set, init=False, repr=False)
     _cancelled: bool = field(default=False, init=False, repr=False)
     _failure: BaseException | None = field(default=None, init=False, repr=False)
+    _failure_during_sink_write: bool = field(default=False, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _finished: bool = field(default=False, init=False, repr=False)
     _output_path: Path | None = field(default=None, init=False, repr=False)
@@ -3631,14 +3636,19 @@ class ReductionSession:
         with self._state_lock:
             self._cancelled = True
 
-    def _record_failure(self, exc: BaseException) -> None:
+    def _record_failure(self, exc: BaseException, *, sink_write: bool = False) -> None:
         with self._state_lock:
             if self._failure is None:
                 self._failure = exc
+                self._failure_during_sink_write = sink_write
 
     def _current_failure(self) -> BaseException | None:
         with self._state_lock:
             return self._failure
+
+    def _is_sink_write_failure(self, error: BaseException) -> bool:
+        with self._state_lock:
+            return self._failure is error and self._failure_during_sink_write
 
     def _is_cancelled(self) -> bool:
         with self._state_lock:
@@ -4330,7 +4340,7 @@ class ReductionSession:
                 else:
                     _emit_sink_write_batch(self._sink, items)
             except BaseException as exc:
-                self._record_failure(exc)
+                self._record_failure(exc, sink_write=True)
                 return
             batch_settled = True
             for ticket, attempt, reduction, _replacing in batch:
@@ -8256,12 +8266,15 @@ def _resolve_gi_incident_angle(frame: Frame | None, gi: GIMode) -> float:
         try:
             angle = float(value)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
+            raise GIFrameMotorError(
                 f"Frame {frame.index} cannot resolve GI incident angle from "
                 f"metadata motor {gi.incidence_motor!r}."
             ) from exc
         if np.isfinite(angle):
             return angle
+        raise GIFrameMotorError(
+            f"Frame {frame.index} has no finite GI incident angle from metadata motor {gi.incidence_motor!r}."
+        )
     detail = (
         f"Frame {frame.index} " if frame is not None else ""
     )

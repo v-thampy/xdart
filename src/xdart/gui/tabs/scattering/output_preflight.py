@@ -44,7 +44,7 @@ from xrd_tools.io.stat_identity import identity_ctime_ns
 from xrd_tools.sources.adapters import candidate_owner, get_adapter, registry_identity
 from xrd_tools.sources.descriptor import ContainerDescriptor
 from xrd_tools.sources.discover import Candidate, is_walkable_directory
-from xrd_tools.sources.directory_index import StaleCandidateError
+from xrd_tools.sources.directory_index import Snapshot, StaleCandidateError
 from xrd_tools.sources.directory_session import DirectoryIndexSession
 from xrd_tools.sources.probe import ProbeState
 from xrd_tools.sources.run_plan import RunCandidatePlan
@@ -2063,7 +2063,7 @@ def validate_admitted_receipt(
     session: DirectoryIndexSession | None,
     *,
     cancelled: Callable[[], bool] | None = None,
-) -> None:
+) -> Snapshot | None:
     is_cancelled = _not_cancelled if cancelled is None else cancelled
     if is_cancelled():
         raise RuntimeError("admission cancelled")
@@ -2085,8 +2085,10 @@ def validate_admitted_receipt(
         # admission is checked, named and skipped at its own turn (deferred_target_current, the materializer's
         # state check), no longer failing the whole Run before its first scan (maintainer, 2026-12-01: "per scan
         # checks as they are processed").
-        session.observe(refresh=True)
-        return
+        snapshot = session.observe(refresh=True).discovered_snapshot
+        if not deferred.candidates.matches_config(snapshot):
+            raise ValueError("source configuration changed after admission")
+        return snapshot
     if session is None:
         source = receipt.candidate.source
         if type(source) is SourceSpec and source.kind is SourceKind.TIFF_SERIES:
