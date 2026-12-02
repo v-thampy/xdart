@@ -476,14 +476,17 @@ def _validate_exact_tiff_gi_motor(
 
 def _validate_reached_gi_motor(candidate: OutputCandidate, item: PlannedOutput) -> None:
     """The selected GI motor in one reached scan of a Folder, before its writer is built (C3): a TIFF series' every
-    frame, as a single series is checked; a container's motor catalog, as the admitted catalog is checked when a Run
-    freezes. A scan without it is skipped at its turn (maintainer, 2026-12-01: "failed scans should be skipped").
-    Manual, or GI off, needs none."""
+    frame, as a single series is checked; in a finite Run, a container's motor catalog, as a finite GI Folder's
+    admitted catalog was checked when its Run froze (Live never checked one, and keeps reading each frame's). A scan
+    without it is skipped at its turn (maintainer, 2026-12-01: "failed scans should be skipped"). Manual, or GI off,
+    needs none."""
     motor = _selected_tiff_gi_motor(candidate)
     if motor is None or candidate._configuration is None:
         return
     if item.source_spec.kind is SourceKind.TIFF_SERIES:
         _validate_exact_tiff_gi_motor(RunIntent.from_frozen(candidate._configuration), (item,))
+        return
+    if _is_live(candidate):
         return
     catalog = _motor_choices((item,))
     if catalog is not None and motor not in catalog:
@@ -1897,8 +1900,9 @@ def materialize_deferred_output(
     ready: list[Candidate] = list(known)
     descriptors: list[ContainerDescriptor | None] = [None] * len(known)
     skipped = 0
-    # ``validate_admitted_receipt`` refreshes and reconciles the complete
-    # name/stat snapshot once before execution.  Refreshing again here would
+    # ``validate_admitted_receipt`` refreshes the complete name/stat snapshot
+    # once before execution (each scan's drift is checked at its turn, here
+    # and in the executor).  Refreshing again here would
     # rescan the whole directory for every member (O(N^2)); each exact probe
     # revalidates its candidate, all on one owner call.
     for observed in session.probe_candidates(

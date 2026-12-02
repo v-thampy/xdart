@@ -517,6 +517,56 @@ def test_an_output_whose_rollback_fails_still_stops_the_run(tmp_path, monkeypatc
     assert _output(tmp_path, "good") is None
 
 
+def _fail_activation_of(monkeypatch, stem):
+    """Its writer is built and held (pending construction custody), then its activation fails: the step after it,
+    the stage ledger, meets a full disk."""
+    from xdart.gui.tabs.scattering.adapters import dynamic_output
+
+    real = dynamic_output.StageLedger
+
+    def ledger(*args, **kwargs):
+        if f"{stem}_int1d" in str(kwargs.get("targets_by_mode")):
+            raise OSError(28, "No space left on device (injected)")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(dynamic_output, "StageLedger", ledger)
+
+
+def test_a_writer_whose_activation_fails_is_settled_and_its_scan_skipped(tmp_path, monkeypatch, caplog):
+    """C5, at its construction: activation settles the writer it built (custody empty), so the scan is named and
+    skipped, nothing of it is left, and the next scan is written."""
+    caplog.set_level(logging.INFO)
+    _fail_activation_of(monkeypatch, "bad")
+    raw = _two_scans(tmp_path)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8929)
+    executor.close(identity)
+    terminals = [event for event in events if event.kind in _TERMINAL]
+    assert [event.kind.name for event in terminals] == ["FINISHED"], terminals
+    assert any("bad_int1d.nexus" in warning and "No space left on device (injected)" in warning
+               for warning in terminals[0].warnings), terminals[0].warnings
+    assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1, 2)
+    processed = tmp_path / "processed"
+    assert not [path for path in processed.rglob("*") if path.is_file() and "bad" in str(path.relative_to(processed))]
+
+
+def test_a_writer_whose_activation_cleanup_fails_still_stops_the_run(tmp_path, monkeypatch):
+    """Custody (C5): its activation fails and the writer it built cannot be aborted, so construction custody stays
+    pending; the scan is never skipped past and the next one is not started."""
+    _fail_activation_of(monkeypatch, "bad")
+    real = NexusSink.abort
+
+    def abort(self, result):
+        if "bad_int1d" in str(self.path):
+            raise OSError("abort failed (injected)")
+        return real(self, result)
+    monkeypatch.setattr(NexusSink, "abort", abort)
+    raw = _two_scans(tmp_path)
+    executor, identity, events = _run_to_terminal(_intent(tmp_path, raw, live=False), request_value=8930)
+    executor.close(identity)
+    terminal = [(event.kind.name, event.detail) for event in events if event.kind in _TERMINAL]
+    assert [kind for kind, _detail in terminal] == ["FAILED"], terminal
+    assert _output(tmp_path, "good") is None
+
+
 def test_an_xye_scan_refused_while_its_writer_is_built_is_skipped_and_the_run_goes_on(tmp_path, monkeypatch, caplog):
     """An XYE-only output's same-Run lineage refused as its writer is built (the late AppendRefused that escaped the
     skip before): that scan is named and skipped, the next one written."""
