@@ -998,6 +998,103 @@ def _three_outputs(tmp_path, backend="multigeometry"):
                   for name in ("first", "second", "third")]
 
 
+def test_a_shared_save_folder_leaving_project_stops_the_stitch_queue(qapp, tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    probe = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform cannot create source symlinks")
+    probe.unlink()
+
+    page, (first, _, third) = _three_outputs(project)
+    original_folder = project / "first-result"
+    run = StitchOperationExecution.run
+    try:
+        def move_save_path(execution, **kwargs):
+            result = run(execution, **kwargs)
+            if Path(execution.request.module.output.target) == first:
+                first.parent.rename(original_folder)
+                first.parent.symlink_to(outside, target_is_directory=True)
+            return result
+
+        monkeypatch.setattr(StitchOperationExecution, "run", move_save_path)
+        page.begin_run()
+        _wait(page, qapp)
+        label = page.run_bar.readinessLabel.full_text()
+        assert (original_folder / first.name).is_file() and not tuple(outside.iterdir())
+        assert label.startswith("OUTPUT_OUTSIDE_PROJECT:"), label
+        assert third.name not in label and "1 of 3 outputs saved" in label
+    finally:
+        _dispose(page, qapp)
+
+
+def test_stitch_does_not_check_an_unreached_groups_spec_path(qapp, tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    page, (first, second, third) = _three_outputs(project)
+    try:
+        form = page.build_form()
+        source = Path(form.source_selection.paths[0])
+        alias = source.with_name("second-spec")
+        third_source = source.with_name("third-spec")
+        outside = tmp_path / "outside-spec"
+        for path in (outside, third_source):
+            path.write_bytes(source.read_bytes())
+        try:
+            alias.symlink_to(source)
+        except OSError:
+            pytest.skip("this platform cannot create source symlinks")
+        page.set_sources([str(source), str(alias), str(third_source)])
+        page.set_field("image_stem", "sample_scan{scan}_")
+        page.set_field("scan", "1")
+        _wait(page, qapp)
+        run = StitchOperationExecution.run
+
+        def move_second_source(execution, **kwargs):
+            result = run(execution, **kwargs)
+            if Path(execution.request.module.output.target) == first:
+                alias.unlink()
+                alias.symlink_to(outside)
+            return result
+
+        monkeypatch.setattr(StitchOperationExecution, "run", move_second_source)
+        page.run_bar.startButton.click()
+        _wait(page, qapp)
+        assert first.is_file() and third.is_file() and not second.exists(), page.run_bar.readinessLabel.full_text()
+        assert f"{second.name}: SOURCE_OUTSIDE_PROJECT" in page.run_bar.readinessLabel.toolTip()
+    finally:
+        _dispose(page, qapp)
+
+
+def test_stitch_all_skips_a_scan_whose_raw_layout_is_invalid(qapp, tmp_path):
+    from xrd_tools.io.output_path import resolve_finite_output_target
+
+    page, (explicit_first, _, _) = _three_outputs(tmp_path)
+    try:
+        form = page.build_form()
+        (Path(form.source_selection.image_dir) / "sample_scan2_0000.raw").write_bytes(b"")
+        page.set_field("output_family", "")
+        page.set_field("scan_mode", "Stitch All")
+        _wait(page, qapp)
+        page.run_bar.startButton.click()
+        _wait(page, qapp)
+        first, second, third = (
+            resolve_finite_output_target(explicit_first.parent, f"sample_scan{scan}", operation_token="stitch-1d")
+            for scan in (1, 2, 3)
+        )
+        assert first.is_file() and third.is_file() and not second.exists(), page.run_bar.readinessLabel.full_text()
+        page.begin_preview()
+        _wait(page, qapp)
+        assert "Skipped scans" in page.preview_text.toPlainText()
+        assert "raw detector layout does not match the exact file size" in page.preview_text.toPlainText()
+    finally:
+        _dispose(page, qapp)
+
+
 def test_a_present_but_incomplete_scan_is_its_outputs_refusal_and_the_others_run(qapp, tmp_path):
     """Codex's terminal review, finite source plan: scan 2 is in the file but one of its images is missing. Output 2
     is refused, named; outputs 1 and 3 are stitched. Before, the up-front search refused the whole Run."""

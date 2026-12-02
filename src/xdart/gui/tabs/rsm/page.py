@@ -293,15 +293,15 @@ class _RefusedRSM:
     name. At its turn it gets one more try through the one-group branch, the seam Live uses; still refused, it is
     named and skipped."""
 
-    def __init__(self, planned, reason, name):
-        self.planned, self.reason, self.name = planned, reason, name
+    def __init__(self, planned, reason, output):
+        self.planned, self.reason, self.output = planned, reason, output
 
 
 class _QueueTurn:
-    """A finite queue's one-group search for a refused RSM at its turn (the resolver's action)."""
+    """A finite queue's one-group search for a refused RSM at its turn, tied to the form revision."""
 
-    def __init__(self, job):
-        self.job = job
+    def __init__(self, job, revision):
+        self.job, self.revision = job, revision
 
 
 class _PendingGroupings(tuple):
@@ -1073,9 +1073,9 @@ class RSMPage(QtWidgets.QWidget):
     def _ub_blocks(self):
         """True when no found RSM could run for want of a UB: every RSM has a member that records none (one RSM
         included). A queue in which some RSM records its UBs runs and skips the others (the maintainer, 2026-12-01,
-        C4: "Skip those RSMs")."""
+        C4: "Skip those RSMs"). A group awaiting its own search can still supply a valid UB."""
         lacking = self._ub_missing_by_rsm()
-        return bool(lacking) and all(lacking)
+        return bool(lacking) and all(lacking) and not self._refused_groups()
 
     def _build_advanced(self):
         """The rarely changed settings: Int's Advanced dialog, its groups the page's shared rows (Codex's reuse
@@ -2092,7 +2092,8 @@ class RSMPage(QtWidgets.QWidget):
 
     def _frames_confirmed(self):
         return (self._value("source_kind") == "NeXus" or self._groups is not None
-                and self._groups[0] == self._group_key() and bool(self._groups[1]) and not self._groups[2])
+                and self._groups[0] == self._group_key() and bool(self._groups[1])
+                and not (self._groups[2] or self._groups[5]))
 
     def _frames_text(self):
         counts = self._selection_frames()
@@ -2597,7 +2598,7 @@ class RSMPage(QtWidgets.QWidget):
         if isinstance(action, _QueueTurn):
             if update is not None and update.terminal is not None:
                 self._resolving = None
-                self._turn_resolved(action.job, update.terminal, key)
+                self._turn_resolved(action, update.terminal, key)
             return
         if update is not None and update.terminal is None and update.progress is not None and action is not None:
             # C-16: the search says how far it has got (a SPEC file of many scans on a slow share takes a while)
@@ -2714,7 +2715,7 @@ class RSMPage(QtWidgets.QWidget):
                 raise ValueError(f"RSMs {first + 1} and {second + 1} would both write {output.name}: "
                                  "combine their scans in brackets, or select them separately")
             taken[key] = place
-            jobs.append((place, _RefusedRSM(planned, reason, output.name)))
+            jobs.append((place, _RefusedRSM(planned, reason, output)))
         return [job for _place, job in sorted(jobs, key=lambda item: item[0])]
 
     def _retry_refused(self, job):
@@ -2723,40 +2724,45 @@ class RSMPage(QtWidgets.QWidget):
         try:
             selection, options, queue = self._resolution_request()
             values = self._form_values(self._form_project())
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError) as error:
+            self._notice(f"Invalid RSM request: {error}")
             return False
         identity = self._resolver.begin((selection, options, queue, values, job.planned))
         if identity is None:
+            self._notice("RSM is busy · try again once it is done")
             return False
-        self._resolving = (identity, _QueueTurn(job), self._group_key())
+        self._resolving = (identity, _QueueTurn(job, self._form_revision), self._group_key())
         self._status(f"Finding the scans of RSM {self._job_position()}…")
         self._timer.start()
         return True
 
-    def _turn_resolved(self, job, terminal, key):
+    def _turn_resolved(self, turn, terminal, key):
         """A refused RSM's own search at its turn returned: its form is prepared (and gridded) as any other; still
         refused, it is named and skipped and the queue goes on."""
+        job = turn.job
         if self._job_turn is not job:  # Stop, or the queue retired meanwhile
             return
-        if key != self._group_key():
+        if turn.revision != self._form_revision or key != self._group_key():
+            action = "Run" if self._job_action == "run" else "Preview"
             self._clear_jobs()
-            self._notice("The Source changed while the queue ran: Run again")
+            self._notice(f"The inputs changed while the queue ran: {action} again")
             return
+        reason = terminal.failure_message or job.reason
         if terminal.status is OperationTerminalStatus.RETURNED and terminal.payload is not None:
             form, ubs = terminal.payload
-            if (self._value("coordinates") == RSMCoordinateFrame.HKL.display_name
-                    and self._value("ub_from") == _UB_SOURCE and any(ub is None for ub in ubs)):  # C4
-                missing = tuple(member for member, ub in zip(form.members, ubs) if ub is None)
-                self._record_job_problem("Refused", f"RSM_UB_MISSING: {no_ub_warning(missing)}", name=job.name)
-                self._job_turn = None
-                self._next_job()
+            missing = tuple(member for member, ub in zip(form.members, ubs) if ub is None)
+            if _output_key(form.output_path) != _output_key(job.output):
+                reason = f"OUTPUT_NAME_CHANGED: its slot is now {Path(form.output_path).name}; run again"
+            elif (self._value("coordinates") == RSMCoordinateFrame.HKL.display_name
+                  and self._value("ub_from") == _UB_SOURCE and missing):  # C4
+                reason = f"RSM_UB_MISSING: {no_ub_warning(missing)}"
+            else:
+                self._job_turn, self._job_form = None, form
+                self._begin_preflight(run=self._job_action == "run", form=self._job_form)
+                if not self._owner.busy:
+                    self._clear_jobs()
                 return
-            self._job_turn, self._job_form = None, form
-            self._begin_preflight(run=self._job_action == "run", form=self._job_form)
-            if not self._owner.busy:
-                self._clear_jobs()
-            return
-        self._record_job_problem("Refused", terminal.failure_message or job.reason, name=job.name)
+        self._record_job_problem("Refused", reason, name=job.output.name)
         self._job_turn = None
         self._next_job()
 
@@ -2769,11 +2775,9 @@ class RSMPage(QtWidgets.QWidget):
             job = self._jobs.pop(0)
             if type(job) is _RefusedRSM:
                 self._job_form, self._job_turn = None, job
-                if self._retry_refused(job):
-                    return
-                self._record_job_problem("Refused", job.reason, name=job.name)
-                self._job_turn = None
-                continue
+                if not self._retry_refused(job):
+                    self._clear_jobs()
+                return
             self._job_form = job
             reason = self._job_ub_refusals.get(id(self._job_form))
             if reason is None:

@@ -170,7 +170,7 @@ def write_stitch_xye(payload) -> Path:
     multi-file transaction. A GI companion's header names its cut and labels its third column, Int's
     sqrt(abs(I)) compatibility estimate when the cut carries no sigma."""
     import json
-    from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload
+    from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload, _stat_revision
     from xrd_tools.io.output_safety import check_output_not_source
     from xrd_tools.io.read import resolve_source_master
     from xrd_tools.session.display_logic import xye_prefix_for_unit
@@ -208,6 +208,8 @@ def write_stitch_xye(payload) -> Path:
         check_output_not_source(target, input_files=inputs)
         if target.is_symlink():
             raise ValueError(f"XYE companion {target.name} cannot replace a symbolic link")
+    if _stat_revision(nexus.stat()) != payload.inspection.storage_revision:
+        raise ValueError(f"Stitch result {nexus.name} changed before XYE export")
     for target, values, header in companions:
         write_xye(target, dict(values.axes)["q"], values.intensity, values.sigma, atomic=True, header=header)
     return companions[0][0]

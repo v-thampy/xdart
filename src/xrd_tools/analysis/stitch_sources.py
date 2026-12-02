@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import functools
+from itertools import chain, islice
 from pathlib import Path
 
 from xrd_tools.core.filters import compile_filter
@@ -397,6 +398,13 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
                 raise
             skipped.append((str(path), key, error.reason))
             return None
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, LookupError) as error:
+            if not (collect_refusals and every_scan):
+                raise
+            skipped.append((str(path), key, str(error)))
+            return None
         try:
             if not source.capabilities.has_raw_references:
                 folder = selection.image_dir or str(path.parent)
@@ -417,9 +425,16 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
             path = group.paths[0]
             for token, present in group.spec_searches:
                 step()
-                if not present:
-                    raise ValueError(f"{path.name}: scan {token} is not present")
-                value = spec_member(path, _spec_key(token), group.every_scan)
+                try:
+                    if not present:
+                        raise ValueError(f"{path.name}: scan {token} is not present")
+                    value = spec_member(path, _spec_key(token), group.every_scan)
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError, LookupError):
+                    if collect_refusals:
+                        searched_one()
+                    raise
                 searched_one()
                 if value is not None and value not in members:
                     members.append(value)
@@ -444,40 +459,46 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
         if type(planned_group) is not PlannedStitchGroup or not planned_group.members:
             raise ValueError("An exact planned group with members is required")
         planned = (planned_group,)
-    if collect_refusals and planned_group is None:
-        planned = tuple(planned)
-    collect = collect_refusals and planned_group is None and len(planned) > 1
+    collect = False
+    if collect_refusals and planned_group is None and selection.kind == "Spec" and not selection.stitch_all:
+        first = tuple(islice(planned, 2))
+        collect = len(first) > 1
+        planned = chain(first, planned)
     places, refused = [], []
     for group in planned:
-        typed = not group.every_scan and selection.kind != "Directory"  # All Scans' and Directory's skips stay
+        typed = not group.every_scan and selection.kind != "Directory"
         before = len(skipped)
+        refusal = None
         try:
             group_sources = lower_group(group)
-        except SourceSearchCancelled:
+        except InterruptedError:
             raise
         except (ValueError, LookupError, OSError) as error:
             if not (collect and typed):
                 raise
-            refused.append((len(places) + len(refused), group, str(error)))
-            continue
-        if (collect_refusals and planned_group is None and typed and not pending
-                and len(group_sources) < len(group.members)):
-            # a required member with no images: the whole output is refused, never stitched without it
+            refusal = str(error) or type(error).__name__
+            group_sources = ()
+        partial = (collect_refusals and planned_group is None and typed and not pending
+                   and len(group_sources) < len(group.members))
+        if refusal is not None or partial:
             why = "; ".join(f"scan {scan}: {reason}" for _path, scan, reason in skipped[before:])
             if collect:
                 del skipped[before:]
-                refused.append((len(places) + len(refused), group, why or "a required member is unavailable"))
-                continue
-            if group_sources:  # one group found in part: refused whole (one found empty stays today's skip)
+                reason = "; ".join(filter(None, (why, refusal))) or "a required member is unavailable"
+                refused.append((len(places) + len(refused), group, reason))
+                group_sources = ()
+            elif group_sources:  # a lone group found in part: refuse the whole result
                 raise ValueError("A required member of this output is unavailable" + (f": {why}" if why else ""))
         if planned_group is not None and len(group_sources) != len(group.members):
-            if not pending:  # named with why, as the search's skips say it
+            if not pending:
                 why = "; ".join(f"scan {scan}: {reason}" for _path, scan, reason in skipped)
                 raise ValueError("An exact planned group member is unavailable" + (f": {why}" if why else ""))
         if group_sources:
             groups.append(group_sources)
             kept.append(group)
             places.append(len(places) + len(refused))
+        if collect_refusals and len(groups) + len(refused) > 4096:
+            raise ValueError("Selection exceeds 4096 result groups")
     step()
     if len(groups) > 4096:
         raise ValueError("Selection exceeds 4096 result groups")

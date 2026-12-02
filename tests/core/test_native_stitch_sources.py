@@ -340,3 +340,31 @@ def test_live_directory_keeps_consumed_container_identity_when_alias_arrives(tmp
 
     assert not observer.poll(now=4, consumed=(handoff,)).groups
     assert not observer.poll(now=6, consumed=(handoff,)).groups
+
+
+def test_finite_selection_counts_refused_outputs_towards_the_group_limit(tmp_path):
+    from xrd_tools.analysis.stitch_sources import StitchSourceSelection, resolve_stitch_sources
+
+    first = _spec(tmp_path)
+    second = tmp_path / "second.spec"
+    second.write_bytes(first.read_bytes())
+    selection = StitchSourceSelection("Spec", (str(first), str(second)), "1-4096")
+    with pytest.raises(ValueError, match="Selection exceeds 4096 result groups"):
+        resolve_stitch_sources(selection, {}, collect_refusals=True)
+
+
+def test_finite_search_counts_refused_scans_in_progress(tmp_path):
+    from xrd_tools.analysis.stitch_sources import StitchSourceSelection, resolve_stitch_sources
+
+    spec = _spec(tmp_path)
+    for index in range(3):
+        np.ones((2, 2), dtype=np.uint16).tofile(tmp_path / f"myscan_scan5_{index}.raw")
+    selection = StitchSourceSelection("Spec", (str(spec),), "7,5,6")
+    progress = []
+    resolution = resolve_stitch_sources(
+        selection, {"detector_shape": (2, 2), "raw_dtype": "uint16"},
+        collect_refusals=True, progress=lambda done, total: progress.append((done, total)),
+    )
+    assert resolution.places == (1,)
+    assert [place for place, _group, _reason in resolution.refused] == [0, 2]
+    assert progress == [(1, 3), (2, 3), (3, 3)]

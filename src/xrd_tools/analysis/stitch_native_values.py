@@ -264,11 +264,22 @@ class StitchOutputPlan:
     skipped: tuple = ()
 
 
-def _check_native_paths(form, project):
-    """The Save Path's existing ancestry and every source inside the Project: what every output shares."""
-    from .stitch_values import _inside_project
-    _check_output_directory(form.output_path, project)
-    for path in form.source_selection.paths:
+def _check_native_paths(form, project, *, planned_output=None):
+    """Qualify the shared output folder and the source paths for this check."""
+    from .stitch_values import StitchSharedSetupRefused, _inside_project
+
+    target, paths = form.output_path, form.source_selection.paths
+    if planned_output is not None:
+        folder = Path(target).parent
+        try:
+            folder.resolve().relative_to(project)
+        except (OSError, ValueError) as error:
+            raise StitchSharedSetupRefused("OUTPUT_OUTSIDE_PROJECT",
+                                           "output must resolve inside the selected Project") from error
+        target = resolve_finite_output_target(folder, planned_output.family, operation_token=f"stitch-{form.mode}")
+        paths = planned_output.group.paths
+    _check_output_directory(target, project)
+    for path in paths:
         # The Project root itself is a valid directory input.
         if Path(path).resolve() != project:
             _inside_project(path, project, "source")
@@ -387,6 +398,11 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
     if planned_output is not None and not planned_output.family:  # refused in the search before it had a name
         raise StitchToolPreflightRefused("OUTPUT_NAME_UNAVAILABLE",
                                          planned_output.refusal or "this output could not be named")
+    try:
+        require_current_handoff(live_handoff, cancelled=cancelled)
+    except LiveHandoffChanged as error:
+        raise StitchToolPreflightRefused(error.code, str(error)) from error
+    _check_native_paths(form, project, planned_output=planned_output)
     if planned_output is not None:  # a typed scan the search did not find is checked again: a SPEC file may grow
         from .stitch_sources import _spec_key, list_spec_scans
         absent = [token for token, present in planned_output.group.spec_searches if not present]
@@ -396,12 +412,7 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
             missing = [token for token in absent if _spec_key(token) not in keys]
             if missing:
                 raise StitchToolPreflightRefused("SOURCE_GROUP_REFUSED", f"{path.name}: scan {missing[0]} is not present")
-    try:
-        require_current_handoff(live_handoff, cancelled=cancelled)
-    except LiveHandoffChanged as error:
-        raise StitchToolPreflightRefused(error.code, str(error)) from error
     output_dir = Path(form.output_path).parent
-    _check_native_paths(form, project)
     read_options = _read_options(form)
     planned_group = (live_handoff.group if live_handoff is not None
                      else None if planned_output is None else planned_output.group)

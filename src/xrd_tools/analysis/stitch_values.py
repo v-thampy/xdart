@@ -100,7 +100,7 @@ class StitchToolPreflightRefused(ValueError):
 
 
 class StitchSharedSetupRefused(StitchToolPreflightRefused):
-    """The reached output could not bind the queue's shared calibration or runtime."""
+    """The reached output could not bind the queue's shared destination, calibration or runtime."""
 
 
 def _absolute_path(value: object, name: str) -> str:

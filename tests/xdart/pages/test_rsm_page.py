@@ -2191,6 +2191,159 @@ def test_stop_during_a_refused_rsms_own_search_stops_the_queue(qapp, tmp_path, m
         _close(page, qapp)
 
 
+def test_rsm_source_counts_remain_spec_points_when_an_output_is_refused(qapp, tmp_path):
+    page = _page(qapp)
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        for path in (tmp_path / "source/images").glob("RSM_synth_scan2_*.tif"):
+            path.unlink()
+        page.resolve_source()
+        assert "1 RSM refused" in page.controls.source_card.status.text()
+        assert "SPEC points per scan" in page._frames_tooltip()
+    finally:
+        _close(page, qapp)
+
+
+def test_a_busy_rsm_resolver_stops_the_queue_instead_of_refusing_a_scan(qapp, tmp_path, monkeypatch):
+    page = _page(qapp)
+    occupied = []
+    try:
+        _synthetic_source(tmp_path, full=True, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+        for path in (tmp_path / "source/images").glob("RSM_synth_scan2_*.tif"):
+            path.unlink()
+        begin = page._resolver.begin
+
+        def busy_at_turn(request):
+            if len(request) == 5:
+                occupied.append(begin(request[:3]))
+            return begin(request)
+
+        monkeypatch.setattr(page._resolver, "begin", busy_at_turn)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert occupied and occupied[0] is not None
+        assert first.is_file() and not second.exists() and not third.exists()
+        assert "busy" in page.run_bar.readinessLabel.full_text()
+    finally:
+        if occupied and occupied[0] is not None:
+            page._resolver.cancel(occupied[0])
+            _wait(page, qapp, lambda: (update := page._resolver.poll(occupied[0])) is not None
+                  and update.terminal is not None)
+        _close(page, qapp)
+
+
+def test_a_save_path_edit_during_a_refused_rsms_search_fences_its_queue(qapp, tmp_path, monkeypatch):
+    from xdart.gui.tools import rsm_values
+
+    found = rsm_values.rsm_member_groups
+    held, release = threading.Event(), threading.Event()
+
+    def hold_turn(*args, planned_group=None, **kwargs):
+        if planned_group is not None:
+            held.set()
+            release.wait(10)
+        return found(*args, planned_group=planned_group, **kwargs)
+
+    monkeypatch.setattr(rsm_values, "rsm_member_groups", hold_turn)
+    page = _page(qapp)
+    try:
+        _synthetic_source(tmp_path, full=True, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+        images = {path: path.read_bytes() for path in (tmp_path / "source/images").glob("RSM_synth_scan2_*.tif")}
+        for path in images:
+            path.unlink()
+        page.begin_run()
+        _wait(page, qapp, held.is_set)
+        assert first.is_file()
+        new_folder = tmp_path / "changed-output"
+        page.set_field("output_path", str(new_folder))
+        for path, data in images.items():
+            path.write_bytes(data)
+        release.set()
+        _wait(page, qapp, lambda: not page.active())
+        assert not second.exists() and not third.exists()
+        assert not tuple(new_folder.glob("*.nexus"))
+        assert "changed" in page.run_bar.readinessLabel.full_text() and "again" in page.run_bar.readinessLabel.full_text()
+    finally:
+        release.set()
+        _close(page, qapp)
+
+
+def test_recovered_hkl_rsm_can_run_when_the_only_found_group_lacks_a_ub(qapp, tmp_path, monkeypatch):
+    from xdart.gui.tools import rsm_values
+
+    page = _page(qapp)
+    try:
+        source = _synthetic_source(tmp_path, full=True, scans=(1, 2))
+        source.write_text(source.read_text().replace("#G3 1 0 0 0 1 0 0 0 1\n", "", 1))
+        _with_source(page, tmp_path, scans="1,2")
+        first, second = (Path(form.output_path) for form in page.build_forms())
+        images = {path: path.read_bytes() for path in (tmp_path / "source/images").glob("RSM_synth_scan2_*.tif")}
+        for path in images:
+            path.unlink()
+        page.set_field("coordinates", RSMCoordinateFrame.HKL.display_name)
+        page.resolve_source()
+        found = rsm_values.rsm_member_groups
+
+        def recover_turn(*args, planned_group=None, **kwargs):
+            if planned_group is not None:
+                for path, data in images.items():
+                    path.write_bytes(data)
+            return found(*args, planned_group=planned_group, **kwargs)
+
+        monkeypatch.setattr(rsm_values, "rsm_member_groups", recover_turn)
+        page.run_bar.startButton.click()
+        _wait(page, qapp, lambda: not page.active())
+        assert second.is_file() and not first.exists(), page.run_bar.readinessLabel.full_text()
+        assert f"{first.name}: RSM_UB_MISSING" in page.run_bar.readinessLabel.toolTip()
+    finally:
+        _close(page, qapp)
+
+
+def test_recovered_rsm_refuses_a_changed_slot_after_a_source_alias_moves(qapp, tmp_path, monkeypatch):
+    page = _page(qapp)
+    try:
+        source = _synthetic_source(tmp_path, full=True, scans=(1, 2, 3))
+        alternate = source.with_name("alternate-spec")
+        alternate.write_bytes(source.read_bytes())
+        alias = source.with_name("selected-spec")
+        try:
+            alias.symlink_to(source)
+        except OSError:
+            pytest.skip("this platform cannot create source symlinks")
+        _with_source(page, tmp_path, scans="1,2,3")
+        page.set_field("image_stem", "RSM_synth_scan{scan}_")
+        page.set_sources([str(alias)])
+        page.resolve_source()
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+        images = {path: path.read_bytes() for path in (tmp_path / "source/images").glob("RSM_synth_scan2_*.tif")}
+        for path in images:
+            path.unlink()
+        run = RSMOperationExecutionV2.run
+
+        def move_alias_after_first(execution, **kwargs):
+            result = run(execution, **kwargs)
+            if Path(execution.request.module.output.target) == first:
+                alias.unlink()
+                alias.symlink_to(alternate)
+                for path, data in images.items():
+                    path.write_bytes(data)
+            return result
+
+        monkeypatch.setattr(RSMOperationExecutionV2, "run", move_alias_after_first)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert first.is_file() and third.is_file(), page.run_bar.readinessLabel.full_text()
+        assert not second.exists() and not tuple(first.parent.glob("*alternate-spec*"))
+        assert f"{second.name}: OUTPUT_NAME_CHANGED" in page.run_bar.readinessLabel.toolTip()
+    finally:
+        _close(page, qapp)
+
+
 def test_a_queued_preview_lists_a_refused_rsm_and_goes_on(qapp, tmp_path, monkeypatch):
     """Preview has no early check (each RSM's own preflight checks its output): a refused RSM is listed under its own
     heading with its reason, the RSMs after it are still prepared and listed, and the status counts it. Nothing is
