@@ -77,13 +77,19 @@ def test_two_independent_tiff_series_keep_distinct_group_identity(
         session.close()
 
 
-def test_authoritative_motor_choices_are_candidate_intersection(
+def test_gi_folder_motor_catalogs_are_each_scans_own(
     tmp_path: Path,
 ) -> None:
+    """A GI Folder intersects no catalog in its admission (maintainer, 2026-12-01: "per scan checks as they are
+    processed"); each scan's own catalog is checked at its turn against the selected motor."""
+    from tests.xdart.scattering._e2sd_support import admitted_at_turn
+
     _store, start = directory_start(tmp_path, motors=("halpha", "eta"))
     receipt, session = admit_with_session(start)
     try:
-        assert receipt.gi_motor_choices == ()
+        assert receipt.gi_motor_choices is None
+        outputs = admitted_at_turn(receipt, session)
+        assert [output.item.group.motor_names for output in outputs] == [("halpha",), ("eta",)]
     finally:
         session.close()
 

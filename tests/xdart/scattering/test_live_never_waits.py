@@ -494,7 +494,8 @@ def test_an_output_write_failure_skips_its_scan_once_rolled_back_and_the_run_goe
     assert any("bad_int1d.nexus" in message and "could not be processed" in message
                and "No space left on device (injected)" in message for message in _messages(caplog))
     assert _output(tmp_path, "bad") is None and _output(tmp_path, "good")[0] == (1, 2)
-    assert not [path.name for path in (tmp_path / "processed").rglob("*bad*")]
+    processed = tmp_path / "processed"  # its transaction left no file (its XYE folder may stay, empty)
+    assert not [path for path in processed.rglob("*") if path.is_file() and "bad" in str(path.relative_to(processed))]
 
 
 def test_an_output_whose_rollback_fails_still_stops_the_run(tmp_path, monkeypatch):
@@ -541,7 +542,7 @@ def test_an_xye_scan_refused_while_its_writer_is_built_is_skipped_and_the_run_go
     assert any("bad" in warning and "labels exceed source extent (injected)" in warning
                for warning in terminals[0].warnings), terminals[0].warnings
     written = sorted(path.name for path in (tmp_path / "processed").rglob("*.xye"))
-    assert written and all(name.startswith("good") for name in written), written
+    assert written and all("good" in name and "bad" not in name for name in written), written
 
 
 def test_a_scan_that_changes_before_its_turn_is_skipped_and_the_others_run(tmp_path, monkeypatch, caplog):

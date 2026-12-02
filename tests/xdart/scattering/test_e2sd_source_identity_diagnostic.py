@@ -6,7 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
-from tests.xdart.scattering._e2sd_support import write_poni
+from tests.xdart.scattering._e2sd_support import admitted_at_turn, write_poni
 from xdart.gui.tabs.scattering.adapters import run_executor as _bootstrap_sources
 from xdart.gui.tabs.scattering.adapters.source import FilesystemSourceAdapter
 from xdart.gui.tabs.scattering.contracts import (
@@ -152,10 +152,11 @@ def test_admitted_tiff_gi_run_resolves_each_frame_th_without_fallback(
     assert len(sessions) == 1
     opened = None
     try:
-        assert receipt.gi_motor_choices == ("th", "exposure", "sequence")
-        assert len(receipt.outputs) == 1
-        assert receipt.outputs[0].labels == (1, 2)
-        item = receipt.outputs[0].item
+        # a GI Folder's scans are qualified at their turn (maintainer, 2026-12-01), not in its admission
+        assert receipt.gi_motor_choices is None
+        (output,) = admitted_at_turn(receipt, sessions[0])
+        assert output.labels == (1, 2)
+        item = output.item
         admitted = item.source_stamp.admitted_motor_values
         assert tuple(
             (Path(value.source_path), value.motor, value.value)
@@ -321,7 +322,7 @@ def test_admitted_tiff_motor_snapshot_removes_casefold_aliases(
     )
     opened = None
     try:
-        item = receipt.outputs[0].item
+        item = admitted_at_turn(receipt, sessions[0])[0].item
         opened = open_source(item.source_spec)
         metadata = dict(opened.frame_for(1).metadata)
 

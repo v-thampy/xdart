@@ -96,9 +96,12 @@ def test_stopped_deferred_skip_counts_known_unowned_sidecar(
     linked_candidate = tmp_path / "linked.h5"
     sidecar = tmp_path / "master_data.h5"
     # Each entry carries its candidates, as a DeferredEntry does: the loop looks at their suffixes to decide whether a
-    # finite TIFF scan gets its admission proof (d6f20095); containers do not.
+    # finite TIFF scan gets its admission proof (d6f20095); containers do not. Each also carries its admitted target
+    # fact (absent), which the loop checks at its turn.
+    absent = SimpleNamespace(target_state=False)
     first = SimpleNamespace(
         target=tmp_path / "master.nexus",
+        fact=absent,
         completed=None,
         physical_paths=(master,),
         candidates=(SimpleNamespace(path=str(master)),),
@@ -109,6 +112,7 @@ def test_stopped_deferred_skip_counts_known_unowned_sidecar(
     )
     second = SimpleNamespace(
         target=tmp_path / "linked.nexus",
+        fact=absent,
         completed=None,
         physical_paths=(linked_candidate,),
         candidates=(SimpleNamespace(path=str(linked_candidate)),),

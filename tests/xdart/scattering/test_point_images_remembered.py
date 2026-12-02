@@ -455,23 +455,28 @@ def _int_page(tmp_path, *, points, images, policy=None, folder=False):
     return page, store, lifecycle, output
 
 
-def test_int_folder_does_not_keep_retrying_an_unappliable_answer(qapp, tmp_path, monkeypatch):
+def test_int_folder_does_not_keep_retrying_an_unappliable_answer(qapp, tmp_path, monkeypatch, caplog):
+    """A GI Folder's scan whose points hold two images each is skipped at its turn, named with why (the whole Run was
+    refused before its first scan until 2026-12-01, "per scan checks as they are processed"); nothing asks for a
+    grouping a Folder Run cannot apply."""
+    import logging
     from xdart.gui.tabs.scattering import point_images_editor
     from tests.xdart.scattering.test_e3_join_oracle import _wait
+    caplog.set_level(logging.INFO)
     monkeypatch.setattr(point_images_editor, 'AUTO_CONFIRM_SECONDS', 1)
     page, _store, lifecycle, output = _int_page(tmp_path, points=1, images=2, folder=True)
     seen = []
-    notices = []
-    page.noticeChanged.connect(notices.append)
     watchdog = _reject_after(qapp, 5, seen)
+
+    def named():
+        return any('a Folder Run cannot apply an images-per-point grouping' in record.getMessage()
+                   for record in caplog.records)
     try:
         _wait(qapp, lambda: page._shell.run_controls.startButton.isEnabled())
         page._shell.run_controls.startButton.click()
-        _wait(qapp, lambda: page._admission is None and lifecycle.phase.value in {'idle', 'failed'}
-              and any('group' in notice.lower() for notice in notices), timeout=15,
-              diagnostic=lambda: f'{lifecycle.phase.value}: {notices}')
+        _wait(qapp, lambda: page._admission is None and lifecycle.phase.value == 'idle' and named(), timeout=15,
+              diagnostic=lambda: f'{lifecycle.phase.value}: {[record.getMessage() for record in caplog.records][-4:]}')
         assert len(seen) <= 2, 'a Folder Run must not ask for a grouping it cannot apply on its retry'
-        assert any('Folder' in notice for notice in notices), notices
         assert not list(output.glob('*.nexus'))
     finally:
         watchdog.stop()

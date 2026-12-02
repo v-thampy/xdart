@@ -139,6 +139,18 @@ def admit_with_session(
     return receipt, sessions[0]
 
 
+def admitted_at_turn(receipt: AdmissionReceipt, session, *, cancelled=lambda: False) -> tuple:
+    """Each scan of a Folder receipt admitted at its turn, as the Run admits it: the start check, then each scan's own
+    qualification (materialize_deferred_output). A GI Folder qualifies its scans there since 2026-12-01 (maintainer:
+    "per scan checks as they are processed"), no longer all of them in its admission. None for a scan with nothing
+    ready."""
+    from xdart.gui.tabs.scattering.output_preflight import materialize_deferred_output, validate_admitted_receipt
+
+    validate_admitted_receipt(receipt, session, cancelled=cancelled)
+    return tuple(materialize_deferred_output(receipt, session, entry, cancelled=cancelled)[0]
+                 for entry in receipt.deferred_directory.entries)
+
+
 def external_eiger_capture(
     tmp_path: Path,
 ) -> tuple[RunIntentStore, SourceCapture, StartCapture, Path]:

@@ -294,6 +294,8 @@ def test_a_moved_image_beside_another_difference_is_refused_as_before(tmp_path, 
 
 
 def test_a_rebuild_that_fails_leaves_the_old_output_as_an_ordinary_overwrite_does(tmp_path, monkeypatch):
+    """Its write fails mid-rebuild: the old result and its old epoch are restored, and the scan is named and skipped
+    (maintainer, 2026-12-01, C5: "All skip and go on"; the Run failed before)."""
     raw, output = _processed(tmp_path)
     before = output.read_bytes()
     _txt(raw, "scana", 1, second=59)
@@ -308,7 +310,8 @@ def test_a_rebuild_that_fails_leaves_the_old_output_as_an_ordinary_overwrite_doe
 
     monkeypatch.setattr(core.NexusSink, "_write_batch", failing)
     seen = _again(tmp_path, raw, monkeypatch, 9209)
-    assert seen.terminals == ["FAILED"] and seen.rebuilt == []
+    assert seen.terminals == ["FINISHED"] and seen.rebuilt == []
+    assert any(output.name in warning and "disk full" in warning for warning in seen.warnings), seen.warnings
     assert output.read_bytes() == before  # restored: the old result, its old epoch
 
 

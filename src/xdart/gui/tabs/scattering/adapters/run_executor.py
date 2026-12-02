@@ -98,7 +98,7 @@ from ..output_preflight import (
     live_directory_groups, live_group_coverage, live_readiness_debug, materialize_live_directory_group,
     observe_live_members,
     prepare_output as build_admission_receipt, source_snapshots,
-    target_state_matches, validate_admitted_receipt, validate_planned_source,
+    deferred_target_current, target_state_matches, validate_admitted_receipt, validate_planned_source,
 )
 from .target_reservation import (
     AdmissionOperation as _AdmissionOperation,
@@ -207,7 +207,19 @@ def _scan_failure_reason(error: BaseException) -> str:
     if isinstance(error, LeaseUnavailable):  # as a Run given up on (give_up) holds its unfinished output
         return ("it is still held by another Run or operation of this xdart; if a Run's cleanup could not finish, "
                 "restart xdart to write it again")
+    if isinstance(error, _OutputWriteFailed):
+        return f"its output could not be written: {type(error.error).__name__}: {error.error}"
+    if isinstance(error, PointImagesRequired):  # as the page tells a Folder Run refused before its first scan
+        found = error.detection
+        return (f"{found.image_count} images for {found.point_count} scan points ({found.images_per_point} per point); "
+                "a Folder Run cannot apply an images-per-point grouping: select the scan as the Source")
     return f"{type(error).__name__}: {error}"
+
+
+def _construction_settled(run) -> bool:
+    """Whether a refused construction left no writer, transaction or Append preflight unsettled: an output that could
+    not be built is skipped only then (C5)."""
+    return run.output is None or run.output.construction_settled()
 
 
 def _counted(count: int, noun: str) -> str:
@@ -242,8 +254,19 @@ _LINEAGE_RELEASE_WAIT_S = 15.0
 # One scan's own failures: its image could not be read, or its output predates its new frames' metadata columns. The
 # scan is skipped and named, the Run goes on (maintainer, 2026-10-24: "That scan/frame should be logged and skipped and
 # the remaining scan processing should continue"; 2026-10-26, for an output written before epoch_local: his pick "Skip
-# that scan"). A write that fails otherwise still fails the Run.
-_SCAN_FAILURES = (SourceReadError, MetadataColumnsAbsent)
+# that scan"), or its output could not be written once that output's cleanup settled (_OutputWriteFailed).
+class _OutputWriteFailed(Exception):
+    """One output's write, commit or flush failed, and its session settled: its transaction rolled back, or kept the
+    epochs it committed. Its scan is skipped and the Run goes on (maintainer, 2026-12-01, C5: "All skip and go on",
+    replacing his 2026-10-24 "Still fail the Run"). A session that cannot settle raises its own error instead, and an
+    output whose cleanup cannot settle is never skipped past (_settle_failed_scan)."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+_SCAN_FAILURES = (SourceReadError, MetadataColumnsAbsent, _OutputWriteFailed)
 _METADATA_WAIT_LIMIT_S = {"sidecar": 150.0, "spec": 30.0}
 # Auto asks whether the Run expects sidecars once its first frame has waited this long for one: a .txt can land seconds
 # after its image (5.1 s on the share, beamline 2026-10-26), so one on its way raises no question.
@@ -1847,9 +1870,9 @@ class StandardRunExecutor:
 
     def _settle_failed_scan(self, run: _StandardRun, target: Path) -> None:
         """Settle ``target``'s output, the current one, after its scan's own image could not be read during reduction
-        (a SourceReadError; Codex N-69301b5f NW-R2): its writer finishes as it stands, earlier epochs kept and the
-        failed one's frames never published; its display closes; the caller skips the scan and the Run goes on. A
-        failure of anything else there, the writer's own included, still fails the Run."""
+        (a SourceReadError; Codex N-69301b5f NW-R2) or its writer failed (C5): its writer finishes as it stands, earlier
+        epochs kept and the failed one's frames never published; its display closes; the caller skips the scan and the
+        Run goes on. A failure of anything else there, or a settlement that raises, still fails the Run."""
         output = run.output
         owner = None if output is None else output.current_owner_for_target(target)
         if owner is not None:
@@ -1860,7 +1883,7 @@ class StandardRunExecutor:
             self._close_scan(run, owner.artifact)
             self._finish_display_projection(run)
             self._project_new_durable(run, output)
-            if getattr(result, "failed", False) and not isinstance(primary, _SCAN_FAILURES):
+            if getattr(result, "failed", False) and not isinstance(primary, (*_SCAN_FAILURES, OSError)):
                 raise RuntimeError(result.error or "scan settlement failed")
             commit = _session_terminal_commit_identity(session, owner.artifact) if own else None
             if commit is not None and getattr(result, "n_processed", 0) and run.current_completed:
@@ -2787,15 +2810,6 @@ class StandardRunExecutor:
         )
         if run.files_discovered:
             run.files_skipped = unowned_files
-        for target, kind, reason in getattr(receipt, "skipped_outputs", ()):  # scans its admission skipped (GI)
-            if kind == "scan":
-                self._skip_directory_scan(run, Path(target), reason)
-                continue
-            run.append_skips.append((target, "append", _plain_append_reason(reason)))
-            log_events.event(
-                logger, logging.WARNING, "%s skipped: %s; its existing results are left unchanged (Replace reprocesses "
-                "it). [APPEND-SKIPPED]", Path(target).name, _plain_append_reason(reason))
-            logger.debug("%s skipped; refusal detail: %s [APPEND-DETAIL]", Path(target).name, reason)
         self._events.put(StandardRunEvent(
             run.identity,
             StandardEventKind.DISCOVERY,
@@ -3298,8 +3312,9 @@ class StandardRunExecutor:
                     if isinstance(error, SourceRevisionChanged):
                         retry_revisions[target_key] = revision  # its files changed while it was read: again
                         continue
-                    if constructing and isinstance(error, OSError) and not isinstance(error, SourceReadError):
-                        raise  # the output cannot be written: the Run fails (maintainer, 2026-10-24)
+                    if (constructing and isinstance(error, OSError) and not isinstance(error, SourceReadError)
+                            and not _construction_settled(run)):
+                        raise  # its output's cleanup did not settle: never skipped past (C5)
                     # One scan's own problem (a GI motor missing in a frame, an energy-scan refusal, a read error, an
                     # output collision, an unreadable image) skips that scan; the Run goes on (maintainer, 2026-10-24:
                     # "Skip that scan, keep the Run").
@@ -3358,6 +3373,7 @@ class StandardRunExecutor:
                         construct=False,
                         retain_session=True,
                         settle=settle_live,
+                        folder=True,
                     )
                 except _SCAN_FAILURES as error:
                     # One scan's own failure while it was reduced: that scan stops growing, what it published before
@@ -3528,6 +3544,10 @@ class StandardRunExecutor:
                 self._release_predecessor_before_target(
                     run, entry.target,
                 )
+                if output_index not in retried and not deferred_target_current(entry):
+                    # checked at its turn, no longer before the first scan (the receipt's start check)
+                    raise ValueError(f"its output {Path(entry.target).name} changed after the Run was admitted; "
+                                     "run again")
                 if entry.completed is not None:  # admitted as already processed, its source never captured
                     stopped = self._present_already_processed(
                         run, entry, entry.completed, claims, output_index=output_index,
@@ -3670,7 +3690,12 @@ class StandardRunExecutor:
                     run.rebuild_widened = True
                     self._construct(run, item=item, labels=decision.labels, decision=decision,
                                     remaining_frames=remaining_frames)
-            except (ValueError, LeaseUnavailable) as error:  # (an OSError: its output cannot be written: Run fails)
+            except (ValueError, OSError, LeaseUnavailable, AppendRefused) as error:
+                # Its output could not be built (C5), or its XYE lineage was refused: skipped once that construction's
+                # cleanup settled; otherwise the Run stops.
+                if isinstance(error, (OSError, AppendRefused)) and not isinstance(error, ValueError) and \
+                        not _construction_settled(run):
+                    raise
                 if isinstance(error, SourceRevisionChanged):  # its files changed while they were read: once more
                     if output_index not in retried:
                         retried.add(output_index)
@@ -3697,7 +3722,7 @@ class StandardRunExecutor:
                 **_directory_event_fields(run),
             ))
             try:
-                stopped = self._execute_current(run, construct=False) or stopped
+                stopped = self._execute_current(run, construct=False, folder=True) or stopped
             except _SCAN_FAILURES as error:  # one scan's own failure: it is skipped, the rest runs
                 self._skip_failed_directory_scan(run, item.target, _scan_failure_reason(error), constructed=True)
                 continue
@@ -3870,7 +3895,10 @@ class StandardRunExecutor:
         construct: bool = True,
         retain_session: bool = False,
         settle: Callable[[bool], None] | None = None,
+        folder: bool = False,
     ) -> bool:
+        """``folder``: one scan of a Folder Run, whose write failure, once its session settled, is raised as
+        _OutputWriteFailed for its caller to skip (C5); a single output's Run fails on it as before."""
         if construct and run.session is None:
             self._construct(run)
         scan, session, output = (run.scan, run.session, run.output)
@@ -3957,6 +3985,13 @@ class StandardRunExecutor:
                 )
             _perf_add(run, "finish_wait", monotonic() - finish_started)
             if session_error is not None:
+                if (folder and not finished_current and isinstance(session_error, OSError)
+                        and not isinstance(session_error, _SCAN_FAILURES)
+                        and session_error is getattr(session, "primary_error", None)):
+                    # A frame's write failed in this epoch, as its reduction recorded (C5): its caller settles the
+                    # output, the proof that its cleanup settled, before it skips the scan. A failure of the epoch's
+                    # commit itself keeps the transition for its retry, and stops the Run as before.
+                    raise _OutputWriteFailed(session_error) from session_error
                 raise session_error.with_traceback(session_error.__traceback__)
             if projection_error is not None:
                 try:
@@ -3985,6 +4020,8 @@ class StandardRunExecutor:
             if getattr(result, "failed", False):
                 if isinstance(primary := getattr(session, "primary_error", None), _SCAN_FAILURES):
                     raise primary  # one scan's own failure (_SCAN_FAILURES): its caller skips that scan
+                if folder and isinstance(primary, OSError):  # its writer failed, its session settled (C5): skipped
+                    raise _OutputWriteFailed(primary) from primary
                 raise RuntimeError(
                     result.error or "scattering reduction failed"
                 )

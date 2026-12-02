@@ -45,11 +45,13 @@ def test_real_page_failure_after_output_inspection_does_not_deadlock_run(
     from xdart.gui.tabs.scattering.adapters import run_executor as executor_module
     from xdart.gui.tabs.scattering import output_preflight
 
+    # After its targets are reserved, a Folder admission (scan-by-scan, GI included since 2026-12-01) builds its
+    # receipt; that step fails here, where the eager GI admission's output inspection failed before.
     monkeypatch.setattr(
         output_preflight,
-        "inspect_output",
+        "AdmissionReceipt",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            RuntimeError("post-reservation inspection failed")
+            RuntimeError("post-reservation admission failed")
         ),
     )
     monkeypatch.setattr(

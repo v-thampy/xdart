@@ -1994,8 +1994,9 @@ class ScanSession:
 
     @property
     def primary_error(self) -> BaseException | None:
-        """The first failure of this dynamic session (its terminal result carries it only as text), or None."""
-        return self._dynamic_primary_error
+        """The first failure of this dynamic session (its terminal result carries it only as text), or None. Before the
+        session finishes, the first failure its reduction recorded (a frame's read or write); finishing freezes it."""
+        return self._dynamic_primary_error or self._session._current_failure()
 
     @property
     def is_paused(self) -> bool:

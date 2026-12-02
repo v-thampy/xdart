@@ -474,6 +474,23 @@ def _validate_exact_tiff_gi_motor(
             )
 
 
+def _validate_reached_gi_motor(candidate: OutputCandidate, item: PlannedOutput) -> None:
+    """The selected GI motor in one reached scan of a Folder, before its writer is built (C3): a TIFF series' every
+    frame, as a single series is checked; a container's motor catalog, as the admitted catalog is checked when a Run
+    freezes. A scan without it is skipped at its turn (maintainer, 2026-12-01: "failed scans should be skipped").
+    Manual, or GI off, needs none."""
+    motor = _selected_tiff_gi_motor(candidate)
+    if motor is None or candidate._configuration is None:
+        return
+    if item.source_spec.kind is SourceKind.TIFF_SERIES:
+        _validate_exact_tiff_gi_motor(RunIntent.from_frozen(candidate._configuration), (item,))
+        return
+    catalog = _motor_choices((item,))
+    if catalog is not None and motor not in catalog:
+        raise ValueError(f"GI metadata motor '{motor}' is not recorded in this scan; choose a motor every scan "
+                         "records, or select Manual deliberately.")
+
+
 def _directory_matching_paths(
     source: DirectorySourceSpec,
     *,
@@ -590,9 +607,6 @@ def prepare_output(
     assets = _load_scientific_assets(intent, cancelled=cancelled)
     candidate = OutputCandidate.from_start_capture(capture, assets)
     source, choices, deferred = candidate.source, None, None
-    # A directory Run's scans skipped at admission, each (target, "scan" or "append", reason), when this admission
-    # skips one rather than failing (per_scan).
-    per_scan, skipped = False, []
     automatic = intent.threshold.mask_saturation and not intent.threshold.apply_threshold
     saturation, signed = None, False
     directory_discovered_paths: tuple[Path, ...] = ()
@@ -641,13 +655,13 @@ def prepare_output(
             # admission on a share took 21 s and the listing was not in that figure).
             _LOG.debug("[DIRECTORY-LIST] %d files listed (%.0f ms)", len(directory_discovered_paths),
                        1000 * (monotonic() - listing_started))
-        if (
-            not intent.gi.enabled
-            and not intent.live_mode
-        ):
+        if not intent.live_mode:
             # A Directory run's ceiling is the detector's documented limit alone (no file is read), so the candidate
             # is signed with it before planning: an Append's completed scans are recognized there, against the
-            # identity their outputs were written with.
+            # identity their outputs were written with. A GI Folder takes the same cursor (maintainer, 2026-12-01:
+            # "per scan checks as they are processed"): each scan is qualified, its selected motor included, at its
+            # turn (materialize_deferred_output), no longer every scan before the first; its motor catalog is not
+            # intersected up front, and the signed identity never held it (GI's resolved motor is its selection).
             saturation = _admitted_saturation(source, (), assets) if automatic else None
             if saturation is not None:
                 candidate = OutputCandidate.from_start_capture(
@@ -661,38 +675,6 @@ def prepare_output(
                 cancelled=cancelled,
             )
             items = ()
-        elif not intent.live_mode:
-            bounded_candidates = set(bounded_plan.candidates)
-            excluded = tuple(candidate for candidate in complete_plan.candidates if candidate not in bounded_candidates)
-            session.enable_probes(exclude=excluded)
-            while observation.unprobed_count:
-                if cancelled():
-                    raise RuntimeError("admission cancelled")
-                observation = session.observe(refresh=False)
-            plan = _name_output_groups(RunCandidatePlan.from_observation(observation))
-            # A GI directory Run admits every scan before it starts: one that cannot be admitted (a GI motor missing
-            # in a frame, a qualification error) is skipped and named, and the others run (maintainer, 2026-10-24:
-            # "a live run or a directory run shouldn't stop").
-            per_scan, collected = True, []
-            for group, name in _output_groups(candidate, plan):
-                try:
-                    group_items = _directory_items(candidate, RunCandidatePlan(
-                        plan.generation, group, plan.root, plan.recursive, plan.name_filter,
-                        tuple(plan.descriptor_for(value) for value in group), output_names=plan.output_names),
-                        cancelled=cancelled)
-                    _validate_exact_tiff_gi_motor(intent, group_items)
-                except (ValueError, OSError) as error:
-                    if isinstance(error, (SourceRevisionChanged, PointImagesRequired, InterruptedError)):
-                        raise
-                    skipped.append((str(_directory_target(candidate, plan, group[0], name)), "scan",
-                                    f"{type(error).__name__}: {error}"))
-                    continue
-                collected.extend(group_items)
-            items = tuple(collected)
-            choices = _motor_choices(items)
-            candidate = OutputCandidate.from_start_capture(
-                capture, assets, choices
-            )
     else:
         items = (_series_item(candidate, source, cancelled=cancelled),)
         _validate_exact_tiff_gi_motor(snapshot.thaw(), items)
@@ -723,19 +705,8 @@ def prepare_output(
         )
         if targets:
             targets_owner(targets)
-    outputs = []
-    for item in items:
-        try:
-            outputs.append(inspect_output(item, candidate))
-        except AppendRefused as error:  # that scan cannot be extended: its results are left as they are
-            if not per_scan:
-                raise
-            skipped.append((str(item.target), "append", str(error)))
-    outputs = tuple(outputs)
-    if per_scan:
-        # Revalidation sees only surviving outputs; their motor intersection is the receipt's authority too.
-        choices = _motor_choices(tuple(output.item for output in outputs))
-    if cancelled() or not outputs and deferred is None and not skipped:
+    outputs = tuple(inspect_output(item, candidate) for item in items)
+    if cancelled() or not outputs and deferred is None:
         raise RuntimeError(
             "admission cancelled" if cancelled()
             else "source has no READY candidates"
@@ -747,7 +718,6 @@ def prepare_output(
         directory_discovered_file_count=len(directory_discovered_paths),
         directory_discovered_paths=directory_discovered_paths,
         saturation=saturation,
-        skipped_outputs=tuple(skipped),
     )
 
 
@@ -1975,6 +1945,7 @@ def materialize_deferred_output(
     item = items[0]
     if item.target != entry.target:
         raise ValueError("deferred source target changed during materialization")
+    _validate_reached_gi_motor(receipt.candidate, item)
     _validate_deferred_entry_states(
         entry,
         item=item,
@@ -2106,24 +2077,11 @@ def validate_admitted_receipt(
             # Start click and worker launch; the worker exact-probes the current
             # Candidate revision before every JIT materialization.
             return
-        observation = session.observe(refresh=True)
-        reconciliation = deferred.candidates.reconcile(
-            observation.discovered_snapshot
-        )
-        if not reconciliation.baseline_current:
-            raise ValueError("source group changed after admission")
-        for entry in deferred.entries:
-            if is_cancelled():
-                raise RuntimeError("admission cancelled")
-            _validate_deferred_entry_states(
-                entry,
-                cancelled=is_cancelled,
-                proven=proven_states(getattr(entry, "committed_prefix", None)),  # frames its output holds: as recorded
-            )
-            if _path_state(entry.target) != entry.fact.target_state:
-                raise RuntimeError(
-                    f"output target changed after admission: {entry.target}"
-                )
+        # The listing is refreshed once for the probes at each scan's turn. A scan whose files or output changed since
+        # admission is checked, named and skipped at its own turn (deferred_target_current, the materializer's
+        # state check), no longer failing the whole Run before its first scan (maintainer, 2026-12-01: "per scan
+        # checks as they are processed").
+        session.observe(refresh=True)
         return
     if session is None:
         source = receipt.candidate.source
@@ -2153,22 +2111,11 @@ def validate_admitted_receipt(
             raise RuntimeError("admission cancelled")
         observation = session.observe(refresh=False)
     plan = _name_output_groups(RunCandidatePlan.from_observation(observation))
-    skipped = {target for target, _kind, _reason in receipt.skipped_outputs}
-    if skipped:  # a GI directory Run's admission skipped these scans: they are left out again, the others checked
-        collected = []
-        for group, name in _output_groups(receipt.candidate, plan):
-            if str(_directory_target(receipt.candidate, plan, group[0], name)) not in skipped:
-                collected.extend(_directory_items(receipt.candidate, RunCandidatePlan(
-                    plan.generation, group, plan.root, plan.recursive, plan.name_filter,
-                    tuple(plan.descriptor_for(value) for value in group), output_names=plan.output_names),
-                    cancelled=is_cancelled))
-        current_items = tuple(collected)
-    else:
-        current_items = _directory_items(
-            receipt.candidate,
-            plan,
-            cancelled=is_cancelled,
-        )
+    current_items = _directory_items(
+        receipt.candidate,
+        plan,
+        cancelled=is_cancelled,
+    )
     accepted = _groups(output.item for output in outputs)
     current = _groups(current_items)
     _validate_motor_knowledge(receipt, current_items)
@@ -2183,6 +2130,9 @@ def validate_admitted_receipt(
         raise ValueError("source group changed after admission")
 def target_state_matches(output: AdmittedOutput) -> bool:
     return _path_state(output.item.target) == output.fact.target_state
+def deferred_target_current(entry: DeferredDirectoryEntry) -> bool:
+    """Whether a deferred scan's output is still as its admission found it, checked at that scan's turn."""
+    return _path_state(entry.target) == entry.fact.target_state
 def _groups(items: Any) -> dict[tuple[str, str, Path], Any]:
     return {item.group.key: item.group for item in items}
 def _validate_motor_knowledge(
@@ -2796,6 +2746,6 @@ __all__ = [
     "materialize_deferred_output",
     "live_directory_groups", "live_readiness_debug", "materialize_live_directory_group", "observe_live_members",
     "OutputFact", "prepare_output", "source_snapshots",
-    "target_state_matches", "validate_admitted_receipt",
+    "deferred_target_current", "target_state_matches", "validate_admitted_receipt",
     "validate_planned_source", "validate_source_aliases",
 ]

@@ -837,6 +837,11 @@ class DynamicOutputAdapter:
         if xye is not None:
             self._discard_identity(self._pending_xye, xye)
 
+    def construction_settled(self) -> bool:
+        """No writer, transaction or Append preflight that a construction left: :meth:`activate` settles them when it
+        refuses, and one it could not settle stays here. A refused output's scan is skipped only when this holds (C5)."""
+        return not (self._pending_preflights or self._pending_nexus or self._pending_xye)
+
     def _settle_construction_custody(self) -> None:
         primary: BaseException | None = None
         for xye in tuple(self._pending_xye):

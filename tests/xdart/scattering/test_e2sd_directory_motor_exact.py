@@ -19,6 +19,7 @@ from pyqtgraph.Qt import QtWidgets
 
 from tests.xdart.scattering._e2sd_support import (
     admit_with_session,
+    admitted_at_turn,
     directory_start,
     external_eiger_capture,
     write_poni,
@@ -1250,12 +1251,13 @@ def test_apstools_external_detector_revision_is_frozen_before_dereference(
         session.close()
 
 
-def test_eager_gi_reprobes_cached_self_contained_descriptor_after_rebind(
-    monkeypatch: pytest.MonkeyPatch,
+def test_gi_folder_refuses_a_container_rebound_after_admission(
     tmp_path: Path,
 ) -> None:
-    from dataclasses import replace
-    from xdart.gui.tabs.scattering import output_preflight
+    """A GI Folder no longer probes its containers in its admission (each is qualified at its turn, 2026-12-01); one
+    replaced by another file of the same size and time after admission is caught at its turn by its admitted identity,
+    and never bound with a stale descriptor (the eager admission re-probed it instead)."""
+    from xdart.gui.tabs.scattering.output_preflight import SourceRevisionChanged
 
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -1281,76 +1283,24 @@ def test_eager_gi_reprobes_cached_self_contained_descriptor_after_rebind(
         gi=GIIntent(enabled=True, incidence_motor="Manual"),
     )).snapshot()
     request = RequestId(737)
-    original_from_observation = (
-        output_preflight.RunCandidatePlan.from_observation
-    )
-    rebound = False
-
-    def racing_from_observation(cls, observation):
-        nonlocal rebound
-        plan = original_from_observation(observation)
-        descriptor = plan.descriptor_for(plan.candidates[0])
-        assert descriptor is not None
-        assert descriptor.motor_names == ("oldmotor",)
-        if not rebound:
-            rebound = True
-            os.replace(replacement, selected)
-            after = selected.stat()
-            assert (after.st_size, after.st_mtime_ns) == (
-                before.st_size,
-                before.st_mtime_ns,
-            )
-            assert after.st_ino != before.st_ino
-        return plan
-
-    monkeypatch.setattr(
-        output_preflight.RunCandidatePlan,
-        "from_observation",
-        classmethod(racing_from_observation),
-    )
-    real_get_adapter = output_preflight.get_adapter
-    adapter = output_preflight.candidate_owner(selected)
-    assert adapter is not None
-    fresh_probes: list[Path] = []
-
-    def fresh_probe(path: Path):
-        fresh_probes.append(Path(path))
-        return adapter.probe(path)
-
-    wrapped = replace(adapter, probe=fresh_probe)
-    monkeypatch.setattr(
-        output_preflight,
-        "get_adapter",
-        lambda adapter_id: (
-            wrapped
-            if adapter_id == wrapped.id
-            else real_get_adapter(adapter_id)
-        ),
-    )
-    sessions: list[DirectoryIndexSession] = []
-    receipt = prepare_output(
-        StartCapture(
-            request,
-            1,
-            snapshot,
-            SourceCapture(request, 1, source),
-        ),
-        cancelled=lambda: False,
-        session_owner=sessions.append,
-    )
+    receipt, session = admit_with_session(StartCapture(
+        request,
+        1,
+        snapshot,
+        SourceCapture(request, 1, source),
+    ))
     try:
-        assert rebound
-        assert fresh_probes == [selected]
-        assert receipt.gi_motor_choices == ("newmotor",)
-        assert len(receipt.outputs) == 1
-        item = receipt.outputs[0].item
-        assert item.descriptor is not None
-        assert item.descriptor.motor_names == ("newmotor",)
+        os.replace(replacement, selected)
         after = selected.stat()
-        assert item.source_stamp.file.inode == after.st_ino
-        assert item.source_stamp.file.inode != before.st_ino
+        assert (after.st_size, after.st_mtime_ns) == (
+            before.st_size,
+            before.st_mtime_ns,
+        )
+        assert after.st_ino != before.st_ino
+        with pytest.raises(SourceRevisionChanged):
+            admitted_at_turn(receipt, session)
     finally:
-        sessions[0].close()
+        session.close()
 
 
 @pytest.mark.parametrize("layout", ("direct", "soft", "local"))
@@ -1869,19 +1819,12 @@ def test_recursive_same_named_containers_are_named_after_their_folders_flat_in_t
     assert len(sessions) == 1
     session = sessions[0]
     try:
-        if grazing_incidence:
-            assert receipt.deferred_directory is None
-            targets = {
-                output.item.source_path: output.item.target
-                for output in receipt.outputs
-            }
-        else:
-            deferred = receipt.deferred_directory
-            assert deferred is not None
-            targets = {
-                entry.candidates[0].path: entry.target
-                for entry in deferred.entries
-            }
+        deferred = receipt.deferred_directory  # GI too, since 2026-12-01
+        assert deferred is not None
+        targets = {
+            entry.candidates[0].path: entry.target
+            for entry in deferred.entries
+        }
         family = "scan_0001_gi" if grazing_incidence else "scan_0001"
         assert targets == {
             # Same stem, different folders -- the point of this test. Outputs go flat into the Save Path, so each
@@ -2028,14 +1971,16 @@ def test_disabled_tiff_metadata_stays_known_empty_without_reading(
         incidence_motor="Manual",
     ))
     try:
-        assert receipt.gi_motor_choices == ()
+        # A Folder's motor catalog is no longer intersected in its admission: each scan is qualified at its turn.
+        assert receipt.gi_motor_choices is None
+        outputs = admitted_at_turn(receipt, session)
         assert tuple(
-            output.item.group.motor_names for output in receipt.outputs
+            output.item.group.motor_names for output in outputs
         ) == ((),)
         assert all(
             output.item.source_stamp.admitted_motor_values == ()
             and output.item.source_spec.options["admitted_motor_values"] == ()
-            for output in receipt.outputs
+            for output in outputs
         )
     finally:
         session.close()
@@ -2068,21 +2013,19 @@ def test_tiff_admission_cancels_after_first_metadata_read(
         "read_image_metadata_observed",
         cancel_first,
     )
-    sessions: list[DirectoryIndexSession] = []
+    # Admission reads no sidecar (each scan's is read at its turn); the first scan's qualification stops at the
+    # first read after Stop.
+    receipt, session = admit_with_session(_tiff_directory_start(
+        tmp_path,
+        incidence_motor="Manual",
+    ))
     try:
+        assert calls == []
         with pytest.raises(RuntimeError, match="admission cancelled"):
-            prepare_output(
-                _tiff_directory_start(
-                    tmp_path,
-                    incidence_motor="Manual",
-                ),
-                cancelled=cancelled.is_set,
-                session_owner=sessions.append,
-            )
+            admitted_at_turn(receipt, session, cancelled=cancelled.is_set)
         assert len(calls) == 1
     finally:
-        for session in sessions:
-            session.close()
+        session.close()
 
 
 def test_tiff_admission_binds_values_to_stable_second_sidecar_read(
@@ -2114,19 +2057,14 @@ def test_tiff_admission_binds_values_to_stable_second_sidecar_read(
         "read_image_metadata_observed",
         replace_after_discovery,
     )
-    sessions: list[DirectoryIndexSession] = []
+    receipt, session = admit_with_session(_tiff_directory_start(tmp_path, incidence_motor="th"))
     try:
-        receipt = prepare_output(
-            _tiff_directory_start(tmp_path, incidence_motor="th"),
-            cancelled=lambda: False,
-            session_owner=sessions.append,
-        )
-        values = receipt.outputs[0].item.source_stamp.admitted_motor_values
-        assert calls == 2
+        values = admitted_at_turn(receipt, session)[0].item.source_stamp.admitted_motor_values
+        # at its turn: its qualification's discovery and guarded reads, then the graph check before its writer
+        assert calls == 4
         assert tuple(value.value for value in values) == (0.2,)
     finally:
-        for session in sessions:
-            session.close()
+        session.close()
 
 
 def test_tiff_admission_rejects_sidecar_mutation_during_guarded_read(
@@ -2158,21 +2096,16 @@ def test_tiff_admission_rejects_sidecar_mutation_during_guarded_read(
         "read_image_metadata_observed",
         replace_during_guarded_read,
     )
-    sessions: list[DirectoryIndexSession] = []
+    receipt, session = admit_with_session(_tiff_directory_start(tmp_path, incidence_motor="th"))
     try:
         with pytest.raises(
             ValueError,
             match="metadata source changed during admission",
         ):
-            prepare_output(
-                _tiff_directory_start(tmp_path, incidence_motor="th"),
-                cancelled=lambda: False,
-                session_owner=sessions.append,
-            )
+            admitted_at_turn(receipt, session)
         assert calls == 2
     finally:
-        for session in sessions:
-            session.close()
+        session.close()
 
 
 @pytest.mark.parametrize("source_mode", ("series", "directory"))
@@ -2336,37 +2269,30 @@ def test_mixed_tiff_metadata_rejects_missing_selected_gi_motor_but_manual_is_exa
         ),
     )
 
-    sessions: list[object] = []
+    # Its scan is refused at its turn, which the Run names and skips (maintainer, 2026-10-24: "a live run or a
+    # directory run shouldn't stop"; 2026-12-01: "per scan checks as they are processed").
+    receipt, session = admit_with_session(_tiff_directory_start(tmp_path))
     try:
-        # Its scan is skipped and named, no longer the whole Run (maintainer, 2026-10-24: "a live run or a directory
-        # run shouldn't stop").
-        receipt = prepare_output(
-            _tiff_directory_start(tmp_path),
-            cancelled=lambda: False,
-            session_owner=sessions.append,
-        )
-        assert receipt.outputs == ()
-        [(_target, kind, reason)] = receipt.skipped_outputs
-        assert kind == "scan" and re.search(
-            "GI metadata motor 'th'.*finite value in every admitted TIFF", reason,
-        ), receipt.skipped_outputs
+        with pytest.raises(ValueError, match="GI metadata motor 'th'.*finite value in every admitted TIFF"):
+            admitted_at_turn(receipt, session)
     finally:
-        for session in sessions:
-            session.close()
+        session.close()
 
     receipt, session = admit_with_session(_tiff_directory_start(
         tmp_path,
         incidence_motor="Manual",
     ))
     try:
-        assert receipt.gi_motor_choices == ("exposure",)
+        assert receipt.gi_motor_choices is None
         gi = receipt.candidate.processing_mapping()["gi"]
         assert gi["incidence_motor"] == "Manual"
         assert gi["resolved_motor"] == "Manual"
-        assert all(
+        outputs = admitted_at_turn(receipt, session)
+        assert tuple(output.item.group.motor_names for output in outputs) == (("exposure",),)
+        assert outputs and all(
             output.item.source_stamp.admitted_motor_values == ()
             and output.item.source_spec.options["admitted_motor_values"] == ()
-            for output in receipt.outputs
+            for output in outputs
         )
     finally:
         session.close()
@@ -2435,13 +2361,14 @@ def test_tiff_preview_and_admission_share_ordered_member_intersection(
     )
     receipt, session = admit_with_session(_tiff_directory_start(tmp_path))
     try:
-        assert receipt.gi_motor_choices == preview.gi_motor_choices
+        assert receipt.gi_motor_choices is None and calls == []  # nothing read before the first scan's turn
+        outputs = admitted_at_turn(receipt, session)
         assert tuple(
-            output.item.group.motor_names for output in receipt.outputs
-        ) == (("th", "exposure"),)
-        # Admission guards each discovered sidecar with a second read bound
-        # between exact before/after file states.
-        assert calls == [first, first, second, second]
+            output.item.group.motor_names for output in outputs
+        ) == (preview.gi_motor_choices,)
+        # Its qualification guards each discovered sidecar with a second read bound
+        # between exact before/after file states; the graph check before its writer reads them so again.
+        assert calls == [first, first, second, second] * 2
     finally:
         session.close()
 
@@ -2597,24 +2524,29 @@ def test_recursive_tiff_preview_is_shallow_but_run_rejects_deeper_gi_gap(
     assert grandchild not in calls
 
     calls.clear()
-    sessions: list[object] = []
+    from xdart.gui.tabs.scattering.output_preflight import materialize_deferred_output
+
+    receipt, session = admit_with_session(_tiff_directory_start(
+        tmp_path,
+        recursive=True,
+        save_path=tmp_path.with_name(f"{tmp_path.name}-processed"),
+    ))
     try:
-        receipt = prepare_output(
-            _tiff_directory_start(
-                tmp_path,
-                recursive=True,
-                save_path=tmp_path.with_name(f"{tmp_path.name}-processed"),
-            ),
-            cancelled=lambda: False,
-            session_owner=sessions.append,
-        )
-        assert len(receipt.outputs) == 2
+        # each scan is qualified at its turn (maintainer, 2026-12-01); one refused there is named and skipped
+        validate_admitted_receipt(receipt, session)
+        outputs, refused = [], []
+        for entry in receipt.deferred_directory.entries:
+            try:
+                outputs.append(materialize_deferred_output(receipt, session, entry, cancelled=lambda: False)[0])
+            except ValueError as error:
+                refused.append((str(entry.target), str(error)))
+        assert len(outputs) == 2
         member_path_groups = {
             tuple(
                 Path(member.path).resolve()
                 for member in output.item.source_stamp.members
             )
-            for output in receipt.outputs
+            for output in outputs
         }
         assert member_path_groups == {
             (direct.resolve(),),
@@ -2622,18 +2554,17 @@ def test_recursive_tiff_preview_is_shallow_but_run_rejects_deeper_gi_gap(
         }
         frame_counts = sorted(
             output.item.source_stamp.frame_count
-            for output in receipt.outputs
+            for output in outputs
         )
         assert frame_counts == [1, 1]
         assert sum(frame_counts) == 2
         # the Run takes every level (maintainer, 2026-12-01): it reads the
         # grandchild and skips it, by name, for its missing GI motor
         assert set(calls) == {direct, child, grandchild}
-        (skipped,) = receipt.skipped_outputs
-        assert "deeper" in skipped[0] and "GI metadata motor" in skipped[2], skipped
+        (skipped,) = refused
+        assert "deeper" in skipped[0] and "GI metadata motor" in skipped[1], skipped
     finally:
-        for session in sessions:
-            session.close()
+        session.close()
 
 
 def test_recursive_tiff_preview_keeps_the_32_candidate_bound(
@@ -3139,9 +3070,11 @@ def test_recursive_tiff_cancellation_at_publish_is_not_cached(
     assert adapter.project_motor_knowledge(source) is None
 
 
-def test_tiff_sidecar_motor_mutation_invalidates_admission(
+def test_tiff_sidecar_motor_mutation_refuses_its_scan_at_its_turn(
     tmp_path: Path,
 ) -> None:
+    """A sidecar that loses the selected motor after admission refuses its scan at its turn, which the Run names and
+    skips; it no longer fails the whole Run at its start (maintainer, 2026-12-01)."""
     first = tmp_path / "scan_0001.tif"
     second = tmp_path / "scan_0002.tif"
     _write_tiff(first, 1)
@@ -3150,21 +3083,19 @@ def test_tiff_sidecar_motor_mutation_invalidates_admission(
     _write_sidecar(second, ("th=0.25", "exposure=2", "sequence=2"))
     receipt, session = admit_with_session(_tiff_directory_start(tmp_path))
     try:
-        assert receipt.gi_motor_choices == ("th", "exposure", "sequence")
         _write_sidecar(second, ("eta=0.25", "exposure=2", "sequence=2"))
 
-        with pytest.raises(
-            ValueError,
-            match="authoritative motor knowledge changed after admission",
-        ):
-            validate_admitted_receipt(receipt, session)
+        with pytest.raises(ValueError, match="GI metadata motor 'th'"):
+            admitted_at_turn(receipt, session)
     finally:
         session.close()
 
 
-def test_tiff_sidecar_finite_motor_rewrite_invalidates_admission(
+def test_tiff_sidecar_finite_motor_rewrite_is_read_at_its_turn(
     tmp_path: Path,
 ) -> None:
+    """Each scan's motor values are qualified when it is reached, so a rewrite after admission is what it reduces
+    with (C9: each group's reached-source qualification is current)."""
     first = tmp_path / "scan_0001.tif"
     second = tmp_path / "scan_0002.tif"
     _write_tiff(first, 1)
@@ -3178,11 +3109,9 @@ def test_tiff_sidecar_finite_motor_rewrite_invalidates_admission(
             encoding="utf-8",
         )
 
-        with pytest.raises(
-            ValueError,
-            match="authoritative motor knowledge changed after admission",
-        ):
-            validate_admitted_receipt(receipt, session)
+        (output,) = admitted_at_turn(receipt, session)
+        values = output.item.source_stamp.admitted_motor_values
+        assert tuple(value.value for value in values) == (0.15, 7.25)
     finally:
         session.close()
 
@@ -3196,8 +3125,9 @@ def test_exact_tiff_suffix_excludes_edf_mask_candidate(tmp_path: Path) -> None:
 
     receipt, session = admit_with_session(_tiff_directory_start(tmp_path))
     try:
-        assert len(receipt.outputs) == 1
-        item = receipt.outputs[0].item
+        outputs = admitted_at_turn(receipt, session)
+        assert len(outputs) == 1
+        item = outputs[0].item
         # The run publishes its stable slot, not the bare scan name, and this
         # directory start is grazing incidence, so the family carries the marker.
         assert item.target.name == "scan_gi_int2d.nexus"
@@ -3205,7 +3135,7 @@ def test_exact_tiff_suffix_excludes_edf_mask_candidate(tmp_path: Path) -> None:
         assert tuple(Path(value.path) for value in item.source_stamp.members) == (
             image,
         )
-        assert all("mask" not in output.item.target.name for output in receipt.outputs)
+        assert all("mask" not in output.item.target.name for output in outputs)
     finally:
         session.close()
 
@@ -3316,7 +3246,11 @@ def test_unrelated_edit_during_preview_eventually_populates_matching_motor(
         workspace.close_workspace()
 
 
-def test_same_stat_motor_rewrite_invalidates_admission(tmp_path: Path) -> None:
+def test_same_stat_motor_rewrite_refuses_its_scan_at_its_turn(tmp_path: Path) -> None:
+    """A container rewritten in place after admission (same size and time) is caught at its turn by its admitted
+    state, and that scan is refused; the Run names and skips it (maintainer, 2026-12-01)."""
+    from xdart.gui.tabs.scattering.output_preflight import SourceRevisionChanged
+
     _store, start = directory_start(tmp_path)
     receipt, session = admit_with_session(start)
     path = Path(start.source_capture.source.root) / "scan_0.nxs"
@@ -3335,11 +3269,8 @@ def test_same_stat_motor_rewrite_invalidates_admission(tmp_path: Path) -> None:
         )
         assert after.st_ctime_ns != before.st_ctime_ns
 
-        with pytest.raises(
-            ValueError,
-            match="authoritative motor knowledge changed after admission",
-        ):
-            validate_admitted_receipt(receipt, session)
+        with pytest.raises(SourceRevisionChanged):
+            admitted_at_turn(receipt, session)
     finally:
         session.close()
 
@@ -3474,8 +3405,9 @@ def test_an_automatic_gi_run_leaves_an_unsuffixed_prior_result_alone(
             _directory_start(tmp_path, gi=True, output_mode=output_mode),
         )
         try:
-            assert len(receipt.outputs) == 1
-            output = receipt.outputs[0]
+            outputs = admitted_at_turn(receipt, session)
+            assert len(outputs) == 1
+            output = outputs[0]
             dispositions.append(output.disposition)
             assert output.item.target == processed / "scan_gi_int2d.nexus"
             assert not output.item.target.exists()
