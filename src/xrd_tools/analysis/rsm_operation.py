@@ -7059,7 +7059,9 @@ def rsm_output_current(request: RSMOperationRequestV2) -> bool:
     if identity is None:
         return False
     plan_fingerprint, provenance = identity
-    keys = _REVISION_KEYS | {"table_fingerprint"}
+    # Form fingerprints include the authored absolute spelling. The admitted
+    # members already describe the actual sources and frames, plus their settings.
+    keys = _REVISION_KEYS | {"table_fingerprint", "member_form_fingerprint"}
     try:
         recorded = json.loads(provenance)
         stored = recorded["members"]

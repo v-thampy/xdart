@@ -360,3 +360,62 @@ def test_rsm_replay_keeps_mixed_project_spellings_relocatable(qapp, tmp_path):
     assert _request_projection(result.request, relocated / raw.relative_to(project)) == original
     np.testing.assert_array_equal(result.payload.intensity, first.intensity)
     assert (relocated / "replay" / "finite" / output.name).is_file()
+
+
+def test_rsm_append_recognizes_corrected_output_across_project_spellings(qapp, tmp_path):
+    from tests.xdart.pages.test_rsm_page_gi import _set_row
+
+    project = tmp_path / "original"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(project, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform makes no folder symlink here")
+    spec, locator, raw = _project_source(project, real_setup_pair(project))
+    # Use two poses with positive physical incidence in the recorded circle convention.
+    spec.write_text(spec.read_text().replace("-1.2 .35 88", "-1.2 -.35 88").replace(".4 .55 89", ".4 -.55 89"))
+    output = project / "finite" / "beamline_scan-1_rsm.nexus"
+    page = _page(qapp)
+    try:
+        _intent(page, alias, str(project / locator), alias / spec.name)
+        _set_row(page._gi_corrections.rows["footprint"], "Unbounded")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert output.is_file(), page.run_bar.readinessLabel.full_text()
+        first, original = _stored_projection(alias / "finite" / output.name, raw)
+        footprint = json.loads(first.provenance_json)["plan"]["frame_corrections"]["gi_corrections"]
+        assert footprint["footprint"]["model"] == "unbounded"
+        original_inode = output.stat().st_ino
+
+        page.set_field("project_root", str(project))
+        page.set_field("output_path", str(project / "finite"))
+        page.set_sources([str(spec)])
+        page.set_field("geometry_path", str(alias / locator))
+        page.run_bar.writeModeButton.click()
+        assert page.run_bar.write_mode() == "Overwrite"
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert output.stat().st_ino != original_inode, page.run_bar.readinessLabel.full_text()
+        second, replaced = _stored_projection(output, raw)
+        assert replaced == original
+        np.testing.assert_array_equal(second.intensity, first.intensity)
+        revision = output.stat().st_ino, output.stat().st_mtime_ns, sha256(output.read_bytes()).hexdigest()
+
+        page.set_field("project_root", str(alias))
+        page.set_field("output_path", str(alias / "finite"))
+        page.set_sources([str(alias / spec.name)])
+        page.set_field("geometry_path", str(project / locator))
+        page.run_bar.writeModeButton.click()
+        assert page.run_bar.write_mode() == "Append"
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert "Up to date" in page.run_bar.readinessLabel.full_text()
+        assert (output.stat().st_ino, output.stat().st_mtime_ns, sha256(output.read_bytes()).hexdigest()) == revision
+
+        page.set_field("grid_h", "13")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert output.stat().st_ino != revision[0], page.run_bar.readinessLabel.full_text()
+    finally:
+        _close(page, qapp)
