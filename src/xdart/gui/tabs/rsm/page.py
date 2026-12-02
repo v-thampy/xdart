@@ -2757,7 +2757,9 @@ class RSMPage(QtWidgets.QWidget):
                   and self._value("ub_from") == _UB_SOURCE and missing):  # C4
                 reason = f"RSM_UB_MISSING: {no_ub_warning(missing)}"
             else:
-                self._job_turn, self._job_form = None, form
+                # bound to the selected calibration's assets as the forms found up front are (1.2.25); a calibration
+                # changed meanwhile already refused the turn through the form revision above
+                self._job_turn, self._job_form = None, self._with_calibration_expectations(form)
                 self._begin_preflight(run=self._job_action == "run", form=self._job_form)
                 if not self._owner.busy:
                     self._clear_jobs()

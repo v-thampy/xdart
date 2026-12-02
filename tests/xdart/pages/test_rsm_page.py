@@ -2117,6 +2117,45 @@ def test_an_rsm_whose_scan_fills_in_before_its_turn_is_gridded(qapp, tmp_path, m
         _close(page, qapp)
 
 
+def test_an_rsm_retried_at_its_turn_carries_the_calibration_expectations(qapp, tmp_path, monkeypatch):
+    """1.2.25 binds every RSM form to the selected calibration's assets (`_with_calibration_expectations`); the form a
+    refused RSM's own search builds at its turn is bound the same way, as the forms found up front are."""
+    _commit_instead_of_gridding(monkeypatch, _values())
+    page = _page(qapp)
+    bound, seen, wrap, begin = set(), [], page._with_calibration_expectations, page._begin_preflight
+
+    def binding(form):  # the page's own binding, each form it returns remembered
+        value = wrap(form)
+        bound.add(id(value))
+        return value
+
+    def recording(*args, form=None, **kwargs):
+        seen.append((Path(form.output_path).name, id(form) in bound))
+        return begin(*args, form=form, **kwargs)
+    monkeypatch.setattr(page, "_with_calibration_expectations", binding)
+    monkeypatch.setattr(page, "_begin_preflight", recording)
+    committed, kept = RSMOperationExecutionV2.run, {}
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        third = Path(page.build_forms()[2].output_path).name
+        for path in (tmp_path / "source" / "images").glob("RSM_synth_scan3_*.tif"):
+            kept[path] = path.read_bytes()
+            path.unlink()  # scan 3 is refused in the search ...
+
+        def gridding(self, **kwargs):
+            for path, data in kept.items():  # ... and arrives while RSM 1 is gridded, before its own turn
+                path.write_bytes(data)
+            return committed(self, **kwargs)
+        monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and any(name == third for name, _ in seen))
+        assert [name for name, _ in seen][-1] == third, seen
+        assert all(was_bound for _name, was_bound in seen), seen
+    finally:
+        _close(page, qapp)
+
+
 def test_a_lone_combined_rsm_with_a_member_gone_is_refused_whole(qapp, tmp_path, monkeypatch):
     """One RSM, [1-2], with scan 2's images gone by the Run: refused whole with the reason, never gridded from scan 1
     alone (Codex's event-2 defect, for a one-group selection too). A group that finds nothing stays today's skip."""
