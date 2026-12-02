@@ -492,9 +492,12 @@ def _directory_matching_paths(
     # symlink is not followed, an unreadable subfolder and the Save Path's folder left out); only the Source count
     # stops at one level (maintainer, 2026-12-01: "It should go all the way down. The one level down limit was only
     # for calculating the number of images").
-    for entry in _listed_entries(root, recursive=source.recursive, skip=skip):
+    def check_cancelled() -> None:
         if cancelled():
             raise RuntimeError("admission cancelled")
+
+    for entry in _listed_entries(root, recursive=source.recursive, skip=skip, check=check_cancelled):
+        check_cancelled()
         path = Path(entry.path)
         if skip and _under_skipped(path, skip):
             continue
@@ -519,33 +522,30 @@ def _directory_matching_paths(
     return tuple(sorted(dict.fromkeys(paths)))
 
 
-def _listed_entries(root: Path, *, recursive: bool, skip: tuple[str, ...] = ()):
-    """List the folder's entries and, when ``recursive``, those of every real subfolder beneath it, as rglob would
-    (its directory test: a folder symlink is not followed; an unreadable subfolder is left out). A folder in ``skip``
-    (the Save Path's, spelled as ``_under_skipped`` compares) is not entered."""
-    if not recursive:
-        with os.scandir(root) as listing:
-            yield from tuple(listing)
-        return
-    try:
-        with os.scandir(root) as listing:
-            entries = tuple(listing)
-    except OSError:
-        return
-    pending = [entries]
+def _listed_entries(root: Path, *, recursive: bool, skip: tuple[str, ...], check: Callable[[], None]):
+    """List the folder's entries and those of real subfolders when recursive, excluding the Save Path."""
+    pending = [root]
     while pending:
-        entries = pending.pop()
-        yield from entries
-        for entry in entries:
-            try:
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
-                    continue
-                with os.scandir(entry.path) as listing:
-                    pending.append(tuple(listing))
-            except OSError:
-                continue
+        check()
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as listing:
+                for entry in listing:
+                    yield entry
+                    if not recursive:
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
+                        continue
+                    pending.append(entry.path)
+        except OSError:
+            if not recursive:
+                raise
+        check()
 
 
 def _under_skipped(path: Path, skip: tuple[str, ...]) -> bool:
