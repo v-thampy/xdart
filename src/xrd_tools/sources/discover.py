@@ -35,6 +35,11 @@ from xrd_tools.core.scan import SourceKind, SourceSpec, coerce_source_kind
 _NEXUS_EXTS = {".nxs", ".h5", ".hdf5", ".nexus", ".cxi"}
 
 
+def is_walkable_directory(entry: os.DirEntry[str] | Path) -> bool:
+    """A child directory that stays in the selected tree, excluding links and Windows junctions."""
+    return entry.is_dir(follow_symlinks=False) and not entry.is_junction()
+
+
 def _walk_files(directory: Path, recursive: bool, *, check=None) -> list[Path]:
     return list(os_sorted(_iter_files_unordered(directory, recursive, check=check)))
 
@@ -63,7 +68,7 @@ def _iter_file_entries_unordered(directory: Path, recursive: bool, skip: frozens
             pending.pop()
             continue
         try:
-            if recursive and entry.is_dir(follow_symlinks=False):
+            if recursive and is_walkable_directory(entry):
                 if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
                     continue
                 try:
@@ -344,5 +349,6 @@ __all__ = [
     "collect_candidates",
     "discover_scans",
     "enumerate_candidates",
+    "is_walkable_directory",
     "sort_candidates",
 ]
