@@ -713,6 +713,12 @@ def run_stitch(
     if plan.stitch_gi is not None and (diffractometer is None or not plan.streaming_multigeometry
                                     or (plan.mode == "2d" and not plan.stitch_profile)):
         raise ValueError("a GI cut needs the streaming Stitch with a Diffractometer (in 2-D, I(q) beside the map)")
+    gi_spec = None if plan.stitch_gi is None else getattr(plan.stitch_gi, "corrections", None)
+    if gi_spec is not None and gi_spec.refraction:
+        # GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"): a headless
+        # plan holds refraction as the operation does (stitch_operation._refuse_held_gi_refraction)
+        raise ValueError("Stitch applies the GI intensity corrections but not yet refraction: turn refraction off in "
+                         "the GI corrections")
     if plan.stitch_profile and (diffractometer is None or not plan.streaming_multigeometry
                                 or plan.mode != "2d" or plan.backend != "multigeometry"):
         raise ValueError("an I(q) profile needs the streaming 2-D Stitch with a Diffractometer")

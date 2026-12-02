@@ -651,12 +651,20 @@ def test_b1_stitch_keeps_the_refraction_row_and_run_waits_while_it_is_on(tmp_pat
                            ("typed_energy", ""), ("footprint", "Unbounded"), ("fresnel", True)):
             _set_row(group.rows[key], value)
         assert "refraction" in group.rows
-        assert "GI corrections without refraction" not in page._readiness[0]
+
+        def settled():  # the page's own checks finish before its readiness is read
+            until = time.monotonic() + 10
+            while "Checking" in page._readiness[0] and time.monotonic() < until:
+                qapp.processEvents()
+                time.sleep(0.01)
+            return page._readiness[0]
+
+        assert "GI corrections without refraction" not in settled() and page._run_ready
         _set_row(group.rows["refraction"], True)
         assert page._gi_value().corrections.refraction
-        assert "GI corrections without refraction" in page._readiness[0] and not page._run_ready
+        assert "GI corrections without refraction" in settled() and not page._run_ready
         _set_row(group.rows["refraction"], False)
-        assert "GI corrections without refraction" not in page._readiness[0]
+        assert "GI corrections without refraction" not in settled() and page._run_ready
     finally:
         page.shutdown()
         page.deleteLater()

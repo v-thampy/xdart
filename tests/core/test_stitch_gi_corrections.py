@@ -2276,3 +2276,33 @@ def test_b1_a_stitch_holds_refraction_by_name_before_reading_any_frame(tmp_path,
     with pytest.raises(StitchToolPreflightRefused, match="STITCH_GI_REFRACTION_HELD"):
         prepare_stitch_tool(held)
     assert prepare_stitch_tool(replace(held, gi=gi(_acquisition_spec()))).requests
+
+
+def test_b1_a_headless_stitch_plan_holds_refraction_too():
+    """GI-CORRECTIONS-1222 event 4, B1: run_stitch (the public headless plan, examples/headless_stitch.py) holds
+    refraction as preparation does, before reading a frame. The same plan with the optics alone runs."""
+    import numpy as np
+    from tests.core.test_stacked_arm_extension import _calibration
+    from xrd_tools.analysis.plans import StitchPlan, run_stitch
+    from xrd_tools.core.geometry import Diffractometer
+    from xrd_tools.core.geometry.stacked_arm import StackedDetectorArm
+    from xrd_tools.core.scan import ScanFrame
+    from xrd_tools.integrate.stitch_gi import StitchGI
+    from xrd_tools.sources import MemoryFrameSource
+    arm = StackedDetectorArm(nu_motor="nu", del_motor="del", nu_offset=.01, del_offset=-.02)
+    diff = Diffractometer.from_pyfai_goniometer(arm.to_pyfai_goniometer(_calibration()),
+                                                source_motors={"del_angle": "del", "nu_angle": "nu"})
+    shape = tuple(next(iter(_arm_series((1.0,), (0.5,)))).detector.shape)
+    image = np.random.default_rng(37).uniform(20.0, 80.0, shape)
+
+    def run(spec):
+        gi = StitchGI(cuts=("q_oop",), incidence_motor="eta", tilt_motor="chi", sample_orientation=2,
+                      corrections=spec, oop_range=(0.0, 4.0), ip_range=(-6.0, 6.0))
+        source = MemoryFrameSource([ScanFrame(0, image=image, metadata={"del": 1.0, "nu": 0.5, "eta": 0.3,
+                                                                       "chi": 90.6})], name="gi-stitch")
+        return run_stitch(StitchPlan(diffractometer=diff, streaming_multigeometry=True, stitch_gi=gi, mode="1d",
+                                     npt_1d=48, radial_range=(0.2, 3.0), method="full", max_eager_bytes=None), source)
+
+    with pytest.raises(ValueError, match="not yet refraction"):
+        run(_refraction_spec())
+    assert run(_acquisition_spec()) is not None
