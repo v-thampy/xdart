@@ -435,6 +435,9 @@ class SourceObservation:
     #: records (decision 39): header facts for the automatic ceiling's hint.
     raw_dtype: str | None = None
     recorded_saturation: int | None = None
+    #: Motors observed anywhere in the bounded Folder preview, for the menu.
+    #: The common catalog above still supplies the automatic default.
+    folder_gi_motor_options: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.observation_id) is not int or self.observation_id <= 0:
@@ -468,11 +471,12 @@ class SourceObservation:
             or type(self.candidate_fingerprint) is not str
         ):
             raise TypeError("observation text must be strings")
-        if self.gi_motor_choices is not None and (
-            type(self.gi_motor_choices) is not tuple
-            or not all(type(value) is str for value in self.gi_motor_choices)
-        ):
-            raise TypeError("observed GI motor choices are invalid")
+        for motors in (self.gi_motor_choices, self.folder_gi_motor_options):
+            if motors is not None and (
+                type(motors) is not tuple
+                or not all(type(value) is str for value in motors)
+            ):
+                raise TypeError("observed GI motor choices are invalid")
         if self.file_count_scope is SourceCountScope.SELECTED_PLUS_IMMEDIATE:
             if (
                 self.one_level_file_count is None

@@ -119,15 +119,20 @@ def project_controls(
     if (
         observation is not None
         and observation.source == intent.source_spec
-        and observation.gi_motor_choices is not None
     ):
         source_choices = observation.gi_motor_choices
+        folder_choices = observation.folder_gi_motor_options
+        if not intent.live_mode and folder_choices is not None:
+            source_choices = folder_choices
+            motor_reason = "The Folder preview can show motors available in only some scans. Each scan is checked at Run."
+    else:
+        source_choices = None
+    if source_choices is not None:
         motor_choices = tuple(dict.fromkeys(("Manual", *source_choices)))
         if raw_motor != "Manual" and raw_motor not in source_choices:
             motor_reason = (
                 f"Selected motor '{raw_motor}' is unavailable in this "
-                "preview; choose an available motor or Manual. Run "
-                "admission will recheck every admitted frame."
+                "preview. Run checks the selected motor against each admitted frame."
             )
     values, choices = bound_values(
         intent,

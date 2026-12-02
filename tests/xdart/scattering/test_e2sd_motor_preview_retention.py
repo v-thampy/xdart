@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import time
 
+from fabio.tifimage import TifImage
+import numpy as np
 from pyqtgraph.Qt import QtWidgets
+import pytest
 
 from xdart.gui.tabs.scattering.contracts import (
     SourceObservation,
@@ -13,6 +16,7 @@ from xdart.gui.tabs.scattering.adapters.source import FilesystemSourceAdapter
 from xdart.gui.tabs.scattering.controls_projection import GI_MOTOR, SAVE_PATH
 from xdart.gui.tabs.scattering.coordinator import ScatteringCoordinator
 from xdart.gui.tabs.scattering.page import ScatteringWorkspace
+from xdart.gui.tabs.scattering.source_metadata import image_metadata_motor_names
 from xdart.gui.tabs.scattering.workspace_shell import ScatteringWorkspaceShell
 from xdart.gui.widgets.controls_panel import FormRow
 from xrd_tools.session.intent_store import RunIntentStore
@@ -87,13 +91,18 @@ def _choices(page: ScatteringWorkspace) -> tuple[str, ...]:
     return next(field.choices for field in state.fields if field.path == GI_MOTOR)
 
 
-def _visible_choices(page: ScatteringWorkspace) -> tuple[str, ...]:
+def _motor_editor(page: ScatteringWorkspace) -> QtWidgets.QComboBox:
     row = next(
         row
         for row in _shell(page).controls.findChildren(FormRow)
         if row.path == GI_MOTOR
     )
-    return tuple(row.editor.itemText(index) for index in range(row.editor.count()))
+    return row.editor
+
+
+def _visible_choices(page: ScatteringWorkspace) -> tuple[str, ...]:
+    editor = _motor_editor(page)
+    return tuple(editor.itemText(index) for index in range(editor.count()))
 
 
 def _wait(app: QtWidgets.QApplication, predicate) -> None:
@@ -189,3 +198,52 @@ def test_source_owner_never_projects_knowledge_for_another_source(
     )
 
     assert adapter.project_motor_knowledge(second) is None
+
+
+@pytest.mark.parametrize("recursive", (False, True))
+def test_finite_folder_offers_each_observed_motor_without_an_automatic_choice(
+    tmp_path, recursive,
+) -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    second = raw / "nested" if recursive else raw
+    second.mkdir(exist_ok=True)
+    for directory, name, motor in ((raw, "first", "th"), (second, "second", "halpha")):
+        image = directory / f"{name}_0001.tif"
+        TifImage(data=np.ones((8, 8), dtype=np.uint16)).write(str(image))
+        image.with_suffix(".txt").write_text(
+            f"# Counters\nI0 = 1\n# Motors\n{motor} = 0.2\n"
+            "User: energy, time: Mon Jan 15 10:30:00 2024  # Temp\n"
+        )
+        assert motor in image_metadata_motor_names(image, "txt")
+
+    source = DirectorySourceSpec(
+        raw, recursive=recursive, suffixes=(".tif",), metadata_format="txt",
+    )
+    intents = RunIntentStore(RunIntent(
+        source_spec=source, gi=GIIntent(enabled=True),
+    ))
+    page = ScatteringWorkspace(
+        intents=intents, lifecycle=ScatteringCoordinator(),
+        sources=FilesystemSourceAdapter(),
+    )
+
+    def preview_settled() -> bool:
+        observation = page._source_selection.observation
+        return (not page._source_selection.observing and observation is not None
+                and observation.gi_motor_choices is not None)
+
+    try:
+        _wait(app, preview_settled)
+        assert {"Manual", "th", "halpha"} <= set(_visible_choices(page))
+        assert intents.snapshot().thaw().gi.incidence_motor == "Manual"
+
+        _motor_editor(page).textActivated.emit("th")
+        _wait(app, lambda: intents.snapshot().thaw().gi.incidence_motor == "th")
+        page._request_observation(intents.snapshot())
+        _wait(app, preview_settled)
+        assert _motor_editor(page).currentText() == "th"
+        assert {"Manual", "th", "halpha"} <= set(_visible_choices(page))
+    finally:
+        page.close_workspace()

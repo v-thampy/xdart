@@ -41,6 +41,17 @@ def _skipped(path: Path, skip: tuple[str, ...]) -> bool:
     """Whether *path* is the Save Path's folder a recursive Folder's count leaves out (``request.skip``)."""
     return bool(skip) and os.path.normcase(os.path.abspath(path)) in skip
 
+
+def _folder_motor_options(
+    catalogs: list[tuple[str, ...] | None],
+) -> tuple[str, ...]:
+    """List motors seen in the bounded preview, in first-observed order."""
+    return tuple(dict.fromkeys(
+        name for catalog in catalogs for name in (catalog or ())
+        if name and name != "Manual"
+    ))
+
+
 class FilesystemSourceAdapter:
     _MOTOR_PREVIEW_LIMIT = 32
 
@@ -293,9 +304,10 @@ class FilesystemSourceAdapter:
             choices = ordered_motor_intersection(catalogs)
             result = replace(
                 passive, gi_motor_choices=choices,
+                folder_gi_motor_options=_folder_motor_options(catalogs),
                 # The page qualifies this bounded result against the passive
-                # direct-child observation that launched it. Run admission
-                # independently revalidates the same root-plus-one scope.
+                # direct-child observation that launched it. Run independently
+                # qualifies its full scope, one scan at a time.
                 candidate_fingerprint=fingerprint,
             )
             self.publish_motor_knowledge(result)
@@ -521,6 +533,7 @@ class FilesystemSourceAdapter:
         result = replace(
             passive,
             gi_motor_choices=ordered_motor_intersection(catalogs),
+            folder_gi_motor_options=_folder_motor_options(catalogs),
         )
         self.publish_motor_knowledge(result)
         if self._is_cancelled(request.observation_id):

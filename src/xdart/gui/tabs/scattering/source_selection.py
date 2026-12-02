@@ -563,6 +563,14 @@ class SourceSelectionOwner:
         if not permitted or choices is None:
             return None
         if not choices:
+            if (
+                type(intent.source_spec) is DirectorySourceSpec
+                and not intent.live_mode
+                and not self._automatic_motor_matches(snapshot)
+            ):
+                # Folder previews are bounded. A motor chosen by the user is
+                # checked for each reached scan even if the preview lacks it.
+                return None
             # A known motorless source cannot retain a previous source's motor.
             # Preserve the stored angle; the Manual field makes it editable.
             return "Manual" if intent.gi.incidence_motor != "Manual" else None
@@ -957,7 +965,11 @@ class SourceSelectionOwner:
         observation: SourceObservation,
     ) -> SourceObservation:
         fingerprint = observation.candidate_fingerprint
-        if not fingerprint or observation.gi_motor_choices is not None:
+        if (
+            not fingerprint
+            or observation.gi_motor_choices is not None
+            or observation.folder_gi_motor_options is not None
+        ):
             return observation
         knowledge = self._sources.project_motor_knowledge(
             observation.source,
@@ -967,11 +979,12 @@ class SourceSelectionOwner:
             type(knowledge) is SourceObservation
             and knowledge.source == observation.source
             and knowledge.candidate_fingerprint == fingerprint
-            and knowledge.gi_motor_choices is not None
+            and (knowledge.gi_motor_choices is not None or knowledge.folder_gi_motor_options is not None)
         ):
             return replace(
                 observation,
                 gi_motor_choices=knowledge.gi_motor_choices,
+                folder_gi_motor_options=knowledge.folder_gi_motor_options,
             )
         return observation
 
