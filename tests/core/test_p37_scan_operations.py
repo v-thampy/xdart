@@ -2168,3 +2168,20 @@ assert not any(name.startswith(("xrd_tools.io.record_writer", "xrd_tools.io.outp
         capture_output=True, text=True, timeout=60,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_a_table_from_frames_in_memory_reads_rows_as_a_processed_result_and_refuses_by_code():
+    """RUN-METADATA-IN-MEMORY: (label, metadata) pairs a Run holds make the table a processed result's frames make,
+    in label order with columns in first-seen order and no source receipt; a bad row refuses by its code."""
+    from xrd_tools.analysis.scan_operations import AnalysisDisposition, metadata_table_from_frames
+    table = metadata_table_from_frames([(2, {"I0": 2.0, "note": "b"}), (1, {"I0": 1.0, "th": 0.5,
+                                                                           "point_images": {"x": 1}})])
+    assert table.disposition is AnalysisDisposition.COMPLETED and table.code == "OK" and table.receipt is None
+    assert table.labels == (1, 2)
+    assert [(column.name, column.kind) for column in table.columns] == [
+        ("frame_index", "numeric"), ("I0", "numeric"), ("th", "numeric"), ("note", "text")]
+    th = next(column for column in table.columns if column.name == "th").numeric
+    assert th[0] == 0.5 and np.isnan(th[1])
+    assert table.storage_bytes > 0 and table.selected_scanned_positioner is None
+    assert metadata_table_from_frames([(1, {}), (1, {})]).code == "INVALID_CANONICAL_VALUE"
+    assert metadata_table_from_frames([(1, {3: 1.0})]).code == "INVALID_CANONICAL_VALUE"
