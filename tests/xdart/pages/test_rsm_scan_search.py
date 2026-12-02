@@ -147,7 +147,7 @@ def test_stop_after_preflight_returns_does_not_start_gridding(qapp, tmp_path):
 def test_cancel_is_checked_while_naming_queued_output_slots(tmp_path, monkeypatch):
     from threading import Event
     from xdart.gui.pages.operation_owner import OperationCancelled
-    from xdart.gui.tabs.rsm.page import _queue_refusals
+    from xdart.gui.tabs.rsm.page import queue_output_slots
     from xrd_tools.io import output_path
 
     event = Event()
@@ -163,7 +163,7 @@ def test_cancel_is_checked_while_naming_queued_output_slots(tmp_path, monkeypatc
     monkeypatch.setattr(output_path, "resolve_finite_output_target", stop_after_first)
     groups = tuple(((tmp_path / "source", f"{i}.1"),) for i in range(1, 4))
     with pytest.raises(OperationCancelled):
-        _queue_refusals((tmp_path, tmp_path / "output"), groups, event)
+        queue_output_slots(tmp_path, tmp_path / "output", groups, cancel=event)
     assert len(named) == 1
 
 

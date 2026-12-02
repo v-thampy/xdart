@@ -1837,12 +1837,22 @@ def _refused_line(name):
     return f"{name}: OUTPUT_NOT_PREVIOUS_ANALYSIS: {name} is not an RSM result that Replace can overwrite ("
 
 
-def test_a_queued_run_skips_an_rsm_refused_by_the_early_check_and_grids_the_others(qapp, tmp_path, monkeypatch):
-    """Every queued output is checked (from its header, while the scans are found) before the first RSM is gridded.
-    A foreign file at RSM 2 of 3's output skips RSM 2 only: RSMs 1 and 3 are gridded and listed, the file is left
-    untouched, and the summary counts the saved RSMs and names RSM 2 with its reason. Before, the whole Run was
-    refused and nothing was gridded. When every output is refused, nothing is gridded and each is named."""
+def test_a_queued_run_reads_no_output_header_ahead_and_skips_an_rsm_whose_output_is_refused(
+        qapp, tmp_path, monkeypatch):
+    """Each RSM's output is checked by its own preflight, just before its gridding, and no output header is read
+    ahead of it (the maintainer, 2026-12-01: "it makes sense to do per scan checks as they are processed"). A foreign
+    file at RSM 2 of 3's output skips RSM 2 only: RSMs 1 and 3 are gridded and listed, the file is left untouched,
+    and the summary counts the saved RSMs and names RSM 2 with its reason. Before, every output's header was read
+    while the scans were found and the whole Run was refused. When every output is refused, nothing is gridded and
+    each is named."""
+    from xrd_tools.io import analysis_artifact
     grids = _counting_grids(monkeypatch)
+    early, check = [], analysis_artifact.analysis_output_refusal
+
+    def counted(target, kind):  # the early check's import (each preflight holds rsm_values' own)
+        early.append(Path(target).name)
+        return check(target, kind)
+    monkeypatch.setattr(analysis_artifact, "analysis_output_refusal", counted)
     page = _page(qapp)
     label = page.run_bar.readinessLabel
     try:
@@ -1851,10 +1861,12 @@ def test_a_queued_run_skips_an_rsm_refused_by_the_early_check_and_grids_the_othe
         first, second, third = (Path(form.output_path) for form in page.build_forms())
         second.parent.mkdir(parents=True, exist_ok=True)
         second.write_bytes(b"an operator's own file")
+        early.clear()  # resolve_source's own reads, before this Run
         page.begin_run()
         _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
         assert label.full_text().startswith(f"Saved 2 of 3 RSMs · Refused: {_refused_line(second.name)}")
-        assert grids == [first.name, third.name] and page._jobs == []
+        assert early == [] and grids == [first.name, third.name] and page._jobs == []
+        assert _refused_line(second.name) in page.run_bar.readinessLabel.toolTip()
         assert len(set(page.browser.listed_results()) & set(page._listed)) == 2
         assert second.read_bytes() == b"an operator's own file"
         for target in (first, third):
@@ -1960,6 +1972,58 @@ def test_a_refusal_every_queued_rsm_shares_still_stops_the_queue(qapp, tmp_path,
         _close(page, qapp)
 
 
+def test_an_rsm_whose_preflight_fails_is_skipped_and_named_and_the_queue_goes_on(qapp, tmp_path, monkeypatch):
+    """A failure in RSM 2's own preflight (its scan unreadable on a share, an OSError the owner re-raises outside
+    Live) skips RSM 2: RSMs 1 and 3 are gridded and the summary names RSM 2 with the failure. Before, the queue
+    stopped at RSM 2 ("failed scans should be skipped", the maintainer, 2026-12-01)."""
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    grids = _counting_grids(monkeypatch)
+    failing = []
+
+    def preflight(form, **kwargs):
+        if failing and Path(form.output_path) == failing[0]:
+            raise OSError("the scan's SPEC file could not be read")
+        return prepare_rsm_tool_v2(form, **kwargs)
+    page = _page(qapp, owner=rsm_owner.RSMToolOwner.v2(preflight_runner=preflight))
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+        failing.append(second)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        assert label.full_text() == (f"Saved 2 of 3 RSMs · Failed: {second.name}: "
+                                     "the scan's SPEC file could not be read"), label.full_text()
+        assert grids == [first.name, third.name] and page._jobs == []
+    finally:
+        _close(page, qapp)
+
+
+def test_an_rsm_that_cannot_start_stops_the_queue_cleanly(qapp, tmp_path, monkeypatch):
+    """The owner refusing to start RSM 2's gridding (its prepared request no longer current) is a whole-run cause:
+    the queue stops with a notice and holds no stale jobs. Before, the jobs were left queued."""
+    grids = _counting_grids(monkeypatch)
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    real, started = page._owner.begin_run, []
+
+    def begin_run(**kwargs):
+        started.append(1)
+        return None if len(started) == 2 else real(**kwargs)
+    monkeypatch.setattr(page._owner, "begin_run", begin_run)
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first = Path(page.build_forms()[0].output_path)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "could not start" in label.full_text())
+        assert label.full_text() == "RSM could not start (RSM 2 of 3): Preview again"
+        assert grids == [first.name] and page._jobs == []
+    finally:
+        _close(page, qapp)
+
+
 def test_a_queued_preview_lists_a_refused_rsm_and_goes_on(qapp, tmp_path, monkeypatch):
     """Preview has no early check (each RSM's own preflight checks its output): a refused RSM is listed under its own
     heading with its reason, the RSMs after it are still prepared and listed, and the status counts it. Nothing is
@@ -2022,8 +2086,8 @@ def test_a_save_path_changed_while_the_scans_were_found_asks_for_another_run(qap
 
 
 def test_a_queued_preview_reads_no_output_header_ahead_of_its_rsms_preflights(qapp, tmp_path, monkeypatch):
-    """G11 self-review: only a queued Run checks its outputs while the scans are found. A Preview grids nothing,
-    and each RSM's own preflight checks its output, so the early check would read every header twice."""
+    """G11 self-review, as SKIP-REFUSED-SCANS-1224 changed it: neither a queued Preview nor a queued Run reads an
+    output header while the scans are found; each RSM's own preflight checks its output at its turn."""
     from xrd_tools.io import analysis_artifact
     _commit_instead_of_gridding(monkeypatch, _values())
     early, check = [], analysis_artifact.analysis_output_refusal
@@ -2044,7 +2108,7 @@ def test_a_queued_preview_reads_no_output_header_ahead_of_its_rsms_preflights(qa
         assert early == []
         page.begin_run()
         _wait(page, qapp, lambda: "Saved 2 of 2 RSMs" in label.full_text())
-        assert early == names
+        assert early == [] and len(names) == 2
     finally:
         _close(page, qapp)
 
@@ -2071,12 +2135,12 @@ def _gridded_ubs(monkeypatch):
     return used
 
 
-def test_a_queued_run_grids_each_rsm_with_its_members_own_ub_and_waits_for_any_missing_one(
+def test_a_queued_run_grids_each_rsm_with_its_own_ub_and_skips_one_whose_member_records_none(
         qapp, tmp_path, monkeypatch):
-    """G8b's UB rule over G8c's queue (the choices compilation's item 52, G8b's choice 10: "the page grids one RSM
-    per run" no longer holds). In HKL with the source's own UB, each queued RSM is gridded with its own members'
-    UB; a member of any RSM that records none (RSM 2's, then RSM 1's) holds the whole queue, warned, before any
-    gridding."""
+    """G8b's UB rule over G8c's queue. In HKL with the source's own UB, each queued RSM is gridded with its own
+    members' UB. An RSM whose member records none (RSM 2's, then RSM 1's) is skipped and named with the remedy, and
+    the other is gridded (the maintainer, 2026-12-01, C4: "Skip those RSMs"); before, it held the whole queue. The
+    queue waits only when no RSM could run: every RSM has a member that records none."""
     used = _gridded_ubs(monkeypatch)
     own = ((1, 0, 0, 0, 1, 0, 0, 0, 1), (2, 0, 0, 0, 2, 0, 0, 0, 2))
     page = _page(qapp)
@@ -2096,12 +2160,20 @@ def test_a_queued_run_grids_each_rsm_with_its_members_own_ub_and_waits_for_any_m
             page.resolve_source()  # every member records one again: ready
             assert page._readiness[1], page._readiness
             _own_ubs(tmp_path, ubs)
-            page.begin_run()  # the scans are found again, the member recording none with them, which is named
-            _wait(page, qapp, lambda: not page.active())
-            assert label.full_text() == warning and used == {} and page._jobs == []
-            assert page._headers["source"].detail == warning and not page._readiness[1]
-            page.begin_run()  # and Run waits while it records none
-            assert label.full_text() == "Needs a UB matrix" and not page.active() and used == {}
+            page.begin_run()  # the scans are found again, the member recording none with them: its RSM is skipped
+            _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+            gridded, refused = (first, second) if ubs[0] is not None else (second, first)
+            assert label.full_text() == f"Saved 1 of 2 RSMs · Refused: {refused}: RSM_UB_MISSING: {warning}"
+            assert list(used) == [gridded] and page._jobs == []
+            assert page._headers["source"].detail == warning and page._readiness[1]
+        _own_ubs(tmp_path, (None, None))
+        page.begin_run()  # no RSM could run: the queue waits, warned, before any gridding
+        _wait(page, qapp, lambda: not page.active())
+        both = "Scans 1 and 2 record no UB matrix. " + _NO_UB_CHOICES
+        assert label.full_text() == both and page._jobs == []
+        used.clear()
+        page.begin_run()  # and Run waits while they record none
+        assert label.full_text() == "Needs a UB matrix" and not page.active() and used == {}
     finally:
         _close(page, qapp)
 

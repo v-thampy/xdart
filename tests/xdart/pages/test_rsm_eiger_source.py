@@ -156,7 +156,10 @@ def test_a_queued_run_finds_its_outputs_however_the_save_path_is_spelled(qapp, t
         _close(page, qapp)
 
 
-def test_a_queued_run_checks_the_actual_normalized_output_before_gridding(qapp, tmp_path):
+def test_a_queued_run_checks_the_actual_normalized_output_at_its_turn(qapp, tmp_path):
+    """RSM 2's own preflight checks its output at the normalized path (a Save Path spelled through ``absent/..``)
+    and refuses the operator's file there, untouched; RSM 1 is gridded, and the queue names RSM 2
+    (SKIP-REFUSED-SCANS-1224; before, the early check refused the whole Run)."""
     _eiger_source(tmp_path, (195, 487))
     page = _page(qapp)
     try:
@@ -168,8 +171,9 @@ def test_a_queued_run_checks_the_actual_normalized_output_before_gridding(qapp, 
         second.write_bytes(b"operator data")
         page.begin_run()
         _wait(page, qapp, lambda: not page.active(), seconds=120)
-        assert not first.exists(), page.run_bar.readinessLabel.full_text()
-        assert "nothing was gridded" in page.run_bar.readinessLabel.full_text()
+        shown = page.run_bar.readinessLabel.full_text()
+        assert first.exists(), shown
+        assert shown.startswith(f"Saved 1 of 2 RSMs · Refused: {second.name}: OUTPUT_NOT_PREVIOUS_ANALYSIS: "), shown
         assert second.read_bytes() == b"operator data"
     finally:
         _close(page, qapp)
