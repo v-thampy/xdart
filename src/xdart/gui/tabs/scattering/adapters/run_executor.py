@@ -2393,7 +2393,15 @@ class StandardRunExecutor:
             held = tuple(label for frame in run.scan.frames if (label := int(frame.index)) not in written)
             if held:
                 saved = prior_energy if type(prior_energy) is dict else saved_energy_selection(item.target)
-                selection = keep_held_frame_energies(plan.extra["energy_selection"], saved, held)
+                fresh = plan.extra["energy_selection"]
+                selection = keep_held_frame_energies(fresh, saved, held)
+                if selection != fresh:
+                    from xrd_tools.session.readiness import EnergyScanRefused, require_recordable_energy_selection
+                    try:
+                        require_recordable_energy_selection(selection)
+                    except EnergyScanRefused:
+                        discard_source()
+                        raise
                 run.scan.extra = {**run.scan.extra, "energy_selection": selection}
                 plan = replace(plan, extra={**plan.extra, "energy_selection": selection})
                 if run.point_plan is not None:

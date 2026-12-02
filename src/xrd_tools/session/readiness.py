@@ -1293,6 +1293,19 @@ class PriorEnergyUnsettled(Exception):
     (:func:`~xrd_tools.core.energy.extend_acquisition_energy`): the caller reads them and binds again."""
 
 
+def require_recordable_energy_selection(selection: Mapping[str, Any]) -> None:
+    """Refuse an energy scan whose per-frame selection cannot fit in the saved Run settings."""
+    from xrd_tools.core.provenance import config_entry_overflow
+    overflow = config_entry_overflow('energy_selection', selection)
+    if overflow is not None:
+        size, ceiling = overflow
+        count = len(selection['frame_labels'])
+        raise EnergyScanRefused(
+            f"an energy scan of {count:,} frames cannot be saved: Int saves each frame's energy with the "
+            f"run's settings, which hold at most {ceiling:,} bytes, and these energies need {size:,}. Reduce at "
+            f"most about {count * ceiling // size:,} frames per run")
+
+
 def bind_native_int_source_energy(scan, calibration, *, metadata_wavelength_A=None,
                                   metadata_energy_eV=(), prior=None):
     """Bind already-read source metadata to a new Int scan, without loading pixels.
@@ -1351,14 +1364,7 @@ def bind_native_int_source_energy(scan, calibration, *, metadata_wavelength_A=No
                 '(PONI v3)", check "Override selected PONI sensor settings" and clear "Enable parallax"')
         selection = {**selection, 'frame_labels': labels,
                      'frame_energies_eV': [float(value) for value in selection['frame_energies_eV']]}
-        from xrd_tools.core.provenance import config_entry_overflow
-        overflow = config_entry_overflow('energy_selection', selection)  # as the run saves it at its end
-        if overflow is not None:
-            size, ceiling = overflow
-            raise EnergyScanRefused(
-                f"an energy scan of {len(labels):,} frames cannot be saved: Int saves each frame's energy with the "
-                f"run's settings, which hold at most {ceiling:,} bytes, and these energies need {size:,}. Reduce at "
-                f"most about {len(labels) * ceiling // size:,} frames per run")
+        require_recordable_energy_selection(selection)
     if selection['disagreement']:
         logger.warning('X-ray energy mismatch: metadata=%.1f eV, PONI=%.1f eV; using metadata',
                        selection['source_energy_eV'], selection['calibration_energy_eV'])

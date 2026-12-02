@@ -103,3 +103,38 @@ def test_a_finite_append_inside_a_q_scans_span_keeps_a_live_grown_frames_energy(
     assert _stack(tmp_path)[0] == (1, 2, 3, 4, 5)
     assert dict(reduced_at) == pytest.approx({1: 16000.0, 2: 16100.0, 3: 16200.0, 4: 16000.0, 5: 16100.0}, abs=1e-3)
     assert _energies(_selection(tmp_path)) == pytest.approx(dict(reduced_at), abs=1e-3)
+
+
+def test_a_finite_append_checks_the_size_of_the_energy_map_it_will_save(tmp_path, monkeypatch):
+    """The history can need more bytes than the newly read energy map. Refuse before publishing any new rows."""
+    from xrd_tools.core import provenance
+    from xrd_tools.core.energy import keep_held_frame_energies
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    first = 16.000120000000003
+    _grow_live(tmp_path, raw, "2th_deg", [[(1, first)], [(2, 17.0), (3, 17.0)]], 9901)
+    path = tmp_path / "processed" / "grow_int1d.nexus"
+    original = path.read_bytes()
+    saved = _selection(tmp_path)
+    _frame(raw, "grow", 4, 17.0)
+
+    # A reference run gives the fresh binding. Keep the production encoding and ceiling check,
+    # and use a smaller limit for this setting so a few frames can cross the boundary.
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    _append(reference, raw, "2th_deg", 9902)
+    fresh = _selection(reference)
+    rewritten = keep_held_frame_energies(fresh, saved, (1, 2, 3))
+    cap = len(provenance._config_json(fresh).encode("utf-8"))
+    assert len(provenance._config_json(rewritten).encode("utf-8")) > cap
+    ceiling = provenance._config_ceiling
+    monkeypatch.setattr(provenance, "_config_ceiling", lambda name: cap if name == "energy_selection" else ceiling(name))
+
+    executor, identity, events = _run_to_terminal(_unit(tmp_path, raw, live=False, unit="2th_deg"),
+                                                  request_value=9903)
+    executor.close(identity)
+    terminal, = (event for event in events if event.kind in _TERMINAL)
+    notices = " ".join([terminal.detail, *terminal.warnings])
+    assert "an energy scan of 4 frames cannot be saved" in notices, (terminal, notices)
+    assert path.read_bytes() == original
