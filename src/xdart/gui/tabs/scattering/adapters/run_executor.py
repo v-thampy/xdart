@@ -16,6 +16,7 @@ from xdart.modules.frame_publication import (
     canonical_frame_source_identity,
     publication_from_frame_view,
 )
+from xrd_tools.core.energy import keep_held_frame_energies
 from xrd_tools.core.scan import SourceKind, SourceReadError
 from xrd_tools.io.append import AppendRefused, committed_image_members, saved_energy_selection
 from xrd_tools.io.frame_view import read_frame_scalar_catalog
@@ -2383,6 +2384,20 @@ class StandardRunExecutor:
                 discard_source()
                 raise EnergyGridWidened(f"its frames' energies now span {_energy_span(plan.extra.get('energy_selection'))}"
                                         f"; its saved rows were reduced over {_energy_span(baseline)}")
+        if (configuration.output_mode == "Append" and decision.disposition is OutputDisposition.WRITE
+                and not keeps_session and (plan.extra.get("energy_selection") or {}).get("frame_energies_eV")):
+            # ENERGY-SCAN-APPEND-HISTORY: the frames its output already holds are not reduced again, so the map it
+            # saves lists each at the energy its row was reduced at (a Live Run grows a scan at its first point's), not
+            # at the one this binding read from its metadata. Whether it is rebuilt stays decided on that binding.
+            written = frozenset(decision.labels)
+            held = tuple(label for frame in run.scan.frames if (label := int(frame.index)) not in written)
+            if held:
+                saved = prior_energy if type(prior_energy) is dict else saved_energy_selection(item.target)
+                selection = keep_held_frame_energies(plan.extra["energy_selection"], saved, held)
+                run.scan.extra = {**run.scan.extra, "energy_selection": selection}
+                plan = replace(plan, extra={**plan.extra, "energy_selection": selection})
+                if run.point_plan is not None:
+                    run.point_plan = plan
         if output is None:
             output = DynamicOutputAdapter(configuration, self._warm_tables); run.output = output
         preparation = output.prepare_admission(

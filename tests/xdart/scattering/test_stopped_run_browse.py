@@ -14,6 +14,7 @@ from xdart.gui.tabs.scattering.adapters.source import FilesystemSourceAdapter
 from xdart.gui.tabs.scattering.coordinator import ScatteringCoordinator
 from xdart.gui.tabs.scattering.display_values import StandardEventKind
 from xdart.gui.tabs.scattering.events import CleanupStatus
+from xdart.gui.tabs.scattering.external_tools import ExternalToolId
 from xdart.gui.tabs.scattering.page import ScatteringWorkspace
 from xdart.gui.tabs.scattering.shell_values import ShellCommand, ShellCommandKind
 from xdart.gui.tabs.scattering.state_machine import RunPhase
@@ -89,12 +90,14 @@ def test_real_partial_stop_qualifies_nexpy_only_after_saved_browse(
     )
     try:
         shell = page._shell
-        button = shell.tools.findChild(QtWidgets.QPushButton, "e3Tool_nexpy_selected")
-        assert button is not None and not button.isEnabled()
+        def nexpy_ready():  # what the Tools entry showed; NeXpy now opens on a Browse double-click
+            return page._external_tools.availability(
+                ExternalToolId.NEXPY_SELECTED, nexus=page._qualify_external_nexus(validate_disk=False)).enabled
+        assert not nexpy_ready()
         shell.run_controls.startButton.click()
         assert _wait(qapp, entered.is_set), page._notice_text
         assert lifecycle.phase is RunPhase.RUNNING
-        assert not button.isEnabled()
+        assert not nexpy_ready()
         assert page._qualify_external_nexus(validate_disk=True).target is None
         chosen = None
         if stop_before > 1:
@@ -122,7 +125,7 @@ def test_real_partial_stop_qualifies_nexpy_only_after_saved_browse(
             assert terminal.artifact_completed == 0
             assert not output.exists()
             assert page._capture_current_loaded_browse() is None
-            assert not button.isEnabled()
+            assert not nexpy_ready()
             assert shell.run_controls.startButton.isEnabled()
             return
         assert 0 < terminal.artifact_completed < terminal.artifact_total
@@ -136,7 +139,7 @@ def test_real_partial_stop_qualifies_nexpy_only_after_saved_browse(
         capture = page._capture_current_loaded_browse()
         assert capture.target == str(output)
         assert capture.request.terminal_commit_identity is None
-        assert _wait(qapp, button.isEnabled), button.toolTip()
+        assert _wait(qapp, nexpy_ready), page._qualify_external_nexus(validate_disk=False).reason
         assert _wait(qapp, shell.run_controls.startButton.isEnabled)
         assert page._qualify_external_nexus(validate_disk=True).target == str(output)
         navigation = page._context_controller.navigation

@@ -115,8 +115,8 @@ def test_registry_is_exactly_two_tools_and_imports_no_gui_dependency() -> None:
         ("≈ Phase Analysis", "phase_analysis", PHASE_ANALYSIS_TOOLTIP),
         ("▣ ROI Statistics", "roi_statistics", ROI_STATISTICS_TOOLTIP),
     )
+    # NEXT-1212-NEXPY-DOUBLE-CLICK: NeXpy opens on a Data Browser double-click; its Tools entry is gone.
     assert ToolsView._EXTERNAL_VIEWERS == (
-        ("◇ Open Selected in NeXpy", "nexpy_selected"),
         ("▦ silx HDF5 Viewer…", "silx_h5viewer"),
     )
     module_path = Path(__import__(
@@ -373,15 +373,12 @@ def test_tools_view_reconciles_truthful_external_availability(
                 "Select one stable current processed .nexus file in Browse."
             )
         ))
-        nexpy_button = tools.findChild(
-            QtWidgets.QPushButton, "e3Tool_nexpy_selected"
-        )
+        # NeXpy has no Tools button to reconcile (it opens on a Data Browser double-click)
+        assert tools.findChild(QtWidgets.QPushButton, "e3Tool_nexpy_selected") is None
         silx_button = tools.findChild(
             QtWidgets.QPushButton, "e3Tool_silx_h5viewer"
         )
-        assert nexpy_button is not None and not nexpy_button.isEnabled()
         assert silx_button is not None and not silx_button.isEnabled()
-        assert "configured" in nexpy_button.toolTip().lower()
         assert "configured" in silx_button.toolTip().lower()
         assert all(
             tools.findChild(QtWidgets.QPushButton, f"e3Tool_{name}").isEnabled()
@@ -400,7 +397,7 @@ def test_tools_view_reconciles_truthful_external_availability(
         tools.reconcile_external(ready.project(
             nexus=ExternalNexusQualification.ready(str(selected.resolve()))
         ))
-        assert nexpy_button.isEnabled() and silx_button.isEnabled()
+        assert silx_button.isEnabled()
     finally:
         tools.close()
         tools.deleteLater()
@@ -437,10 +434,6 @@ def test_page_qualifies_only_a_fresh_loaded_browse_capture(
             preserve_display=True,
             preserve_scientific=True,
         )
-        nexpy_button = page._shell.tools.findChild(
-            QtWidgets.QPushButton, "e3Tool_nexpy_selected"
-        )
-        assert nexpy_button is not None and nexpy_button.isEnabled()
 
         selected.write_bytes(b"changed after browse admission")
         page._handle_shell_command(ShellCommand(
@@ -449,13 +442,10 @@ def test_page_qualifies_only_a_fresh_loaded_browse_capture(
         ))
         assert launches == []
         assert "changed after it was loaded" in page._notice_text
-        assert not nexpy_button.isEnabled()
         page._refresh_shell(
             preserve_display=True,
             preserve_scientific=True,
         )
-        assert not nexpy_button.isEnabled()
-        assert "changed after it was loaded" in nexpy_button.toolTip()
 
         real_operations = page._workspace_operations
         page._workspace_operations = SimpleNamespace(busy=True)
@@ -488,11 +478,7 @@ def test_page_qualifies_only_a_fresh_loaded_browse_capture(
             "_capture_current_loaded_browse",
             lambda: replacement_capture,
         )
-        page._refresh_shell(
-            preserve_display=True,
-            preserve_scientific=True,
-        )
-        assert nexpy_button.isEnabled()
+        assert page._qualify_external_nexus(validate_disk=False).target == replacement_capture.target
 
         legacy = tmp_path / "legacy.nxs"
         legacy.write_bytes(b"legacy")

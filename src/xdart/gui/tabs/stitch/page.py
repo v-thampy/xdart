@@ -587,7 +587,7 @@ class StitchPage(QtWidgets.QWidget):
             menus=(("File", ("Open Folder", "Open result…", "Integration workspace")), ("Config", ()), ("Help", ())),
             raw_resolution_menus=False, list_caption="Results", directory=True, frames=True,
             frames_caption="Frames", actions=("Open…", "Metadata", "Raw image"), date_sort=True, refresh=True,
-            results=True, result_selection="extended", result_frames=True,
+            results=True, result_selection="extended", result_frames=True, nexpy_double_click=True,
         ))
         self.browser.commandRequested.connect(self._browser_command)
         self._listed = []  # the results listed, in the order they came
@@ -3274,9 +3274,19 @@ class StitchPage(QtWidgets.QWidget):
     def _browser_command(self, command):
         """The Data Browser's commands, as the lists' and buttons' own signals were handled: a new current result
         (its frames and the view), a new selection (the overlay), a frame for the raw image, the actions."""
+        from xdart.gui.tabs.scattering.shell_values import ShellCommandKind
+        if command.kind is ShellCommandKind.LAUNCH_EXTERNAL_VIEWER:  # a double-click, refused in words while busy
+            from xdart.gui.tabs.scattering.external_tools import ExternalToolLaunchStatus, open_browsed_nexus
+            identity = self._owner.current_identity
+            receipt = open_browsed_nexus(self, command, writing=self._live_watcher.busy or (
+                identity is not None and identity.request.action in {
+                    StitchOwnerAction.RUN, StitchOwnerAction.RETRY_CLEANUP, StitchOwnerAction.RETRY_VERIFICATION}))
+            self._status(receipt.diagnostic, ready=receipt.status is ExternalToolLaunchStatus.ACCEPTED)
+            if receipt.status is not ExternalToolLaunchStatus.ACCEPTED:
+                self.browser.show_refusal("NeXpy did not open", receipt.diagnostic)
+            return
         if self._live_watcher.busy:
             return
-        from xdart.gui.tabs.scattering.shell_values import ShellCommandKind
         kind, value = command.kind, command.value
         if kind is ShellCommandKind.SELECT_SCAN and command.path == ("directory",):
             self._result_browser.set_directory(value)

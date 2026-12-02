@@ -10,7 +10,7 @@ from enum import Enum
 from pathlib import Path
 from threading import Lock, RLock, Thread
 from time import monotonic, sleep
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -1139,6 +1139,21 @@ class RunDisplayState:
 
     def catalog_snapshot(self) -> DisplayFrameCatalog:
         return self.catalog.snapshot()
+
+    def resident_frame_metadata(self, artifact: str) -> tuple[tuple[int, Any], ...]:
+        """RUN-METADATA-IN-MEMORY: the raw metadata of each frame of ``artifact`` whose record this Run holds, as
+        (label, metadata) in label order. A memory read only: it never hydrates (``get_or_hydrate`` reads the output
+        the Run writes), so a frame whose record was released, or one an earlier Run saved, is not listed."""
+        with self._lock:
+            owner = self.artifacts.get(str(artifact))
+        if owner is None:
+            return ()
+        rows = []
+        for label, record in owner.records.snapshot().items():
+            views = (*record.results_1d.values(), *record.results_2d.values())
+            if type(label) is int and views:
+                rows.append((label, views[0].metadata_raw))
+        return tuple(sorted(rows, key=lambda row: row[0]))
 
     def put_payload(self, payload: StandardDisplayPayload) -> None:
         key = payload.frame_key

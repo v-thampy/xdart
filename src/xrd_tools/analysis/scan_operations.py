@@ -53,7 +53,7 @@ __all__ = [
     "RoiPreviewResult", "RoiScanPlan", "RoiScanResult", "run_metadata_table",
     "run_metadata_table_requalification", "run_scan_plot", "run_roi_preview", "run_roi_scan",
     "numeric_scan_columns", "scan_plot_defaults", "scan_frame_rows",
-    "scan_table_columns", "write_scan_table_csv", "metadata_plot_columns",
+    "scan_table_columns", "write_scan_table_csv", "metadata_plot_columns", "metadata_table_from_frames",
     "analysis_canonical_fingerprint", "requalified_analysis_source", "metadata_receipt_answers",
 ]
 # SSRL SPEC scans commonly expose roughly 60 point columns plus the complete
@@ -1594,6 +1594,45 @@ def _numeric_column(table: MetadataTableResult, name: str) -> np.ndarray:
     if len(matches) != 1 or matches[0].kind != "numeric" or matches[0].numeric is None:
         raise _Refusal("SCAN_PLOT_NONNUMERIC_COLUMN")
     return matches[0].numeric
+
+
+def metadata_table_from_frames(frames) -> MetadataTableResult:
+    """RUN-METADATA-IN-MEMORY: the metadata table of frames whose metadata is already in memory, as (label, metadata)
+    pairs (a Run's published frame records), without reading any file. Each row is read as a processed result's table
+    reads a frame back (``_metadata_row``), in label order with columns in first-seen order, under the same row, column
+    and size limits. The table has no source receipt, so nothing requalifies it against a source or adopts it as a
+    source's table; a refusal is a REFUSED result naming its code."""
+    try:
+        ordered = sorted(((int(label), metadata) for label, metadata in frames), key=lambda pair: pair[0])
+        labels = tuple(label for label, _metadata in ordered)
+        if len(labels) > _MAX_TABLE_ROWS:
+            raise _Refusal("METADATA_ROW_LIMIT_EXCEEDED")
+        if len(set(labels)) != len(labels):
+            raise _Refusal("INVALID_CANONICAL_VALUE")
+        column_values: dict[str, list[Any]] = {}
+        for count, (_label, metadata) in enumerate(ordered):
+            for values in column_values.values():
+                values.append(None)
+            for key, value in _metadata_row(metadata).items():
+                if key in column_values:
+                    column_values[key][-1] = value
+                else:
+                    column_values[key] = [None] * count + [value]
+        columns = _columns(tuple((key, tuple(values)) for key, values in column_values.items()), labels)
+        provisional = MetadataTableResult(
+            AnalysisDisposition.COMPLETED, "OK", labels=labels, columns=columns,
+            policy_fingerprint=_digest(("metadata-table-v1", _MAX_TABLE_ROWS, _MAX_TABLE_COLUMNS, _MAX_TABLE_BYTES)),
+            table_fingerprint=_table_fingerprint(_digest(("frame-records-v1", labels)), None, None, columns),
+        )
+        charge = _canonical_charge(_table_storage_value(provisional), allow_missing=True)
+        if charge > _MAX_TABLE_BYTES:
+            raise _Refusal("METADATA_TABLE_LIMIT_EXCEEDED")
+        return MetadataTableResult(**{
+            field.name: (charge if field.name == "storage_bytes" else getattr(provisional, field.name))
+            for field in provisional.__dataclass_fields__.values()
+        })
+    except _Refusal as error:
+        return MetadataTableResult(AnalysisDisposition.REFUSED, error.code, diagnostics=error.diagnostics)
 
 
 def metadata_plot_columns(

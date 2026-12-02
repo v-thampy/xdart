@@ -13,7 +13,7 @@ from xdart.gui.widgets.controls_panel import ControlsPanel
 from xdart.gui.widgets.log_panel import mount_log_panel
 from xdart.gui.widgets.run_controls import RunControlsBar
 
-from .browser_view import BrowserView
+from .browser_view import BrowserProfile, BrowserView
 from .scientific_view import ScientificView
 from .shell_widgets import apply_vnext_controls_readiness
 from .shell_values import (
@@ -104,7 +104,7 @@ class ScatteringWorkspaceShell(QtWidgets.QWidget):
         self._connect_controls()
 
     def _make_left_column(self) -> QtWidgets.QFrame:
-        self.browser = BrowserView()
+        self.browser = BrowserView(profile=BrowserProfile(nexpy_double_click=True))
         self.tools = ToolsView()
         return BrowserToolsColumn(self.browser, self.tools)
 

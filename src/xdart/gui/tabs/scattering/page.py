@@ -168,8 +168,10 @@ from .experiment_authoring import (
 from .external_tools import (
     ExternalNexusQualification,
     ExternalToolId,
+    ExternalToolLaunchStatus,
     ExternalToolRegistry,
     external_tool_id,
+    qualify_browsed_nexus,
 )
 from .shell_projection import (
     ScientificPreferences,
@@ -1328,10 +1330,47 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         return self._lifecycle.phase in self._METADATA_HELD_PHASES
 
     def _explain_metadata_held(self, identity: object) -> None:
-        """A request a Run holds leaves the window empty; say why (maintainer, 2026-10-25: "i also got this blank meta
-        data when i paused a live run ... say why it's empty for now, but i want to revisit this")."""
-        if self._metadata_held_by_run():
+        """A request a Run holds shows the frames the Run holds in memory (``_metadata_from_run``); with none, it leaves
+        the window empty and says why (maintainer, 2026-10-25: "i also got this blank meta data when i paused a live
+        run ... say why it's empty for now, but i want to revisit this")."""
+        if self._metadata_held_by_run() and not self._metadata_from_run(identity):
             self._set_metadata_dialog_status(identity, self._METADATA_HELD)
+
+    def _metadata_from_run(self, identity: object) -> bool:
+        """RUN-METADATA-IN-MEMORY: while a Run holds its output, paused or running, the Metadata window shows the
+        current scan's frames the Run holds in memory, from their published frame records. It never opens the file the
+        Run writes: on Windows an open reader can make the Run's next save fail at Resume. The table is not kept as the
+        page's metadata result, which reopening requalifies against its source and the ROI window adopts; this one has
+        no source. False when the window is not open or the Run holds no frame of the current scan yet."""
+        dialog = self._metadata_dialog_for(identity)
+        controller = self._context_controller
+        current = controller.navigation.current
+        context = controller.acquisition_context
+        display = None if context is None else getattr(context, "publication_store", None)
+        reader = getattr(display, "resident_frame_metadata", None)
+        if (dialog is None or identity.target != "metadata" or current is None or not callable(reader)
+                or current.run_identity is not controller.run_identity):
+            return False
+        frames = reader(current.artifact)
+        if not frames:
+            return False
+        from xrd_tools.analysis.scan_operations import AnalysisDisposition, metadata_table_from_frames
+        table = metadata_table_from_frames(frames)
+        if table.disposition is not AnalysisDisposition.COMPLETED:
+            dialog.clear_result()
+            dialog.status.setText(f"{self._METADATA_HELD} ({table.code})")
+            return True
+        dialog.adopt_result(table)
+        known = {key.local_frame_label for key in display.catalog_snapshot().entries
+                 if key.artifact == current.artifact}
+        shown, others = len(table.labels), len(known - set(table.labels))
+        frames_text = f"{shown} frame{'' if shown == 1 else 's'}"
+        dialog.status.setText(
+            f"Read from the Run's memory: {frames_text} so far. Press Metadata again to add later frames."
+            if not others else
+            f"Read from the Run's memory: {frames_text} of {shown + others}. The other {others} show after the Run "
+            "stops; then press Metadata again.")
+        return True
 
     def _dispatch_deferred_metadata(self) -> WorkspaceRefreshEffect:
         captured = self._metadata_operations.deferred
@@ -2828,9 +2867,11 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         )
 
     def _qualify_external_nexus(
-        self, *, validate_disk: bool,
+        self, *, validate_disk: bool, browsed: str | None = None,
     ) -> ExternalNexusQualification:
-        """Return only a fresh processed Browse or ready 2-D Viewer target."""
+        """Return only a fresh processed Browse or ready 2-D Viewer target, or with ``browsed`` the file
+        double-clicked in Browse (NEXT-1212-NEXPY-DOUBLE-CLICK): the click before it may still be loading it, so
+        the loaded result is not the one asked for."""
 
         if type(validate_disk) is not bool:
             raise TypeError("external NeXus validation flag must be exact")
@@ -2864,6 +2905,8 @@ class ScatteringWorkspace(QtWidgets.QWidget):
             return ExternalNexusQualification.refused(
                 "An acquisition writer is active; wait for it to finish."
             )
+        if browsed is not None:
+            return qualify_browsed_nexus(browsed)
         if type(capture) is LoadedBrowseCapture:
             target = capture.target
         else:
@@ -3820,7 +3863,10 @@ class ScatteringWorkspace(QtWidgets.QWidget):
             if tool is None:
                 return
             nexus = (
-                self._qualify_external_nexus(validate_disk=True)
+                self._qualify_external_nexus(
+                    validate_disk=True,
+                    browsed=command.artifacts[0] if command.artifacts else None,
+                )
                 if tool is ExternalToolId.NEXPY_SELECTED
                 else None
             )
@@ -3828,6 +3874,8 @@ class ScatteringWorkspace(QtWidgets.QWidget):
                 tool, nexus=nexus,
             )
             self._notice(receipt.diagnostic)
+            if command.artifacts and receipt.status is not ExternalToolLaunchStatus.ACCEPTED:
+                self._shell.browser.show_refusal("NeXpy did not open", receipt.diagnostic)
             self._shell.tools.reconcile_external_tool(
                 self._external_tools.availability(
                     tool, nexus=nexus,

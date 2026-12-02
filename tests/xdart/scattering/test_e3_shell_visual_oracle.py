@@ -345,8 +345,7 @@ def test_e3_ui6_compact_shell_continuity_at_review_viewports(
             "∧ Peak Fitting",
             "≈ Phase Analysis",
             "▣ ROI Statistics",
-            "◇ Open Selected in NeXpy",
-            "▦ silx HDF5 Viewer…",
+            "▦ silx HDF5 Viewer…",  # NeXpy opens on a Data Browser double-click (NEXT-1212-NEXPY-DOUBLE-CLICK)
         ]
         assert all(
             shell.tools.tool_content.rect().contains(
