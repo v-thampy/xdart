@@ -36,8 +36,9 @@ class ToolsView(QtWidgets.QFrame):
         ("≈ Phase Analysis", "phase_analysis", PHASE_ANALYSIS_TOOLTIP),
         ("▣ ROI Statistics", "roi_statistics", ROI_STATISTICS_TOOLTIP),
     )
+    #: The silx HDF5 viewer stays here; NeXpy opens on a double-click in the Data Browser instead
+    #: (NEXT-1212-NEXPY-DOUBLE-CLICK, maintainer 2026-11-17: "remove the open in Nexpy shortcut in tools").
     _EXTERNAL_VIEWERS = (
-        ("◇ Open Selected in NeXpy", "nexpy_selected"),
         ("▦ silx HDF5 Viewer…", "silx_h5viewer"),
     )
 
@@ -129,6 +130,8 @@ class ToolsView(QtWidgets.QFrame):
         if type(status) is not ExternalToolAvailability:
             raise TypeError("external viewer availability must be exact")
         button = self._tool_buttons.get(status.tool.value)
+        if button is None and all(value != status.tool.value for _label, value in self._EXTERNAL_VIEWERS):
+            return  # a viewer with no button here (NeXpy opens on a Data Browser double-click)
         if button is None:
             raise RuntimeError("external viewer button inventory changed")
         button.setEnabled(status.enabled)

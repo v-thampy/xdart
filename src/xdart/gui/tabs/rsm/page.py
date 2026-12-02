@@ -114,7 +114,7 @@ _RSM_MODES = ("RSM",)
 _BROWSER = BrowserProfile(
     menus=(("File", ("Open Folder", "Open result…", "Integration workspace")), ("Config", ()), ("Help", ())),
     raw_resolution_menus=False, list_caption="Results", directory=True, frames=False, actions=("Open…", "Metadata"),
-    date_sort=True, refresh=True, results=True,
+    date_sort=True, refresh=True, results=True, nexpy_double_click=True,
 )
 #: The operation's stages in words (its progress counts frames plus the masks and four steps).
 _STAGE_TEXT = {"revalidate": "Checking the inputs", "static-mask": "Masking hot pixels", "science": "Gridding",
@@ -2616,6 +2616,16 @@ class RSMPage(QtWidgets.QWidget):
         return self.browser.scans
 
     def _browser_command(self, command):
+        if command.kind is ShellCommandKind.LAUNCH_EXTERNAL_VIEWER:  # a double-click, refused in words while busy
+            from xdart.gui.tabs.scattering.external_tools import ExternalToolLaunchStatus, open_browsed_nexus
+            identity = self._owner.current_identity
+            receipt = open_browsed_nexus(self, command, writing=self._live_watcher.busy or (
+                identity is not None and identity.request.action in {
+                    RSMOwnerAction.RUN, RSMOwnerAction.RETRY_CLEANUP, RSMOwnerAction.RETRY_VERIFICATION}))
+            self._notice(receipt.diagnostic, ready=receipt.status is ExternalToolLaunchStatus.ACCEPTED)
+            if receipt.status is not ExternalToolLaunchStatus.ACCEPTED:
+                self.browser.show_refusal("NeXpy did not open", receipt.diagnostic)
+            return
         if self._live_watcher.busy:
             return
         if command.kind is ShellCommandKind.SELECT_SCAN and command.path == ("directory",):

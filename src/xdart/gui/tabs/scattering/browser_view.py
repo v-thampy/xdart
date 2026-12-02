@@ -15,6 +15,7 @@ from xrd_tools.core.filters import GRAMMAR_HELP, compile_filter
 from .browser_catalog import BrowserCatalogEntry, is_hidden_browser_name
 from .browser_model import FrameListModel
 from .display_values import DisplayFrameKey
+from .external_tools import ExternalToolId
 from .shell_values import (
     ALL_FRAMES_PLOT_MODES,
     BrowserProjection,
@@ -39,6 +40,9 @@ _ALL_FRAMES_TIP = (
     "Overlay and Waterfall, earlier results' curves stay, as always, until Clear. Step through results with the Up "
     "and Down arrow keys in the list. Leaving a frame out turns it off: a Ctrl-click or Shift-click, or in Single a "
     "plain click. Greyed out in Average and Sum. Remembered between sessions.")
+#: The Data Browser's list caption names the double-click (NEXT-1212-NEXPY-DOUBLE-CLICK; rule 14's tooltip rule).
+NEXPY_DOUBLE_CLICK_TIP = (
+    "Double-click a processed .nexus result to open it in NeXpy as well; a message says why when it cannot.")
 _FRAME_SELECTION_SETTLE_MS = 100
 _FRAME_NAVIGATION_KEYS = frozenset(
     {
@@ -409,6 +413,10 @@ class BrowserProfile:
     result_checks: bool = False
     #: A results list's opt-in per-row number (``ResultValueSpec``), reconciled through reconcile_result_values.
     result_values: ResultValueSpec | None = None
+    #: A double-click on a file row (not a folder) asks the page to open that file in NeXpy: ``LAUNCH_EXTERNAL_VIEWER``
+    #: with the row's path in ``artifacts`` (NEXT-1212-NEXPY-DOUBLE-CLICK, his pick "Double-click on every page"). The
+    #: pages that list files opt in (Int, Stitch, RSM); a keyed tool list does not.
+    nexpy_double_click: bool = False
 
 
 def keyed_list_profile(caption: str, *, checkable: bool = False,
@@ -782,6 +790,10 @@ class BrowserView(QtWidgets.QFrame):
             self.scans.itemChanged.connect(lambda _item: self.checksChanged.emit(self.checked_results()))
         if self.profile.result_values is not None:
             self.scans.setItemDelegate(_RowValueDelegate(self))
+        if self.profile.nexpy_double_click:
+            self.scans.itemDoubleClicked.connect(self._open_in_nexpy)
+            self.scans_label.setToolTip(" ".join(
+                text for text in (self.scans_label.toolTip(), NEXPY_DOUBLE_CLICK_TIP) if text))
         self.frames.selectionModel().selectionChanged.connect(
             self._frames_selected
         )
@@ -1692,6 +1704,36 @@ class BrowserView(QtWidgets.QFrame):
         value = item.data(_USER_ROLE)
         if type(value) is str and value:
             self._emit(ShellCommandKind.SELECT_SCAN, value, path=("artifact", "recheck"))
+
+    def show_refusal(self, title: str, reason: str) -> None:
+        """Say why a double-click could not be carried out, in a message box beside the Data Browser: the page's
+        status line is soon replaced by the work the double-click's first click started (NEXT-1212-NEXPY-DOUBLE-CLICK).
+        A newer refusal replaces an open one."""
+        previous = getattr(self, "_refusal_box", None)
+        if previous is not None:
+            try:
+                previous.close()
+            except RuntimeError:  # its window was already deleted
+                pass
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Information, title, title,
+                                    QtWidgets.QMessageBox.StandardButton.Ok, self)
+        box.setObjectName("browserRefusalBox")
+        box.setInformativeText(reason)
+        box.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.open()
+        self._refusal_box = box
+
+    def _open_in_nexpy(self, item) -> None:
+        """A double-clicked .nexus row asks the page to open that file in NeXpy, by the row's own path: the click
+        before it may still be opening the result in xdart (NEXT-1212-NEXPY-DOUBLE-CLICK; the maintainer: "double
+        click a nexus file"). A folder opens on activation, and any other file (a raw image in the 2D Viewer) keeps
+        its click's meaning alone."""
+        if item is None or item.data(_DIRECTORY_ROLE):
+            return
+        value = item.data(_USER_ROLE)
+        if type(value) is str and value and os.path.splitext(value)[1].casefold() == ".nexus":
+            self.commandRequested.emit(ShellCommand(
+                ShellCommandKind.LAUNCH_EXTERNAL_VIEWER, ExternalToolId.NEXPY_SELECTED.value, artifacts=(value,)))
 
     def _activate_directory(self, item) -> None:
         if item.data(_DIRECTORY_ROLE) and len(self.scans.selectedItems()) == 1:

@@ -55,7 +55,7 @@ def test_int_tools_keep_their_existing_buttons_and_command_kind(qapp):
         # Phase Fitting and Reference Phases into one Phase Analysis launcher.
         assert tuple(shell.tools._tool_buttons) == (
             "peak_fitting", "phase_analysis", "roi_statistics",
-            "nexpy_selected", "silx_h5viewer")
+            "silx_h5viewer")  # NeXpy opens on a Data Browser double-click (NEXT-1212-NEXPY-DOUBLE-CLICK)
         shell.tools._tool_buttons["peak_fitting"].click()
         assert commands == [ShellCommand(ShellCommandKind.LAUNCH_TOOL, "peak_fitting")]
     finally:

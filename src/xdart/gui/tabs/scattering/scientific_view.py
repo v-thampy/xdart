@@ -5326,9 +5326,10 @@ class ScientificView(QtWidgets.QFrame):
             if sequence != self._align_seq:
                 return
             self._align_curve_under_cake()
-            QtCore.QTimer.singleShot(50, settle)
+            QtCore.QTimer.singleShot(50, self, settle)
 
-        QtCore.QTimer.singleShot(0, align)
+        # The view is each timer's context: Qt drops a pending one when the view is deleted (NIGHTLY-REDS-1212).
+        QtCore.QTimer.singleShot(0, self, align)
 
     def _schedule_cake_under_curve(self) -> None:
         # Only a user/external curve X-range change reaches here (the link's
@@ -5351,9 +5352,10 @@ class ScientificView(QtWidgets.QFrame):
             if sequence != self._align_cake_seq:
                 return
             self._align_cake_under_curve()
-            QtCore.QTimer.singleShot(50, settle)
+            QtCore.QTimer.singleShot(50, self, settle)
 
-        QtCore.QTimer.singleShot(0, align)
+        # The view is each timer's context: Qt drops a pending one when the view is deleted (NIGHTLY-REDS-1212).
+        QtCore.QTimer.singleShot(0, self, align)
 
     @staticmethod
     def _global_xspan(widget, view_box) -> tuple[float, float]:

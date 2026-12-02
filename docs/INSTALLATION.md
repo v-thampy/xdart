@@ -123,11 +123,12 @@ conda-forge libraries in a mixed environment. The headless `pip install xdart`
 below is unaffected.
 
 The GUI installation includes **[NeXpy](https://nexpy.github.io/nexpy/)** for opening
-the selected processed NeXus file and
+processed NeXus results and
 **[silx view](https://silx.readthedocs.io/en/stable/applications/view.html)** for
 general HDF5 browsing. Both run in separate
 windows using the same installed environment; no extra viewer environment is
-needed. Use the buttons below the Data Browser. Advanced executable overrides
+needed. Double-click a processed `.nexus` result in the Data Browser to open it
+in NeXpy; silx view is in the Tools below the Data Browser. Advanced executable overrides
 are `XDART_NEXPY_EXECUTABLE` and `XDART_SILX_EXECUTABLE` (absolute executable
 paths, not shell commands).
 

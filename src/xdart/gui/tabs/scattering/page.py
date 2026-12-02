@@ -168,8 +168,10 @@ from .experiment_authoring import (
 from .external_tools import (
     ExternalNexusQualification,
     ExternalToolId,
+    ExternalToolLaunchStatus,
     ExternalToolRegistry,
     external_tool_id,
+    qualify_browsed_nexus,
 )
 from .shell_projection import (
     ScientificPreferences,
@@ -2865,9 +2867,11 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         )
 
     def _qualify_external_nexus(
-        self, *, validate_disk: bool,
+        self, *, validate_disk: bool, browsed: str | None = None,
     ) -> ExternalNexusQualification:
-        """Return only a fresh processed Browse or ready 2-D Viewer target."""
+        """Return only a fresh processed Browse or ready 2-D Viewer target, or with ``browsed`` the file
+        double-clicked in Browse (NEXT-1212-NEXPY-DOUBLE-CLICK): the click before it may still be loading it, so
+        the loaded result is not the one asked for."""
 
         if type(validate_disk) is not bool:
             raise TypeError("external NeXus validation flag must be exact")
@@ -2901,6 +2905,8 @@ class ScatteringWorkspace(QtWidgets.QWidget):
             return ExternalNexusQualification.refused(
                 "An acquisition writer is active; wait for it to finish."
             )
+        if browsed is not None:
+            return qualify_browsed_nexus(browsed)
         if type(capture) is LoadedBrowseCapture:
             target = capture.target
         else:
@@ -3857,7 +3863,10 @@ class ScatteringWorkspace(QtWidgets.QWidget):
             if tool is None:
                 return
             nexus = (
-                self._qualify_external_nexus(validate_disk=True)
+                self._qualify_external_nexus(
+                    validate_disk=True,
+                    browsed=command.artifacts[0] if command.artifacts else None,
+                )
                 if tool is ExternalToolId.NEXPY_SELECTED
                 else None
             )
@@ -3865,6 +3874,8 @@ class ScatteringWorkspace(QtWidgets.QWidget):
                 tool, nexus=nexus,
             )
             self._notice(receipt.diagnostic)
+            if command.artifacts and receipt.status is not ExternalToolLaunchStatus.ACCEPTED:
+                self._shell.browser.show_refusal("NeXpy did not open", receipt.diagnostic)
             self._shell.tools.reconcile_external_tool(
                 self._external_tools.availability(
                     tool, nexus=nexus,

@@ -303,6 +303,38 @@ def _selected_nexus_is_qualified(
         return False
 
 
+def qualify_browsed_nexus(target: object) -> ExternalNexusQualification:
+    """A file double-clicked in a Data Browser, as NeXpy opens it (NEXT-1212-NEXPY-DOUBLE-CLICK): an absolute
+    processed ``.nexus`` path to a regular file, or the refusal that says why not. The page has already checked
+    that nothing it runs is writing."""
+    if (type(target) is not str or not target or not os.path.isabs(target)
+            or Path(target).suffix.casefold() != ".nexus"):
+        return ExternalNexusQualification.refused(
+            "NeXpy opens processed .nexus results; double-click one of those to open it there."
+        )
+    if not _selected_nexus_is_qualified(target, require_file=True):
+        return ExternalNexusQualification.refused(
+            "The double-clicked processed .nexus file is no longer available."
+        )
+    return ExternalNexusQualification.ready(target)
+
+
+def open_browsed_nexus(page: object, command: object, *, writing: bool) -> ExternalToolLaunchReceipt:
+    """Stitch's and RSM's Data Browser double-click (NEXT-1212-NEXPY-DOUBLE-CLICK), through the one NeXpy launch
+    and refusal path Int's takes. ``page._external_tools`` is the page's registry, discovered on its first
+    double-click; ``writing``: the page's Run is writing results, so NeXpy waits for it, as in Int."""
+    registry = getattr(page, "_external_tools", None)
+    if registry is None:
+        registry = ExternalToolRegistry()
+        setattr(page, "_external_tools", registry)
+    artifacts = getattr(command, "artifacts", ())
+    nexus = (
+        ExternalNexusQualification.refused("A Run is writing results; wait for it to finish.")
+        if writing else qualify_browsed_nexus(artifacts[0] if artifacts else None)
+    )
+    return registry.launch(ExternalToolId.NEXPY_SELECTED, nexus=nexus)
+
+
 def _bounded_error(error: OSError) -> str:
     detail = str(error).replace("\n", " ").strip()
     if len(detail) > 300:
@@ -549,5 +581,7 @@ __all__ = [
     "ExternalToolRegistry",
     "ExternalToolsProjection",
     "external_tool_id",
+    "open_browsed_nexus",
+    "qualify_browsed_nexus",
     "unavailable_external_tools",
 ]

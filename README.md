@@ -212,8 +212,9 @@ a Live Run has caught up and is waiting for new images.
 - Processed NeXus results retain integrated data, metadata, and thumbnails.
   Keep the referenced raw images for full-resolution inspection and set the
   Project folder after moving a project.
-- The browser can also open files in **NeXpy** or **silx view**, included with
-  the GUI installation.
+- Double-click a processed `.nexus` result in the Data Browser (on the Int,
+  Stitch and RSM pages) to open it in **NeXpy** as well. **silx view** opens
+  from the Tools below the browser. Both come with the GUI installation.
 - **Show log** (below Reintegrate/Advanced) opens the application log, and
   **Warnings** filters it. **Config → Debug → Debug Logging** writes detailed
   diagnostics to the log file, and **Performance Monitoring** adds a timing
