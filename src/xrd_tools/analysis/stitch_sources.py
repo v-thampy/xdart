@@ -86,6 +86,9 @@ class StitchSourceResolution:
     #: each group's members' scan names, as Int names them (``int_scan_name``)
     names: tuple[tuple[str, ...], ...] = ()
     pending: tuple = ()
+    #: each group's planned group (``PlannedStitchGroup``), in step with ``groups``: what a Run's later turn
+    #: prepares that output through (``planned_group``, the seam Live uses; SKIP-REFUSED-SCANS-1224)
+    planned: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,7 +310,7 @@ def resolve_stitch_sources(selection: StitchSourceSelection, read_image_kwargs, 
 def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group=None):
     if type(selection) is not StitchSourceSelection:
         raise TypeError("exact Stitch source selection required")
-    groups, skipped, names, pending = [], [], {}, {}
+    groups, skipped, names, pending, kept = [], [], {}, {}, []
     searched = [0, 0]  # scans searched, scans to search (a Directory's grows file by file)
 
     def step():
@@ -423,6 +426,7 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
                 raise ValueError("An exact planned group member is unavailable")
         if group_sources:
             groups.append(group_sources)
+            kept.append(group)
     step()
     if len(groups) > 4096:
         raise ValueError("Selection exceeds 4096 result groups")
@@ -430,4 +434,5 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
         # A grouped output never silently loses a member awaiting confirmation.
         return StitchSourceResolution((), tuple(skipped), (), tuple(pending.values()))
     return StitchSourceResolution(tuple(group for group in groups if group), tuple(skipped),
-                                  tuple(tuple(names[id(spec)] for spec in group) for group in groups if group))
+                                  tuple(tuple(names[id(spec)] for spec in group) for group in groups if group),
+                                  planned=tuple(kept))

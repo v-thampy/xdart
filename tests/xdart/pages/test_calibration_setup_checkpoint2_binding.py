@@ -130,7 +130,7 @@ def test_r2b_consulted_companion_and_latest_capture(qapp, tmp_path, companion):
         chosen.write_bytes(_record_with_setup(form.geometry_path))
         page.load_form(form)
         page.begin_preview()
-        assert page._owner.busy
+        assert page.active()  # its outputs planned, then each checked at its turn (SKIP-REFUSED-SCANS-1224)
         page.set_field("geometry_path", str(primary))
         assert page._setup_observer.computing
         page.set_field("geometry_path", str(chosen))
@@ -140,7 +140,7 @@ def test_r2b_consulted_companion_and_latest_capture(qapp, tmp_path, companion):
         assert page._prepared_revision is None
 
         page.begin_preview()
-        assert page._owner.busy
+        assert page.active()  # its outputs planned, then each checked at its turn (SKIP-REFUSED-SCANS-1224)
         page.set_field("geometry_path", str(primary))
         assert page._setup_observer.computing
         wait_until(qapp, lambda: page.shutdown().status is PageCleanup.CLEAN)

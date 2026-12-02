@@ -1014,18 +1014,30 @@ def bind_stitch_form_assets(form: StitchToolForm) -> StitchToolForm:
                    expected_mask_sha256=None if mask is None else mask.sha256)
 
 
-def prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_token=None) -> StitchToolPreflight:
-    """The preparation as one SPEC capture scope (each SPEC file read once; NEXT-1219-SPEC-OCCURRENCE)."""
+def prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_token=None,
+                        planned_output=None) -> StitchToolPreflight:
+    """The preparation as one SPEC capture scope (each SPEC file read once; NEXT-1219-SPEC-OCCURRENCE).
+    ``planned_output``: one output of a planned Run (``plan_stitch_tool``), prepared alone at its turn."""
     from xrd_tools.io.spec import spec_capture_scope
     with spec_capture_scope():
-        return _prepare_stitch_tool(form, live_handoff=live_handoff, cancel_token=cancel_token)
+        return _prepare_stitch_tool(form, live_handoff=live_handoff, cancel_token=cancel_token,
+                                    planned_output=planned_output)
 
 
-def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_token=None) -> StitchToolPreflight:
-    """Perform blocking, read-only preflight for one exact operator form."""
+def plan_stitch_tool(form: StitchToolForm, *, resolution=None, cancelled=None, progress=None):
+    """A native Stitch Run's outputs, named and in order, before any is prepared (``plan_native_stitch_outputs``;
+    SKIP-REFUSED-SCANS-1224): a Run then prepares and runs each at its own turn."""
+    from xrd_tools.io.spec import spec_capture_scope
+    if type(form) is not StitchToolForm or form.source_selection is None:
+        raise TypeError("a Stitch Run plan requires a native StitchToolForm")
+    project = _project_root(form)
+    from .stitch_native_values import plan_native_stitch_outputs
+    with spec_capture_scope():
+        return plan_native_stitch_outputs(form, project, resolution=resolution, cancelled=cancelled,
+                                          progress=progress)
 
-    if type(form) is not StitchToolForm:
-        raise TypeError("Stitch preflight requires exact StitchToolForm")
+
+def _project_root(form):
     try:
         project = Path(form.project_root).resolve(strict=True)
     except OSError as error:
@@ -1036,9 +1048,22 @@ def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_toke
         raise StitchToolPreflightRefused(
             "PROJECT_UNAVAILABLE", "selected Project root is not a directory"
         )
+    return project
+
+
+def _prepare_stitch_tool(form: StitchToolForm, *, live_handoff=None, cancel_token=None,
+                         planned_output=None) -> StitchToolPreflight:
+    """Perform blocking, read-only preflight for one exact operator form."""
+
+    if type(form) is not StitchToolForm:
+        raise TypeError("Stitch preflight requires exact StitchToolForm")
+    project = _project_root(form)
     if form.source_selection is not None:
         from .stitch_native_values import prepare_native_stitch_tool
-        return prepare_native_stitch_tool(form, project, live_handoff=live_handoff, cancel_token=cancel_token)
+        return prepare_native_stitch_tool(form, project, live_handoff=live_handoff, cancel_token=cancel_token,
+                                          planned_output=planned_output)
+    if planned_output is not None:
+        raise StitchToolPreflightRefused("STITCH_PLAN_UNSUPPORTED", "only a native selection plans its outputs")
     if live_handoff is not None:
         raise StitchToolPreflightRefused("LIVE_HANDOFF_CHANGED", "Live requires a native Stitch selection")
     setup = read_stitch_form_calibration(form) if form.expected_calibration_assets else None
@@ -1265,5 +1290,6 @@ __all__ = [
     "StitchToolForm",
     "StitchToolPreflight",
     "StitchToolPreflightRefused",
+    "plan_stitch_tool",
     "prepare_stitch_tool",
 ]

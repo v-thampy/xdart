@@ -725,7 +725,7 @@ def test_the_sections_show_after_a_project_and_the_run_config_holds_during_a_run
         page.load_form(_native_form(tmp_path, "multigeometry", scans="1"))
         assert not any(card.isHidden() for card in sections)
         page.begin_preview()
-        assert page._owner.busy
+        assert page.active()  # its outputs planned, then each checked at its turn (SKIP-REFUSED-SCANS-1224)
         assert not page.run_bar.modeCombo.isEnabled() and not page.run_bar.writeModeButton.isEnabled()
         _wait(page, qapp)
         page.preview_dialog.close()
@@ -783,7 +783,7 @@ def test_cores_are_the_frames_stitched_at_once(qapp, tmp_path, monkeypatch):
         assert not spin.isHidden() and spin.isEnabled() and "fewer use less" in spin.toolTip()
         spin.setValue(3)
         page.begin_run()
-        assert page._owner.busy and not spin.isEnabled()  # held, as the mode
+        assert page.active() and not spin.isEnabled()  # held, as the mode
         _wait(page, qapp)
         assert seen == [3] and spin.isEnabled()
         document = page.settings()

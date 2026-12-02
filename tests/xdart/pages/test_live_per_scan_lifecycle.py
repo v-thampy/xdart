@@ -329,7 +329,7 @@ def test_g10_stop_restart_and_finite_append_keep_the_full_selection(qapp, tmp_pa
         if kind == "rsm":
             assert len(page.build_forms()) == 2
         else:
-            assert len(page._owner.prepared.requests) == 2
+            assert len(page._output_targets) == 2  # each output checked at its own turn
         # Stitch's detector admission check can outlast native Preview.
         wait_until(qapp, page.run_bar.startButton.isEnabled)
         page.run_bar.startButton.click()

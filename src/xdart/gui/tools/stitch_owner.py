@@ -267,6 +267,8 @@ class _WorkerCommand:
 
     live_handoff: object | None = None
     live_append: bool = False
+    #: one planned output of a finite Run, prepared alone at its turn (SKIP-REFUSED-SCANS-1224)
+    planned_output: object | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -488,7 +490,9 @@ class StitchToolOwner:
             self._prepared = None
             self._prepared_revision = None
 
-    def begin_preflight(self, *, live_handoff=None) -> OperationIdentity | None:
+    def begin_preflight(self, *, live_handoff=None, planned_output=None) -> OperationIdentity | None:
+        """Prepare the form: every output, Live's one handoff, or a finite Run's one ``planned_output`` at its
+        turn (``plan_stitch_tool``'s, prepared alone; the prepared requests then hold that output only)."""
         with self._lock:
             if (
                 self._form is None
@@ -499,7 +503,7 @@ class StitchToolOwner:
                 StitchOwnerAction.PREFLIGHT,
                 self._form.fingerprint,
                 self._form_revision,
-                form=self._form, live_handoff=live_handoff,
+                form=self._form, live_handoff=live_handoff, planned_output=planned_output,
             )
             identity = self._begin_locked(command)
             if identity is not None:
@@ -701,7 +705,8 @@ class StitchToolOwner:
                 assets = capture_live_assets(request.form, request.live_handoff)
                 try:
                     preflight = self._preflight_runner(request.form,
-                        **({} if request.live_handoff is None else {"live_handoff": request.live_handoff, "cancel_token": cancel}))
+                        **({} if request.live_handoff is None else {"live_handoff": request.live_handoff, "cancel_token": cancel}),
+                        **({} if request.planned_output is None else {"planned_output": request.planned_output}))
                 except InterruptedError as error:
                     raise OperationCancelled("Live stopped") from error
                 except (ValueError, OSError) as error:

@@ -42,7 +42,9 @@ def _wait(page, qapp, timeout=30, *, catalog=False):
     qapp.processEvents()
     while True:
         # a shown result the page dropped from memory is reloaded between its other work (C12)
+        # a Run's or Preview's outputs are planned, then each checked (and run) at its turn (SKIP-REFUSED-SCANS-1224)
         while (page._owner.busy or page._source_observer.computing or page._raw_pending or page._queued_jobs
+               or getattr(page, "_planning", None) is not None or getattr(page, "_job_output", None) is not None
                or getattr(page, "_reload_pending", None)
                or (catalog and page._result_browser.busy)) and time.monotonic() < until:
             qapp.processEvents()
@@ -836,12 +838,12 @@ def test_stop_while_run_checks_the_inputs_stitches_nothing(qapp, tmp_path):
         before = target.read_bytes()
         page.set_field("npt_1d", "80")
         page.run_bar.startButton.click()
-        assert page._owner.busy and page.run_bar.stopButton.isEnabled()  # offered while checking
+        # offered while checking: the Run's outputs are planned first, then each checked at its turn
+        assert page.active() and page.run_bar.stopButton.isEnabled()
         page.stop()  # the port the host's Run → Stop (Ctrl+Shift+C) calls
         assert not page.run_bar.stopButton.isEnabled()
         _wait(page, qapp)
         assert page.run_bar.readinessLabel.full_text() == "Stopped before stitching"
-        assert page._owner.prepared is not None  # the check itself finished
         assert target.read_bytes() == before and len(set(page.browser.listed_results()) & set(page._listed)) == 1  # nothing replaced
     finally:
         _dispose(page, qapp)
@@ -860,7 +862,8 @@ def test_run_checks_the_inputs_itself_and_stops_when_nothing_is_left_to_stitch(q
         page.begin_run()  # direct API admission keeps the exact no-output diagnostic too
         _wait(page, qapp)
         assert page.run_bar.readinessLabel.full_text() == "Nothing to stitch · 1 scan skipped (Preview lists them)"
-        assert page._owner.prepared is not None and not page._owner.prepared.requests
+        # the Run's plan found no output, so none was checked (SKIP-REFUSED-SCANS-1224: each at its own turn)
+        assert page._owner.prepared is None and page._output_targets == ()
         assert not page.browser.listed_results() and not page.preview_dialog.isVisible()
     finally:
         _dispose(page, qapp)
@@ -926,10 +929,9 @@ def test_native_group_queue_skips_unimaged_scan_and_stops_before_next_output(qap
         page.set_field("unit", "2θ (°)")
         page.begin_preview()
         _wait(page, qapp)
-        assert page._owner.prepared is not None, page.run_bar.readinessLabel.full_text()
-        requests = page._owner.prepared.requests
-        assert len(requests) == 2
-        assert len(page._owner.prepared.skipped) == 1
+        targets = page._output_targets  # each output checked at its own turn (SKIP-REFUSED-SCANS-1224)
+        assert len(targets) == 2, page.run_bar.readinessLabel.full_text()
+        assert len(page._plan_skipped) == 1
         assert "No detector images" in page.preview_text.toPlainText()
         status = page.run_bar.readinessLabel.full_text()  # skips and warnings stay on the status line
         assert "· 1 scan skipped" in status and status.endswith("(Preview lists them)")
@@ -944,7 +946,7 @@ def test_native_group_queue_skips_unimaged_scan_and_stops_before_next_output(qap
         status = page.run_bar.readinessLabel.full_text()  # skips and warnings stay on the status line
         assert "· 1 scan skipped" in status and status.endswith("(Preview lists them)")
         assert not page._queued_jobs
-        grouped = read_analysis_artifact(requests[1].module.output.target)
+        grouped = read_analysis_artifact(targets[1])
         assert grouped.native_unit == "2th_deg"
         assert len(grouped.contributing_frames) == 4
         assert [page.frames.item(i).text() for i in range(page.frames.count())] == ["Full", "1-0", "1-1", "2-0", "2-1"]
@@ -958,12 +960,149 @@ def test_native_group_queue_skips_unimaged_scan_and_stops_before_next_output(qap
         page.set_field("output_path", str(tmp_path / "cancelled"))
         page.begin_preview()
         _wait(page, qapp)
-        second_target = Path(page._owner.prepared.requests[1].module.output.target)
+        second_target = Path(page._output_targets[1])
         page.begin_run()
         page.stop()
         _wait(page, qapp)
         assert not page._queued_jobs
         assert not second_target.exists()
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def _three_outputs(tmp_path):
+    """A native form over three scans of one SPEC file, one output each, named first, second and third, and the
+    page on it; the outputs' targets in order (SKIP-REFUSED-SCANS-1224)."""
+    from xrd_tools.io.output_path import resolve_finite_output_target
+    form = _form(tmp_path, "multigeometry")
+    spec = Path(form.spec_path)
+    spec.write_text(spec.read_text().replace("17000.018", "12398.41984") + "".join(
+        f"\n#S {scan} ascan del 14 15 1 1\n#D today\n#P0 14 -10 12398.41984\n"
+        "#N 3\n#L del  nu  energy\n14 -10 12398.41984\n15 -10 12398.41984\n" for scan in (2, 3)))
+    for source in Path(form.image_dir).glob("sample_scan1_*.raw"):
+        for scan in (2, 3):
+            (Path(form.image_dir) / source.name.replace("scan1", f"scan{scan}")).write_bytes(source.read_bytes())
+    page = StitchPage(empty_host_services(_Status()))
+    _fill_native(page, form)
+    page.set_field("image_stem", "sample_scan{scan}_")
+    page.set_field("scan", "1,2,3")
+    page.set_field("output_family", "first;second;third")
+    folder = Path(form.output_path).parent
+    return page, [resolve_finite_output_target(folder, name, operation_token="stitch-1d")
+                  for name in ("first", "second", "third")]
+
+
+def test_a_stitch_run_checks_each_output_at_its_turn_and_skips_one_refused(qapp, tmp_path, monkeypatch):
+    """The maintainer, 2026-12-01: "if one e scan is refused it should go on to the next" and "it makes sense to do
+    per scan checks as they are processed". Output 1 is stitched before output 3's scan is even read; a foreign file
+    at output 2's target refuses output 2 at its own turn, left untouched, and outputs 1 and 3 are stitched; the
+    status counts them and names output 2 with its reason. Before, the one check of every output refused the whole
+    Run before anything was stitched."""
+    from xrd_tools.analysis import stitch_native_values
+    events, read, run = [], stitch_native_values.run_metadata_table, StitchOperationExecution.run
+
+    def table(plan, **kwargs):
+        events.append(("read", plan.source.options.get("scan")))
+        return read(plan, **kwargs)
+
+    def stitched(self, **kwargs):
+        events.append(("run", Path(self.request.module.output.target).name))
+        return run(self, **kwargs)
+    monkeypatch.setattr(stitch_native_values, "run_metadata_table", table)
+    monkeypatch.setattr(StitchOperationExecution, "run", stitched)
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        second.write_bytes(b"an operator's own file")
+        page.begin_run()
+        _wait(page, qapp, timeout=90)
+        status = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and third.is_file() and second.read_bytes() == b"an operator's own file", status
+        assert re.fullmatch(r"Complete · 2 of 3 outputs · [0-9.]+ s · Refused: second_stitch1d\.nexus: "
+                            r"OUTPUT_NOT_PREVIOUS_ANALYSIS: Output 2 \(second\): second_stitch1d\.nexus is not a "
+                            r"Stitch 1D result that Replace can overwrite \(.*", status), status
+        assert "Refused: second_stitch1d.nexus: OUTPUT_NOT_PREVIOUS_ANALYSIS" in page.run_bar.readinessLabel.toolTip()
+        assert [name for kind, name in events if kind == "run"] == [first.name, third.name]
+        assert events.index(("run", first.name)) < events.index(("read", "3.1")), events
+        assert not page._queued_jobs and page._job_output is None
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_a_stitch_output_its_own_run_refuses_is_skipped_and_named(qapp, tmp_path, monkeypatch):
+    """A refusal returned by output 2's own run (its output's Replace or lease, after its check) skips output 2: output
+    3 is still stitched and the status names output 2 with its code and reason. Before, the queue stopped there."""
+    from xrd_tools.analysis.module_transaction import ModuleTerminalResult
+    from xrd_tools.analysis.stitch_operation import StitchOperationResult
+    attempts, run = [], StitchOperationExecution.run
+
+    def refuse_second(self, **kwargs):
+        attempts.append(Path(self.request.module.output.target).name)
+        if len(attempts) == 2:
+            return StitchOperationResult(self.request, ModuleTerminalResult(
+                self.request.module, ModuleDisposition.REFUSED, "OUTPUT_EXISTS",
+                diagnostic="a file appeared at the output"))
+        return run(self, **kwargs)
+    monkeypatch.setattr(StitchOperationExecution, "run", refuse_second)
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        page.begin_run()
+        _wait(page, qapp, timeout=90)
+        status = page.run_bar.readinessLabel.full_text()
+        assert attempts == [first.name, second.name, third.name], status
+        assert first.is_file() and third.is_file() and not second.exists(), status
+        assert re.fullmatch(r"Complete · 2 of 3 outputs · [0-9.]+ s · Refused: second_stitch1d\.nexus: "
+                            r"OUTPUT_EXISTS: a file appeared at the output", status), status
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_a_stitch_preview_lists_a_refused_output_and_goes_on(qapp, tmp_path):
+    """Preview visits every output: a refused one is listed under its own number with its reason, the outputs after
+    it are still checked and listed, and the status counts it. Nothing is stitched. Before, the Preview was refused
+    at the first refused output."""
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        second.write_bytes(b"an operator's own file")
+        page.begin_preview()
+        _wait(page, qapp, timeout=90)
+        status = page.run_bar.readinessLabel.full_text()  # the run bar shows what follows "Ready · <mode> · "
+        assert status.startswith("3 outputs · ") and status.endswith(" 1 refused (Preview lists them)"), status
+        text = page.preview_text.toPlainText()
+        assert text.startswith("3 stitched outputs") and f"\n1. {first.name} · 2 frames" in text, text
+        assert (f"\n2. {second.name} · Refused: OUTPUT_NOT_PREVIOUS_ANALYSIS: Output 2 (second): {second.name} is not "
+                "a Stitch 1D result that Replace can overwrite (") in text, text
+        assert f"\n3. {third.name} · 2 frames" in text, text
+        assert page._output_targets == (str(first), str(third))
+        assert not first.exists() and not third.exists() and second.read_bytes() == b"an operator's own file"
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_a_refusal_every_stitch_output_shares_stops_the_queue(qapp, tmp_path, monkeypatch):
+    """A refusal of what every output shares (here the Save Path's folder, replaced by a file while output 1 is
+    stitched) would refuse each later output in the same way: the queue stops at output 2's check and says what it
+    had done. (A source gone missing is output 2's own failure, skipped: only what every output shares stops.)"""
+    run, saved = StitchOperationExecution.run, tmp_path / "saved"
+
+    def stitched(self, **kwargs):
+        result = run(self, **kwargs)
+        folder = Path(self.request.module.output.target).parent
+        if folder.is_dir():  # output 1 stitched: its folder moved away, a file in its place
+            folder.rename(saved)
+            folder.write_bytes(b"not a folder")
+        return result
+    monkeypatch.setattr(StitchOperationExecution, "run", stitched)
+    page, (first, _second, _third) = _three_outputs(tmp_path)
+    try:
+        page.begin_run()
+        _wait(page, qapp, timeout=90)
+        status = page.run_bar.readinessLabel.full_text()
+        assert status.startswith("OUTPUT_PARENT_UNAVAILABLE: ") and status.endswith(" · 1 of 3 outputs saved"), status
+        assert (saved / first.name).is_file() and len(list(saved.glob("*.nexus"))) == 1 and not page._queued_jobs
     finally:
         _dispose(page, qapp)
         qapp.processEvents()
@@ -1000,9 +1139,8 @@ def test_native_group_queue_continues_after_a_worker_failure(qapp, tmp_path, mon
         page.set_field("output_family", "failed;continued")
         page.begin_preview()
         _wait(page, qapp)
-        assert page._owner.prepared is not None, page.run_bar.readinessLabel.full_text()
-        targets = [str(item.module.output.target) for item in page._owner.prepared.requests]
-        assert len(targets) == 2
+        targets = list(page._output_targets)
+        assert len(targets) == 2, page.run_bar.readinessLabel.full_text()
         page.begin_run()
         _wait(page, qapp, timeout=60)
         status = page.run_bar.readinessLabel.full_text()
@@ -1135,7 +1273,7 @@ def test_append_skips_the_outputs_already_stitched_and_replace_stitches_them_aga
         assert page.run_bar.writeModeButton.toolTip().startswith("Append: skip each output already stitched")
         page.run_bar.startButton.click()
         _wait(page, qapp, timeout=60)
-        targets = [Path(request.module.output.target) for request in page._owner.prepared.requests]
+        targets = [Path(target) for target in page._output_targets]
         assert len(targets) == 2 and all(target.is_file() for target in targets)
 
         def revisions():
@@ -1168,7 +1306,8 @@ def test_append_skips_the_outputs_already_stitched_and_replace_stitches_them_aga
         now = revisions()
         assert now[0] == stitched[0] and now[1] != stitched[1]
         assert all(path.is_file() for path in exports)
-        assert any(text.startswith("Running · Stitch 1D · 1/1 · 1 already stitched, skipped") for text in shown), shown
+        # each output checked at its own turn: the kept one counted, the changed one run as output 2 of 2
+        assert any(text.startswith("Running · Stitch 1D · 2/2 · 1 already stitched, skipped") for text in shown), shown
         status = page.run_bar.readinessLabel.full_text()
         assert status.startswith("Complete · 2 frames") and "· 1 already stitched, skipped" in status, status
         page.begin_preview()

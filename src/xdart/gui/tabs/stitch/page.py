@@ -336,6 +336,26 @@ def _source_admission_job(request, _cancel, _progress):
     return resolve_stitch_sources(selection, dict(options))
 
 
+def _plan_stitch_job(request, cancel, progress):
+    """A Run's or Preview's outputs, planned off the GUI thread before any is prepared (``plan_stitch_tool``,
+    SKIP-REFUSED-SCANS-1224): the source search's names (the page's own search reused while current) and what every
+    output shares. Each output is then checked, and on Run run, at its own turn."""
+    from xrd_tools.analysis.stitch_values import plan_stitch_tool
+    form, resolution, _then = request
+    return plan_stitch_tool(form, resolution=resolution, cancelled=cancel.is_set,
+                            progress=lambda done, total: progress("search", done, total))
+
+
+#: Preflight refusals of what every output shares (the Project, the Save Path's folder, the calibration and its
+#: runtime): each later output would be refused the same way, so a Run's queue stops there. The plan checks these
+#: once before any output; every other refusal names its own output, which is skipped and named while the queue
+#: goes on (the maintainer, 2026-12-01). Exact codes, never prefixes.
+_SHARED_REFUSALS = frozenset({
+    "PROJECT_UNAVAILABLE", "OUTPUT_PARENT_UNAVAILABLE", "INPUT_OUTSIDE_PROJECT", "CALIBRATION_BINDING_CHANGED",
+    "XU_RUNTIME_CONFIG_RESTORE_FAILED", "XU_PLATFORM_UNVALIDATED",
+})
+
+
 def _file_states(*paths):
     """Each file's (mtime, size), or None when it is absent: a cache key that follows edits."""
     states = []
@@ -450,6 +470,8 @@ class StitchPage(QtWidgets.QWidget):
         self._source_admission = None
         self._source_observer = LatestRequestOwner(_source_admission_job, self._source_admitted,
                                                   same=lambda a, b: a == b, parent=self)
+        self._planner = LatestRequestOwner(_plan_stitch_job, self._planned, same=lambda a, b: a is b,
+                                           progress=self._plan_progress, parent=self)
         self._setup_observer = LatestRequestOwner(_calibration_setup_job, self._calibration_setup_admitted,
                                                 same=lambda a, b: a == b, parent=self)
         self._source_paths = ()
@@ -465,12 +487,30 @@ class StitchPage(QtWidgets.QWidget):
         self._keys_by_path = {}
         self._threshold_state = ThresholdState()
         self._auto_threshold_max = None
+        #: A Run's or Preview's planned outputs still to check (StitchPlannedOutput), each checked, and on Run
+        #: run, at its own turn (SKIP-REFUSED-SCANS-1224); the one at its turn now; and what the queue has found
         self._queued_jobs = []
+        self._job_output = None
+        self._job_action = None
+        self._job_form = None
+        self._job_revision = None
         self._job_total = 0
         self._job_completed = 0
         self._job_failures = []
+        self._job_refusals = []
+        self._job_kept = []  # Append's up-to-date outputs, skipped
+        self._pending_exports = []  # their XYE companions, written with the next run or reopen
+        self._job_warnings = []
+        self._job_ceilings = set()
+        self._job_notes = []  # a committed output's finalization notes (XYE_EXPORT_FAILED, ...)
+        self._preview_lines = []
+        self._output_targets = ()  # each output's target, as the last Preview or Run checked them, in order
+        self._plan_skipped = ()
+        self._last_committed = None  # (target, status text) of the queue's latest saved output
         self._job_target = ""
         self._batch_started = None
+        self._planning = None  # the plan request on the planner while a Run's or Preview's outputs are planned
+        self._job_stopping = False  # Stop while an output is checked or run: nothing starts after it
         self._raw_revision = 0
         self._raw_request_revision = None
         self._raw_pending = False
@@ -515,9 +555,6 @@ class StitchPage(QtWidgets.QWidget):
         self._after_prepare = None
         #: Skipped scans and warnings of the prepared plan, for the status line.
         self._prepared_notes = ""
-        self._kept_export_paths = ()
-        #: The outputs a Run in Append mode skipped as already stitched, for the status line.
-        self._skip_note = ""
         #: Int's readiness line: (summary, ready) from the section checks.
         self._readiness = ("", False)
         self._run_ready = False
@@ -1683,7 +1720,7 @@ class StitchPage(QtWidgets.QWidget):
     def _edited(self, *_args):
         self._revision += 1
         self._prepared_revision = None
-        self._queued_jobs.clear()
+        self._queued_jobs.clear()  # the queue's later outputs were planned for the inputs before the edit
         if not self._drafting:
             self._follow_save_path()
         if (_args and not self._drafting and tuple(_args[0]) in {
@@ -1760,14 +1797,7 @@ class StitchPage(QtWidgets.QWidget):
             self._source_observer.release()
             return
         try:
-            selection = self._source_selection()
-            folders = (selection.image_dir,) if selection.image_dir else tuple(
-                str(Path(path).parent) for path in selection.paths)
-            options = (('detector_shape', tuple(int(str(self._value(key))) for key in
-                                               ("detector_rows", "detector_cols"))),
-                       ('raw_dtype', str(self._value("raw_dtype"))),
-                       ('raw_header_skip', int(str(self._value("raw_header_skip")))), ('rotation', 0))
-            request = selection, options, _file_states(*selection.paths, *folders)
+            request = self._source_request()
         except (ValueError, TypeError, OSError) as error:
             self._source_observer.release()
             self._source_admission = None, None, str(error)
@@ -1777,6 +1807,29 @@ class StitchPage(QtWidgets.QWidget):
         self._source_admission = None
         self._source_observer.forget()
         self._source_observer.ask(request)
+
+    def _source_request(self):
+        """(selection, read options, the files' states): the page's source search request, as edits commit it."""
+        selection = self._source_selection()
+        folders = (selection.image_dir,) if selection.image_dir else tuple(
+            str(Path(path).parent) for path in selection.paths)
+        options = (('detector_shape', tuple(int(str(self._value(key))) for key in
+                                           ("detector_rows", "detector_cols"))),
+                   ('raw_dtype', str(self._value("raw_dtype"))),
+                   ('raw_header_skip', int(str(self._value("raw_header_skip")))), ('rotation', 0))
+        return selection, options, _file_states(*selection.paths, *folders)
+
+    def _admitted_resolution(self, form):
+        """The page's own search of this exact selection while still current (the same fields, its files unchanged),
+        for a Run's plan to reuse rather than search again; None otherwise."""
+        admitted = self._source_admission
+        if admitted is None or admitted[1] is None or admitted[2] or self._value("source_kind") not in {"Spec", "NeXus"}:
+            return None
+        try:
+            current = self._source_request()
+        except (ValueError, TypeError, OSError):
+            return None
+        return admitted[1] if admitted[0] == current and form.source_selection == current[0] else None
 
     def _source_admitted(self, request, terminal):
         problem = terminal.failure_message if terminal.status is OperationTerminalStatus.FAILED else ""
@@ -1799,7 +1852,7 @@ class StitchPage(QtWidgets.QWidget):
         self.point_images.finish_run()
         self._source_admission = request, terminal.payload, problem
         self._refresh_inputs_view()
-        if not self._owner.busy and self._action_revision != self._revision:
+        if not self._working() and self._action_revision != self._revision:
             self._show_readiness()
         self._sync_actions()
         return True
@@ -1824,7 +1877,7 @@ class StitchPage(QtWidgets.QWidget):
         request = self._calibration_request()
         # Preserve immediate local row commits. While another preview is being captured, or over a
         # network share, the same bounded read belongs to the latest-only worker.
-        if request is not None and (self._owner.busy or str(request[0]).startswith(("\\\\", "//"))):
+        if request is not None and (self._working() or str(request[0]).startswith(("\\\\", "//"))):
             self._setup_observer.forget()
             self._setup_observer.ask(request)
             self._sync_calibration_window()
@@ -2832,18 +2885,213 @@ class StitchPage(QtWidgets.QWidget):
         if self._live_watcher.busy:
             return
         self._commit_typing()
-        self._prepare("Preparing Preview…", then="preview")
+        self._plan("preview")
 
-    def _prepare(self, action, *, then):
-        def begin():
+    def _plan(self, then):
+        """Plan this Preview's or Run's outputs off the GUI thread (``_plan_stitch_job``), then check, and on Run run,
+        each at its own turn; one refused or failed is named and skipped and the next goes on (the maintainer,
+        2026-12-01: "if one e scan is refused it should go on to the next", "per scan checks as they are processed").
+        Run always plans and checks afresh: it does not reuse an earlier Preview's check."""
+        if self._closing:
+            return
+        if self._authoring_active():
+            self._status("Finish the calibration or mask editor before starting another operation", ready=False)
+            return
+        if self._owner.busy or self._planning is not None or self._job_output is not None:
+            self._status("Finish the current operation first", ready=False)
+            return
+        self._commit_typing()
+        try:
             if then == "preview":
                 self._calibration_for_capture()
-            self._owner.set_form(self._form_with_calibration())
-            self._prepared_revision = None
-            return self._owner.begin_preflight()
+            form = self._form_with_calibration()
+        except (TypeError, ValueError, OSError) as error:
+            self._status(str(error), ready=False)
+            return
+        self._owner.set_form(form)
+        self._owner.revoke_preflight()  # a new plan revokes the previous check at once, as a new preflight did
+        self._prepared_revision = None
+        self._job_form, self._job_revision = form, self._revision
+        self._planning = (form, self._admitted_resolution(form), then)
+        self._output_targets = ()
         self._after_prepare = then
-        if not self._start(action, begin):
-            self._after_prepare = None
+        self._action_revision = self._revision
+        self._action_view_revision = self._view_revision
+        self._started = time.monotonic()
+        self._planner.ask(self._planning)
+        self._status("Preparing Preview…" if then == "preview" else "Checking the inputs…")
+        self._sync_actions()
+
+    def _plan_progress(self, request, progress):
+        if request is self._planning:
+            self._status(f"Finding the source's scans… {progress.completed} of {progress.total}")
+
+    def _planned(self, request, terminal):
+        """The plan returned: each output is then checked (and run) at its turn; a refusal of what every output
+        shares (its paths, its names, its calibration) stops here, before any."""
+        if request is not self._planning:
+            return False
+        self._planning = None
+        then, self._after_prepare = self._after_prepare, None
+        if self._closing:
+            return False
+        if then == "stopped" or terminal.status is OperationTerminalStatus.CANCELLED:
+            self._status("Stopped before stitching", ready=False)
+        elif terminal.status is OperationTerminalStatus.FAILED:
+            self._status(terminal.failure_message or terminal.failure_type, ready=False)
+        elif self._job_revision != self._revision:
+            self._status("Inputs changed while checking · " + ("Run" if then == "run" else "Preview") + " again",
+                         ready=False)
+        else:
+            self._start_outputs(terminal.payload, then)
+        self._sync_actions()
+        return True
+
+    def _start_outputs(self, plan, then):
+        self._plan_skipped = plan.skipped
+        self._clear_outputs()
+        self._job_action, self._job_total = then, len(plan.outputs)
+        self._queued_jobs = list(plan.outputs)
+        self._batch_started = time.monotonic()
+        if not plan.outputs:
+            self._finish_outputs()
+            return
+        self._prepare_next_output()
+
+    def _clear_outputs(self):
+        """The queue's state, emptied (Stop, an edit, a whole-run cause, or its end)."""
+        self._queued_jobs.clear()
+        self._job_output = None
+        self._job_completed = 0
+        self._job_failures, self._job_refusals, self._job_kept, self._pending_exports = [], [], [], []
+        self._job_warnings, self._job_notes, self._preview_lines = [], [], []
+        self._job_ceilings = set()
+        self._last_committed = None
+        self._job_stopping = False
+
+    def _output_name(self, output):
+        """An output's file name, as its request will name it (its family's stable slot in the Save Path's folder)."""
+        from xrd_tools.io.output_path import resolve_finite_output_target
+        try:
+            return resolve_finite_output_target(Path(self._job_form.output_path).parent, output.family,
+                                                operation_token=f"stitch-{self._job_form.mode}").name
+        except ValueError:
+            return output.family
+
+    def _queue_notes(self):
+        """The skipped scans and warnings so far, and finalization notes, for the status line."""
+        counts = ((len(self._plan_skipped), "scan skipped", "scans skipped"),
+                  (len(self._job_warnings), "warning", "warnings"))
+        notes = [f"{n} {one if n == 1 else many}" for n, one, many in counts if n]
+        return ((f" · {', '.join(notes)} (Preview lists them)" if notes else "")
+                + "".join(f" · {note}" for note in self._job_notes))
+
+    def _skip_note(self):
+        kept = len(self._job_kept)
+        return f" · {kept} already stitched, skipped" if kept else ""
+
+    def _prepare_next_output(self):
+        """Check the queue's next output alone (its planned group, through the owner's one preflight); at the end,
+        say what the queue did."""
+        if self._closing:
+            return
+        if self._job_stopping:  # Stop: the output at its turn settled, and nothing starts after it
+            self._stop_outputs("Stopped")
+            return
+        if not self._queued_jobs:
+            self._finish_outputs()
+            return
+        output = self._queued_jobs.pop(0)
+        self._job_output = output
+        self._prepared_notes = self._queue_notes()
+        if not self._start(f"Checking · {self._mode} · {output.index + 1}/{self._job_total}{self._skip_note()}"
+                           f"{self._prepared_notes}",
+                           lambda: self._owner.begin_preflight(planned_output=output)):
+            self._clear_outputs()  # a whole-run cause (an open editor, a busy owner): the queue stops
+
+    def _record_output_problem(self, kind, reason, name=None):
+        """Name the output at its turn as refused or failed (``kind``) with its reason, in the summary and the
+        Preview, and go on to the next."""
+        name = name or self._output_name(self._job_output)
+        (self._job_refusals if kind == "Refused" else self._job_failures).append((name, reason))
+        self._preview_lines.append(f"\n{self._job_output.index + 1}. {name} · {kind}: {reason}")
+        self._prepare_next_output()
+
+    def _working(self):
+        """The owner works, or a Preview's or Run's queue is under way between its operations (its plan, or the output
+        at its turn): what holds edits, settings and the calibration and mask windows (SKIP-REFUSED-SCANS-1224)."""
+        return self._owner.busy or self._planning is not None or self._job_output is not None
+
+    def _queue_current(self, update):
+        return not update.stale and self._job_revision == self._revision and not self._closing
+
+    def _stop_outputs(self, text):
+        """A whole-run cause at an output's turn: the queue stops, saying what it had done."""
+        done = self._summary() if (self._job_completed or self._job_failures or self._job_refusals) else ""
+        self._clear_outputs()
+        self._status(text + (f" · {done}" if done else ""), ready=False)
+
+    def _summary(self):
+        problems = [f"Refused: {'; '.join(f'{n}: {r}' for n, r in self._job_refusals)}"] if self._job_refusals else []
+        if self._job_failures:
+            problems.append(f"Failed: {'; '.join(f'{n}: {r}' for n, r in self._job_failures)}")
+        return " · ".join([f"{self._job_completed} of {self._job_total} outputs saved", *problems])
+
+    def _finish_outputs(self):
+        """The queue's end. Preview shows every output's lines; Run says how many outputs were saved and names each
+        refused or failed, the whole list in the run bar's tooltip."""
+        action, total = self._job_action, self._job_total
+        problems = [*(f"Refused: {name}: {reason}" for name, reason in self._job_refusals),
+                    *(f"Failed: {name}: {reason}" for name, reason in self._job_failures)]
+        if action == "preview":
+            done = len(self._job_kept)
+            lines = [f"{total} stitched outputs"
+                     + (f" · {done} already stitched with these settings (Append skips them)" if done else "")]
+            if self._job_warnings:
+                lines.extend(("\nWarnings", *self._job_warnings))
+            lines.extend(self._preview_lines)
+            if self._plan_skipped:
+                lines.append("\nSkipped scans")
+                lines.extend(f"{Path(path).name} · scan {scan}: {reason}" for path, scan, reason in self._plan_skipped)
+            self.preview_text.setPlainText("\n".join(lines))
+            counts = ((len(self._plan_skipped), "scan skipped", "scans skipped"),
+                      (len(self._job_warnings), "warning", "warnings"),
+                      (len(self._job_refusals), "refused", "refused"), (len(self._job_failures), "failed", "failed"))
+            notes = [f"{n} {one if n == 1 else many}" for n, one, many in counts if n]
+            self._prepared_notes = f" · {', '.join(notes)} (Preview lists them)" if notes else ""
+            admitted = len(self._output_targets)
+            self._clear_outputs()
+            self.preview_dialog.show()
+            self._status(f"Ready · {self._mode} · {total} outputs" + (f" · {done} already stitched" if done else "")
+                         + self._prepared_notes, ready=bool(admitted) and not problems, tooltip="\n".join(problems))
+            return
+        notes = self._queue_notes()
+        if not total:
+            self._clear_outputs()
+            self._status("Nothing to stitch" + notes, ready=False)
+            return
+        elapsed = time.monotonic() - (self._batch_started or self._started)
+        kept, pending, last = tuple(self._job_kept), tuple(self._pending_exports), self._last_committed
+        if problems:
+            text = (f"Complete · {self._job_completed} of {total} outputs · {elapsed:.2f} s · "
+                    + " · ".join(f"{kind}: {'; '.join(f'{n}: {r}' for n, r in items)}" for kind, items in (
+                        ("Refused", self._job_refusals), ("Failed", self._job_failures)) if items))
+            ready, tooltip = False, "\n".join([f"{self._job_completed} of {total} outputs saved", *problems])
+        elif last is None and kept:  # every output already stitched with these settings
+            text = (f"Up to date · {len(kept)} {'output' if len(kept) == 1 else 'outputs'} already stitched "
+                    "with these settings (Replace ⇄ stitches again)" + notes)
+            current = self.browser.current_result()
+            self._clear_outputs()
+            self.open_result(next((target for target in kept if target == current), kept[0]),
+                             completion_message=text, export_paths=kept)
+            return
+        else:
+            text, ready, tooltip = last[1] + self._skip_note() + notes, "XYE_EXPORT_FAILED" not in notes, ""
+        self._clear_outputs()
+        if pending and last is not None:  # outputs kept after the last saved one: their XYE companions now
+            self.open_result(last[0], completion_message=text, export_paths=pending)
+            return
+        self._status(text, ready=ready, tooltip=tooltip)
 
     def begin_run(self):
         if self._live_watcher.busy:
@@ -2862,11 +3110,7 @@ class StitchPage(QtWidgets.QWidget):
         if self.run_bar.is_live():
             self._begin_live()
             return
-        if self._prepared_revision != self._revision or self._owner.prepared is None:
-            # As Int's Run: the inputs are checked on the way (Preview's preflight), then run.
-            self._prepare("Checking the inputs…", then="run")
-            return
-        self._run_prepared()
+        self._plan("run")  # the outputs planned, then each checked and run at its own turn
 
     def _live_status(self, text, tooltip):
         self.run_bar.set_readiness_summary(text, ready=True, tooltip=tooltip, live=True)
@@ -2992,48 +3236,6 @@ class StitchPage(QtWidgets.QWidget):
             self._status(message, ready=False)
         return True
 
-    def _run_prepared(self):
-        prepared = self._owner.prepared
-        count = len(prepared.requests) if prepared is not None else 0
-        if not count:
-            self._status("Nothing to stitch" + self._prepared_notes, ready=False)
-            return
-        self._prepared_revision = None  # a run uses its plan once: the next Run checks again
-        # A Run right after Preview takes Preview's check: an output since removed is stitched again.
-        kept = tuple(index for index in prepared.unchanged
-                     if Path(prepared.requests[index].module.output.target).is_file()
-                     ) if self.run_bar.write_mode() == "Append" else ()
-        self._queued_jobs = [index for index in range(count) if index not in kept]
-        self._kept_export_paths = tuple(str(prepared.requests[index].module.output.target) for index in kept)
-        if not self._queued_jobs:
-            message = (f"Up to date · {count} {'output' if count == 1 else 'outputs'} already stitched "
-                       "with these settings (Replace ⇄ stitches again)" + self._prepared_notes)
-            current = self.browser.current_result()
-            target = next((prepared.requests[index].module.output.target for index in kept
-                           if str(prepared.requests[index].module.output.target) == current),
-                          prepared.requests[kept[0]].module.output.target)
-            self.open_result(target, completion_message=message, export_paths=self._kept_export_paths)
-            return
-        self._skip_note = f" · {len(kept)} already stitched, skipped" if kept else ""
-        self._job_total = len(self._queued_jobs)
-        self._job_completed = 0
-        self._job_failures = []
-        self._batch_started = time.monotonic()
-        self._run_next_job()
-
-    def _run_next_job(self):
-        if not self._queued_jobs or self._closing:
-            return
-        index = self._queued_jobs.pop(0)
-        position = self._job_total - len(self._queued_jobs)
-        self._job_target = str(self._owner.prepared.requests[index].module.output.target)
-        if not self._start(f"Running · {self._mode} · {position}/{self._job_total}{self._skip_note}{self._prepared_notes}",
-                           lambda: self._owner.begin_run(job_index=index, workers=self.run_bar.get_cores(),
-                               export_paths=self._kept_export_paths if position == 1 else (),
-                               angular_support=self._run_angular_support)):
-            self._queued_jobs.clear()
-            self._prepared_revision = None  # the next Run prepares again
-
     def open_result(self, path=None, *, completion_message="", export_paths=()):
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:
             return
@@ -3056,7 +3258,15 @@ class StitchPage(QtWidgets.QWidget):
             self._owner.cancel()
             self._sync_actions()
             return ActionAccepted("stitch-live-stop")
-        self._queued_jobs.clear()
+        self._queued_jobs.clear()  # Stop stops the queue: the output at its turn is cancelled, the rest never start
+        if self._job_output is not None:
+            self._job_stopping = True
+            self._status("Stopping…")
+        if self._planning is not None:  # the plan is dropped: nothing is checked or stitched after it
+            self._planning = None
+            self._after_prepare = None
+            self._planner.release()
+            self._status("Stopped before stitching", ready=False)
         if self._after_prepare == "run":  # the check finishes; nothing is stitched after it
             self._after_prepare = "stopped"
             self._status("Stopping…")
@@ -3095,9 +3305,16 @@ class StitchPage(QtWidgets.QWidget):
                 self._after_prepare = None
                 reloading, self._reloading = self._reloading, None
                 failure = update.failure_message or update.failure_type
-                if update.action is StitchOwnerAction.RUN and self._job_total:
-                    self._job_failures.append((Path(self._job_target).name, failure))
-                    self._finish_failed_job(update)
+                if update.action in (StitchOwnerAction.RUN, StitchOwnerAction.PREFLIGHT) and self._job_output is not None:
+                    refused = (update.action is StitchOwnerAction.PREFLIGHT
+                               and update.failure_type == "StitchToolPreflightRefused")
+                    if (not self._queue_current(update) or (refused and failure.split(":", 1)[0] in _SHARED_REFUSALS)
+                            or (self._job_total == 1 and update.action is StitchOwnerAction.PREFLIGHT)):
+                        self._stop_outputs(failure)  # a whole-run cause, or one output's own check, said as before
+                    else:  # this output's own refusal or failure ("failed scans should be skipped")
+                        self._record_output_problem("Refused" if refused else "Failed", failure,
+                                                    name=Path(self._job_target).name if update.action is
+                                                    StitchOwnerAction.RUN else None)
                 else:
                     self._queued_jobs.clear()
                     self._status((f"Could not reload {Path(reloading).name}: " if update.action is StitchOwnerAction.REOPEN
@@ -3109,7 +3326,7 @@ class StitchPage(QtWidgets.QWidget):
                     if self._member_preferences is not None:
                         self._draw()
             elif update.terminal_status is OperationTerminalStatus.CANCELLED:
-                self._queued_jobs.clear()
+                self._clear_outputs()
                 self._after_prepare = None
                 self._reloading = None
                 self._status("Cancelled")
@@ -3117,9 +3334,9 @@ class StitchPage(QtWidgets.QWidget):
                 self._accept_outcome(update)
         if not self._owner.busy:
             self._timer.stop()
-            if self._raw_pending and not self._queued_jobs:
+            if self._raw_pending and self._job_output is None and self._planning is None:
                 QtCore.QTimer.singleShot(0, self._request_raw)
-            if self._reload_pending and not self._queued_jobs:
+            if self._reload_pending and self._job_output is None and self._planning is None:
                 QtCore.QTimer.singleShot(0, self._request_reload)
         self._live_watcher.pump()
         self._sync_actions()
@@ -3131,47 +3348,14 @@ class StitchPage(QtWidgets.QWidget):
                 self._metadata_dialog.adopt_sources(outcome.metadata)
             self._status(f"Ready · saved {_kind_name(self._current_payload())} result")
         elif outcome.kind is StitchOwnerOutcomeKind.PREFLIGHT_READY:
-            then, self._after_prepare = self._after_prepare, None
-            if then == "stopped":
-                self._status("Stopped before stitching", ready=False)
+            self._after_prepare = None
+            if self._job_output is None:  # no queue asked for it (a check the queue's Stop or an edit retired)
                 return
-            if update.stale or self._action_revision != self._revision:
-                self._status("Inputs changed while checking · " + ("Run" if then == "run" else "Preview")
-                             + " again", ready=False)
+            if not self._queue_current(update):
+                self._stop_outputs("Inputs changed while checking · " + (
+                    "Run" if self._job_action == "run" else "Preview") + " again")
                 return
-            self._prepared_revision = self._revision
-            preflight = outcome.preflight
-            if preflight.requests and preflight.form.backend == "xu_hist":
-                self._refresh_xu_geometry(calibration=preflight.requests[0].plan.calibration)
-            self._show_auto_ceiling({ceiling for request, members in zip(preflight.requests, preflight.preview_members)
-                                     for ceiling in native_ceilings(request, members)})
-            done = len(preflight.unchanged)
-            lines = [f"{len(preflight.requests)} stitched outputs"
-                     + (f" · {done} already stitched with these settings (Append skips them)" if done else "")]
-            if preflight.warnings:
-                lines.extend(("\nWarnings", *preflight.warnings))
-            for index, request in enumerate(preflight.requests, 1):
-                count = len(request.module.source.selected_labels)
-                lines.append(f"\n{index}. {Path(request.module.output.target).name} · {count} frames"
-                             + (" · already stitched" if index - 1 in preflight.unchanged else ""))
-                for member in preflight.preview_members[index - 1]:
-                    identity = member["identity"]
-                    lines.append(f"  {identity['scan_id']}-{identity['frame_index']} · {member['source_path']}")
-            if preflight.skipped:
-                lines.append("\nSkipped scans")
-                lines.extend(f"{Path(path).name} · scan {scan}: {reason}" for path, scan, reason in preflight.skipped)
-            self.preview_text.setPlainText("\n".join(lines))
-            counts = ((len(preflight.skipped), "scan skipped", "scans skipped"),
-                      (len(preflight.warnings), "warning", "warnings"))
-            notes = [f"{n} {one if n == 1 else many}" for n, one, many in counts if n]
-            self._prepared_notes = f" · {', '.join(notes)} (Preview lists them)" if notes else ""
-            if then == "run":
-                self._run_prepared()
-                return
-            self.preview_dialog.show()
-            self._status(f"Ready · {self._mode} · {len(preflight.requests)} outputs"
-                         + (f" · {done} already stitched" if done else "") + self._prepared_notes,
-                         ready=bool(preflight.requests))
+            self._output_checked(outcome.preflight)
         elif outcome.kind is StitchOwnerOutcomeKind.FRAME_READ:
             if (self._raw_request_revision == self._raw_revision and not self._closing
                     and (self.scientific.raw_popup_shown() or self._member_preferences is not None)
@@ -3200,51 +3384,91 @@ class StitchPage(QtWidgets.QWidget):
                              ready=not bool(outcome.finalization_message))
         elif outcome.kind is StitchOwnerOutcomeKind.RESULT:
             result = outcome.result
-            if result.terminal.disposition is ModuleDisposition.COMMITTED:
+            target = str(result.request.module.output.target)
+            terminal = result.terminal
+            current = self._job_output is not None and self._queue_current(update)
+            if terminal.disposition is ModuleDisposition.COMMITTED:
                 self._job_completed += 1
                 if not update.stale and self._action_revision == self._revision and not self._closing:
-                    self._mount_payload(result.request.module.output.target, result.payload)
+                    self._mount_payload(target, result.payload)
                 elapsed = time.monotonic() - (self._batch_started or self._started)
                 count = len(result.request.module.source.selected_labels)
                 note = frame_screen_note(result.frame_screen)
                 if outcome.finalization_message:
-                    self._prepared_notes += f" · {outcome.finalization_message}"
-                if self._job_failures:
-                    failures = "; ".join(f"{name}: {message}" for name, message in self._job_failures)
-                    self._status(f"Complete · {self._job_completed} of {self._job_total} outputs · {elapsed:.2f} s · "
-                                 f"Failed: {failures}", ready=False)
+                    self._job_notes.append(outcome.finalization_message)
+                self._last_committed = (target, f"Complete · {count} frames · {elapsed:.2f} s"
+                                        + (f" · {note}" if note else ""))
+                self._status(self._last_committed[1] + self._skip_note() + self._queue_notes(),
+                             ready=not self._job_failures and not self._job_refusals)
+                if current:
+                    self._prepare_next_output()
                 else:
-                    self._status(f"Complete · {count} frames · {elapsed:.2f} s" + (f" · {note}" if note else "")
-                                 + self._skip_note + self._prepared_notes,
-                                 ready="XYE_EXPORT_FAILED" not in self._prepared_notes)
-                if self._queued_jobs and not update.stale and self._action_revision == self._revision:
-                    self._run_next_job()
+                    self._stop_outputs(f"Saved {Path(target).name}, but the inputs changed: Run again")
+                return
+            notice = terminal.diagnostic or terminal.code
+            if terminal.disposition is not ModuleDisposition.CANCELLED:  # "CODE: reason", as RSM's (D5)
+                notice = terminal.code + (f": {terminal.diagnostic}" if terminal.diagnostic else "")
+            if current and (terminal.disposition is ModuleDisposition.FAILED or (
+                    terminal.disposition is ModuleDisposition.REFUSED and terminal.code not in _SHARED_REFUSALS
+                    and self._job_total > 1)):
+                # this output's own failure, or its own run's refusal (its output's Replace, its slot's lease):
+                # named and skipped, and the queue goes on
+                self._record_output_problem(
+                    "Failed" if terminal.disposition is ModuleDisposition.FAILED else "Refused", notice,
+                    name=Path(target).name)
             else:
-                terminal = result.terminal
-                notice = terminal.diagnostic or terminal.code
-                if terminal.disposition is not ModuleDisposition.CANCELLED:  # "CODE: reason", as RSM's (D5)
-                    notice = terminal.code + (f": {terminal.diagnostic}" if terminal.diagnostic else "")
-                if terminal.disposition is ModuleDisposition.FAILED and self._job_total:
-                    self._job_failures.append((Path(result.request.module.output.target).name, notice))
-                    self._finish_failed_job(update)
-                else:
-                    self._queued_jobs.clear()
-                    self._status(f"{terminal.disposition.value}: {notice}", ready=False)
-        else:
-            self._queued_jobs.clear()
-            self._status(outcome.finalization_message or "Output retained · finalization retry required", ready=False)
+                self._stop_outputs(f"{terminal.disposition.value}: {notice}")
+        else:  # a retained result's Retry: the queue stops so the Retry is not lost
+            self._stop_outputs(outcome.finalization_message or "Output retained · finalization retry required")
 
-    def _finish_failed_job(self, update):
-        """Keep a failed Run's output visible and move to the next exact prepared request, as a committed one does:
-        not once the form changed under the queue (the requests were prepared for the inputs before the edit)."""
-        if self._queued_jobs and not self._closing and not update.stale and self._action_revision == self._revision:
-            self._run_next_job()
+    def _output_checked(self, preflight):
+        """The output at its turn checked: Preview lists it; Run skips it when Append finds it already stitched with
+        these settings, and runs it otherwise."""
+        output = self._job_output
+        if self._job_action == "preview":  # a Run checks afresh each time: only a Preview's check is kept current
+            self._prepared_revision = self._revision
+        if self._job_stopping:  # Stop while it was checked: the check finished, and nothing is stitched after it
+            self._stop_outputs("Stopped before stitching")
             return
-        self._queued_jobs.clear()
-        elapsed = time.monotonic() - (self._batch_started or self._started)
-        details = "; ".join(f"{name}: {message}" for name, message in self._job_failures)
-        self._status(f"Complete · {self._job_completed} of {self._job_total} outputs · {elapsed:.2f} s · "
-                     f"Failed: {details}", ready=False)
+        if not preflight.requests:  # its group found nothing to stitch at its turn
+            self._record_output_problem("Refused", "STITCH_OUTPUT_EMPTY: nothing to stitch at its turn")
+            return
+        request = preflight.requests[0]
+        target = str(request.module.output.target)
+        if preflight.form.backend == "xu_hist" and output.index == 0:
+            self._refresh_xu_geometry(calibration=request.plan.calibration)
+        self._job_ceilings |= {ceiling for request_, members in zip(preflight.requests, preflight.preview_members)
+                               for ceiling in native_ceilings(request_, members)}
+        self._show_auto_ceiling(set(self._job_ceilings))
+        self._job_warnings.extend(warning for warning in preflight.warnings if warning not in self._job_warnings)
+        current = 0 in preflight.unchanged
+        self._output_targets += (target,)
+        if self._job_action == "preview":
+            count = len(request.module.source.selected_labels)
+            self._preview_lines.append(f"\n{output.index + 1}. {Path(target).name} · {count} frames"
+                                       + (" · already stitched" if current else ""))
+            for member in preflight.preview_members[0]:
+                identity = member["identity"]
+                self._preview_lines.append(f"  {identity['scan_id']}-{identity['frame_index']} · {member['source_path']}")
+            if current:
+                self._job_kept.append(target)
+            self._prepare_next_output()
+            return
+        if self.run_bar.write_mode() == "Append" and current and Path(target).is_file():
+            # Append: the output already holds this one with these settings, so it is skipped and counted
+            self._job_kept.append(target)
+            self._pending_exports.append(target)
+            self._prepare_next_output()
+            return
+        exports, self._pending_exports = tuple(self._pending_exports), []
+        self._job_target = target
+        self._prepared_notes = self._queue_notes()
+        if not self._start(f"Running · {self._mode} · {output.index + 1}/{self._job_total}{self._skip_note()}"
+                           f"{self._prepared_notes}",
+                           lambda: self._owner.begin_run(job_index=0, workers=self.run_bar.get_cores(),
+                                                         export_paths=exports,
+                                                         angular_support=self._run_angular_support)):
+            self._clear_outputs()  # a whole-run cause: the queue stops
 
     @property
     def results(self):
@@ -3425,7 +3649,7 @@ class StitchPage(QtWidgets.QWidget):
         if self._closing or (not self.scientific.raw_popup_shown() and self._member_preferences is None):
             self._raw_pending = False
             return
-        if self._owner.busy or self._queued_jobs:
+        if self._owner.busy or self._job_output is not None or self._planning is not None:
             return
         identifier, payload = self.browser.current_result_frame(), self._current_payload()
         if identifier in {None, "Full"} or payload is None:
@@ -3485,7 +3709,7 @@ class StitchPage(QtWidgets.QWidget):
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:
             return
         from xdart.gui.tabs.calibration.dialog import CalibrationContext, CalibrationDialog
-        if self._owner.busy or self._closing or self._authoring_active():
+        if self._working() or self._closing or self._authoring_active():
             return
         try:
             project = str(self._value("project_root"))
@@ -3619,7 +3843,7 @@ class StitchPage(QtWidgets.QWidget):
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:
             return
         from xdart.gui.tabs.calibration.mask import MaskDialog
-        if self._owner.busy or self._closing or self._authoring_active():
+        if self._working() or self._closing or self._authoring_active():
             return
         self._commit_typing()
         try:
@@ -3725,7 +3949,8 @@ class StitchPage(QtWidgets.QWidget):
         never inside a run's queue of outputs (a refused start would end the run's queue)."""
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:
             return
-        if self._closing or self._owner.busy or self._queued_jobs or self._reloading is not None:
+        if (self._closing or self._owner.busy or self._job_output is not None or self._planning is not None
+                or self._reloading is not None):
             return
         resident = self._resident_paths()
         self._reload_pending = [path for path in self._reload_pending
@@ -4008,7 +4233,7 @@ class StitchPage(QtWidgets.QWidget):
             return "Return to Full to fit the saved stitched result"
         path = self.browser.current_result()
         payload = self._payloads.get(path)
-        if self._closing or self._owner.busy:
+        if self._closing or self._working():
             return "Stitch is busy or closing"
         if payload is None or self._fit_projection is None:
             return "Open and select a processed Stitch result"
@@ -4325,7 +4550,7 @@ class StitchPage(QtWidgets.QWidget):
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:
             return
         payload = self._current_payload()
-        if payload is None or self._owner.busy or self._closing:
+        if payload is None or self._working() or self._closing:
             return
         from .metadata import StitchMetadataDialog
         if self._metadata_dialog is not None:
@@ -4356,7 +4581,7 @@ class StitchPage(QtWidgets.QWidget):
                 self._owner.cancel()
 
     def _sync_actions(self):
-        busy, final = self._owner.busy, self._owner.finalization
+        busy, final = self._owner.busy or self._planning is not None or self._job_output is not None, self._owner.finalization
         authoring = self._authoring_active()
         watcher = getattr(self, "_live_watcher", None)
         preview = getattr(self, "_live_preview", None)
@@ -4398,15 +4623,16 @@ class StitchPage(QtWidgets.QWidget):
             self.run_bar.set_live_preview_editable(idle)
         self.run_bar.liveButton.setEnabled(idle)
         self.run_bar.startButton.setEnabled(idle and (self.run_bar.is_live() or self._run_ready))  # partial selections still run their admitted groups
-        action = self._owner.current_identity.request.action if busy else None
+        action = self._owner.current_identity.request.action if self._owner.busy else None
         self.run_bar.set_stop_enabled((watcher is not None and watcher.watching) or action is StitchOwnerAction.RUN or (
-            action is StitchOwnerAction.PREFLIGHT and self._after_prepare == "run"))
+            action is StitchOwnerAction.PREFLIGHT and self._after_prepare == "run")
+            or self._planning is not None or (self._job_output is not None and not self._job_stopping))
         self.retry_button.setVisible(final is not StitchOwnerFinalization.NONE)
         self.retry_button.setEnabled(not busy)
         if idle and self._live_config is not None:
             self._live_config = None
             QtCore.QTimer.singleShot(0, self._source_committed)
-        if idle and self._reload_pending and self._reloading is None and not self._queued_jobs:
+        if idle and self._reload_pending and self._reloading is None and self._job_output is None:
             QtCore.QTimer.singleShot(0, self._request_reload)
 
     def _authoring_active(self):
@@ -4416,7 +4642,7 @@ class StitchPage(QtWidgets.QWidget):
     def _settings_busy(self):
         """Whether a settings load waits, and why (the shared owner's ``busy``): while a run works, and while the
         calibration or mask window works, whose inputs the load would change mid-job (G12's finding: a fit)."""
-        if self._live_watcher.busy or self._owner.busy:
+        if self._live_watcher.busy or self._working():
             return True
         if any(host.computing for host in self._fit_hosts.values()):
             return "Stitch's fit window is working; load settings when it is done"
@@ -4430,7 +4656,8 @@ class StitchPage(QtWidgets.QWidget):
         return (getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy
                 or getattr(self, "_live_preview", None) is not None
                 and (self._live_preview.working or self._live_preview.draining)
-                or self._owner.busy or self._owner.finalization is not StitchOwnerFinalization.NONE or self._closing or self._authoring_active())
+                or self._owner.busy or self._owner.finalization is not StitchOwnerFinalization.NONE or self._closing or self._authoring_active()
+                or self._planning is not None or self._job_output is not None)
 
     def shutdown(self):
         self._closing = True
@@ -4443,6 +4670,7 @@ class StitchPage(QtWidgets.QWidget):
         receipt = self._owner.close()
         child_receipts = [dialog.shutdown() for dialog in self._authoring_dialogs]
         child_receipts.append(self._source_observer.shutdown())
+        child_receipts.append(self._planner.shutdown())
         child_receipts.append(self._setup_observer.shutdown())
         child_receipts.append(self._live_watcher.shutdown())
         child_receipts.append(self._live_preview.shutdown())

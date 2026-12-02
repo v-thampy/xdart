@@ -235,11 +235,14 @@ def _status(page):
 
 
 @pytest.mark.parametrize("dropped", [(), (("phi", "-1.7"),), "both"])
-def test_a_sample_circle_is_decided_by_every_selected_scan(qapp, tmp_path, dropped):
-    """Codex review F3: the first scan's motors never decide for the others. Recorded by every scan:
-    bound (and each scan's own value frozen); by none: read as 0, said; by only some: refused, naming
-    a scan without it. Preview decides, not the page (Codex audit G-F2)."""
+def test_a_sample_circle_is_decided_by_each_outputs_own_scans(qapp, tmp_path, dropped):
+    """Codex review F3, as the maintainer's C2 (2026-12-01: "Per output") changed it: each output's own scans decide
+    its sample circles, outputs being independent results. Recorded by every scan: bound (and each scan's own value
+    frozen); by none: read as 0, said once; by only one output's scans: that output reads it as 0, said for it, and the
+    other binds it. Inside one output, a circle only some of its scans record is still refused, naming a scan without
+    it. Preview decides, not the page (Codex audit G-F2)."""
     from xdart.gui.tools.stitch_values import StitchToolPreflightRefused, prepare_stitch_tool
+    from xrd_tools.analysis.stitch_native_values import resolve_stitch_gi
     page = _two_files(tmp_path, "xu_hist", (("phi", "-1.7"),) if dropped == "both" else dropped)
     try:
         if dropped == "both":  # neither file records phi
@@ -249,9 +252,14 @@ def test_a_sample_circle_is_decided_by_every_selected_scan(qapp, tmp_path, dropp
         _click(page, "Grazing")
         page.set_field("unit", "Qip (Å⁻¹)")
         assert page.build_form().gi.sample_motors == _SAMPLE  # the page binds the Geometry's names
-        if dropped == (("phi", "-1.7"),):
-            with pytest.raises(StitchToolPreflightRefused) as refused:
-                prepare_stitch_tool(page.build_form())
+        if dropped == (("phi", "-1.7"),):  # the first output's scans do not record phi; the second's do
+            prepared = prepare_stitch_tool(page.build_form())
+            first, second = prepared.requests
+            assert dict(first.plan.gi.sample_motors)["phi"] is None and second.plan.gi.sample_motors == _SAMPLE
+            assert "Grazing: no scan of first records phi; read as 0" in prepared.warnings
+            with pytest.raises(StitchToolPreflightRefused) as refused:  # one output of both files' scans
+                resolve_stitch_gi(page.build_form().gi, ((page._source_paths[0], "1", {"mu", "chi"}),
+                                                         (page._source_paths[1], "1", {"mu", "chi", "phi"})))
             assert refused.value.code == "GI_SAMPLE_CIRCLE_MIXED"
             assert f"phi (phi) is recorded by some selected scans and not others, not by {page._source_paths[0]}" in str(refused.value)
             return

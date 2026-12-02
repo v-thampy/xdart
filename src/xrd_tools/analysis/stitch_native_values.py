@@ -1,6 +1,6 @@
 """Native Stitch selections projected onto existing finite operation owners."""
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from xrd_tools.analysis.module_transaction import (
@@ -81,9 +81,10 @@ def _families(form, resolution, project):
 
 
 def _recorded_gi(gi, tables):
-    """The form's grazing incidence as the selected scans record it: a sample circle (mu, phi) no
-    selected scan records reads 0 (bound to None, and returned so Preview says so); one only some
-    scans record is refused, naming a scan without it (Codex review F3: every scan decides)."""
+    """The form's grazing incidence as one output's scans record it: a sample circle (mu, phi) none of them
+    records reads 0 (bound to None, and returned so Preview says so); one only some of them record is refused,
+    naming a scan without it (Codex review F3). Each output decides from its own scans, as outputs are
+    independent results (the maintainer, 2026-12-01, C2: "Per output")."""
     sources = ((spec.uri, spec.options.get("scan", "-"), {column.name for column in table.columns})
                for spec, table in tables)
     return resolve_stitch_gi(gi, sources)
@@ -231,33 +232,95 @@ def capture_native_stitch_plan(form, project, gi):
     return plan, motors, energy_name
 
 
-def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token=None):
-    from .stitch_values import (
-        StitchToolPreflight, StitchToolPreflightRefused, _PREFLIGHT_FACTORY,
-        _inside_project,
-    )
+@dataclass(frozen=True, slots=True)
+class StitchPlannedOutput:
+    """One output of a Stitch Run, planned before any is prepared (SKIP-REFUSED-SCANS-1224): its place among the
+    Run's outputs, its exact planned group (prepared at its turn through ``planned_group``, the seam Live uses) and
+    its family, bound to the group first so an output refused at its turn never shifts the names after it."""
+    index: int
+    total: int
+    group: object
+    family: str
+
+
+@dataclass(frozen=True, slots=True)
+class StitchOutputPlan:
+    """A Stitch Run's outputs in order, and the scans its source search skipped (each (path, scan, reason))."""
+    outputs: tuple = ()
+    skipped: tuple = ()
+
+
+def _check_native_paths(form, project):
+    """The Save Path's existing ancestry and every source inside the Project: what every output shares."""
+    from .stitch_values import _inside_project
+    _check_output_directory(form.output_path, project)
+    for path in form.source_selection.paths:
+        # The Project root itself is a valid directory input.
+        if Path(path).resolve() != project:
+            _inside_project(path, project, "source")
+
+
+def _read_options(form):
+    return dict(detector_shape=form.detector_shape, raw_dtype=form.raw_dtype,
+                raw_header_skip=form.raw_header_skip, rotation=0)
+
+
+def plan_native_stitch_outputs(form, project, *, resolution=None, cancelled=None, progress=None):
+    """Every output of a Stitch Run, named and in order, before any is prepared (the maintainer, 2026-12-01: "it
+    makes sense to do per scan checks as they are processed"; ruling 12 keeps today's names, Append targets and
+    collision checks, which need this one source search up front). Only what every output shares is checked here:
+    the paths, the output names and their collisions (``_families``), and the calibration and its assets. Each
+    output's metadata, request and existing file are checked at its own turn (``prepare_native_stitch_tool`` with
+    ``planned_output``). ``resolution``: the page's own search of this selection, reused when still current."""
+    _check_native_paths(form, project)
+    if resolution is None:
+        resolution = resolve_stitch_sources(form.source_selection, _read_options(form), cancelled=cancelled,
+                                            progress=progress)
+    if resolution.pending:
+        from xrd_tools.sources.point_images import PointImagesRequired
+        raise PointImagesRequired(resolution.pending[0])
+    if not resolution.groups:
+        return StitchOutputPlan((), resolution.skipped)
+    if len(resolution.planned) != len(resolution.groups):
+        raise ValueError("the source search did not keep each output's planned group")
+    families = _families(form, resolution, project)
+    capture_native_stitch_plan(form, project, form.gi)  # the shared calibration, checked once before any output
+    total = len(families)
+    return StitchOutputPlan(tuple(
+        StitchPlannedOutput(index, total, group, family)
+        for index, (group, family) in enumerate(zip(resolution.planned, families, strict=True))), resolution.skipped)
+
+
+def _plan_key(gi):
+    return None if gi is None else repr(gi)
+
+
+def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token=None, planned_output=None):
+    """The exact requests of a native Stitch form: every output's (headless callers, strict: a refused output
+    refuses the whole preparation), Live's one handoff's, or a Run's one planned output's at its turn
+    (``planned_output``, a ``StitchPlannedOutput``: its group only, its family and its place)."""
+    from .stitch_values import StitchToolPreflight, StitchToolPreflightRefused, _PREFLIGHT_FACTORY
     from .live_scans import (
         LiveHandoffChanged, live_output_current, observe_live_target, require_current_handoff,
         require_native_members, snapshot_member,
     )
 
     cancelled = None if cancel_token is None else cancel_token.is_set
+    if planned_output is not None and (live_handoff is not None or type(planned_output) is not StitchPlannedOutput):
+        raise TypeError("a planned Stitch output is prepared alone, outside Live")
     try:
         require_current_handoff(live_handoff, cancelled=cancelled)
     except LiveHandoffChanged as error:
         raise StitchToolPreflightRefused(error.code, str(error)) from error
     output_dir = Path(form.output_path).parent
-    _check_output_directory(form.output_path, project)
-    for path in form.source_selection.paths:
-        # The Project root itself is a valid directory input.
-        if Path(path).resolve() != project:
-            _inside_project(path, project, "source")
-    read_options = dict(detector_shape=form.detector_shape, raw_dtype=form.raw_dtype,
-                        raw_header_skip=form.raw_header_skip, rotation=0)
+    _check_native_paths(form, project)
+    read_options = _read_options(form)
+    planned_group = (live_handoff.group if live_handoff is not None
+                     else None if planned_output is None else planned_output.group)
     try:
         resolution = resolve_stitch_sources(
             form.source_selection, read_options,
-            **({} if live_handoff is None else {"planned_group": live_handoff.group, "cancelled": cancelled}))
+            **({} if planned_group is None else {"planned_group": planned_group, "cancelled": cancelled}))
     except InterruptedError:
         raise
     except (OSError, ValueError, LookupError) as error:
@@ -270,7 +333,10 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
     if not resolution.groups:
         return StitchToolPreflight(form, None, None, _PREFLIGHT_FACTORY,
                                    requests=(), skipped=resolution.skipped)
-    families = _families(form, resolution, project)
+    if planned_output is None:
+        families, offset = _families(form, resolution, project), 0
+    else:  # the family bound when the Run was planned, and the output's own place among the Run's outputs
+        families, offset = (planned_output.family,), planned_output.index
     # Metadata is loaded once per exact source. The table is reused without
     # changing membership when a scan appears in more than one output group.
     tables = {}
@@ -285,21 +351,25 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
                     f"Source metadata could not be admitted: {spec.uri} (entry {spec.entry or '-'}, scan {spec.options.get('scan', '-')})",
                     diagnostics=table.diagnostics)
             tables[cache_key] = (spec, table)
-    gi, unrecorded = _recorded_gi(form.gi, tables.values())
     kind = AnalysisArtifactKind.STITCH_2D if form.mode == "2d" else AnalysisArtifactKind.STITCH_1D
-    plan, motors, energy_name = capture_native_stitch_plan(form, project, gi)
     requests, preview_members, warnings = [], [], []
     if form.allow_extrapolation:
         warnings.append("XU calibration extrapolation allowed: accuracy outside the validated motor range is unverified.")
-    if unrecorded:
-        warnings.append(f"Grazing: no selected scan records {', '.join(unrecorded)}; read as 0")
-    cached = {}
+    grazing_note, unrecorded_by_output = len(warnings), []
+    cached, plans = {}, {}
     for group, family in zip(resolution.groups, families):
+        # C2: this output's own scans decide its sample circles; outputs sharing them share one captured plan
+        gi, unrecorded = _recorded_gi(
+            form.gi, tuple(tables[(str(spec.uri), spec.entry, str(spec.options))] for spec in group))
+        unrecorded_by_output.append((family, unrecorded))
+        if _plan_key(gi) not in plans:
+            plans[_plan_key(gi)] = capture_native_stitch_plan(form, project, gi)
+        plan, motors, energy_name = plans[_plan_key(gi)]
         receipts = []
         for spec in group:
-            cache_key = (str(spec.uri), spec.entry, str(spec.options))
+            cache_key = (str(spec.uri), spec.entry, str(spec.options), motors)
             if cache_key not in cached:
-                table = tables[cache_key][1]
+                table = tables[cache_key[:3]][1]
                 selected = form.frame_selector.select(table.labels)
                 selectors = tuple(MetadataColumnSelector(str(name)) for name in motors)
                 selectors += () if form.monitor_selector is None else (form.monitor_selector,)
@@ -329,7 +399,7 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
                    if form.overwrite is AnalysisArtifactOverwrite.REPLACE else None)
         if refusal is not None:  # what the run's Replace would refuse, before any integration
             error = StitchToolPreflightRefused("OUTPUT_NOT_PREVIOUS_ANALYSIS",
-                                             f"Output {len(requests) + 1} ({family}): {refusal}")
+                                             f"Output {offset + len(requests) + 1} ({family}): {refusal}")
             error.live_blocked_target = observed_target
             raise error
         output = ModuleOutputRequest(target, kind, form.overwrite, artifact_family=family)
@@ -359,7 +429,8 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
             elif len(receipts) > 256:
                 reason = "a grouped result supports at most 256 source entries"
             raise StitchToolPreflightRefused(code,
-                f"Output {len(requests) + 1} ({family}), {len(receipts)} sources, {count} frames: {reason}") from error
+                f"Output {offset + len(requests) + 1} ({family}), {len(receipts)} sources, {count} frames: "
+                f"{reason}") from error
         requests.append(request)
         preview_members.append(members)
         energy = request.provenance['plan'].get('energy_selection')
@@ -375,6 +446,12 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
         warnings.extend(item for item in detector_image_warnings(
             getattr(request.plan, "_dark_receipt", None), getattr(request.plan, "_flat_receipt", None))
             if item not in warnings)
+    noted = [(family, roles) for family, roles in unrecorded_by_output if roles]
+    if noted and len({roles for _family, roles in unrecorded_by_output}) == 1:  # every output alike: said once
+        warnings.insert(grazing_note, f"Grazing: no selected scan records {', '.join(noted[0][1])}; read as 0")
+    elif noted:
+        warnings[grazing_note:grazing_note] = [f"Grazing: no scan of {family} records {', '.join(roles)}; read as 0"
+                                               for family, roles in noted]
     unchanged = []
     for index, request in enumerate(requests):
         current, revision = live_output_current(

@@ -124,7 +124,7 @@ def test_stitch_restore_admits_raw_and_preview_keeps_the_forms_decoder(qapp, tmp
         restored, = _restore_forms(recipe.mode, recipe.configuration, data_root=tmp_path, output_root=tmp_path)
         assert restored.detector_shape == form.detector_shape
         page.begin_preview()
-        wait_until(qapp, lambda: not page._owner.busy)
+        wait_until(qapp, lambda: not page.active())  # planned, then each output checked at its turn
         assert page.build_form().detector_shape == form.detector_shape
         assert page._owner.prepared is not None, page.run_bar.readinessLabel.full_text()
         settings["fields"].update(detector_rows="512", detector_cols="1028")
