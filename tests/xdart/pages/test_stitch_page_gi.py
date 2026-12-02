@@ -663,6 +663,13 @@ def test_b1_stitch_keeps_the_refraction_row_and_run_waits_while_it_is_on(tmp_pat
         _set_row(group.rows["refraction"], True)
         assert page._gi_value().corrections.refraction
         assert "GI corrections without refraction" in settled() and not page._run_ready
+
+        page.run_bar.liveButton.click()
+        page.run_bar.startButton.click()
+        assert not page._live_watcher.watching
+        assert "not yet refraction" in page.run_bar.readinessLabel.full_text()
+        page.run_bar.liveButton.click()
+
         _set_row(group.rows["refraction"], False)
         assert "GI corrections without refraction" not in settled() and page._run_ready
     finally:

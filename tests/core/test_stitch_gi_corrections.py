@@ -2168,6 +2168,7 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     from dataclasses import replace
 
     from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
     from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused, prepare_stitch_tool
     from xrd_tools.analysis.xu_stitch_calibration import canonical_surface_resource_bytes
     from xrd_tools.integrate.stitch_gi import StitchGI
@@ -2191,6 +2192,9 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     with pytest.raises(StitchToolPreflightRefused, match="GI_CALIBRATION_PRE_FRAME") as caught:
         prepare_stitch_tool(refused)
     assert "x−, z+" in str(caught.value) and "geometry.xu.json" in str(caught.value)
+    with pytest.raises(StitchOperationRefused, match="fitted before Stitch's camera frame") as caught:
+        _StitchPreviewKernel(refused)
+    assert caught.value.code == "GI_CALIBRATION_PRE_FRAME"
     today = form(tmp_path / "today", spec)
     Path(today.geometry_path).with_suffix(".xu.json").write_text(json.dumps({"xrayutilities": {"camera": ["x+", "z-"]}}))
     assert prepare_stitch_tool(today).request is not None
@@ -2294,6 +2298,19 @@ def test_b1_a_stitch_holds_refraction_by_name_before_reading_any_frame(tmp_path,
     with pytest.raises(StitchToolPreflightRefused, match="STITCH_GI_REFRACTION_HELD"):
         prepare_stitch_tool(held)
     assert prepare_stitch_tool(replace(held, gi=gi(_acquisition_spec()))).requests
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_b1_provisional_live_stitch_refuses_held_refraction_at_science_admission(tmp_path, backend):
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
+    from xrd_tools.integrate.stitch_gi import StitchGI
+
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  corrections=_refraction_spec())
+    with pytest.raises(StitchOperationRefused, match="not yet refraction") as refused:
+        _StitchPreviewKernel(_gi_form(tmp_path, backend, gi))
+    assert refused.value.code == "STITCH_GI_REFRACTION_HELD"
 
 
 def test_b1_a_headless_stitch_plan_holds_refraction_too():
