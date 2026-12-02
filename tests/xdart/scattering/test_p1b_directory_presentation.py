@@ -63,7 +63,9 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
     qapp: QtWidgets.QApplication,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B13: readiness and Run share one physical root-plus-one envelope."""
+    """B13: readiness counts the physical root-plus-one envelope, and the Run takes every level (maintainer,
+    2026-12-01: "It should go all the way down. The one level down limit was only for calculating the number of
+    images"). Admission still opens no container, deep or not."""
 
     selected = tmp_path / "selected"
     immediate = selected / "immediate"
@@ -71,8 +73,8 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
     deeper.mkdir(parents=True)
     direct = selected / "direct.nxs"
     child = immediate / "child.nxs"
-    excluded = deeper / "excluded.nxs"
-    for path in (direct, child, excluded):
+    grandchild = deeper / "grandchild.nxs"
+    for path in (direct, child, grandchild):
         _write_stack(path, 1)
 
     source = DirectorySourceSpec(
@@ -146,7 +148,7 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
             DirectoryIndex,
             "probe_candidate",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                AssertionError("B13 candidates must be depth-bounded before probe")
+                AssertionError("B13 admission probes no candidate")
             ),
         )
         receipt = prepare_output(
@@ -160,10 +162,11 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
             session_owner=sessions.append,
         )
     try:
-        assert receipt.directory_discovered_file_count == 2
+        assert receipt.directory_discovered_file_count == 3
         assert receipt.directory_discovered_paths == (
             direct.absolute(),
             child.absolute(),
+            grandchild.absolute(),
         )
         deferred = receipt.deferred_directory
         assert deferred is not None
@@ -172,9 +175,9 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
         ) == (
             direct.absolute(),
             child.absolute(),
+            grandchild.absolute(),
         )
-        assert excluded.absolute() not in receipt.directory_discovered_paths
-        assert excluded.absolute() not in prepare_opened
+        assert grandchild.absolute() not in prepare_opened
         assert not any(
             path == deeper.absolute()
             or path.is_relative_to(deeper.absolute())
@@ -184,8 +187,8 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
         for session in sessions:
             session.close()
 
-    # Both retained diagnostic surfaces state the actual supported envelope;
-    # neither promises a later deep-recursion pass.
+    # Both retained diagnostic surfaces say the count is one level and the Run
+    # takes every level.
     header = source_header_projection(observation)
     shell = ScatteringWorkspaceShell()
     view = SourceStatusView(shell.controls)
@@ -201,12 +204,8 @@ def test_p1b_b13_directory_count_is_physical_and_bounded(
         _dispose(shell, qapp)
     projected_text = f"{header.text} {header.detail}".casefold()
     for text in (mounted_text, projected_text):
-        assert "selected folder" in text
-        assert "immediate subfolders" in text
-        assert "processed" in text
-        assert "only" in text
-        assert "deeper subfolders are evaluated during run" not in text
-        assert "deeper subfolders processed during run" not in text
+        assert "the count covers the selected folder and its immediate subfolders" in text
+        assert "a run processes every subfolder level" in text
 
 
 def test_p1b_b14_status_separates_file_outcomes(

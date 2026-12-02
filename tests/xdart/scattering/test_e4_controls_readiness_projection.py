@@ -297,11 +297,11 @@ def test_recursive_container_count_includes_only_immediate_subfolders_without_pr
     assert header.ready
     assert "content is qualified just in time" in header.detail
     assert (
-        "Only the selected folder and immediate subfolders are processed."
+        "The count covers the selected folder and its immediate subfolders;"
         in header.detail
     )
     assert (
-        "Deeper subfolders are outside the supported Run scope."
+        "a Run processes every subfolder level."
         in header.detail
     )
 
@@ -341,11 +341,11 @@ def test_recursive_tiff_count_includes_only_immediate_subfolders(
     )
     assert header.text == "3 files (folder + 1 level) · Image Directory"
     assert (
-        "Only the selected folder and immediate subfolders are processed."
+        "The count covers the selected folder and its immediate subfolders;"
         in header.detail
     )
     assert (
-        "Deeper subfolders are outside the supported Run scope."
+        "a Run processes every subfolder level."
         in header.detail
     )
 
@@ -436,7 +436,7 @@ def test_recursive_nested_only_beyond_shallow_preview_is_not_ready(
     )
     assert not header.ready
     assert (
-        "Deeper subfolders are outside the supported Run scope."
+        "a Run processes every subfolder level."
         in header.detail
     )
 

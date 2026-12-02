@@ -488,9 +488,11 @@ def _directory_matching_paths(
     paths: list[Path] = []
     # The names are filtered before any file is asked about, and "is it a file" comes from the listing's own entry:
     # on a network share every separate stat is a round trip, once per listed file, sidecars included
-    # (NEXT-1215-SHARE-LOOKUPS). The same candidates as rglob's: the folder and one level of real subfolders (a
-    # folder symlink is not followed), an unreadable subfolder left out.
-    for entry in _listed_entries(root, recursive=source.recursive):
+    # (NEXT-1215-SHARE-LOOKUPS). With Include subdirectories the Run takes every level of real subfolders (a folder
+    # symlink is not followed, an unreadable subfolder and the Save Path's folder left out); only the Source count
+    # stops at one level (maintainer, 2026-12-01: "It should go all the way down. The one level down limit was only
+    # for calculating the number of images").
+    for entry in _listed_entries(root, recursive=source.recursive, skip=skip):
         if cancelled():
             raise RuntimeError("admission cancelled")
         path = Path(entry.path)
@@ -517,8 +519,10 @@ def _directory_matching_paths(
     return tuple(sorted(dict.fromkeys(paths)))
 
 
-def _listed_entries(root: Path, *, recursive: bool):
-    """List the folder and its immediate subfolders, using rglob's directory test."""
+def _listed_entries(root: Path, *, recursive: bool, skip: tuple[str, ...] = ()):
+    """List the folder's entries and, when ``recursive``, those of every real subfolder beneath it, as rglob would
+    (its directory test: a folder symlink is not followed; an unreadable subfolder is left out). A folder in ``skip``
+    (the Save Path's, spelled as ``_under_skipped`` compares) is not entered."""
     if not recursive:
         with os.scandir(root) as listing:
             yield from tuple(listing)
@@ -528,16 +532,20 @@ def _listed_entries(root: Path, *, recursive: bool):
             entries = tuple(listing)
     except OSError:
         return
-    yield from entries
-    for entry in entries:
-        try:
-            if not entry.is_dir(follow_symlinks=False):
+    pending = [entries]
+    while pending:
+        entries = pending.pop()
+        yield from entries
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
+                    continue
+                with os.scandir(entry.path) as listing:
+                    pending.append(tuple(listing))
+            except OSError:
                 continue
-            with os.scandir(entry.path) as listing:
-                children = tuple(listing)
-        except OSError:
-            continue
-        yield from children
 
 
 def _under_skipped(path: Path, skip: tuple[str, ...]) -> bool:
@@ -551,29 +559,6 @@ def _run_scan_skip(source: object, configuration: object) -> tuple[str, ...]:
         return ()
     save_path = project_output_request(configuration.save_path, getattr(configuration, "project_root", ""))
     return scan_skip_dirs(source.root, None if save_path in (None, "") else str(save_path))
-
-
-def _bounded_directory_plan(plan: RunCandidatePlan) -> RunCandidatePlan:
-    """Keep matching files at the selected root plus one immediate level."""
-
-    aligned = tuple(
-        (candidate, descriptor)
-        for candidate, descriptor in zip(
-            plan.candidates, plan.descriptors, strict=True,
-        )
-        if len(candidate.path.absolute().relative_to(
-            plan.root.absolute()
-        ).parts) <= 2
-    )
-    return RunCandidatePlan(
-        plan.generation,
-        tuple(value[0] for value in aligned),
-        plan.root,
-        plan.recursive,
-        plan.name_filter,
-        tuple(value[1] for value in aligned),
-        output_names=plan.output_names,
-    )
 
 
 def prepare_output(
@@ -626,7 +611,8 @@ def prepare_output(
         observation = session.observe(refresh=True)
         discovered = observation.discovered_snapshot
         complete_plan = RunCandidatePlan.from_snapshot(discovered)
-        bounded_plan = _name_output_groups(_bounded_directory_plan(complete_plan))
+        # every level of subfolders (maintainer, 2026-12-01); only the Source count stops at one
+        bounded_plan = _name_output_groups(complete_plan)
         if intent.live_mode:
             directory_discovered_paths = tuple(
                 candidate.path.absolute()
@@ -1461,9 +1447,7 @@ def live_directory_groups(
         raise TypeError("live directory observation lost its admitted owner")
     if assigned is not None and not assigned:
         _name_output_groups(deferred.candidates, assigned)
-    current = _name_output_groups(_bounded_directory_plan(
-        RunCandidatePlan.from_snapshot(discovered)
-    ), assigned)
+    current = _name_output_groups(RunCandidatePlan.from_snapshot(discovered), assigned)
     groups: list[LiveDirectoryGroup] = []
     for candidates, name in _output_groups(receipt.candidate, current):
         kept = tuple(candidate for candidate in candidates if str(Path(candidate.path)) not in left_out)

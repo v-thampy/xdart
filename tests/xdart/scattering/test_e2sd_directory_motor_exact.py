@@ -2488,7 +2488,7 @@ def test_recursive_tiff_preview_reads_every_nested_sidecar(
         "2 files (folder + 1 level) · Image Directory"
     )
     assert (
-        "Deeper subfolders are outside the supported Run scope."
+        "a Run processes every subfolder level."
         in header.detail
     )
     # Recursive discovery owns one deterministic natural path order.  The
@@ -2626,8 +2626,11 @@ def test_recursive_tiff_preview_is_shallow_but_run_rejects_deeper_gi_gap(
         )
         assert frame_counts == [1, 1]
         assert sum(frame_counts) == 2
-        assert set(calls) == {direct, child}
-        assert grandchild not in calls
+        # the Run takes every level (maintainer, 2026-12-01): it reads the
+        # grandchild and skips it, by name, for its missing GI motor
+        assert set(calls) == {direct, child, grandchild}
+        (skipped,) = receipt.skipped_outputs
+        assert "deeper" in skipped[0] and "GI metadata motor" in skipped[2], skipped
     finally:
         for session in sessions:
             session.close()
@@ -2672,7 +2675,7 @@ def test_recursive_tiff_preview_keeps_the_32_candidate_bound(
     assert header.ready
     assert "content is qualified just in time" in header.detail
     assert (
-        "Deeper subfolders are outside the supported Run scope."
+        "a Run processes every subfolder level."
         in header.detail
     )
 
@@ -2736,7 +2739,7 @@ def test_recursive_over_limit_preview_never_infers_from_direct_tiffs(
     assert header.ready
     assert "content is qualified just in time" in header.detail
     assert (
-        "Deeper subfolders are outside the supported Run scope."
+        "a Run processes every subfolder level."
         in header.detail
     )
 

@@ -347,8 +347,8 @@ def test_source_selection_is_one_store_value_and_observes_off_gui_thread(
         assert _wait_until(qapp, lambda: "2 files" in source_status._header.text)
         assert source_status._header.text == "2 files (folder + 1 level) · Image Directory"
         assert source_status._header.detail.endswith(
-            "Only the selected folder and immediate subfolders are processed. "
-            "Deeper subfolders are outside the supported Run scope."
+            "The count covers the selected folder and its immediate subfolders; "
+            "a Run processes every subfolder level."
         )
         assert store.snapshot().thaw().source_spec == DirectorySourceSpec(
             tmp_path, recursive=True, suffixes=(".tif",)
