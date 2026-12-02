@@ -73,6 +73,9 @@ def _iter_file_entries_unordered(directory: Path, recursive: bool, skip: frozens
                     continue
                 try:
                     pending.append(iter(read_entries(Path(entry.path))))
+                except PermissionError:
+                    # An inaccessible child must not hide its readable siblings.
+                    continue
                 except OSError as error:
                     if error.errno not in _NOT_A_FILE_ERRNOS:
                         raise
