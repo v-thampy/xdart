@@ -67,9 +67,9 @@ and update the workspace directly (default installation paths shown):
 & "$env:LOCALAPPDATA\xdart\pixi\bin\pixi.exe" update --manifest-path "$env:LOCALAPPDATA\xdart\pixi.toml"
 ```
 
-**A workspace made by the one-line installer before xdart 1.2 cannot update past 1.1.4.** Its
-manifest predates the NumPy pin that later versions need, so neither **Help → Check for Updates…**
-nor the `pixi update` command above moves it on. Re-run the
+**If an older installer workspace stops updating at xdart 1.1.4, refresh the workspace manifest.**
+A workspace created before xdart 1.2 can lack the NumPy pin needed by newer GUI and RSM releases.
+Both **Help → Check for Updates…** and `pixi update` reuse the workspace's existing manifest. Re-run the
 [one-line installer](#one-line-installer-script-no-conda-or-pixi-needed): it rewrites the
 workspace's manifest and installs the current release, and later updates then work as described
 above. Or move to the recommended [Pixi global installation](../README.md#quick-start), then
