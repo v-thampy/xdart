@@ -2455,3 +2455,30 @@ def test_a_stitch_2d_request_is_a_native_records():
     or 7), never the older layout's request."""
     with pytest.raises(ValueError, match="native record"):
         _request(Path("/tmp/older-stitch-2d.nexus"), AnalysisArtifactKind.STITCH_2D)
+
+
+@pytest.mark.parametrize("kind", (AnalysisArtifactKind.RSM, AnalysisArtifactKind.STITCH_1D))
+def test_a_result_is_read_through_another_spelling_of_its_folder_and_a_renamed_copy_is_not(tmp_path, kind):
+    """Beamline, 2026-12-01 (Windows: a mapped drive, X:/bl17-2/..., is the share's \\\\server path once resolved). A
+    run records its resolved target, and reading the result at the X: spelling refused it as "records a private
+    candidate path". A symlinked folder spells one folder two ways here: a result written through the real folder is
+    read through the alias, by its header and in full. A copy under another name still records the original's name
+    and is still refused."""
+    from xrd_tools.io.analysis_artifact import admit_analysis_artifact, inspect_analysis_artifact_header
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("this platform makes no folder symlink here")
+    target = real / "scan_7.nexus"
+    request = _request(target, kind)
+    admit_analysis_artifact(request).publish(_writer(request))
+    assert inspect_analysis_artifact_header(alias / "scan_7.nexus", expected_kind=kind).kind is kind
+    assert read_analysis_artifact(alias / "scan_7.nexus", expected_kind=kind) is not None
+    copy = real / "scan_8.nexus"
+    shutil.copyfile(target, copy)
+    for path in (copy, alias / "scan_8.nexus"):
+        with pytest.raises(AnalysisArtifactInvalid, match="private candidate path"):
+            inspect_analysis_artifact_header(path, expected_kind=kind)
