@@ -354,6 +354,8 @@ def _plan_stitch_job(request, cancel, progress):
 _SHARED_REFUSALS = frozenset({
     "PROJECT_UNAVAILABLE", "OUTPUT_PARENT_UNAVAILABLE", "CALIBRATION_BINDING_CHANGED", "GEOMETRY_IDENTITY_MISMATCH",
     "XU_RUNTIME_CONFIG_RESTORE_FAILED", "XU_PLATFORM_UNVALIDATED", "XU_RUNTIME_UNSUPPORTED",
+    # 1.2.25's: refraction held for every output, the GI calibration's setup or camera frame, the geometry changed
+    "STITCH_GI_REFRACTION_HELD", "GI_CALIBRATION_SETUP_INVALID", "GI_CALIBRATION_PRE_FRAME", "GEOMETRY_REVISION_CHANGED",
 })
 
 

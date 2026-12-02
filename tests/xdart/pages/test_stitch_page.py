@@ -1385,6 +1385,31 @@ def test_stitch_stops_on_a_shared_runtime_refusal_at_the_next_turn(qapp, tmp_pat
         _dispose(page, qapp)
 
 
+@pytest.mark.parametrize("code", ["STITCH_GI_REFRACTION_HELD", "GI_CALIBRATION_SETUP_INVALID",
+                                  "GI_CALIBRATION_PRE_FRAME", "GEOMETRY_REVISION_CHANGED"])
+def test_a_form_wide_refusal_added_in_1225_stops_the_stitch_queue_at_the_first(qapp, tmp_path, code):
+    """1.2.25's refusals of what every output shares (refraction held, the GI calibration's setup or camera frame, the
+    geometry changed) stop the queue once, as the other shared refusals do, rather than naming every output."""
+    from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused
+
+    page, (first, second, third) = _three_outputs(tmp_path)
+    calls = []
+
+    def refusing(*_args, **_kwargs):
+        calls.append(code)
+        raise StitchToolPreflightRefused(code, "injected")
+    page._owner._preflight_runner = refusing
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        status = page.run_bar.readinessLabel.full_text()
+        assert calls == [code], status
+        assert status.startswith(f"{code}:"), status
+        assert not first.exists() and not second.exists() and not third.exists()
+    finally:
+        _dispose(page, qapp)
+
+
 def test_stitch_retry_finishes_the_saved_output_without_resuming_the_queue(qapp, tmp_path, monkeypatch):
     from xrd_tools.analysis import stitch_operation
 

@@ -276,6 +276,45 @@ def test_a_sample_circle_is_decided_by_each_outputs_own_scans(qapp, tmp_path, dr
         _close(page, qapp)
 
 
+def test_two_corrected_outputs_at_their_own_incidence_prepare_as_each_alone(qapp, tmp_path):
+    """C2 with 1.2.25's GI corrections (1.2.26 release review): a queue of two outputs, the second's scans at another
+    incidence, the corrections on. Each output prepared at its turn has the GI plan and the per-frame sample-circle and
+    incidence values it has when prepared alone: the per-output plan cache shares nothing between them."""
+    from xdart.gui.tools import gi_correction_values as gv
+    from xrd_tools.analysis.stitch_values import plan_stitch_tool, prepare_stitch_tool
+    page = _two_files(tmp_path, "xu_hist")
+    try:
+        first, other = (Path(value) for value in page._source_paths)
+        other.write_text(other.read_text().replace(" 0.3 0 90 -1.7", " 0.5 0 90 -1.7"))  # its eta (incidence)
+        page.set_field("image_stem", "sample_scan{scan}_")
+        _click(page, "Grazing")
+        page.set_field("unit", "Qip (Å⁻¹)")
+        for key, value in (("film_kind", gv.TYPED), ("film_delta", "15.1052745"), ("film_beta", "1.90960441"),
+                           ("typed_energy", ""), ("footprint", "Unbounded"), ("fresnel", True)):
+            _set_row(page._gi_corrections.rows[key], value)
+        form = page.build_form()
+        assert form.gi.corrections is not None
+        queued = [prepare_stitch_tool(form, planned_output=output).requests[0]
+                  for output in plan_stitch_tool(form).outputs]
+
+        def bound(request):
+            return [tuple(sorted((name, value) for name, _occurrence, value in item.values))
+                    for item in request.manifest.contributions]
+
+        alone = []
+        for path, family in ((first, "first"), (other, "second")):
+            page.set_sources((str(path),))
+            page.set_field("image_stem", "sample_scan{scan}_")
+            page.set_field("output_family", family)
+            alone.append(prepare_stitch_tool(page.build_form()).requests[0])
+        assert len(queued) == 2 and bound(queued[0]) != bound(queued[1]), [bound(value) for value in queued]
+        for turn, single in zip(queued, alone):
+            assert turn.plan.gi == single.plan.gi
+            assert bound(turn) == bound(single)
+    finally:
+        _close(page, qapp)
+
+
 def test_unrecorded_circle_drops_its_zero_and_sense_for_only_that_output(qapp, tmp_path):
     from dataclasses import replace
 

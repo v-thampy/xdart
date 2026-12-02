@@ -339,6 +339,9 @@ _SHARED_REFUSALS = frozenset({
     "RSM_GEOMETRY_PROJECT_INVALID", "RSM_GEOMETRY_SYMLINK_REFUSED", "RSM_GEOMETRY_INSTALL_CONFLICT",
     "RSM_GEOMETRY_INSTALL_FAILED", "RSM_ALLOCATOR_PRESSURE_UNAVAILABLE", "XU_PLATFORM_UNVALIDATED",
     "XU_RUNTIME_UNSUPPORTED", "XU_RUNTIME_CONFIG_RESTORE_FAILED",
+    # 1.2.25's: refraction held for every RSM, the calibration's pinned assets changed, a geometry without a surface
+    # normal (RSM_MASK_INVALID stays local: one code for a changed shared mask and one RSM's detector shape)
+    "RSM_GI_REFRACTION_GATED", "RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH", "RSM_GI_SURFACE_NORMAL_UNDEFINED",
 })
 
 

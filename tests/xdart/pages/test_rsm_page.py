@@ -1995,6 +1995,32 @@ def test_a_runtime_refusal_shared_by_every_rsm_stops_at_the_first(qapp, tmp_path
         _close(page, qapp)
 
 
+@pytest.mark.parametrize("code", ["RSM_GI_REFRACTION_GATED", "RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH",
+                                  "RSM_GI_SURFACE_NORMAL_UNDEFINED"])
+def test_a_form_wide_refusal_added_in_1225_stops_the_rsm_queue_at_the_first(qapp, tmp_path, code):
+    """1.2.25's refusals of what every RSM shares (refraction held, the calibration's pinned assets changed, a geometry
+    with no surface normal) stop the queue once, as the other shared refusals do, rather than naming every RSM."""
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
+
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    calls = []
+
+    def refusing(*_args, **_kwargs):
+        calls.append(code)
+        raise RSMToolPreflightRefused(code, "injected")
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        page._owner._preflight_runner = refusing
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert label.full_text().startswith(f"Preview refused (RSM 1 of 3): {code}"), label.full_text()
+        assert calls == [code]
+    finally:
+        _close(page, qapp)
+
+
 def test_a_missing_override_ub_refuses_every_rsm_and_stops_at_the_first(qapp, tmp_path):
     page = _page(qapp)
     try:
