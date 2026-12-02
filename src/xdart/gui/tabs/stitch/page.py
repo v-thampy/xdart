@@ -2897,7 +2897,8 @@ class StitchPage(QtWidgets.QWidget):
         if self._authoring_active():
             self._status("Finish the calibration or mask editor before starting another operation", ready=False)
             return
-        if self._owner.busy or self._planning is not None or self._job_output is not None:
+        if (self._owner.busy or self._planning is not None or self._job_output is not None
+                or self._owner.finalization is not StitchOwnerFinalization.NONE):  # a pending Retry keeps its result
             self._status("Finish the current operation first", ready=False)
             return
         self._commit_typing()
@@ -3073,7 +3074,7 @@ class StitchPage(QtWidgets.QWidget):
         elapsed = time.monotonic() - (self._batch_started or self._started)
         kept, pending, last = tuple(self._job_kept), tuple(self._pending_exports), self._last_committed
         if problems:
-            text = (f"Complete · {self._job_completed} of {total} outputs · {elapsed:.2f} s · "
+            text = (f"Complete · {self._job_completed} of {total} outputs · {elapsed:.2f} s{self._skip_note()} · "
                     + " · ".join(f"{kind}: {'; '.join(f'{n}: {r}' for n, r in items)}" for kind, items in (
                         ("Refused", self._job_refusals), ("Failed", self._job_failures)) if items))
             ready, tooltip = False, "\n".join([f"{self._job_completed} of {total} outputs saved", *problems])
@@ -3088,8 +3089,9 @@ class StitchPage(QtWidgets.QWidget):
         else:
             text, ready, tooltip = last[1] + self._skip_note() + notes, "XYE_EXPORT_FAILED" not in notes, ""
         self._clear_outputs()
-        if pending and last is not None:  # outputs kept after the last saved one: their XYE companions now
-            self.open_result(last[0], completion_message=text, export_paths=pending)
+        if pending:  # outputs kept after the last saved one (or with none saved): their XYE companions now
+            self.open_result(last[0] if last is not None else pending[-1], completion_message=text,
+                             export_paths=pending)
             return
         self._status(text, ready=ready, tooltip=tooltip)
 
@@ -3435,7 +3437,7 @@ class StitchPage(QtWidgets.QWidget):
             return
         request = preflight.requests[0]
         target = str(request.module.output.target)
-        if preflight.form.backend == "xu_hist" and output.index == 0:
+        if preflight.form.backend == "xu_hist" and not self._output_targets:  # the queue's first checked output
             self._refresh_xu_geometry(calibration=request.plan.calibration)
         self._job_ceilings |= {ceiling for request_, members in zip(preflight.requests, preflight.preview_members)
                                for ceiling in native_ceilings(request_, members)}

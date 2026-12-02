@@ -447,7 +447,8 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
             getattr(request.plan, "_dark_receipt", None), getattr(request.plan, "_flat_receipt", None))
             if item not in warnings)
     noted = [(family, roles) for family, roles in unrecorded_by_output if roles]
-    if noted and len({roles for _family, roles in unrecorded_by_output}) == 1:  # every output alike: said once
+    alone = planned_output is not None and planned_output.total > 1  # one of a Run's outputs: named
+    if noted and not alone and len({roles for _family, roles in unrecorded_by_output}) == 1:  # all alike: said once
         warnings.insert(grazing_note, f"Grazing: no selected scan records {', '.join(noted[0][1])}; read as 0")
     elif noted:
         warnings[grazing_note:grazing_note] = [f"Grazing: no scan of {family} records {', '.join(roles)}; read as 0"

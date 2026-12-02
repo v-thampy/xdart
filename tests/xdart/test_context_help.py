@@ -369,8 +369,8 @@ def test_real_stitch_busy_to_idle_keeps_advanced_help_available(tmp_path, qapp):
         group = next(c for c in page.advanced.findChildren(SubsectionCard)
                      if c.property("helpTopic") == "corrections.existing")
         assert group.body.isEnabled() and group.help_button.isEnabled()
-        page.begin_preview()
-        assert page._owner.busy and not group.body.isEnabled() and group.help_button.isEnabled()
+        page.begin_preview()  # its outputs planned, then each checked at its turn (SKIP-REFUSED-SCANS-1224)
+        assert page.active() and not group.body.isEnabled() and group.help_button.isEnabled()
         group.help_button.click(); assert owner_for(page.advanced).window.topic_id == "corrections.existing"
         _wait(page, qapp)
         assert not page._owner.busy and group.body.isEnabled() and group.help_button.isEnabled()

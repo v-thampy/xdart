@@ -2529,8 +2529,8 @@ class RSMPage(QtWidgets.QWidget):
         if self._closing or self._owner.busy or self._resolving is not None or self._grouping_question is not None:
             self._notice("RSM is busy · try again once it is done")
             return
-        try:  # a queued Run checks its outputs as the scans are found; a Preview grids nothing, and each RSM's
-            # own preflight checks its output (G11 self-review: no second header read per output)
+        try:  # a queued Run remembers the Save Path its search began with (a moved one asks for another Run); each
+            # RSM's own preflight checks its output at its turn, and no output is read ahead (SKIP-REFUSED-SCANS-1224)
             request = self._resolution_request(outputs=action == "run")
         except (TypeError, ValueError) as error:
             self._notice(f"Invalid RSM request: {error}")

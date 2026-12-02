@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import re
 from pathlib import Path
+import threading
 import time
 
 import numpy as np
@@ -1077,6 +1078,76 @@ def test_a_stitch_preview_lists_a_refused_output_and_goes_on(qapp, tmp_path):
         assert f"\n3. {third.name} · 2 frames" in text, text
         assert page._output_targets == (str(first), str(third))
         assert not first.exists() and not third.exists() and second.read_bytes() == b"an operator's own file"
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def _pump_until(qapp, done, timeout=60):
+    until = time.monotonic() + timeout
+    while not done() and time.monotonic() < until:
+        qapp.processEvents()
+        time.sleep(.005)
+    assert done()
+
+
+def test_stop_while_an_outputs_check_is_held_stitches_nothing_after_it(qapp, tmp_path, monkeypatch):
+    """Stop while output 2 is checked: its check finishes (the owner cannot cancel a finite check), nothing is stitched
+    after it, and the status says what the queue had done."""
+    from xrd_tools.analysis import stitch_native_values
+    read, held, release = stitch_native_values.run_metadata_table, threading.Event(), threading.Event()
+
+    def table(plan, **kwargs):
+        if plan.source.options.get("scan") == "2.1":
+            held.set()
+            release.wait(10)
+        return read(plan, **kwargs)
+    monkeypatch.setattr(stitch_native_values, "run_metadata_table", table)
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        page.begin_run()
+        _pump_until(qapp, held.is_set)
+        page.stop()
+        assert not page.run_bar.stopButton.isEnabled()
+        release.set()
+        _wait(page, qapp, timeout=90)
+        assert page.run_bar.readinessLabel.full_text() == "Stopped before stitching · 1 of 3 outputs saved"
+        assert first.is_file() and not second.exists() and not third.exists()
+        assert not page._queued_jobs and page._job_output is None
+    finally:
+        release.set()
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
+def test_stop_while_an_output_runs_cancels_it_and_starts_no_other(qapp, tmp_path, monkeypatch):
+    """Stop while output 1 runs: its run is cancelled, and outputs 2 and 3 never start."""
+    from xrd_tools.analysis.module_transaction import ModuleTerminalResult
+    from xrd_tools.analysis.stitch_operation import StitchOperationResult
+    started = []
+
+    def run(self, *, cancel_token=None, **kwargs):
+        started.append(Path(self.request.module.output.target).name)
+        deadline = time.monotonic() + 10
+        while not cancel_token.is_set():
+            if time.monotonic() > deadline:
+                raise AssertionError("Stop never reached the operation")
+            time.sleep(.005)
+        return StitchOperationResult(self.request, ModuleTerminalResult(
+            self.request.module, ModuleDisposition.CANCELLED, "CANCELLED"))
+    monkeypatch.setattr(StitchOperationExecution, "run", run)
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        page.begin_run()
+        _pump_until(qapp, lambda: bool(started))
+        page.stop()
+        _wait(page, qapp, timeout=60)
+        for _ in range(20):  # nothing further starts
+            qapp.processEvents()
+            time.sleep(.01)
+        assert started == [first.name] and not page._queued_jobs and page._job_output is None
+        assert page.run_bar.readinessLabel.full_text().startswith("cancelled"), page.run_bar.readinessLabel.full_text()
+        assert not first.exists() and not second.exists() and not third.exists()
     finally:
         _dispose(page, qapp)
         qapp.processEvents()
