@@ -82,8 +82,10 @@
 - **One-time RSM regrid:** the first Append after upgrading rebuilds a
   map made with a paired calibration (a pyFAI JSON and its verified
   `.xu.json` partner). Maps made with standalone xrayutilities files can
-  also be rebuilt. That Append rewrites the file. Later Appends skip
+  also be rebuilt once. That Append rewrites the file. Later Appends skip
   unchanged maps as before. Built-in geometry keeps its existing behavior.
+  On a real 61-frame scan tested with GI and polarization off, the
+  rebuilt map's axes and intensity matched the old map's exactly.
 - **RSM polarization with sample-circle zero offsets:** with polarization
   on, nonzero sample-circle zero offsets can affect RSM intensity
   weights. This is unchanged from earlier versions and is left for a
