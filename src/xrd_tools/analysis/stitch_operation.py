@@ -1757,12 +1757,7 @@ def _gi_field(plan):
 
 
 
-#: The xrayutilities camera a calibration pair saved before Stitch's camera frame records (its frozen frame,
-#: ``XuPowderQFrameLease.chi``); a pair saved since records ``STITCH_CAMERA`` ('x+', 'z-').
-_PRE_FRAME_XU_CAMERA = ("x-", "z+")
-
-
-def _refuse_pre_frame_gi_calibration(plan) -> None:
+def _refuse_pre_frame_gi_calibration(plan, project_root) -> None:
     """GI-NATIVE-PRE-FRAME-CALIBRATION (his ruling 2026-11-29, "Guard corrected runs"): a corrected native GI Stitch
     refuses a pyFAI calibration whose xrayutilities half saved beside it (``<name>.xu.json``) records the frame of a
     pair fitted before Stitch's camera frame. That calibration's lab is turned 180 degrees about the beam from the one
@@ -1773,14 +1768,19 @@ def _refuse_pre_frame_gi_calibration(plan) -> None:
     if plan.geometry.request.kind is not StitchGeometryKind.PYFAI_GONIOMETER_JSON:
         return
     calibration = Path(plan.geometry.resolved_path)
-    partner = calibration.with_suffix(".xu.json")
-    try:
-        if not partner.is_file() or partner.stat().st_size > _MAX_GEOMETRY_BYTES:
-            return
-        camera = tuple(json.loads(partner.read_text(encoding="utf-8"))["xrayutilities"]["camera"])
-    except (OSError, ValueError, TypeError, KeyError):
+    from xrd_tools.integrate.calibration_setup import read_calibration_setup
+    from xrd_tools.integrate.stitch_calibration import xu_partner_path
+
+    if not xu_partner_path(calibration).is_file():
         return
-    if camera == _PRE_FRAME_XU_CAMERA:
+    try:
+        setup = read_calibration_setup(calibration, project_root)
+    except (OSError, ValueError, TypeError) as error:
+        raise StitchOperationRefused("GI_CALIBRATION_SETUP_INVALID", str(error)) from error
+    if setup.primary_sha256 != plan.geometry.sha256:
+        raise StitchOperationRefused("GEOMETRY_REVISION_CHANGED", "geometry changed during GI setup validation")
+    if setup.preframe:
+        partner = setup.partner_path
         raise StitchOperationRefused(
             "GI_CALIBRATION_PRE_FRAME",
             f"the calibration {calibration.name} was fitted before Stitch's camera frame (its xrayutilities half "
@@ -2635,7 +2635,7 @@ def prepare_stitch_operation(
     manifest = _capture_input_manifest(source, table, project_root, required)
     if type(plan) is StitchOperationPlan:
         _revalidate_geometry(plan.geometry)
-        _refuse_pre_frame_gi_calibration(plan)
+        _refuse_pre_frame_gi_calibration(plan, project_root)
         if plan.monitor_selector is not None:
             monitor_key = (
                 plan.monitor_selector.name,
@@ -3028,6 +3028,10 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
     backend = saved["backend"]
     corrections = saved.get("corrections", {})
     common = {name: saved[name] for name in ("mode", "npt_1d", "unit", "max_frame_bytes")}
+    energy = saved.get("energy_selection") or {}
+    # Replay the acquisition energy; the geometry owner applies the fitted offset to the mapping wavelength.
+    metadata_energy_eV = energy["source_energy_eV"] if energy.get("source") == "metadata" else None
+    common["metadata_energy_eV"] = metadata_energy_eV
     for name in ("radial_range", "azimuth_range_1d"):
         common[name] = None if saved.get(name) is None else tuple(saved[name])
     map_values = saved["map"] if backend == "xu_hist" else saved
@@ -3064,7 +3068,13 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         plan = StitchOperationPlan(receipt, **common, method=saved["method"], sample_position=saved["sample_position"],
             use_detector_mask=saved["use_detector_mask"], correct_solid_angle=corrections["solid_angle"],
             error_model=corrections["error_model"])
-        if _effective_poni_calibration(receipt, receipt.content) != geometry.get("effective_calibration"):
+        diffractometer, _ = _runtime_geometry(receipt, receipt.content, metadata_energy_eV=metadata_energy_eV)
+        effective_calibration = None
+        if receipt.request.kind is StitchGeometryKind.PONI:
+            from xrd_tools.integrate.calibration import detector_calibration_projection
+
+            effective_calibration = detector_calibration_projection(diffractometer.calibration)
+        if effective_calibration != geometry.get("effective_calibration"):
             raise ValueError("Frozen effective calibration changed since stitching")
     elif backend == "xu_hist":
         asset = provenance["asset"]
@@ -3073,7 +3083,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         if receipt.raw_sha256 != asset["raw_sha256"]:
             raise ValueError("Frozen calibration changed since stitching")
         with xu_runtime_session() as session:
-            effective = resolve_xu_stitch_effective_geometry(receipt, session).projection
+            effective = resolve_xu_stitch_effective_geometry(
+                receipt, session, metadata_energy_eV=metadata_energy_eV).projection
         if effective.fingerprint != saved["effective_geometry_fingerprint"]:
             raise ValueError("Frozen effective geometry changed since stitching")
         plan = XuStitchOperationPlan(receipt, effective, **common, allow_extrapolation=saved.get("allow_extrapolation", False))
@@ -3111,8 +3122,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         frame.point_statistics_loader = statistics
     source = MemoryFrameSource([frame])
     if backend == "multigeometry":
-        diff, _orientation = _runtime_geometry(receipt, receipt.content)
-        result = run_stitch(_runtime_plan(plan, diff, saturation), source, frame_indices=(0,),
+        result = run_stitch(_runtime_plan(plan, diffractometer, saturation), source, frame_indices=(0,),
                             cancel_token=cancel_token, collect_frame_records=False)
         one, two = (result.payload, None) if plan.mode == "1d" else (result.profile[0], result.payload)
     else:
@@ -3124,7 +3134,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
             flat=native_detector_image(plan, plan._flat_receipt), flat_min_fraction=plan.flat_min_fraction,
             cancel_token=cancel_token, gi=plan.gi, map_grid=None if plan.mode == "1d" else _xu_map_grid(plan),
             map_unit=plan.map_unit, map_radial_range=plan.map_radial_range, azimuth_range_1d=plan.azimuth_range_1d,
-            allow_extrapolation=plan.allow_extrapolation)
+            allow_extrapolation=plan.allow_extrapolation, metadata_energy_eV=metadata_energy_eV)
         one, two = result.payload, None if result.map is None else result.map[0]
     cancelled()
     _revalidate_geometry(receipt) if backend == "multigeometry" else revalidate_xu_stitch_calibration(receipt)

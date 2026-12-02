@@ -175,8 +175,20 @@ def _resolve_streaming_ranges(
     def scout(index, integrator):
         if check_cancelled is not None:  # a frame read ahead does not start after a Stop (the running ones finish)
             check_cancelled()
+        left_out = None if excluded is None else excluded(index, integrator)
+        # Refracted no-split passes apply any authored orthogonal window to the same pixel centres.
+        if radial_values is not None and azimuth_values is not None:
+            if radial_range is None and azimuth_range is not None:
+                values, bounds = azimuth_values(index, integrator), azimuth_range
+            elif azimuth_range is None and radial_range is not None:
+                values, bounds = radial_values(index, integrator), radial_range
+            else:
+                values = None
+            if values is not None:
+                outside = ~((values >= bounds[0]) & (values <= bounds[1]))
+                left_out = outside if left_out is None else np.logical_or(left_out, outside)
         return _scout_extents(integrator, radial_unit, radial_range is None, azimuth_range is None,
-                              None if excluded is None else excluded(index, integrator),
+                              left_out,
                               None if radial_values is None or radial_range is not None
                               else radial_values(index, integrator),
                               None if azimuth_values is None or azimuth_range is not None
@@ -340,10 +352,11 @@ def _refracted_chi_unit(refraction, incidence_rad, tilt_rad, orientation):
 
 
 def _refracted_map(integrator, image, angles, gi, refraction, npt_rad, npt_azim, radial_range, azimuth_range, *,
-                   mask, correct_solid_angle, polarization_factor, dark, flat, monitor, unit):
+                   mask, correct_solid_angle, polarization_factor, dark, flat, monitor, unit,
+                   exact_radial_bounds=True, exact_chi_bounds=True):
     """One frame's refracted q-chi map (T3): a no-split fiber pass on Int's refracted |q|' by the refracted detector
     chi, with the frame's corrected inputs; normalization in MultiGeometry's units, as the profile's."""
-    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator, exact_window_mask
     incidence, tilt = angles
     fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
                                    sample_orientation=gi.sample_orientation)
@@ -351,6 +364,9 @@ def _refracted_map(integrator, image, angles, gi, refraction, npt_rad, npt_azim,
     q_total = _posed_refracted(refraction, angle, tilt_rad, orientation).q_total
     chi = _refracted_chi_unit(refraction, angle, tilt_rad, orientation)
     fiber.reset_integrator(**q_total.get_config_shared())
+    windows = ((q_total, radial_range if exact_radial_bounds else None),
+               (chi, azimuth_range if exact_chi_bounds else None))
+    mask = exact_window_mask(fiber, image.shape, windows, angle, tilt_rad, orientation, mask)
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
     result = fiber.integrate2d_fiber(
         image, npt_ip=npt_rad, unit_ip=q_total, ip_range=radial_range, npt_oop=npt_azim, unit_oop=chi,
@@ -372,12 +388,12 @@ def _posed_refracted(refraction, incidence_rad, tilt_rad, orientation):
 
 
 def _refracted_profile(integrator, image, angles, gi, refraction, npt, radial_range, *, mask, correct_solid_angle,
-                       polarization_factor, dark, flat, monitor, unit, chi_window=None):
+                       polarization_factor, dark, flat, monitor, unit, chi_window=None, exact_radial_bounds=True):
     """One frame's refracted I(q) (T3): a thin no-split fiber pass on Int's refracted |q|' (``npt`` bins over
     ``radial_range``) over every chi_GI' (one bin), or with ``chi_window`` (degrees) over that window of the refracted
     detector chi, with the frame's corrected inputs; its normalization in the measured MultiGeometry I(q)'s units
     (times pixel area / distance squared), as ``_gi_frame_sums``' cuts."""
-    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator
+    from xrd_tools.integrate.gid import _effective_gi_params, _fiber_from_integrator, exact_window_mask
     incidence, tilt = angles
     fiber = _fiber_from_integrator(integrator, incident_angle=incidence, tilt_angle=tilt,
                                    sample_orientation=gi.sample_orientation)
@@ -385,6 +401,8 @@ def _refracted_profile(integrator, image, angles, gi, refraction, npt, radial_ra
     units = _posed_refracted(refraction, angle, tilt_rad, orientation)
     chi = (units.chi_gi if chi_window is None else _refracted_chi_unit(refraction, angle, tilt_rad, orientation))
     fiber.reset_integrator(**units.q_total.get_config_shared())
+    windows = ((units.q_total, radial_range if exact_radial_bounds else None), (chi, chi_window))
+    mask = exact_window_mask(fiber, image.shape, windows, angle, tilt_rad, orientation, mask)
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2 if correct_solid_angle else 1.0
     result = fiber.integrate2d_fiber(
         image, npt_ip=npt, unit_ip=units.q_total, ip_range=radial_range, npt_oop=1, unit_oop=chi,
@@ -598,6 +616,8 @@ def _streaming_multigeometry(
         raise ValueError("angular coverage belongs to the saved Stitch")
     # A profile uses the map's radial range when both represent the same axis.
     shared = profile_unit is None or (profile_unit, profile_radial_range) == (unit, radial_range)
+    if refracting and radial_range is None and profile_azimuth_range != azimuth_range:
+        shared = False  # two different windows may admit different q extrema
     profile_unit = unit if profile_unit is None else profile_unit
     profile_radial = profile_azimuth = None
     if preview is not None and preview.bounds is not None:
@@ -617,7 +637,7 @@ def _streaming_multigeometry(
         if profile_npt is not None:
             profile_radial = fixed_radial if shared else profile_radial_range
             profile_azimuth = (profile_azimuth_range if profile_azimuth_range is not None
-                               else fixed_azimuth if azimuth_range is None else None)
+                               else fixed_azimuth if azimuth_range is None and (not refracting or shared) else None)
             if profile_radial is None or profile_azimuth is None:
                 profile_radial, profile_azimuth = _resolve_streaming_ranges(
                     integrator_factory, image_count, unit=profile_unit, radial_range=profile_radial,
@@ -739,11 +759,14 @@ def _streaming_multigeometry(
                     if mode == "1d":  # every chi, or the authored window of the refracted detector chi
                         result = _refracted_profile(
                             integrator, image, gi_angles[index], gi, refraction, npt_rad, fixed_radial, unit=unit,
-                            chi_window=None if azimuth_range is None else fixed_azimuth, **passes)
+                            chi_window=None if azimuth_range is None else fixed_azimuth,
+                            exact_radial_bounds=radial_range is not None, **passes)
                         current_shape = (npt_rad,)
                     else:  # the map on |q|' by the refracted detector chi
                         result = _refracted_map(integrator, image, gi_angles[index], gi, refraction, npt_rad,
-                                                npt_azim, fixed_radial, fixed_azimuth, unit=unit, **passes)
+                                                npt_azim, fixed_radial, fixed_azimuth, unit=unit,
+                                                exact_radial_bounds=radial_range is not None,
+                                                exact_chi_bounds=azimuth_range is not None, **passes)
                         current_shape = (npt_azim, npt_rad)
             elif mode == "1d":
                 result = multigeometry.integrate1d(
@@ -780,7 +803,8 @@ def _streaming_multigeometry(
                 with numexpr_lock:
                     profile = _refracted_profile(
                         integrator, image, gi_angles[index], gi, refraction, profile_npt, profile_radial,
-                        unit=profile_unit, chi_window=profile_azimuth_range, **passes)
+                        unit=profile_unit, chi_window=profile_azimuth_range,
+                        exact_radial_bounds=(radial_range if shared else profile_radial_range) is not None, **passes)
             elif profile_npt is not None:
                 profile = MultiGeometry(
                     [integrator], unit=profile_unit, radial_range=profile_radial, azimuth_range=profile_azimuth,

@@ -794,6 +794,55 @@ def test_t5_xu_corrected_auto_bounds_span_the_admitted_pixels_of_every_frame(tmp
     assert edges(plain)[0] < edges(corrected)[0] or edges(plain)[1] > edges(corrected)[1]
 
 
+@pytest.mark.parametrize("authored", ["chi", "radial"])
+def test_t5_xu_refracted_auto_axes_follow_the_authored_orthogonal_window(tmp_path, authored):
+    import numpy as np
+
+    from tests.core.test_stacked_arm_extension import ANGLES
+    from tests.core.test_xu_extended_arm import _record
+    from xrd_tools.integrate.xu_transfer import transfer_arm_to_xu as transfer
+
+    transferred = transfer(_record(), validation_angles=ANGLES)
+    spec = _refraction_spec()
+    captured = {}
+    _xu_two_frames(tmp_path / "reference", transferred, spec, captured, azimuth_range_1d=(-180.0, 180.0))
+    q, chi = (np.concatenate([frame[key][frame["valid"]] for frame in captured["arrays"]])
+              for key in ("q", "chi"))
+
+    def extent(values):
+        return float(values.min()), float(values.max())
+
+    def edges(centres):
+        step = (centres[-1] - centres[0]) / (len(centres) - 1)
+        return centres[0] - step / 2, centres[-1] + step / 2
+
+    if authored == "chi":
+        profile_window = tuple(float(v) for v in np.quantile(chi, [0.05, 0.25]))
+        map_window = tuple(float(v) for v in np.quantile(chi, [0.75, 0.95]))
+        profile_q = extent(q[(chi >= profile_window[0]) & (chi <= profile_window[1])])
+        map_q = extent(q[(chi >= map_window[0]) & (chi <= map_window[1])])
+        assert profile_q != map_q and profile_q != extent(q) and map_q != extent(q)
+        options = dict(radial_range=None, azimuth_range_1d=profile_window, map_grid=(24, 16, map_window))
+        result, _ = _xu_two_frames(tmp_path / "separate-chi", transferred, spec, {}, **options)
+        np.testing.assert_allclose(edges(result.payload.radial), profile_q, atol=1e-12)
+        np.testing.assert_allclose(edges(result.map[0].radial), map_q, atol=1e-12)
+
+        baseline = {}
+        plain, _ = _xu_two_frames(tmp_path / "plain", transferred, None, baseline, **options)
+        plain_q = extent(np.concatenate([frame["q"].ravel() for frame in baseline["arrays"]]))
+        np.testing.assert_allclose(edges(plain.payload.radial), plain_q, atol=1e-12)
+        np.testing.assert_allclose(edges(plain.map[0].radial), plain_q, atol=1e-12)
+    else:
+        radial_window = tuple(float(v) for v in np.quantile(q, [0.35, 0.65]))
+        map_chi = extent(chi[(q >= radial_window[0]) & (q <= radial_window[1])])
+        assert map_chi != extent(chi)
+        result, _ = _xu_two_frames(tmp_path / "radial-window", transferred, spec, {}, radial_range=None,
+                                   map_grid=(24, 16, None), map_unit="q_A^-1", map_radial_range=radial_window)
+        np.testing.assert_allclose(edges(result.map[0].azimuthal), map_chi, atol=1e-12)
+        np.testing.assert_allclose(edges(result.map[0].radial), radial_window, atol=1e-12)
+        np.testing.assert_allclose(edges(result.payload.radial), extent(q), atol=1e-12)
+
+
 def test_t1_native_optics_take_the_frozen_acquisition_energy_not_the_projection_wavelength(monkeypatch):
     """F (T1's optics energy): a native operation's frozen acquisition energy reaches the corrected producer as its
     optics energy (``StitchPlan.optics_energy_eV``, from ``metadata_energy_eV``), so typed optics bind there and not
@@ -935,9 +984,11 @@ def test_t3_native_refracted_coordinates_are_the_shared_mapping_at_matched_rays_
     stock = {name: get_unit_fiber(name, incident_angle=angle, tilt_angle=tilt_rad, sample_orientation=orientation)
              for name in ("qtot_A^-1", "chigi_deg")}
     fiber.reset_integrator(**stock["qtot_A^-1"].get_config_shared())
+    stock_q = fiber.array_from_unit(shape, "center", stock["qtot_A^-1"], scale=True)
+    plain_mask = mask | (stock_q < 0.2) | (stock_q > 3.0)
     plain = fiber.integrate2d_fiber(
         image, npt_ip=40, unit_ip=stock["qtot_A^-1"], ip_range=(0.2, 3.0), npt_oop=1, unit_oop=stock["chigi_deg"],
-        oop_range=(-180.0, 180.0), correctSolidAngle=True, mask=mask, polarization_factor=0.99,
+        oop_range=(-180.0, 180.0), correctSolidAngle=True, mask=plain_mask, polarization_factor=0.99,
         method=("no", "histogram", "cython"), normalization_factor=1.0, incident_angle=angle, tilt_angle=tilt_rad,
         sample_orientation=orientation)
     scale = fiber.pixel1 * fiber.pixel2 / fiber.dist ** 2
@@ -1440,6 +1491,103 @@ def _oracle_chi_prime(spec, integrator, eta):
     return up, np.degrees(np.arctan2(k0 * y / r + shift * n[1], k0 * x / r + shift * n[0]))
 
 
+@pytest.mark.parametrize("output", ("1d", "map", "profile"))
+def test_t3_native_refracted_chi_windows_exclude_pixels_below_the_first_bin_edge(output):
+    import numpy as np
+
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+
+    spec = _refraction_spec()
+    series = _arm_series((1.0,), (0.5,))
+    integrator = next(iter(series))
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    up, chi = _oracle_chi_prime(spec, integrator, 0.3)
+    detector = integrator.detector.mask
+    valid = up if detector is None else up & ~detector.astype(bool)
+    low, high = np.quantile(chi[valid], [0.35, 0.65])
+    window = (float(low), float(high))
+    inside = valid & (chi >= low) & (chi <= high)
+    # The no-split engine can truncate a negative fractional bin index to zero.
+    assert np.any(valid & (chi < low) & (chi > low - (high - low) / 4))
+    image = np.random.default_rng(163).integers(1, 100, size=chi.shape)
+    companion = {} if output == "1d" else {
+        "profile_npt": 16, "gi_map_npt": (16, 4), "profile_radial_range": (0.0, 10.0),
+        "profile_azimuth_range": window if output == "profile" else None,
+    }
+    primary, _, profile = _streaming_multigeometry(
+        [image], 1, series.__iter__, mode="1d" if output == "1d" else "2d", npt_rad=16, npt_azim=4,
+        unit="q_A^-1", method="full", radial_range=(0.0, 10.0),
+        azimuth_range=window if output != "profile" else None, mask=None, normalization=None,
+        correct_solid_angle=False, error_model=None, polarization_factor=None,
+        gi=gi, gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal], **companion)
+    result = profile if output == "profile" else primary
+    assert np.sum(result.count) == np.count_nonzero(inside)
+    assert np.sum(result.sum_signal) == np.sum(image[inside])
+
+
+def test_t5_native_refracted_auto_q_follows_each_product_s_chi_window():
+    import numpy as np
+
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+
+    spec = _refraction_spec()
+    series = _arm_series((1.0,), (0.5,))
+    integrator = next(iter(series))
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    up, chi = _oracle_chi_prime(spec, integrator, 0.3)
+    _, _, q_prime, _ = _oracle_refracted(spec, integrator, 0.3)
+    detector = integrator.detector.mask
+    valid = up if detector is None else up & ~detector.astype(bool)
+    low, high = (float(value) for value in np.quantile(chi[valid], [0.35, 0.65]))
+    windowed = q_prime[valid & (chi >= low) & (chi <= high)]
+    full = q_prime[valid]
+    assert windowed.min() > full.min() or windowed.max() < full.max()
+
+    result, _, profile = _streaming_multigeometry(
+        [np.ones(chi.shape)], 1, series.__iter__, mode="2d", npt_rad=16, npt_azim=4,
+        unit="q_A^-1", method="full", radial_range=None, azimuth_range=(low, high), mask=None,
+        normalization=None, correct_solid_angle=False, error_model=None, polarization_factor=None,
+        gi=gi, gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal], profile_npt=16, gi_map_npt=(16, 4))
+    for radial, admitted in ((result.radial, windowed), (profile.radial, full)):
+        half_bin = (radial[-1] - radial[0]) / (2 * (radial.size - 1))
+        np.testing.assert_allclose((radial[0] - half_bin, radial[-1] + half_bin),
+                                   (admitted.min(), admitted.max()), rtol=1e-6)
+
+
+def test_t5_native_refracted_auto_chi_follows_the_maps_q_window():
+    import numpy as np
+
+    from xrd_tools.integrate.multi import _streaming_multigeometry
+
+    spec = _refraction_spec()
+    series = _arm_series((1.0,), (0.5,))
+    integrator = next(iter(series))
+    normal = _circle_normal(0.0, 0.3, 90.6, 0.0)
+    gi = _refracting_gi(spec, oop_range=(0.0, 4.0))
+    up, chi = _oracle_chi_prime(spec, integrator, 0.3)
+    _, _, q_prime, _ = _oracle_refracted(spec, integrator, 0.3)
+    detector = integrator.detector.mask
+    valid = up if detector is None else up & ~detector.astype(bool)
+    low, high = (float(value) for value in np.quantile(q_prime[valid], [0.35, 0.65]))
+    inside = valid & (q_prime >= low) & (q_prime <= high)
+    windowed = chi[inside]
+    assert windowed.min() > chi[valid].min() or windowed.max() < chi[valid].max()
+
+    result, _, _ = _streaming_multigeometry(
+        [np.ones(chi.shape)], 1, series.__iter__, mode="2d", npt_rad=16, npt_azim=4,
+        unit="q_A^-1", method="full", radial_range=(low, high), azimuth_range=None, mask=None,
+        normalization=None, correct_solid_angle=False, error_model=None, polarization_factor=None,
+        gi=gi, gi_angles=[gi.pyfai_angles(normal)], gi_normals=[normal], profile_npt=16,
+        profile_unit="q_A^-1", gi_map_npt=(16, 4))
+    azimuth = result.azimuthal
+    half_bin = (azimuth[-1] - azimuth[0]) / (2 * (azimuth.size - 1))
+    np.testing.assert_allclose((azimuth[0] - half_bin, azimuth[-1] + half_bin),
+                               (windowed.min(), windowed.max()), rtol=1e-6)
+    assert np.sum(result.count) == np.count_nonzero(inside)
+
+
 def test_t3_the_native_refracted_map_profile_and_chi_window_sum_their_fiber_passes_on_admitted_bounds():
     """F (T3, T5): a refracting native Stitch 2D's q-chi map and the I(q) beside it sum, bin for bin, the per-frame
     fiber passes on |q|' by the refracted detector chi (explicit bounds, 1e-12); with Auto bounds the map spans the
@@ -1535,6 +1683,49 @@ def test_t3_a_refracted_native_gi_stitch_2d_records_its_refracted_map_profile_an
         assert (applied[name]["producer"], applied[name]["sigma"], applied[name]["support"]) == (
             "fiber", "unavailable", "refracted_projection")
     assert recorded["holds"] == ["2d-orientation-parity"]
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_t1_stitch_contributor_replays_the_saved_acquisition_energy(tmp_path, backend):
+    import re
+    from dataclasses import replace
+
+    import numpy as np
+    from tests.xdart.tools.test_stitch_native_gi import _SAMPLE, _gi_form
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.stitch_operation import read_stitch_contributor_view, run_stitch_operation
+    from xrd_tools.analysis.stitch_values import StitchFrameSelector, prepare_stitch_tool
+    from xrd_tools.integrate.stitch_gi import StitchGI
+
+    native = backend == "multigeometry"
+    energy = 13000.0 if native else 17010.0
+    gi = StitchGI(("q_ip", "q_oop"), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE,
+                  sample_orientation=3 if native else 2, corrections=_refraction_spec().bound(energy))
+    form = replace(_gi_form(tmp_path, backend, gi), mode="2d", npt_1d=20, npt_rad_2d=24, npt_azim_2d=16,
+                   frame_selector=StitchFrameSelector(0, 0))
+    spec = Path(form.spec_path)
+    text = spec.read_text()
+    if native:
+        text = text.replace("#O0 del  nu", "#O0 del  nu  energy")
+        text = re.sub(r"^(#P0 \S+ \S+) 0\.3 0 90 -1\.7$", rf"\g<1> {energy} -0.3 0 -90 -1.7", text, flags=re.M)
+        text = text.replace("#N 2", "#N 3").replace("#L del  nu", "#L del  nu  energy")
+        text = re.sub(r"^(1[45] -10)$", rf"\g<1> {energy}", text, flags=re.M)
+    else:
+        text = text.replace("17000.018", str(energy))
+    spec.write_text(text, encoding="utf-8", newline="\n")
+
+    request = prepare_stitch_tool(form).request
+    assert request.plan.metadata_energy_eV == energy
+    result = run_stitch_operation(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    (row,) = result.payload.contributing_frames
+    scan = row["key"].split("/")[0][5:]
+    view = read_stitch_contributor_view(result.payload, 0, scan=scan)
+    np.testing.assert_allclose(view.axis_1d.values, result.payload.profile.axes[0][1], rtol=1e-7)
+    np.testing.assert_allclose(view.axis_2d_x.values, result.payload.axis("q"), rtol=1e-7)
+    np.testing.assert_allclose(view.intensity_1d, result.payload.profile.intensity, rtol=1e-7, equal_nan=True)
+    np.testing.assert_allclose(view.intensity_2d, result.payload.intensity.T, rtol=1e-7, equal_nan=True)
+    assert view.extra["wavelength_m"] == pytest.approx(request.provenance["wavelength_A"] * 1e-10, rel=1e-12, abs=0)
 
 
 def test_t3_xu_moves_its_lease_s_q_by_the_shared_kernel_and_zero_optics_are_bit_exact(tmp_path):
@@ -1788,8 +1979,9 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
     """F (T3, T5; XU 2-D): a refracting XU Stitch 2D takes each pixel's chi from its moved lease, for the map and for
     I(q)'s chi window: pyFAI's chi of the shared kernel's moved q in the asset's frame (computed here from the moved q,
     1e-12), not the measured q's; the map's automatic chi range spans the moved chi of the admitted pixels of both
-    frames (the geometric mask and each frame's horizon out, the horizon from the measured q and an independently
-    built circle normal); and I(q)'s windowed coverage counts the valid pixels whose moved chi lies in the window."""
+    frames inside its authored radial window (the geometric mask and each frame's horizon out, the horizon from the
+    measured q and an independently built circle normal). I(q)'s windowed coverage counts the valid pixels whose
+    moved chi lies in the window."""
     import numpy as np
     from tests.core.test_stacked_arm_extension import ANGLES
     from tests.core.test_xu_extended_arm import SHAPE, _receipt, _record
@@ -1817,9 +2009,10 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
         runs[name] = (result, captured)
     admitted_chi, windowed, measured_windowed = [], 0, 0
     _result, captured = runs["map"]
-    moved = [q for q in captured["q"] if q[0].shape == SHAPE]
     arrays = [a for a in captured["arrays"] if a["chi"] is not None and a["chi"].shape == SHAPE]
+    moved = [q for q in captured["q"] if q[0].shape == SHAPE][-2:]  # histogram leases come after the scout
     assert len(moved) == len(arrays) == 2
+    radial_window = (0.1, 3.0)  # the figure's map inherits the profile's authored range
     for frame in range(2):
         q, mine = moved[frame], arrays[frame]
         expected = np.degrees(np.arctan2(q[0], -q[2]))
@@ -1834,7 +2027,7 @@ def test_t3_t5_a_refracting_xu_stitch_2d_maps_and_windows_on_the_moved_chi(tmp_p
         up = (m[0] * normal[0] + m[1] * normal[1] + m[2] * normal[2]) / k0 + normal[1] > 0
         admitted = up & ~geometric & finite
         assert 0 < int(admitted.sum()) < admitted.size  # the frame straddles its horizon
-        admitted_chi.append(expected[admitted])
+        admitted_chi.append(expected[admitted & (mine["q"] >= radial_window[0]) & (mine["q"] <= radial_window[1])])
     chi_map = np.asarray(runs["map"][0].map[0].azimuthal, dtype=float)
     step = (chi_map[-1] - chi_map[0]) / (len(chi_map) - 1)
     span = np.concatenate(admitted_chi)
@@ -1940,6 +2133,7 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     pyFAI calibration has its xrayutilities half beside it in the frozen pre-frame frame (the canonical asset's camera
     x-, z+) refuses at preparation by name, naming the camera to calibrate with; with today's camera beside it, or no
     xrayutilities half, it prepares; an uncorrected GI Stitch beside the old half prepares (released behaviour)."""
+    import hashlib
     import json
     from dataclasses import replace
 
@@ -1957,7 +2151,13 @@ def test_a_corrected_native_gi_stitch_refuses_a_pre_frame_calibration_pair_by_na
     old = canonical_surface_resource_bytes()
     assert json.loads(old)["xrayutilities"]["camera"] == ["x-", "z+"]
     refused = form(tmp_path / "old", spec)
-    Path(refused.geometry_path).with_suffix(".xu.json").write_bytes(old)
+    calibration = Path(refused.geometry_path)
+    partner = calibration.with_suffix(".xu.json")
+    partner.write_bytes(old)
+    partner.with_suffix(".json.provenance.json").write_text(json.dumps({
+        "pyfai_calibration": {"sha256": hashlib.sha256(calibration.read_bytes()).hexdigest()},
+        "xu_calibration": {"sha256": hashlib.sha256(old).hexdigest()},
+    }))
     with pytest.raises(StitchToolPreflightRefused, match="GI_CALIBRATION_PRE_FRAME") as caught:
         prepare_stitch_tool(refused)
     assert "x−, z+" in str(caught.value) and "geometry.xu.json" in str(caught.value)
@@ -2000,6 +2200,7 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     """Stage A x GI (the merge of v1.2.22, before event 4): a pyFAI calibration carrying stage A's ``xdart_setup``
     block, as a save from the calibration window writes it, still prepares and runs a corrected native GI Stitch to
     a committed record; the block parses as an authored setup."""
+    import hashlib
     import json
     import re
 
@@ -2007,6 +2208,7 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     from xrd_tools.analysis.module_transaction import ModuleDisposition
     from xrd_tools.analysis.stitch_operation import run_stitch_operation
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    from xrd_tools.analysis.xu_stitch_calibration import canonical_surface_resource_bytes
     from xrd_tools.integrate.calibration_setup import parse_authored_setup, setup_record_for_fit
     from xrd_tools.integrate.stitch_gi import StitchGI
     gi = StitchGI(("q_ip",), incidence_motor="eta", tilt_motor="chi", sample_motors=_SAMPLE, sample_orientation=3,
@@ -2023,3 +2225,14 @@ def test_a_corrected_native_gi_stitch_runs_on_a_calibration_carrying_its_recorde
     request = prepare_stitch_tool(form).request
     result = run_stitch_operation(request)
     assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+
+    # An old companion beside a current primary cannot establish that primary's
+    # camera frame when its pin identifies a different fit.
+    partner = calibration.with_suffix(".xu.json")
+    foreign = canonical_surface_resource_bytes()
+    partner.write_bytes(foreign)
+    partner.with_suffix(".json.provenance.json").write_text(json.dumps({
+        "pyfai_calibration": {"sha256": "0" * 64},
+        "xu_calibration": {"sha256": hashlib.sha256(foreign).hexdigest()},
+    }))
+    assert prepare_stitch_tool(form).request is not None

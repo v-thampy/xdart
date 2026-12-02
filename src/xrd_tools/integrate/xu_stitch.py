@@ -810,10 +810,24 @@ def _radial_coordinates(q, unit, wavelength_A):
     return convert_radial_axis(q, "q_A^-1", "2th_deg", wavelength_A)
 
 
-def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None, moved=None):
+def _keep_in_window(keep, values, window):
+    """Leave only pixels inside the inclusive authored window in the caller's mask."""
+    np.logical_and(keep, values >= window[0], out=keep)
+    np.logical_and(keep, values <= window[1], out=keep)
+
+
+def _no_corrected_pixel_refusal():
+    return XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
+                                  "no pixel of the corrected Stitch is admitted at any of its frames: check the "
+                                  "incidence, the masks, the windows and the calibration's camera (a detector "
+                                  "calibrated with another camera reads turned about the beam)")
+
+
+def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None, moved=None, *, radial_window=None):
     """A Stitch 2D's Auto χ range: every selected angle's χ extent, without image rereads (as
     ``_scout_radial_range``); a single value widens by half a degree each way. A corrected Stitch's
-    ``excluded(index, lease)`` leaves each frame's static mask and horizon out (GI-CORRECTIONS-1222 T5)."""
+    ``excluded(index, lease)`` leaves each frame's static mask and horizon out. When the corrected map
+    has authored radial bounds, scout χ only inside those bounds (GI-CORRECTIONS-1222 T5)."""
     low, high = math.inf, -math.inf
     for index, (_label, del_value, nu_value, _monitor) in enumerate(frame_inputs):
         if cancel_token is not None and cancel_token.is_set():
@@ -824,6 +838,9 @@ def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None, moved=
             coordinates = lease if moved is None else moved(index, lease)  # refracted (T3) or measured
             chi = coordinates.chi()
             keep = np.isfinite(chi) if excluded is None else np.isfinite(chi) & ~excluded(index, lease)
+            if radial_window is not None:
+                unit, wavelength_A, window = radial_window
+                _keep_in_window(keep, _radial_coordinates(coordinates.q_magnitude(), unit, wavelength_A), window)
             finite = chi[keep]
             if finite.size:
                 low, high = min(low, float(finite.min())), max(high, float(finite.max()))
@@ -832,14 +849,17 @@ def _scout_chi_range(provider, frame_inputs, cancel_token, excluded=None, moved=
                 coordinates.release()
             lease.release()
     if not low <= high:
+        if excluded is not None:
+            raise _no_corrected_pixel_refusal()
         raise XuStitchScienceRefused("STITCH_Q_GRID_INVALID", "no finite χ on the detector")
     return (low, high) if low < high else (low - 0.5, high + 0.5)
 
 
-def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded=None, moved=None):
+def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded=None, moved=None, *,
+                        chi_window=None):
     """Full geometry extent over every selected angle, without image rereads; a corrected Stitch's
-    ``excluded(index, lease)`` leaves each frame's static mask and horizon out (GI-CORRECTIONS-1222 T5: the Auto
-    bounds span what its histograms admit, at every frame)."""
+    ``excluded(index, lease)`` leaves out each frame's static mask and horizon. A corrected product with
+    an authored χ window scouts only inside that window (GI-CORRECTIONS-1222 T5)."""
     low, high = math.inf, -math.inf
     for index, (_label, del_value, nu_value, _monitor) in enumerate(frame_inputs):
         if cancel_token is not None and cancel_token.is_set():
@@ -852,7 +872,10 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
             if not np.isfinite(values).all():
                 raise XuStitchScienceRefused("STITCH_Q_GRID_INVALID", "nonfinite detector coordinates")
             if excluded is not None:
-                values = values[~excluded(index, lease)]
+                keep = ~excluded(index, lease)
+                if chi_window is not None:
+                    _keep_in_window(keep, coordinates.chi(), chi_window)
+                values = values[keep]
                 if not values.size:
                     continue
             low = min(low, float(values.min()))
@@ -863,10 +886,7 @@ def _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token
                 coordinates.release()
             lease.release()
     if excluded is not None and not low <= high:
-        raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
-                                     "no pixel of the corrected Stitch is admitted at any of its frames: check the "
-                                     "incidence, the masks, the windows and the calibration's camera (a detector "
-                                     "calibrated with another camera reads turned about the beam)")
+        raise _no_corrected_pixel_refusal()
     return low, high
 
 
@@ -1121,8 +1141,7 @@ def _xu_frame_histograms(
         if chi_window is not None:
             chi = arrays["chi"]
             profile = np.logical_and(valid, np.isfinite(chi))
-            np.logical_and(profile, chi >= chi_window[0], out=profile)
-            np.logical_and(profile, chi <= chi_window[1], out=profile)
+            _keep_in_window(profile, chi, chi_window)
             chi = None
         d_signal = np.histogram(
             q[profile], q_edges, weights=image[profile]
@@ -1514,7 +1533,9 @@ def run_xu_hist_stitch_1d(
     χ as pyFAI's (``XuPowderQFrameLease.chi``); the result carries it as ``map``. With
     ``gi`` too, the q_ip-q_oop map (the same points over the cuts' ranges) is ``gi_map``.
     ``map_unit`` gives the map its own radial unit and ``map_radial_range`` its own range (None:
-    its frames' extent), as Int's 2-D integration beside its 1-D one; None shares I(q)'s.
+    its frames' extent), as Int's 2-D integration beside its 1-D one. With no map unit the map
+    inherits I(q)'s unit and authored radial range. Corrected Auto axes use each product's own
+    authored window on the orthogonal axis.
     ``azimuth_range_1d`` (°) is I(q)'s χ window, as pyFAI's (None: every χ): the pixels whose χ is
     inside it, where pyFAI's pixel splitting also takes a pixel that only reaches into it. The GI cuts and
     the map keep their own windows and ranges.
@@ -1800,20 +1821,24 @@ def run_xu_hist_stitch_1d(
             from xrd_tools.corrections.grazing import exit_angles_from_rays, gi_horizon
             xu_wavelength = float(geometry.projection.runtime_xu_wavelength_A)
 
-            # the static mask as the native scouts take it: the geometric mask with the invalid flat and dark pixels
-            static = np.array(geometric_mask if mask is None else np.logical_or(geometric_mask, mask), dtype=bool)
-
             def excluded(index, lease):
-                """A corrected frame's pixels its histograms leave out (T5): the static mask and its horizon."""
-                out = static.copy()
+                """A corrected frame's static and horizon exclusions, with the dark cancelled for Difference."""
+                frame_mask = mask_without_dark if differences[index] else mask
+                out = geometric_mask.copy() if frame_mask is None else np.logical_or(geometric_mask, frame_mask)
                 if gi.corrections.needs_exit_angles:
                     out |= gi_horizon(exit_angles_from_rays(lease.scattered_rays(xu_wavelength, _SURFACE_BEAM),
                                                             normals[index]))
                 return out
+        if (map_grid is not None or azimuth_range_1d is not None) and not str(
+                asset["xrayutilities"].get("chi_validation_convention", "")).startswith("minus_atan2_qx_qz"):
+            raise XuStitchScienceRefused("XU_CHI_CONVENTION_UNSUPPORTED",
+                                         "a Stitch 2D map or χ window takes the SURFACE asset's χ convention")
         profile_axis = "radial" if map_grid is None else "profile_radial"
+        profile_window = azimuth_range_1d if excluded is not None else None
         bounds = (allocated[profile_axis] if allocated is not None else
                   radial_range if radial_range is not None else
-                  _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded, moved))
+                  _scout_radial_range(provider, frame_inputs, unit, wavelength_A, cancel_token, excluded, moved,
+                                      chi_window=profile_window))
         footprint = {profile_axis: bounds}
         automatic = {profile_axis} if radial_range is None else set()
         q_edges = np.linspace(*bounds, npt + 1, dtype=np.float64)
@@ -1823,23 +1848,27 @@ def run_xu_hist_stitch_1d(
                 or (centres.size > 1 and np.any(np.diff(centres) <= 0))):
             raise XuStitchScienceRefused("STITCH_Q_GRID_INVALID", "radial grid is not finite and strictly increasing")
         map_edges = None
-        if (map_grid is not None or azimuth_range_1d is not None) and not str(
-                asset["xrayutilities"].get("chi_validation_convention", "")).startswith("minus_atan2_qx_qz"):
-            raise XuStitchScienceRefused("XU_CHI_CONVENTION_UNSUPPORTED",
-                                         "a Stitch 2D map or χ window takes the SURFACE asset's χ convention")
         if map_grid is not None:
             map_shares_profile = map_unit is None or (map_unit, map_radial_range) == (unit, radial_range)
+            authored_map_radial = radial_range if map_shares_profile else map_radial_range
             if allocated is not None:
                 map_bounds, chi_range = allocated["radial"], allocated["azimuthal"]
             else:
-                chi_range = (map_grid[2] if map_grid[2] is not None else
-                             _scout_chi_range(provider, frame_inputs, cancel_token, excluded, moved))
-                map_bounds = (bounds if map_shares_profile else
-                              map_radial_range if map_radial_range is not None else
-                              _scout_radial_range(provider, frame_inputs, map_unit, wavelength_A, cancel_token,
-                                                  excluded, moved))
+                map_chi = map_grid[2]
+                effective_map_unit = map_unit or unit
+                radial_window = ((effective_map_unit, wavelength_A, authored_map_radial)
+                                 if excluded is not None and authored_map_radial is not None else None)
+                chi_range = (map_chi if map_chi is not None else
+                             _scout_chi_range(provider, frame_inputs, cancel_token, excluded, moved,
+                                              radial_window=radial_window))
+                share_auto = map_shares_profile and (excluded is None or map_chi == profile_window)
+                map_bounds = (authored_map_radial if authored_map_radial is not None else
+                              bounds if share_auto else
+                              _scout_radial_range(provider, frame_inputs, effective_map_unit, wavelength_A,
+                                                  cancel_token, excluded, moved,
+                                                  chi_window=map_chi if excluded is not None else None))
             footprint.update(radial=map_bounds, azimuthal=chi_range)
-            if (radial_range if map_shares_profile else map_radial_range) is None:
+            if authored_map_radial is None:
                 automatic.add("radial")
             if map_grid[2] is None:
                 automatic.add("azimuthal")
@@ -1991,10 +2020,7 @@ def run_xu_hist_stitch_1d(
         (payload, diagnostics), gi_results, map_result, gi_map_result = sums.projected()
         if excluded is not None and not float(np.sum(diagnostics.coverage)) > 0:
             # authored ranges skip the Auto scouts' refusal: a corrected Stitch nothing reached is named here too (T5)
-            raise XuStitchScienceRefused("GI_CORRECTION_NOTHING_ADMITTED",
-                                         "no pixel of the corrected Stitch is admitted at any of its frames: check the "
-                                         "incidence, the masks, the windows and the calibration's camera (a "
-                                         "detector calibrated with another camera reads turned about the beam)")
+            raise _no_corrected_pixel_refusal()
         effective_projection = geometry.projection
     if runtime_owner.execution_record is None:
         raise XuStitchScienceRefused(

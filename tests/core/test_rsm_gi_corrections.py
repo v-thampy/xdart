@@ -125,6 +125,61 @@ def test_m1_the_notebook_replay_round_trips_the_corrections():
     assert _decode(_encode(corrected, project), project, output) == corrected
 
 
+@pytest.mark.slow
+def test_m1_a_corrected_rsm_replays_to_a_fresh_volume_with_the_applied_state(rsm_grazing_project):
+    import json
+
+    from xrd_tools.analysis.module_transaction import ModuleDisposition
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, run_rsm_operation_v2
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    from xrd_tools.io.analysis_artifact import read_analysis_artifact
+    from xrd_tools.notebooks.operation_replay import capture_rsm_forms, run_operation_replay
+
+    project = rsm_grazing_project
+    spec = _acquisition_spec()
+    form = _grazing_form(project, "replay", RSMFrameCorrections(solid_angle=True, gi_corrections=spec))
+    original = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    assert original.terminal.disposition is ModuleDisposition.COMMITTED, original.terminal
+    output_root = project / "replayed"
+    configuration = json.loads(json.dumps(capture_rsm_forms((form,))))
+    replayed, = run_operation_replay("rsm", configuration, data_root=project, output_root=output_root)
+    assert replayed.terminal.disposition is ModuleDisposition.COMMITTED, replayed.terminal
+    assert Path(replayed.request.module.output.target).is_relative_to(output_root)
+    first, second = (read_analysis_artifact(run.request.module.output.target) for run in (original, replayed))
+    assert first.inspection.axes == second.inspection.axes
+    np.testing.assert_array_equal(first.intensity, second.intensity)
+    applied = []
+    for artifact in (first, second):
+        record = json.loads(artifact.provenance_json)["plan"]["frame_corrections"]
+        assert record["gi_corrections_digest"] == spec.digest()
+        applied.append(record["gi_applied"]["volume"]["state"])
+    assert applied[0] == applied[1]
+    assert applied[0]["spec_digest"] == spec.digest()
+    assert {key: applied[0][key] for key in ("footprint", "fresnel", "absorption", "horizon",
+                                            "refraction", "coordinates")} == {
+        "footprint": "applied", "fresnel": "applied", "absorption": "applied", "horizon": "applied",
+        "refraction": "disabled", "coordinates": "measured"}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("material_kind,reason", [("typed", "typed delta and beta"), ("formula", "formula")])
+def test_m1_preview_refuses_invalid_optics_at_the_mapped_scan_energy(rsm_grazing_project, material_kind, reason):
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
+    from xrd_tools.corrections.optics import OpticalMaterial
+
+    if material_kind == "typed":
+        film = OpticalMaterial(delta=CXRO_HFO2[0], beta=CXRO_HFO2[1], reference_energy_eV=10000.0)
+    else:
+        film = OpticalMaterial(formula="NotAnElement", density_g_cm3=9.68)
+    corrections = RSMFrameCorrections(gi_corrections=_spec(film=film, substrate=None))
+    with pytest.raises(RSMToolPreflightRefused) as refused:
+        _grazing_request(rsm_grazing_project, "bad-optics", corrections)
+    assert refused.value.code == "RSM_GI_OPTICS_INVALID"
+    assert reason in str(refused.value).lower()
+    assert not (rsm_grazing_project / "rsm-gi-bad-optics.nexus").exists()
+
+
 # ---- M4: refraction stays gated ---------------------------------------------------------------------------------------
 
 @pytest.mark.slow
@@ -431,6 +486,61 @@ def test_m3_the_gi_planes_are_charged_and_a_cap_between_one_and_two_frames_takes
     assert frames == 1 and one <= cap < two
 
 
+def test_m3_preview_refuses_a_cap_below_the_linked_field_s_working_set(tmp_path):
+    from dataclasses import replace
+
+    from tests.core.test_rsm_operation_r2 import _form as synthetic_form, _write_member
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2
+
+    # This detector has a small raw plane, but the linked HfO2/Si field needs far more than 32 MiB.
+    member = _write_member(tmp_path, 1, energy_eV=12400.0)
+    spec_path = Path(member.spec_path)
+    spec_path.write_text(spec_path.read_text().replace("#P0 12400.0 11 20 30 40 50", "#P0 12400.0 0 90 0 0 12"))
+    form = replace(synthetic_form(tmp_path, (member,)), max_chunk_bytes=32 * 1024**2,
+                   corrections=RSMFrameCorrections(gi_corrections=_acquisition_spec()))
+    with pytest.raises(RSMToolPreflightRefused) as refused:
+        prepare_rsm_tool_v2(form)
+    assert refused.value.code == "Q_MEMORY_LIMIT_EXCEEDED"
+    assert "one frame needs" in str(refused.value) and "Max chunk MiB is 32" in str(refused.value)
+
+
+def test_m3_changing_polarization_does_not_hold_two_weight_stacks(tmp_path, v3_asset):
+    from dataclasses import replace
+    import tracemalloc
+
+    from xrd_tools.analysis.rsm_gi import rsm_gi_normals
+    from xrd_tools.analysis.rsm_operation import _rsm_chunk_weights, _rsm_v2_correction_charge
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.corrections.frame_preparation import polarization_axes
+    from xrd_tools.corrections.grazing import Footprint, GICorrections
+
+    spec = GICorrections(footprint=Footprint("unbounded"))
+    mapper, receipt, state, solid, _flat = _gi_state(tmp_path, v3_asset, spec)
+    corrections = replace(state.bound.corrections, polarization_factor=0.99)
+    axes = polarization_axes(mapper.diff_config.r_i, mapper.diff_config.detector_circles[0])
+    state = replace(state, bound=replace(state.bound, corrections=corrections), axes=axes)
+    plain = replace(state, bound=replace(state.bound, corrections=replace(corrections, gi_corrections=None)))
+    energy = receipt.calibration.projection.value["acquisition"]["source_energy_eV"]
+    poses = GI_POSES[:2] * 16  # distinct detector poses produce a full polarization stack
+    angles = tuple(np.array([pose[index] for pose in poses]) for index in range(6))
+    charge = _rsm_v2_correction_charge(corrections, False, True, solid.shape, solid.shape, len(poses))
+    with xu_runtime_session() as session:
+        expected = _rsm_chunk_weights(plain, mapper, session, angles, energy, None)
+        tracemalloc.start()
+        try:
+            weights = _rsm_chunk_weights(state, mapper, session, angles, energy, None)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peak <= charge, (peak, charge)
+    assert weights.shape == expected.shape == (len(poses), *solid.shape)
+    assert not weights.flags.writeable
+    incidences = np.arcsin(-(rsm_gi_normals(mapper, angles[:4]) @ np.asarray(mapper.diff_config.r_i)))
+    factors = np.asarray([spec.footprint.factor(incidence) for incidence in incidences])
+    np.testing.assert_array_equal(weights, expected * factors[:, None, None])
+
+
 @pytest.mark.slow
 def test_m3_a_frame_whose_incidence_the_factors_do_not_hold_refuses_at_preview(rsm_r2_project, monkeypatch):
     """F: scan 43 is a bulk alignment scan (mu -6.88, chi 200.29): its sample circles put the beam under the surface
@@ -490,15 +600,18 @@ def rsm_grazing_project(rsm_r2_project, tmp_path_factory):
     return _grazing_project(tmp_path_factory.mktemp("rsm-gi"), Path(rsm_r2_project))
 
 
-def _grazing_request(project, name, corrections, **changes):
+def _grazing_form(project, name, corrections, **changes):
     from dataclasses import replace
 
-    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
     base = _form(project, (43,), 40)
     member = replace(base.members[0], scan=f"{GRAZING_SCAN}.1", image_stem=f"b_thampy_STO_align_scan{GRAZING_SCAN}_")
-    form = replace(base, members=(member,), corrections=corrections, output_path=project / f"rsm-gi-{name}.nexus",
+    return replace(base, members=(member,), corrections=corrections, output_path=project / f"rsm-gi-{name}.nexus",
                    **changes)
-    return prepare_rsm_tool_v2(form).request
+
+
+def _grazing_request(project, name, corrections, **changes):
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    return prepare_rsm_tool_v2(_grazing_form(project, name, corrections, **changes)).request
 
 
 @pytest.mark.slow

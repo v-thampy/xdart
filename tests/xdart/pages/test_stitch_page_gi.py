@@ -585,11 +585,11 @@ def test_t1_stitch_settings_keep_the_gi_corrections_and_the_page_shuts_down_with
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
-def test_t1_stitch_s_gi_corrections_readouts_take_its_calibration_energy_manual_angles_and_total_q(
+def test_t1_stitch_s_gi_corrections_readouts_take_its_calibration_energy_and_defer_depth_to_frame_geometry(
         tmp_path, qapp, backend):
     """F (T1's readouts): Stitch's GI corrections card evaluates its read-only rows from the page: the critical angle
-    of a formula film at the calibration's energy, the 1/e depth at the Manual incidence (per frame once a motor reads
-    the incidence), and, with refraction, the notice that Stitch's refracted total-q I(q) has no uncertainty and no
+    of a formula film at the calibration's energy, the per-frame 1/e depth when even the Manual angles cannot establish
+    the physical incidence, and, with refraction, the notice that Stitch's refracted total-q I(q) has no uncertainty and no
     angular coverage; without a calibration the critical angle asks for one."""
     from xdart.gui.tabs.stitch.page import GI_MOTOR, GI_THETA
     from xdart.gui.tools import gi_correction_values as gv
@@ -608,7 +608,7 @@ def test_t1_stitch_s_gi_corrections_readouts_take_its_calibration_energy_manual_
         readouts = {key: (row.current_value(), not row.isHidden()) for key, row in group.readouts.items()}
         assert readouts["critical_angle"][1] and f"at {energy / 1000:.3f} keV (the calibration)" in readouts[
             "critical_angle"][0]
-        assert readouts["depth"][1] and " at 0.2°" in readouts["depth"][0], readouts["depth"]
+        assert readouts["depth"][1] and readouts["depth"][0].startswith("per frame"), readouts["depth"]
         assert not readouts["uncertainty"][1]
         _set_row(group.rows["refraction"], True)
         assert group.readouts["uncertainty"].current_value() == gv.REFRACTED_TOTAL_Q_NOTICE
@@ -623,3 +623,15 @@ def test_t1_stitch_s_gi_corrections_readouts_take_its_calibration_energy_manual_
         assert page.shutdown().status is PageCleanup.CLEAN
         page.deleteLater()
         qapp.processEvents()
+
+
+def test_t1_stitch_refuses_unreadable_saved_gi_corrections_without_changing_the_page(tmp_path, qapp):
+    page = _page(tmp_path, "multigeometry")
+    try:
+        before = page_settings(page)
+        broken = {**before, "gi_corrections": {"version": 999}}
+        with pytest.raises(ValueError, match="GI corrections"):
+            apply_page_settings(page, broken)
+        assert page_settings(page) == before
+    finally:
+        _close(page, qapp)
