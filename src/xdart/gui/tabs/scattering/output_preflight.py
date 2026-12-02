@@ -43,7 +43,7 @@ from xrd_tools.session.run_configuration import FrozenRunConfiguration, RunInten
 from xrd_tools.io.stat_identity import identity_ctime_ns
 from xrd_tools.sources.adapters import candidate_owner, get_adapter, registry_identity
 from xrd_tools.sources.descriptor import ContainerDescriptor
-from xrd_tools.sources.discover import Candidate
+from xrd_tools.sources.discover import Candidate, is_walkable_directory
 from xrd_tools.sources.directory_index import StaleCandidateError
 from xrd_tools.sources.directory_session import DirectoryIndexSession
 from xrd_tools.sources.probe import ProbeState
@@ -488,8 +488,8 @@ def _directory_matching_paths(
     paths: list[Path] = []
     # The names are filtered before any file is asked about, and "is it a file" comes from the listing's own entry:
     # on a network share every separate stat is a round trip, once per listed file, sidecars included
-    # (NEXT-1215-SHARE-LOOKUPS). With Include subdirectories the Run takes every level of real subfolders (a folder
-    # symlink is not followed, an unreadable subfolder and the Save Path's folder left out); only the Source count
+    # (NEXT-1215-SHARE-LOOKUPS). With Include subdirectories the Run takes every level of real subfolders (folder
+    # links, Windows junctions, unreadable subfolders and the Save Path's folder are left out); only the Source count
     # stops at one level (maintainer, 2026-12-01: "It should go all the way down. The one level down limit was only
     # for calculating the number of images").
     def check_cancelled() -> None:
@@ -535,7 +535,7 @@ def _listed_entries(root: Path, *, recursive: bool, skip: tuple[str, ...], check
                     if not recursive:
                         continue
                     try:
-                        if not entry.is_dir(follow_symlinks=False):
+                        if not is_walkable_directory(entry):
                             continue
                     except OSError:
                         continue

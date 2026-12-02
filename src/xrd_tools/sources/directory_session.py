@@ -24,7 +24,7 @@ from xrd_tools.sources.directory_index import (
     Snapshot,
     StaleCandidateError,
 )
-from xrd_tools.sources.discover import Candidate
+from xrd_tools.sources.discover import Candidate, is_walkable_directory
 from xrd_tools.sources.probe import ProbeResult, ProbeState
 from xrd_tools.sources.selection import SeriesBound
 from xrd_tools.core.filters import compile_filter
@@ -578,7 +578,7 @@ class DirectoryIndexSession:
             return (index.root,)
         try:
             with os.scandir(index.root) as entries:  # the Save Path's writes do not force a listing
-                return (index.root, *sorted(entry.path for entry in entries if entry.is_dir()
+                return (index.root, *sorted(entry.path for entry in entries if is_walkable_directory(entry)
                                             and os.path.normcase(os.path.abspath(entry.path)) not in index.skip))
         except OSError:
             return (index.root,)
