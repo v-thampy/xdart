@@ -99,6 +99,10 @@ class StitchToolPreflightRefused(ValueError):
         super().__init__(code if message is None else f"{code}: {message}")
 
 
+class StitchSharedSetupRefused(StitchToolPreflightRefused):
+    """The reached output could not bind the queue's shared calibration or runtime."""
+
+
 def _absolute_path(value: object, name: str) -> str:
     try:
         spelling = os.fspath(value)

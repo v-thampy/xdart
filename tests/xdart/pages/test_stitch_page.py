@@ -972,15 +972,16 @@ def test_native_group_queue_skips_unimaged_scan_and_stops_before_next_output(qap
         qapp.processEvents()
 
 
-def _three_outputs(tmp_path):
+def _three_outputs(tmp_path, backend="multigeometry"):
     """A native form over three scans of one SPEC file, one output each, named first, second and third, and the
     page on it; the outputs' targets in order (SKIP-REFUSED-SCANS-1224)."""
     from xrd_tools.io.output_path import resolve_finite_output_target
-    form = _form(tmp_path, "multigeometry")
+    form = _form(tmp_path, backend)
     spec = Path(form.spec_path)
-    spec.write_text(spec.read_text().replace("17000.018", "12398.41984") + "".join(
-        f"\n#S {scan} ascan del 14 15 1 1\n#D today\n#P0 14 -10 12398.41984\n"
-        "#N 3\n#L del  nu  energy\n14 -10 12398.41984\n15 -10 12398.41984\n" for scan in (2, 3)))
+    energy = "12398.41984" if backend == "multigeometry" else "17000.018"
+    spec.write_text(spec.read_text().replace("17000.018", energy) + "".join(
+        f"\n#S {scan} ascan del 14 15 1 1\n#D today\n#P0 14 -10 {energy}\n"
+        f"#N 3\n#L del  nu  energy\n14 -10 {energy}\n15 -10 {energy}\n" for scan in (2, 3)))
     for source in Path(form.image_dir).glob("sample_scan1_*.raw"):
         for scan in (2, 3):
             (Path(form.image_dir) / source.name.replace("scan1", f"scan{scan}")).write_bytes(source.read_bytes())
@@ -1029,6 +1030,179 @@ def test_a_stitch_run_checks_each_output_at_its_turn_and_skips_one_refused(qapp,
     finally:
         _dispose(page, qapp)
         qapp.processEvents()
+
+
+def test_a_stitch_run_refuses_a_changed_automatic_name_at_its_turn(qapp, tmp_path, monkeypatch):
+    from xrd_tools.io.output_path import resolve_finite_output_target
+
+    page, (explicit_first, _, _) = _three_outputs(tmp_path)
+    page.set_field("output_family", "")
+    folder = explicit_first.parent
+    first, second, third, changed = (
+        resolve_finite_output_target(folder, name, operation_token="stitch-1d")
+        for name in ("sample_scan1", "sample_scan2", "sample_scan3", "sample_scan2_changed")
+    )
+    form = page.build_form()
+    run = StitchOperationExecution.run
+
+    def rename_after_first(execution, **kwargs):
+        result = run(execution, **kwargs)
+        if Path(execution.request.module.output.target) == first:
+            for path in Path(form.source_selection.image_dir).glob("sample_scan2_*.raw"):
+                path.rename(path.with_name(path.name.replace("scan2_", "scan2_changed_")))
+        return result
+
+    monkeypatch.setattr(StitchOperationExecution, "run", rename_after_first)
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        assert first.is_file() and third.is_file(), page.run_bar.readinessLabel.full_text()
+        assert not second.exists() and not changed.exists()
+        assert f"Refused: {second.name}: OUTPUT_NAME_CHANGED" in page.run_bar.readinessLabel.toolTip()
+    finally:
+        _dispose(page, qapp)
+
+
+def test_append_exports_kept_companions_and_preserves_the_problem_summary(qapp, tmp_path):
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        assert all(path.is_file() for path in (first, second, third))
+        first.unlink()
+        second.write_bytes(b"keep this foreign output")
+        keep = third.read_bytes()
+        xye = third.with_name(f"iq_{third.stem}.xye")
+        xye.unlink()
+        page.begin_run()
+        _wait(page, qapp)
+        assert first.is_file() and second.read_bytes() == b"keep this foreign output"
+        assert third.read_bytes() == keep and xye.is_file()
+        label = page.run_bar.readinessLabel
+        assert label.full_text().startswith("Complete · 1 of 3 outputs")
+        assert f"Refused: {second.name}: OUTPUT_NOT_PREVIOUS_ANALYSIS" in label.toolTip()
+        assert label.toolTip().startswith("1 of 3 outputs saved\n")
+    finally:
+        _dispose(page, qapp)
+
+
+def test_append_backfills_a_kept_companion_after_the_next_run_refuses(qapp, tmp_path, monkeypatch):
+    from xrd_tools.analysis import stitch_native_values
+
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        companion = first.with_name(f"iq_{first.stem}.xye")
+        companion.unlink()
+        second.unlink()
+        third.unlink()
+        create_directory = stitch_native_values.create_native_output_directory
+
+        def populate_second_target(request):
+            create_directory(request)
+            if Path(request.module.output.target) == second:
+                second.write_bytes(b"new foreign output")
+
+        monkeypatch.setattr(stitch_native_values, "create_native_output_directory", populate_second_target)
+        page.begin_run()
+        _wait(page, qapp)
+        assert third.is_file() and second.read_bytes() == b"new foreign output"
+        assert f"Refused: {second.name}:" in page.run_bar.readinessLabel.toolTip()
+        assert companion.is_file()
+    finally:
+        _dispose(page, qapp)
+
+
+def test_stitch_continues_after_one_groups_source_resolves_outside_project(qapp, tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    page, (first, second, third) = _three_outputs(project)
+    form = page.build_form()
+    run = StitchOperationExecution.run
+    probe = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(project)
+    except OSError:
+        _dispose(page, qapp)
+        pytest.skip("this platform cannot create source symlinks")
+    probe.unlink()
+
+    def move_second_raw(execution, **kwargs):
+        result = run(execution, **kwargs)
+        if Path(execution.request.module.output.target) == first:
+            path = Path(form.source_selection.image_dir) / "sample_scan2_0000.raw"
+            outside = path.rename(tmp_path / path.name)
+            path.symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(StitchOperationExecution, "run", move_second_raw)
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        assert f"Refused: {second.name}: INPUT_OUTSIDE_PROJECT" in page.run_bar.readinessLabel.toolTip()
+        assert first.is_file() and third.is_file() and not second.exists()
+    finally:
+        _dispose(page, qapp)
+
+
+def test_stitch_stops_on_a_shared_runtime_refusal_at_the_next_turn(qapp, tmp_path, monkeypatch):
+    import importlib.metadata
+
+    page, (first, second, third) = _three_outputs(tmp_path, "xu_hist")
+    run = StitchOperationExecution.run
+    actual_version = importlib.metadata.version
+    unavailable = threading.Event()
+
+    def runtime_version(name):
+        return "0.0" if name == "xrayutilities" and unavailable.is_set() else actual_version(name)
+
+    def make_runtime_unavailable(execution, **kwargs):
+        result = run(execution, **kwargs)
+        if Path(execution.request.module.output.target) == first:
+            unavailable.set()
+        return result
+
+    monkeypatch.setattr(importlib.metadata, "version", runtime_version)
+    monkeypatch.setattr(StitchOperationExecution, "run", make_runtime_unavailable)
+    try:
+        page.begin_run()
+        _wait(page, qapp)
+        status = page.run_bar.readinessLabel.full_text()
+        assert first.is_file() and not second.exists() and not third.exists(), status
+        assert status.startswith("XU_RUNTIME_UNSUPPORTED:"), status
+        assert "1 of 3 outputs saved" in status and third.name not in status
+    finally:
+        _dispose(page, qapp)
+
+
+def test_stitch_retry_finishes_the_saved_output_without_resuming_the_queue(qapp, tmp_path, monkeypatch):
+    from xrd_tools.analysis import stitch_operation
+
+    page, (first, second, third) = _three_outputs(tmp_path)
+    read = stitch_operation.read_analysis_artifact
+    pending = threading.Event()
+
+    def temporarily_unreadable(path, **kwargs):
+        if Path(path) == first and kwargs.get("expected_receipt") is not None and not pending.is_set():
+            pending.set()
+            raise OSError("the commit could not be read back yet")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(stitch_operation, "read_analysis_artifact", temporarily_unreadable)
+    try:
+        page.begin_run()
+        _pump_until(qapp, lambda: page.retry_button.isEnabled() and page.retry_button.isVisibleTo(page))
+        assert pending.is_set() and first.is_file() and not second.exists() and not third.exists()
+        original = first.read_bytes()
+        page.begin_preview()
+        assert page.retry_button.isEnabled()
+        page.retry_button.click()
+        _wait(page, qapp)
+        assert first.read_bytes() == original and not second.exists() and not third.exists()
+        assert page.run_bar.readinessLabel.full_text().startswith("Complete · 2 frames")
+    finally:
+        _dispose(page, qapp)
 
 
 def test_a_stitch_output_its_own_run_refuses_is_skipped_and_named(qapp, tmp_path, monkeypatch):

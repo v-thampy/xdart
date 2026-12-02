@@ -19,9 +19,9 @@ from xrd_tools.analysis.stitch_sources import resolve_stitch_sources
 from xrd_tools.analysis.xu_stitch_calibration import (
     XuStitchCalibrationInput, capture_xu_stitch_calibration,
 )
-from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+from xrd_tools.core.geometry.xu_runtime import XuRuntimeUnsupported, xu_runtime_session
 from xrd_tools.integrate.frame_screen import FrameScreenPolicy
-from xrd_tools.integrate.xu_stitch import resolve_xu_stitch_effective_geometry
+from xrd_tools.integrate.xu_stitch import XuStitchScienceRefused, resolve_xu_stitch_effective_geometry
 from xrd_tools.io.analysis_artifact import (
     AnalysisArtifactKind, AnalysisArtifactOverwrite, analysis_output_refusal,
 )
@@ -34,6 +34,10 @@ def _combined(group):
     # Multiple entries of one NeXus file remain one source/file output.
     return len({(str(Path(spec.uri).resolve()), spec.options.get("scan"))
                 for spec in group}) > 1
+
+
+def _automatic_family(form, members):
+    return generated_artifact_family(scan_family(members), grazing_incidence=form.gi is not None)
 
 
 def _families(form, resolution, project):
@@ -64,7 +68,7 @@ def _families(form, resolution, project):
     families, seen = [], set()
     for index, (group, name, members) in enumerate(zip(groups, explicit, resolution.names), 1):
         if not name:  # as Int names a result: the scan's name, _gi for grazing incidence
-            name = generated_artifact_family(scan_family(members), grazing_incidence=form.gi is not None)
+            name = _automatic_family(form, members)
             if _combined(group) and not is_artifact_family(name):
                 raise refused("OUTPUT_FAMILY_REQUIRED",
                     f"Output {index} combines sources and its automatic name {name!r} is not a "
@@ -77,7 +81,7 @@ def _families(form, resolution, project):
                 f"Multiple outputs use {name!r}; choose distinct result names")
         seen.add(name.casefold())
         families.append(name)
-    return tuple(families)
+    return tuple(families), tuple(not name for name in explicit)
 
 
 def _recorded_gi(gi, tables):
@@ -110,7 +114,12 @@ def resolve_stitch_gi(gi, source_columns):
                 f"{role} ({motor}) is recorded by some selected scans and not others, not by {path} "
                 f"(scan {scan}): select scans that record the same sample circles")
         pairs.append((role, motor))
-    return replace(gi, sample_motors=tuple(pairs)), tuple(unrecorded)
+    read = {gi.incidence_motor, gi.tilt_motor, *(motor for _role, motor in pairs)}
+    return replace(
+        gi, sample_motors=tuple(pairs),
+        motor_zeros=tuple((motor, zero) for motor, zero in gi.motor_zeros if motor in read),
+        reversed_motors=tuple(motor for motor in gi.reversed_motors if motor in read),
+    ), tuple(unrecorded)
 
 
 def _check_output_directory(target, project):
@@ -241,6 +250,7 @@ class StitchPlannedOutput:
     total: int
     group: object
     family: str
+    automatic_family: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,12 +293,13 @@ def plan_native_stitch_outputs(form, project, *, resolution=None, cancelled=None
         return StitchOutputPlan((), resolution.skipped)
     if len(resolution.planned) != len(resolution.groups):
         raise ValueError("the source search did not keep each output's planned group")
-    families = _families(form, resolution, project)
+    families, automatic = _families(form, resolution, project)
     capture_native_stitch_plan(form, project, form.gi)  # the shared calibration, checked once before any output
     total = len(families)
     return StitchOutputPlan(tuple(
-        StitchPlannedOutput(index, total, group, family)
-        for index, (group, family) in enumerate(zip(resolution.planned, families, strict=True))), resolution.skipped)
+        StitchPlannedOutput(index, total, group, family, is_automatic)
+        for index, (group, family, is_automatic) in enumerate(
+            zip(resolution.planned, families, automatic, strict=True))), resolution.skipped)
 
 
 def _plan_key(gi):
@@ -299,7 +310,9 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
     """The exact requests of a native Stitch form: every output's (headless callers, strict: a refused output
     refuses the whole preparation), Live's one handoff's, or a Run's one planned output's at its turn
     (``planned_output``, a ``StitchPlannedOutput``: its group only, its family and its place)."""
-    from .stitch_values import StitchToolPreflight, StitchToolPreflightRefused, _PREFLIGHT_FACTORY
+    from .stitch_values import (
+        StitchSharedSetupRefused, StitchToolPreflight, StitchToolPreflightRefused, _PREFLIGHT_FACTORY,
+    )
     from .live_scans import (
         LiveHandoffChanged, live_output_current, observe_live_target, require_current_handoff,
         require_native_members, snapshot_member,
@@ -334,9 +347,16 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
         return StitchToolPreflight(form, None, None, _PREFLIGHT_FACTORY,
                                    requests=(), skipped=resolution.skipped)
     if planned_output is None:
-        families, offset = _families(form, resolution, project), 0
-    else:  # the family bound when the Run was planned, and the output's own place among the Run's outputs
-        families, offset = (planned_output.family,), planned_output.index
+        families, _ = _families(form, resolution, project)
+        offset = 0
+    else:
+        family = planned_output.family
+        if planned_output.automatic_family:
+            current_family = _automatic_family(form, resolution.names[0])
+            if current_family != family:
+                raise StitchToolPreflightRefused("OUTPUT_NAME_CHANGED",
+                    f"Output {planned_output.index + 1} ({family}) now names {current_family}; run again")
+        families, offset = (family,), planned_output.index
     # Metadata is loaded once per exact source. The table is reused without
     # changing membership when a scan appears in more than one output group.
     tables = {}
@@ -362,9 +382,17 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
         gi, unrecorded = _recorded_gi(
             form.gi, tuple(tables[(str(spec.uri), spec.entry, str(spec.options))] for spec in group))
         unrecorded_by_output.append((family, unrecorded))
-        if _plan_key(gi) not in plans:
-            plans[_plan_key(gi)] = capture_native_stitch_plan(form, project, gi)
-        plan, motors, energy_name = plans[_plan_key(gi)]
+        key = _plan_key(gi)
+        if key not in plans:
+            try:
+                plans[key] = capture_native_stitch_plan(form, project, gi)
+            except (OSError, ValueError, XuRuntimeUnsupported, XuStitchScienceRefused) as error:
+                if planned_output is None or planned_output.total == 1:
+                    raise
+                code = getattr(error, "code", "STITCH_SETUP_UNAVAILABLE")
+                reason = str(error).removeprefix(f"{code}: ")
+                raise StitchSharedSetupRefused(code, reason if reason != code else None) from error
+        plan, motors, energy_name = plans[key]
         receipts = []
         for spec in group:
             cache_key = (str(spec.uri), spec.entry, str(spec.options), motors)

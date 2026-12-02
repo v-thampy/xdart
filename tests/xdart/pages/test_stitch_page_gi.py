@@ -276,6 +276,26 @@ def test_a_sample_circle_is_decided_by_each_outputs_own_scans(qapp, tmp_path, dr
         _close(page, qapp)
 
 
+def test_unrecorded_circle_drops_its_zero_and_sense_for_only_that_output(qapp, tmp_path):
+    from dataclasses import replace
+
+    from xdart.gui.tools.stitch_values import prepare_stitch_tool
+
+    page = _two_files(tmp_path, "xu_hist", (("phi", "-1.7"),))
+    try:
+        _click(page, "Grazing")
+        page.set_field("unit", "Qip (Å⁻¹)")
+        form = page.build_form()
+        gi = replace(form.gi, motor_zeros=(("phi", 0.2),), reversed_motors=("phi",))
+        first, second = prepare_stitch_tool(replace(form, gi=gi)).requests
+        assert dict(first.plan.gi.sample_motors)["phi"] is None
+        assert first.plan.gi.motor_zeros == first.plan.gi.reversed_motors == ()
+        assert second.plan.gi.motor_zeros == (("phi", 0.2),)
+        assert second.plan.gi.reversed_motors == ("phi",)
+    finally:
+        _close(page, qapp)
+
+
 def test_the_gi_axes_keep_the_typed_q_range_and_only_2theta_resets_it(qapp, tmp_path):
     """Every GI axis bins I(q) too, so moving among Q, Qip, Qoop and Qip + Qoop keeps a typed Q range;
     2θ changes the unit and resets it, as before."""

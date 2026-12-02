@@ -215,7 +215,7 @@ def test_an_automatic_name_over_80_characters_asks_for_one(tmp_path):
     with pytest.raises(StitchToolPreflightRefused, match="OUTPUT_FAMILY_REQUIRED"):
         _families(SimpleNamespace(output_families=(), output_family=None, gi=None), resolution, tmp_path.resolve())
     assert _families(SimpleNamespace(output_families=(), output_family="odd scans", gi=None), resolution,
-                     tmp_path.resolve()) == ("odd scans",)
+                     tmp_path.resolve()) == (("odd scans",), (False,))
 
 
 def test_native_repeated_output_refuses_without_counter(tmp_path):

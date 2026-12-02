@@ -1972,6 +1972,49 @@ def test_a_refusal_every_queued_rsm_shares_still_stops_the_queue(qapp, tmp_path,
         _close(page, qapp)
 
 
+def test_a_runtime_refusal_shared_by_every_rsm_stops_at_the_first(qapp, tmp_path, monkeypatch):
+    import importlib.metadata
+
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    actual_version = importlib.metadata.version
+
+    def unsupported_version(name):
+        return "0.0" if name == "xrayutilities" else actual_version(name)
+
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        targets = tuple(Path(form.output_path) for form in page.build_forms())
+        monkeypatch.setattr(importlib.metadata, "version", unsupported_version)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        assert label.full_text().startswith("Preview refused (RSM 1 of 3): XU_RUNTIME_UNSUPPORTED")
+        assert all(not target.exists() for target in targets)
+    finally:
+        _close(page, qapp)
+
+
+def test_a_missing_override_ub_refuses_every_rsm_and_stops_at_the_first(qapp, tmp_path):
+    page = _page(qapp)
+    try:
+        source = _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        override = source.with_name("override")
+        override.write_text("\n".join(line for line in source.read_text().splitlines()
+                                      if not line.startswith("#G3 ")) + "\n")
+        page.set_field("coordinates", RSMCoordinateFrame.HKL.display_name)
+        page.set_field("ub_from", "A SPEC scan's")
+        page.set_field("ub_spec_path", str(override))
+        page.set_field("ub_scan", "1")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        label = page.run_bar.readinessLabel.full_text()
+        assert label.startswith("Preview refused (RSM 1 of 3): RSM_UB_MISSING"), label
+    finally:
+        _close(page, qapp)
+
+
 def test_an_rsm_whose_preflight_fails_is_skipped_and_named_and_the_queue_goes_on(qapp, tmp_path, monkeypatch):
     """A failure in RSM 2's own preflight (its scan unreadable on a share, an OSError the owner re-raises outside
     Live) skips RSM 2: RSMs 1 and 3 are gridded and the summary names RSM 2 with the failure. Before, the queue

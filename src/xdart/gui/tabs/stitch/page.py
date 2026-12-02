@@ -351,8 +351,8 @@ def _plan_stitch_job(request, cancel, progress):
 #: once before any output; every other refusal names its own output, which is skipped and named while the queue
 #: goes on (the maintainer, 2026-12-01). Exact codes, never prefixes.
 _SHARED_REFUSALS = frozenset({
-    "PROJECT_UNAVAILABLE", "OUTPUT_PARENT_UNAVAILABLE", "INPUT_OUTSIDE_PROJECT", "CALIBRATION_BINDING_CHANGED",
-    "XU_RUNTIME_CONFIG_RESTORE_FAILED", "XU_PLATFORM_UNVALIDATED",
+    "PROJECT_UNAVAILABLE", "OUTPUT_PARENT_UNAVAILABLE", "CALIBRATION_BINDING_CHANGED", "GEOMETRY_IDENTITY_MISMATCH",
+    "XU_RUNTIME_CONFIG_RESTORE_FAILED", "XU_PLATFORM_UNVALIDATED", "XU_RUNTIME_UNSUPPORTED",
 })
 
 
@@ -580,7 +580,7 @@ class StitchPage(QtWidgets.QWidget):
         #: Shown results not in memory, to reload in order, and the one reloading.
         self._reload_pending = []
         self._reloading = None
-        self._open_complete_text = ""
+        self._open_completion = ("", True, "")
         self._diagnostic = "Intensity"
         #: One display key per result, created once: the view compares keys by identity.
         self._result_keys = {}
@@ -3091,7 +3091,7 @@ class StitchPage(QtWidgets.QWidget):
         self._clear_outputs()
         if pending:  # outputs kept after the last saved one (or with none saved): their XYE companions now
             self.open_result(last[0] if last is not None else pending[-1], completion_message=text,
-                             export_paths=pending)
+                             export_paths=pending, completion_ready=ready, completion_tooltip=tooltip)
             return
         self._status(text, ready=ready, tooltip=tooltip)
 
@@ -3238,7 +3238,8 @@ class StitchPage(QtWidgets.QWidget):
             self._status(message, ready=False)
         return True
 
-    def open_result(self, path=None, *, completion_message="", export_paths=()):
+    def open_result(self, path=None, *, completion_message="", export_paths=(),
+                    completion_ready=True, completion_tooltip=""):
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:
             return
         if path is None or isinstance(path, bool):
@@ -3252,7 +3253,7 @@ class StitchPage(QtWidgets.QWidget):
             self._result_browser.set_directory(str(Path(path).absolute().parent))
         self._view_revision += 1
         if self._start("Opening saved result…", lambda: self._owner.begin_reopen(path, export_paths=export_paths)):
-            self._open_complete_text = completion_message
+            self._open_completion = (completion_message, completion_ready, completion_tooltip)
 
     def stop(self):
         if self._live_watcher.busy:
@@ -3308,10 +3309,12 @@ class StitchPage(QtWidgets.QWidget):
                 reloading, self._reloading = self._reloading, None
                 failure = update.failure_message or update.failure_type
                 if update.action in (StitchOwnerAction.RUN, StitchOwnerAction.PREFLIGHT) and self._job_output is not None:
-                    refused = (update.action is StitchOwnerAction.PREFLIGHT
-                               and update.failure_type == "StitchToolPreflightRefused")
-                    if (not self._queue_current(update) or (refused and failure.split(":", 1)[0] in _SHARED_REFUSALS)
-                            or (self._job_total == 1 and update.action is StitchOwnerAction.PREFLIGHT)):
+                    checking = update.action is StitchOwnerAction.PREFLIGHT
+                    shared_setup = checking and update.failure_type == "StitchSharedSetupRefused"
+                    refused = checking and update.failure_type == "StitchToolPreflightRefused"
+                    if (not self._queue_current(update) or shared_setup
+                            or (refused and failure.split(":", 1)[0] in _SHARED_REFUSALS)
+                            or (checking and self._job_total == 1)):
                         self._stop_outputs(failure)  # a whole-run cause, or one output's own check, said as before
                     else:  # this output's own refusal or failure ("failed scans should be skipped")
                         self._record_output_problem("Refused" if refused else "Failed", failure,
@@ -3376,30 +3379,40 @@ class StitchPage(QtWidgets.QWidget):
                 self._restore_payload(path, outcome.payload)
                 self._status(f"Ready · saved {_kind_name(outcome.payload)} result")
         elif outcome.kind is StitchOwnerOutcomeKind.REOPENED:
-            message, self._open_complete_text = self._open_complete_text, ""
+            message, ready, tooltip = self._open_completion
+            self._open_completion = ("", True, "")
             if self._action_view_revision == self._view_revision and not self._closing:
                 self._mount_payload(outcome.artifact_path, outcome.payload)
                 note = saved_frame_screen_note(outcome.payload.contributing_frames)
+                if tooltip and outcome.finalization_message:
+                    tooltip += f"\n{outcome.finalization_message}"
                 self._status((message or (f"Ready · saved {_kind_name(outcome.payload)} result"
                                          + (f" · {note}" if note else "")))
                              + (f" · {outcome.finalization_message}" if outcome.finalization_message else ""),
-                             ready=not bool(outcome.finalization_message))
+                             ready=ready and not outcome.finalization_message, tooltip=tooltip)
         elif outcome.kind is StitchOwnerOutcomeKind.RESULT:
             result = outcome.result
             target = str(result.request.module.output.target)
             terminal = result.terminal
             current = self._job_output is not None and self._queue_current(update)
             if terminal.disposition is ModuleDisposition.COMMITTED:
-                self._job_completed += 1
-                if not update.stale and self._action_revision == self._revision and not self._closing:
+                inputs_current = not update.stale and self._action_revision == self._revision
+                if inputs_current and not self._closing:
                     self._mount_payload(target, result.payload)
-                elapsed = time.monotonic() - (self._batch_started or self._started)
+                retry = update.action in (StitchOwnerAction.RETRY_CLEANUP, StitchOwnerAction.RETRY_VERIFICATION)
+                elapsed = time.monotonic() - ((self._batch_started if not retry else None) or self._started)
                 count = len(result.request.module.source.selected_labels)
                 note = frame_screen_note(result.frame_screen)
+                complete = f"Complete · {count} frames · {elapsed:.2f} s" + (f" · {note}" if note else "")
+                if retry and inputs_current:
+                    warning = outcome.finalization_message
+                    self._status(complete + (f" · {warning}" if warning else ""), ready=not warning)
+                    return
+                self._job_completed += 1
+                self._pending_exports.clear()  # only a committed Run exports kept companions
                 if outcome.finalization_message:
                     self._job_notes.append(outcome.finalization_message)
-                self._last_committed = (target, f"Complete · {count} frames · {elapsed:.2f} s"
-                                        + (f" · {note}" if note else ""))
+                self._last_committed = (target, complete)
                 self._status(self._last_committed[1] + self._skip_note() + self._queue_notes(),
                              ready=not self._job_failures and not self._job_refusals)
                 if current:
@@ -3462,7 +3475,7 @@ class StitchPage(QtWidgets.QWidget):
             self._pending_exports.append(target)
             self._prepare_next_output()
             return
-        exports, self._pending_exports = tuple(self._pending_exports), []
+        exports = tuple(self._pending_exports)
         self._job_target = target
         self._prepared_notes = self._queue_notes()
         if not self._start(f"Running · {self._mode} · {output.index + 1}/{self._job_total}{self._skip_note()}"

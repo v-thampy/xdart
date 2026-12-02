@@ -317,8 +317,15 @@ _SHARED_REFUSALS = frozenset({
     "PROJECT_UNAVAILABLE", "PROJECT_BINDING_MISMATCH", "OUTPUT_PARENT_UNAVAILABLE", "RSM_CALIBRATION_UNSUPPORTED",
     "RSM_CANONICAL_ASSET_UNAVAILABLE", "RSM_GEOMETRY_UNAVAILABLE", "RSM_GEOMETRY_PARSE_FAILED",
     "RSM_GEOMETRY_PROJECT_INVALID", "RSM_GEOMETRY_SYMLINK_REFUSED", "RSM_GEOMETRY_INSTALL_CONFLICT",
-    "RSM_GEOMETRY_INSTALL_FAILED", "XU_PLATFORM_UNVALIDATED",
+    "RSM_GEOMETRY_INSTALL_FAILED", "RSM_ALLOCATOR_PRESSURE_UNAVAILABLE", "XU_PLATFORM_UNVALIDATED",
+    "XU_RUNTIME_UNSUPPORTED", "XU_RUNTIME_CONFIG_RESTORE_FAILED",
 })
+
+
+def _shared_refusal(code, form):
+    return code in _SHARED_REFUSALS or (
+        form.ub is not None and code in {"RSM_UB_INVALID", "RSM_UB_MISSING"}
+    )
 
 
 def _source_ubs(groups, cancel=None):
@@ -2889,7 +2896,7 @@ class RSMPage(QtWidgets.QWidget):
             return
         self._run_requested = False
         if outcome.kind is RSMOwnerOutcomeKind.PREFLIGHT_REFUSED:
-            if (self._job_form is not None and outcome.refusal_code not in _SHARED_REFUSALS
+            if (self._job_form is not None and not _shared_refusal(outcome.refusal_code, self._job_form)
                     and not update.stale and self._active_revision == self._form_revision):
                 # this RSM's own refusal (its output, its members, its UB): named and skipped, and the queue goes on
                 self._record_job_problem("Refused", outcome.refusal_message or outcome.refusal_code)
@@ -2937,7 +2944,7 @@ class RSMPage(QtWidgets.QWidget):
             self._notice("RSM stopped" + (f" · {terminal.diagnostic}" if terminal.diagnostic else ""))
         elif (self._job_form is not None and not update.stale and self._active_revision == self._form_revision
                 and (terminal.disposition is ModuleDisposition.FAILED or (
-                    terminal.disposition is ModuleDisposition.REFUSED and terminal.code not in _SHARED_REFUSALS))):
+                    terminal.disposition is ModuleDisposition.REFUSED and not _shared_refusal(terminal.code, self._job_form)))):
             # the queue's next RSM, on the same inputs (as a committed one continues it): a failed RSM, or one its
             # own run refused (its output's Replace, its slot's lease), named and skipped
             self._record_job_problem(
