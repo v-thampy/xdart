@@ -998,7 +998,9 @@ def _three_outputs(tmp_path, backend="multigeometry"):
                   for name in ("first", "second", "third")]
 
 
-def test_a_shared_save_folder_leaving_project_stops_the_stitch_queue(qapp, tmp_path, monkeypatch):
+@pytest.mark.parametrize("displacement", ("empty", "moved", "linked_back"))
+def test_a_shared_save_folder_leaving_project_stops_the_stitch_queue(
+        qapp, tmp_path, monkeypatch, displacement):
     project = tmp_path / "project"
     project.mkdir()
     outside = tmp_path / "outside"
@@ -1011,21 +1013,26 @@ def test_a_shared_save_folder_leaving_project_stops_the_stitch_queue(qapp, tmp_p
     probe.unlink()
 
     page, (first, _, third) = _three_outputs(project)
-    original_folder = project / "first-result"
+    original_folder = (outside if displacement == "moved" else project) / "first-result"
+    redirected = original_folder if displacement == "moved" else outside
     run = StitchOperationExecution.run
     try:
         def move_save_path(execution, **kwargs):
             result = run(execution, **kwargs)
             if Path(execution.request.module.output.target) == first:
                 first.parent.rename(original_folder)
-                first.parent.symlink_to(outside, target_is_directory=True)
+                if displacement == "linked_back":
+                    (outside / first.name).symlink_to(original_folder / first.name)
+                first.parent.symlink_to(redirected, target_is_directory=True)
             return result
 
         monkeypatch.setattr(StitchOperationExecution, "run", move_save_path)
         page.begin_run()
         _wait(page, qapp)
         label = page.run_bar.readinessLabel.full_text()
-        assert (original_folder / first.name).is_file() and not tuple(outside.iterdir())
+        assert (original_folder / first.name).is_file()
+        assert not tuple(outside.rglob("*.xye")), label
+        assert not tuple(redirected.glob("*third*.nexus"))
         assert label.startswith("OUTPUT_OUTSIDE_PROJECT:"), label
         assert third.name not in label and "1 of 3 outputs saved" in label
     finally:

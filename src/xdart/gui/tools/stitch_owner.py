@@ -262,6 +262,7 @@ class _WorkerCommand:
     #: a Run's frame workers (the run bar's Cores): the result is the same for any count
     workers: int = 1
     export_paths: tuple[str, ...] = ()
+    export_project_root: str | None = None
     #: a Run's frozen “Record angular coverage” policy (an AngularSupportPolicy; None: the default)
     angular_support: Any = None
 
@@ -327,6 +328,10 @@ class _WorkerCommand:
         if self.export_paths and self.action not in {StitchOwnerAction.REOPEN, StitchOwnerAction.RUN,
                 StitchOwnerAction.RETRY_CLEANUP, StitchOwnerAction.RETRY_VERIFICATION}:
             raise TypeError("only Run or explicit Append may publish XYE companions")
+        if self.export_project_root is not None and (
+                type(self.export_project_root) is not str or not self.export_paths
+                or self.action is not StitchOwnerAction.REOPEN):
+            raise TypeError("an export Project is carried only for an Append reopen")
 
 
 PreflightRunner = Callable[[StitchToolForm], StitchToolPreflight]
@@ -531,6 +536,7 @@ class StitchToolOwner:
                 StitchOwnerAction.REOPEN, shown, max(1, self._form_revision),
                 artifact_path=shown,
                 export_paths=export_paths,
+                export_project_root=self._form.project_root if export_paths and self._form is not None else None,
             ))
 
     def begin_frame_read(self, payload, frame_index, *, scan=None, source_root=None, full_raw=False, scientific=False):
@@ -691,10 +697,13 @@ class StitchToolOwner:
             if payload.kind is AnalysisArtifactKind.STITCH_2D and payload.profile is None:
                 raise ValueError("an older Stitch 2D file, without I(q) beside its map: stitch it again")
             publish("reopen", 1, 1)
+            project = None if request.export_project_root is None else Path(request.export_project_root).resolve()
             return StitchOwnerOutcome(
                 StitchOwnerOutcomeKind.REOPENED,
                 payload=payload, artifact_path=request.artifact_path,
-                finalization_message=self._export_xyes(payload, request.export_paths) if request.export_paths else "",
+                finalization_message=(
+                    self._export_xyes(payload, request.export_paths, project_root=project) if request.export_paths else ""
+                ),
             )
         if request.action is StitchOwnerAction.PREFLIGHT:
             from xrd_tools.analysis.live_scans import capture_live_assets
@@ -792,18 +801,19 @@ class StitchToolOwner:
             return StitchOwnerOutcome(StitchOwnerOutcomeKind.VERIFICATION_PENDING)
         if type(result) is not StitchOperationResult or result.request is not execution.request:
             raise TypeError("Stitch execution returned an invalid result")
-        warning = (self._export_xyes(result.payload, request.export_paths)
+        warning = (self._export_xyes(
+                       result.payload, request.export_paths, project_root=Path(result.request.manifest.project_root))
                    if result.terminal.disposition is ModuleDisposition.COMMITTED else "")
         return StitchOwnerOutcome(StitchOwnerOutcomeKind.RESULT, result=result, finalization_message=warning)
 
     @staticmethod
-    def _export_xyes(payload, paths):
+    def _export_xyes(payload, paths, *, project_root):
         """Companion errors do not revoke the already committed scientific result."""
         warnings = []
         for path in dict.fromkeys((payload.inspection.path, *paths)):
             try:
                 selected = payload if path == payload.inspection.path else read_analysis_artifact(path)
-                write_stitch_xye(selected)
+                write_stitch_xye(selected, project_root=project_root)
             except Exception as error:
                 warnings.append(f"XYE_EXPORT_FAILED: {Path(path).name}: {error}")
         return " · ".join(warnings)

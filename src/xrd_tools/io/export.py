@@ -161,14 +161,15 @@ def write_xye(
         write_exports_atomically(((out_path, stream.getvalue()),))
 
 
-def write_stitch_xye(payload) -> Path:
+def write_stitch_xye(payload, *, project_root: Path | None = None) -> Path:
     """Export the strictly admitted Stitch profile beside its scientific artifact, and each saved GI
     cut (q_ip, q_oop) beside it under its own unit's prefix; return the profile's companion.
 
     Every companion is checked before any is written. They are then written in that order, each
     atomically, and the first failure raises, so earlier ones may already be updated: this is not a
     multi-file transaction. A GI companion's header names its cut and labels its third column, Int's
-    sqrt(abs(I)) compatibility estimate when the cut carries no sigma."""
+    sqrt(abs(I)) compatibility estimate when the cut carries no sigma. A Run or Append owner
+    can supply its resolved Project root to keep companion destinations inside that Project."""
     import json
     from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload, _stat_revision
     from xrd_tools.io.output_safety import check_output_not_source
@@ -208,6 +209,10 @@ def write_stitch_xye(payload) -> Path:
         check_output_not_source(target, input_files=inputs)
         if target.is_symlink():
             raise ValueError(f"XYE companion {target.name} cannot replace a symbolic link")
+    if project_root is not None and (
+            not nexus.parent.resolve(strict=True).is_relative_to(project_root)
+            or not nexus.resolve(strict=True).is_relative_to(project_root)):
+        raise ValueError(f"Stitch result {nexus.name} and its XYE destination must resolve inside the selected Project")
     if _stat_revision(nexus.stat()) != payload.inspection.storage_revision:
         raise ValueError(f"Stitch result {nexus.name} changed before XYE export")
     for target, values, header in companions:
