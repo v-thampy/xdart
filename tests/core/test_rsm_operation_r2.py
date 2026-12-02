@@ -2584,3 +2584,28 @@ def test_live_rsm_rejects_withdrawn_successor_before_science(tmp_path):
     terminal = owner.run(on_accepted=accepted.append).terminal
     assert terminal.disposition is ModuleDisposition.REFUSED and terminal.code == "LIVE_HANDOFF_CHANGED"
     assert not owner.live_accepted and not accepted and not Path(form.output_path).exists()
+
+
+def test_v2_replace_accepts_its_own_result_through_another_spelling_of_the_project(tmp_path, monkeypatch):
+    """Beamline, 2026-12-01 (Windows, a mapped network drive; the maintainer: "I get these errors when I try to process
+    all scans"). The Folder was X:/bl17-2/..., the Run wrote its RSM to the resolved target (the share's
+    \\\\server\\share\\... path) and recorded that name, and the next Replace checked the unresolved form path. Its own
+    result then read as "records a private candidate path" (OUTPUT_NOT_PREVIOUS_ANALYSIS), and nothing was gridded.
+    A symlinked folder spells one Project two ways here: a result written through one spelling is replaced through
+    the other, and a foreign file is still refused through either."""
+    _runnable(monkeypatch)
+    alias = tmp_path.with_name(f"{tmp_path.name}-alias")
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    form = _form(tmp_path, (_write_member(tmp_path, 0),))
+    first = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    assert first.terminal.disposition is ModuleDisposition.COMMITTED, first.terminal
+    spelled = replace(form, project_root=alias, output_path=alias / "output" / "rsm-v2.nexus",
+                      overwrite=AnalysisArtifactOverwrite.REPLACE)
+    again = run_rsm_operation_v2(prepare_rsm_tool_v2(spelled).request)
+    assert again.terminal.disposition is ModuleDisposition.COMMITTED, again.terminal
+    foreign = tmp_path / "output" / "foreign.nexus"
+    foreign.write_bytes(b"not an analysis result")
+    for root in (tmp_path, alias):
+        with pytest.raises(RSMToolPreflightRefused) as refused:
+            prepare_rsm_tool_v2(replace(spelled, project_root=root, output_path=root / "output" / "foreign.nexus"))
+        assert refused.value.code == "OUTPUT_NOT_PREVIOUS_ANALYSIS"

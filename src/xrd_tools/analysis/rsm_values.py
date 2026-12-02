@@ -1946,7 +1946,10 @@ def _prepare_rsm_tool_v2(
             "RSM output target must not be a symbolic link",
         )
     observed_target = None if live_handoff is None else observe_live_target(form.output_path)
-    refusal = (analysis_output_refusal(form.output_path, AnalysisArtifactKind.RSM)
+    # The target the run writes and records in its result (``project / output_relative``, the resolved Project's), not
+    # the form's spelling: on Windows a mapped drive (X:\...) resolves to the share's \\server\share\... path, and
+    # checking the unresolved spelling read the run's own result as "a private candidate path" (beamline, 2026-12-01)
+    refusal = (analysis_output_refusal(project / output_relative, AnalysisArtifactKind.RSM)
                if form.overwrite is AnalysisArtifactOverwrite.REPLACE else None)
     if refusal is not None:  # what the run's Replace would refuse, before any gridding
         error = RSMToolPreflightRefused("OUTPUT_NOT_PREVIOUS_ANALYSIS", refusal)
