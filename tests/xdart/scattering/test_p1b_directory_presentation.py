@@ -244,6 +244,43 @@ def test_recursive_admission_keeps_readable_scans_beside_an_unreadable_child(tmp
             session.close()
 
 
+def test_stop_during_initial_discovery_does_not_open_remaining_folders(tmp_path, monkeypatch):
+    root = tmp_path / "selected"
+    for name in ("a", "b", "c"):
+        child = root / name
+        child.mkdir(parents=True)
+        _write_stack(child / "scan.nxs", 1)
+    poni = tmp_path / "cal.poni"
+    write_poni(poni)
+    source = DirectorySourceSpec(root, recursive=True, suffixes=(".nxs",))
+    intent = RunIntent(
+        source_spec=source, poni_file=str(poni), project_root=str(tmp_path),
+        save_path=str(tmp_path / "processed"), output_mode="Overwrite",
+    )
+    request = RequestId(1305)
+    capture = StartCapture(
+        request, 1, RunIntentStore(intent).snapshot(), SourceCapture(request, 1, source)
+    )
+    sessions, child_folders_opened = [], []
+    scandir = os.scandir
+
+    def observe_child_open(path):
+        if Path(path).parent == root:
+            child_folders_opened.append(Path(path))
+        return scandir(path)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "scandir", observe_child_open)
+            with pytest.raises(RuntimeError, match="admission cancelled"):
+                prepare_output(capture, cancelled=lambda: bool(child_folders_opened),
+                               session_owner=sessions.append)
+        assert len(child_folders_opened) == 1
+    finally:
+        for session in sessions:
+            session.close()
+
+
 def test_p1b_b14_status_separates_file_outcomes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

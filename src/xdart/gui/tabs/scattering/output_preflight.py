@@ -596,8 +596,12 @@ def prepare_output(
     automatic = intent.threshold.mask_saturation and not intent.threshold.apply_threshold
     saturation, signed = None, False
     directory_discovered_paths: tuple[Path, ...] = ()
-    if cancelled():
-        raise RuntimeError("admission cancelled")
+
+    def check_cancelled() -> None:
+        if cancelled():
+            raise RuntimeError("admission cancelled")
+
+    check_cancelled()
     # A Folder, or in Live an Image Series bound to its members, is watched by one session.
     if (watch := live_selection(source)) is not None and (type(source) is DirectorySourceSpec or intent.live_mode):
         session = DirectoryIndexSession(
@@ -608,7 +612,8 @@ def prepare_output(
         session.configure(watch.root, recursive=watch.recursive, name_filter=watch.name_filter,
                           suffixes=watch.suffixes, series=watch.series,
                           skip=_run_scan_skip(source, intent))
-        observation = session.observe(refresh=True)
+        observation = (session.observe_async(check=check_cancelled).result()
+                       if watch.recursive else session.observe(refresh=True))
         discovered = observation.discovered_snapshot
         complete_plan = RunCandidatePlan.from_snapshot(discovered)
         # every level of subfolders (maintainer, 2026-12-01); only the Source count stops at one
