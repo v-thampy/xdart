@@ -229,17 +229,17 @@ def _spec_file(path, scans):
                     + "\n".join(scans), encoding="utf-8", newline="\n")  # SPEC's own line ends, on Windows too
 
 
-def _synthetic_source(root, *, full=False):
-    """One synthetic SPEC file with two scans and their images (the RSM dialog tests' member, read through Stitch's
-    Source: groups never span files), named for the blank Image stem (<SPEC name>_scan<N>_), and a calibration
+def _synthetic_source(root, *, full=False, scans=(1, 2)):
+    """One synthetic SPEC file with two scans (``scans``) and their images (the RSM dialog tests' member, read through
+    Stitch's Source: groups never span files), named for the blank Image stem (<SPEC name>_scan<N>_), and a calibration
     encoding the canonical geometry (row B's, AUD-9 stage 2b C7b: the page's geometry is its Calibration row's).
     ``full``: frames of the calibrated detector's shape, for a real gridding."""
     import tifffile
     _canonical_partner(root)
     images = root / "source" / "images"
     images.mkdir(parents=True)
-    _spec_file(root / "source" / "RSM_synth", [_spec_scan(scan, 9 + scan) for scan in (1, 2)])
-    for scan in (1, 2):
+    _spec_file(root / "source" / "RSM_synth", [_spec_scan(scan, 9 + scan) for scan in scans])
+    for scan in scans:
         for label in range(2):
             frame = (np.full((195, 487), 9 + scan + label, dtype=np.uint16) if full
                      else np.arange(20, dtype=np.uint16).reshape(4, 5) + scan - 1 + label)
@@ -1729,7 +1729,7 @@ def test_an_all_failed_rsm_queue_keeps_its_summary_without_reopening(qapp, tmp_p
 def test_preview_refuses_a_foreign_file_at_an_output_before_any_gridding(qapp, tmp_path, monkeypatch):
     """G8c (Codex's RSM stage-2 review, question 1): the file at an RSM's output is checked at Preview as its
     run's Replace checks it, from the header: a foreign file is refused there, left untouched, and nothing is
-    gridded, by Preview or by Run; in a queue the refusal names the RSM whose output it is."""
+    gridded, by Preview or by Run; in a queue the Preview lists the refused RSM under its own heading and goes on."""
     grids = _counting_grids(monkeypatch)
     page = _page(qapp)
     label = page.run_bar.readinessLabel
@@ -1750,10 +1750,11 @@ def test_preview_refuses_a_foreign_file_at_an_output_before_any_gridding(qapp, t
         second = Path(page.build_forms()[1].output_path)
         target.unlink()
         second.write_bytes(b"an operator's own file")
-        page.begin_preview()
-        _wait(page, qapp, lambda: "Preview refused" in label.full_text())
-        assert label.full_text().startswith("Preview refused (RSM 2 of 2): ")
-        assert f"{second.name} is not an RSM result" in label.full_text()
+        page.begin_preview()  # in a queue the refused RSM is listed and the Preview goes on (SKIP-REFUSED-SCANS-1224)
+        _wait(page, qapp, lambda: "Preview ready" in label.full_text())
+        assert label.full_text().startswith("Preview ready · 2 RSMs · 1 refused")
+        assert f"Refused: OUTPUT_NOT_PREVIOUS_ANALYSIS: {second.name} is not an RSM result" in (
+            page.preview_text.toPlainText().split(f"RSM 2 of 2 · {second.name}")[1])
         assert grids == [] and second.read_bytes() == b"an operator's own file"
     finally:
         _close(page, qapp)
@@ -1826,45 +1827,60 @@ def test_two_queued_rsms_naming_one_slot_are_refused(qapp, tmp_path, monkeypatch
         _close(page, qapp)
 
 
-# AUD-9 stage 2b G11: a queued Run checks every output before its first RSM is gridded
+# AUD-9 stage 2b G11, as SKIP-REFUSED-SCANS-1224 changed it: a queued Run still checks every output before its first
+# RSM is gridded, and a refused RSM is skipped and named while the rest are gridded (the maintainer, 2026-12-01: "if one
+# e scan is refused it should go on to the next instead of just stopping altogether")
 
 
-def test_a_queued_run_refuses_a_foreign_file_at_any_output_before_gridding_the_first(qapp, tmp_path, monkeypatch):
-    """The maintainer, 2026-10-01, on queued runs: "Yes for your recommendation": every queued output is checked
-    (from its header, while the scans are found, off the GUI thread) before the first RSM is gridded, as Stitch
-    checks its outputs. A foreign file at RSM 2's output refuses the whole Run, named, with nothing gridded or
-    saved and the file untouched; before, RSM 1 was gridded and saved, then RSM 2 refused."""
+def _refused_line(name):
+    """The start of a queue summary's refusal of the RSM whose output ``name`` holds an operator's own file."""
+    return f"{name}: OUTPUT_NOT_PREVIOUS_ANALYSIS: {name} is not an RSM result that Replace can overwrite ("
+
+
+def test_a_queued_run_skips_an_rsm_refused_by_the_early_check_and_grids_the_others(qapp, tmp_path, monkeypatch):
+    """Every queued output is checked (from its header, while the scans are found) before the first RSM is gridded.
+    A foreign file at RSM 2 of 3's output skips RSM 2 only: RSMs 1 and 3 are gridded and listed, the file is left
+    untouched, and the summary counts the saved RSMs and names RSM 2 with its reason. Before, the whole Run was
+    refused and nothing was gridded. When every output is refused, nothing is gridded and each is named."""
     grids = _counting_grids(monkeypatch)
     page = _page(qapp)
     label = page.run_bar.readinessLabel
     try:
-        _synthetic_source(tmp_path)
-        _with_source(page, tmp_path, scans="1,2")
-        second = Path(page.build_forms()[1].output_path)
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
         second.parent.mkdir(parents=True, exist_ok=True)
         second.write_bytes(b"an operator's own file")
         page.begin_run()
-        _wait(page, qapp, lambda: not page.active() and "refused" in label.full_text())
-        assert label.full_text().startswith("Run refused (RSM 2 of 2): OUTPUT_NOT_PREVIOUS_ANALYSIS: ")
-        assert f"{second.name} is not an RSM result that Replace can overwrite (" in label.full_text()
-        assert label.full_text().endswith(" · nothing was gridded")
-        assert grids == [] and not page.browser.listed_results() and page._jobs == []
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        assert label.full_text().startswith(f"Saved 2 of 3 RSMs · Refused: {_refused_line(second.name)}")
+        assert grids == [first.name, third.name] and page._jobs == []
+        assert len(set(page.browser.listed_results()) & set(page._listed)) == 2
         assert second.read_bytes() == b"an operator's own file"
+        for target in (first, third):
+            target.write_bytes(b"an operator's own file")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "Saved 0" in label.full_text())
+        shown = label.full_text()
+        assert shown.startswith(f"Saved 0 of 3 RSMs · Refused: {_refused_line(first.name)}")
+        assert all(_refused_line(target.name) in shown for target in (first, second, third))
+        assert grids == [first.name, third.name]
     finally:
         _close(page, qapp)
 
 
-def test_a_file_appearing_at_a_queued_output_after_the_check_is_refused_at_its_turn(qapp, tmp_path, monkeypatch):
+def test_a_file_appearing_at_a_queued_output_after_the_check_is_skipped_at_its_turn(qapp, tmp_path, monkeypatch):
     """The early check does not replace the one just before each RSM's gridding: a file that appears at RSM 2's
-    output while RSM 1 is gridded is still refused by RSM 2's own preflight, and left untouched; RSM 1 is saved."""
+    output while RSM 1 is gridded is refused by RSM 2's own preflight and left untouched; RSM 2 is skipped and named,
+    and RSM 3 is still gridded. Before, the queue stopped at RSM 2."""
     _commit_instead_of_gridding(monkeypatch, _values())
     committed, grids, planted = RSMOperationExecutionV2.run, [], []
     page = _page(qapp)
     label = page.run_bar.readinessLabel
     try:
-        _synthetic_source(tmp_path)
-        _with_source(page, tmp_path, scans="1,2")
-        first, second = (Path(form.output_path) for form in page.build_forms())
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
 
         def gridding(self, **kwargs):
             grids.append(Path(self.request.module.output.target).name)
@@ -1875,11 +1891,93 @@ def test_a_file_appearing_at_a_queued_output_after_the_check_is_refused_at_its_t
             return committed(self, **kwargs)
         monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
         page.begin_run()
-        _wait(page, qapp, lambda: not page.active() and "refused" in label.full_text())
-        assert label.full_text().startswith("Preview refused (RSM 2 of 2): ")
-        assert f"{second.name} is not an RSM result" in label.full_text()
-        assert grids == [first.name] and len(set(page.browser.listed_results()) & set(page._listed)) == 1
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        assert label.full_text().startswith(f"Saved 2 of 3 RSMs · Refused: {_refused_line(second.name)}")
+        assert grids == [first.name, third.name] and len(set(page.browser.listed_results()) & set(page._listed)) == 2
         assert second.read_bytes() == b"an operator's own file"
+    finally:
+        _close(page, qapp)
+
+
+def test_an_rsm_its_gridding_refuses_is_skipped_and_named_and_the_queue_goes_on(qapp, tmp_path, monkeypatch):
+    """A refusal returned by RSM 2's own run (its output's Replace, after its preflight) skips RSM 2: RSM 3 is still
+    gridded and the summary names RSM 2 with its code and reason. Before, the queue stopped at RSM 2."""
+    _commit_instead_of_gridding(monkeypatch, _values())
+    committed, grids = RSMOperationExecutionV2.run, []
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+
+        def gridding(self, **kwargs):
+            grids.append(Path(self.request.module.output.target).name)
+            if Path(self.request.module.output.target) == second:
+                return RSMOperationResultV2(self.request, ModuleTerminalResult(
+                    self.request.module, ModuleDisposition.REFUSED, "OUTPUT_EXISTS", "a file appeared at the output"))
+            return committed(self, **kwargs)
+        monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        assert label.full_text() == (f"Saved 2 of 3 RSMs · Refused: {second.name}: OUTPUT_EXISTS: "
+                                     "a file appeared at the output")
+        assert grids == [first.name, second.name, third.name]
+        assert len(set(page.browser.listed_results()) & set(page._listed)) == 2
+    finally:
+        _close(page, qapp)
+
+
+def test_a_refusal_every_queued_rsm_shares_still_stops_the_queue(qapp, tmp_path, monkeypatch):
+    """A refusal of what every queued RSM shares (here the calibration, gone while RSM 1 is gridded) would refuse
+    each later RSM in the same way: the queue stops there and says so, as before."""
+    _commit_instead_of_gridding(monkeypatch, _values())
+    committed, grids = RSMOperationExecutionV2.run, []
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first = Path(page.build_forms()[0].output_path)
+        calibration = tmp_path / "calibration" / "rsm_canonical.json"
+
+        def gridding(self, **kwargs):
+            grids.append(Path(self.request.module.output.target).name)
+            calibration.unlink(missing_ok=True)
+            return committed(self, **kwargs)
+        monkeypatch.setattr(RSMOperationExecutionV2, "run", gridding)
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "refused" in label.full_text())
+        assert label.full_text().startswith("Preview refused (RSM 2 of 3): RSM_GEOMETRY_"), label.full_text()
+        assert grids == [first.name] and page._jobs == []
+    finally:
+        _close(page, qapp)
+
+
+def test_a_queued_preview_lists_a_refused_rsm_and_goes_on(qapp, tmp_path, monkeypatch):
+    """Preview has no early check (each RSM's own preflight checks its output): a refused RSM is listed under its own
+    heading with its reason, the RSMs after it are still prepared and listed, and the status counts it. Nothing is
+    gridded. Before, the Preview stopped at the refused RSM."""
+    grids = _counting_grids(monkeypatch)
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first, second, third = (Path(form.output_path) for form in page.build_forms())
+        second.parent.mkdir(parents=True, exist_ok=True)
+        second.write_bytes(b"an operator's own file")
+        page.begin_preview()
+        _wait(page, qapp, lambda: not page.active() and "Preview ready" in label.full_text())
+        assert label.full_text().startswith("Preview ready · 3 RSMs · 1 refused")
+        assert label.full_text().endswith("(Preview lists them)")
+        text = page.preview_text.toPlainText()
+        for position, target in enumerate((first, second, third), 1):
+            assert f"RSM {position} of 3 · {target.name}" in text
+        refused = text.split(f"RSM 2 of 3 · {second.name}")[1].split("RSM 3 of 3")[0]
+        assert ("Refused: OUTPUT_NOT_PREVIOUS_ANALYSIS: "
+                f"{second.name} is not an RSM result that Replace can overwrite (") in refused
+        assert grids == [] and second.read_bytes() == b"an operator's own file"
     finally:
         _close(page, qapp)
 
