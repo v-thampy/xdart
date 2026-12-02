@@ -112,3 +112,16 @@ def test_m1_rsm_settings_keep_the_gi_corrections_and_older_settings_load_unchang
     finally:
         for value in pages:
             _close(value, qapp)
+
+
+def test_rsm_can_turn_off_its_last_gi_correction(qapp, tmp_path):
+    page = _page()
+    try:
+        footprint = page._gi_corrections.rows["footprint"]
+        _set_row(footprint, "Unbounded")
+        assert page._corrections(tmp_path).gi_corrections.footprint.model == "unbounded"
+        _set_row(footprint, "Off")
+        assert page._corrections(tmp_path).gi_corrections is None
+        assert "complete GI corrections" not in page.run_bar.readinessLabel.full_text()
+    finally:
+        _close(page, qapp)

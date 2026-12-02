@@ -1337,10 +1337,8 @@ class StitchPage(QtWidgets.QWidget):
         """The corrections group's rows commit as they are edited (Stitch's Advanced path): a complete spec joins the
         page's GI value and the Grazing row's summary; an incomplete one keeps the spec last applied, and the group's
         status names the row."""
-        spec = self._gi_corrections.validate(focus=False)
-        self._gi_corrections_error = None if spec is not None else self._gi_corrections.card.status.text() or (
-            "a row is incomplete")
-        if spec is not None:
+        spec, self._gi_corrections_error = self._gi_corrections.validate(focus=False)
+        if self._gi_corrections_error is None:
             self._gi_corrections_spec = spec
             self._render_gi()
         self._edited()  # the readiness line: Run waits for an incomplete row, with its reason

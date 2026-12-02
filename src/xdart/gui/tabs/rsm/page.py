@@ -1129,11 +1129,9 @@ class RSMPage(QtWidgets.QWidget):
     def _gi_corrections_edited(self):
         """The corrections group's rows commit as they are edited: a complete spec joins the run's corrections; an
         incomplete one keeps the spec last applied, and the group's status names the row (Run waits for it)."""
-        spec = self._gi_corrections.validate(focus=False)
-        self._gi_corrections_error = None if spec is not None else self._gi_corrections.card.status.text() or (
-            "a row is incomplete")
-        if spec is not None:
-            self._gi_corrections_spec = spec if spec.active else None
+        spec, self._gi_corrections_error = self._gi_corrections.validate(focus=False)
+        if self._gi_corrections_error is None:
+            self._gi_corrections_spec = spec if spec is not None and spec.active else None
         self._edited()
 
     def _apply_gi_corrections(self, spec):

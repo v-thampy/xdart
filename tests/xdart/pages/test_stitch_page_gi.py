@@ -553,6 +553,20 @@ def test_t1_stitch_mounts_int_s_gi_corrections_group_in_grazing_and_its_spec_rea
         qapp.processEvents()
 
 
+def test_stitch_can_turn_off_its_last_gi_correction(qapp, tmp_path):
+    page = _page(tmp_path, "multigeometry")
+    try:
+        _click(page, "Grazing")
+        footprint = page._gi_corrections.rows["footprint"]
+        _set_row(footprint, "Unbounded")
+        assert page.build_form().gi.corrections.footprint.model == "unbounded"
+        _set_row(footprint, "Off")
+        assert page.build_form().gi.corrections is None
+        assert "complete GI corrections" not in page.run_bar.readinessLabel.full_text()
+    finally:
+        _close(page, qapp)
+
+
 def test_t1_stitch_settings_keep_the_gi_corrections_and_the_page_shuts_down_with_them_on(tmp_path, qapp):
     """F (T1): with a corrections spec applied, Stitch's settings document is JSON and keeps the spec in its own
     schema; a fresh page restored from it shows the same spec in the shared group and its GI value; both pages shut

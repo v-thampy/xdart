@@ -278,19 +278,23 @@ class GICorrectionsGroup:
             self._on_change()
 
     def validate(self, *, focus: bool = True):
-        """The rows' spec (``gi_spec_from_values``), or None with the failing row focused (``focus``) and its reason
-        in the group's status (a formula without its density, a substrate without a thickness): nothing typed is
-        lost."""
+        """Return the rows' spec and a validation reason. All corrections off is a valid empty spec.
+
+        An incomplete row puts its reason in the group's status and receives focus when requested.
+        """
         from xdart.gui.tools.gi_correction_values import GIValueError, gi_spec_from_values
         try:
-            return gi_spec_from_values(self.current())
+            spec = gi_spec_from_values(self.current())
         except GIValueError as error:
             row = self.rows.get(error.key)
             if focus and row is not None and row.isVisible():
                 row.editor.setFocus()  # first: a row committing as focus leaves it refreshes the group
-            self.card.set_status_text(str(error), tooltip="Fix this row, or press Cancel to leave the corrections "
-                                                          "as they were.")
-            return None
+            reason = str(error)
+            self.card.set_status_text(reason, tooltip="Fix this row, or press Cancel to leave the corrections "
+                                                       "as they were.")
+            return None, reason
+        self.card.set_status_text("")
+        return spec, None
 
 
 class AdvancedSettingsDialog(AdvancedDialog):
@@ -752,8 +756,10 @@ class AdvancedSettingsDialog(AdvancedDialog):
     def accept(self) -> None:
         """OK keeps the dialog open, with the row's reason in the group's status, when the corrections rows do not
         describe a spec (a formula without its density, a substrate without a thickness): nothing typed is lost."""
-        if self._gi_enabled is True and self._gi_group.validate() is None:
-            return
+        if self._gi_enabled is True:
+            _, error = self._gi_group.validate()
+            if error is not None:
+                return
         super().accept()
 
     @staticmethod

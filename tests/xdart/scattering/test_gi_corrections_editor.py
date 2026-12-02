@@ -306,6 +306,22 @@ def test_2c_ok_with_half_filled_optics_stays_open_and_keeps_what_was_typed():
         dialog.close()
 
 
+def test_int_advanced_ok_applies_turning_off_its_last_gi_correction():
+    from xdart.gui.tabs.scattering.controls_editing import reduce_advanced_settings
+
+    dialog, store = _dialog(_specs()["footprint only"])
+    try:
+        dialog.show()
+        _set(dialog, "footprint", "Off")
+        dialog.buttons.button(dialog.buttons.StandardButton.Ok).click()
+        assert dialog.result() == dialog.DialogCode.Accepted
+        assert not dialog.isVisible()
+        candidate = reduce_advanced_settings(store.snapshot(), dialog.values())
+        assert candidate.gi_corrections is None
+    finally:
+        dialog.close()
+
+
 def test_2c_the_group_s_help_opens_with_the_modal_up():
     """F: the card's ? opens the offline help on the group's topic, by a real click, with the dialog shown."""
     from pyqtgraph.Qt import QtCore, QtTest
