@@ -2117,6 +2117,80 @@ def test_an_rsm_whose_scan_fills_in_before_its_turn_is_gridded(qapp, tmp_path, m
         _close(page, qapp)
 
 
+def test_a_lone_combined_rsm_with_a_member_gone_is_refused_whole(qapp, tmp_path, monkeypatch):
+    """One RSM, [1-2], with scan 2's images gone by the Run: refused whole with the reason, never gridded from scan 1
+    alone (Codex's event-2 defect, for a one-group selection too). A group that finds nothing stays today's skip."""
+    grids = _counting_grids(monkeypatch)
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2))
+        _with_source(page, tmp_path, scans="[1-2]")
+        for path in (tmp_path / "source" / "images").glob("RSM_synth_scan2_*.tif"):
+            path.unlink()
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "refused" in label.full_text().lower())
+        assert grids == [] and "No detector images" in label.full_text(), label.full_text()
+    finally:
+        _close(page, qapp)
+
+
+def test_an_rsm_queue_whose_every_group_is_refused_names_each_and_grids_none(qapp, tmp_path, monkeypatch):
+    """Scans 1 and 2 with every image gone: each RSM gets its own search at its turn, each is refused and named, and
+    the summary says none was saved."""
+    grids = _counting_grids(monkeypatch)
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2))
+        _with_source(page, tmp_path, scans="1,2")
+        first, second = (Path(form.output_path) for form in page.build_forms())
+        for path in (tmp_path / "source" / "images").glob("*.tif"):
+            path.unlink()
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and "Saved" in label.full_text())
+        shown = label.full_text()
+        assert shown.startswith(f"Saved 0 of 2 RSMs · Refused: {first.name}: "), shown
+        assert f"{second.name}: " in shown and grids == [] and page._jobs == []
+    finally:
+        _close(page, qapp)
+
+
+def test_stop_during_a_refused_rsms_own_search_stops_the_queue(qapp, tmp_path, monkeypatch):
+    """Stop while a refused RSM's own search runs at its turn: the search is dropped, nothing further starts, and the
+    page says it stopped."""
+    from xdart.gui.tools import rsm_values
+    grids = _counting_grids(monkeypatch)
+    found, held, release = rsm_values.rsm_member_groups, threading.Event(), threading.Event()
+
+    def holding(*args, planned_group=None, **kwargs):
+        if planned_group is not None:  # the refused RSM's own search at its turn
+            held.set()
+            release.wait(10)
+        return found(*args, planned_group=planned_group, **kwargs)
+    monkeypatch.setattr(rsm_values, "rsm_member_groups", holding)
+    page = _page(qapp)
+    label = page.run_bar.readinessLabel
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3))
+        _with_source(page, tmp_path, scans="1,2,3")
+        first = Path(page.build_forms()[0].output_path)
+        for path in (tmp_path / "source" / "images").glob("RSM_synth_scan2_*.tif"):
+            path.unlink()
+        page.begin_run()
+        _wait(page, qapp, held.is_set)
+        page.stop()
+        release.set()
+        _wait(page, qapp, lambda: not page.active() and label.full_text() == "RSM stopped")
+        for _ in range(20):  # nothing further starts
+            qapp.processEvents()
+            page._poll()
+        assert grids == [first.name] and page._jobs == [] and page._job_turn is None
+    finally:
+        release.set()
+        _close(page, qapp)
+
+
 def test_a_queued_preview_lists_a_refused_rsm_and_goes_on(qapp, tmp_path, monkeypatch):
     """Preview has no early check (each RSM's own preflight checks its output): a refused RSM is listed under its own
     heading with its reason, the RSMs after it are still prepared and listed, and the status counts it. Nothing is

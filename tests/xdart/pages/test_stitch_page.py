@@ -1053,6 +1053,26 @@ def test_a_combined_output_with_an_imageless_member_is_refused_whole_at_its_turn
         qapp.processEvents()
 
 
+def test_a_lone_combined_output_with_an_imageless_member_is_refused_whole(qapp, tmp_path):
+    """One output of scans [1,2] where scan 2 has no images: refused whole with the reason, nothing stitched from scan 1
+    alone."""
+    page, (first, second, third) = _three_outputs(tmp_path)
+    try:
+        for path in Path(page.build_form().source_selection.image_dir).glob("sample_scan2_*.raw"):
+            path.unlink()
+        page.set_field("scan", "[1,2]")
+        page.set_field("output_family", "together")
+        _wait(page, qapp)
+        page.begin_run()
+        _wait(page, qapp, timeout=90)
+        label = page.run_bar.readinessLabel.full_text()
+        folder = first.parent
+        assert not list(folder.glob("*.nexus")) and "No detector images" in label, label
+    finally:
+        _dispose(page, qapp)
+        qapp.processEvents()
+
+
 def test_a_scan_that_fills_in_before_its_turn_is_stitched(qapp, tmp_path, monkeypatch):
     """A growing folder: scan 3's images are missing when the Run plans its outputs and arrive while output 1 is
     stitched. Output 3 is checked at its own turn, through the per-group resolver, and stitched."""

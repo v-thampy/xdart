@@ -266,7 +266,8 @@ def _resolve_rsm_groups(arguments, cancel, _progress):
                                           planned_group=handoff.group if live else handoff)
             members, = groups
             (family, output), = queue_output_slots(*queue, groups, cancel=cancel)
-            return RSMToolFormV2(members=members, output_path=output, output_family=family, **values)
+            form = RSMToolFormV2(members=members, output_path=output, output_family=family, **values)
+            return form if live else (form, _source_ubs(groups, cancel))
         except InterruptedError as error:
             raise OperationCancelled("the Live scan search was stopped") from error
     selection, options, _queue = arguments
@@ -2029,6 +2030,16 @@ class RSMPage(QtWidgets.QWidget):
                 texts["source"], f"⚠ {label}: scan{'s' * (len(shown) != 1)} {', '.join(shown)}") if part)
             details["source"] = ("Skipped by the search:\n" + "\n".join(
                 f"{Path(path).name} · scan {scan}: {why}" for path, scan, why in skipped) + "\n\n" + details["source"])
+        refused_groups = self._refused_groups()
+        if refused_groups:  # each is refused at its turn unless its scans fill in by then (SKIP-REFUSED-SCANS-1224)
+            from xrd_tools.analysis.stitch_sources import planned_group_label
+            count = len(refused_groups)
+            texts["source"] = " · ".join(part for part in (
+                texts["source"], f"⚠ {count} RSM{'s' * (count != 1)} refused") if part)
+            details["source"] = ("Refused by the search (each is searched again at its turn):\n" + "\n".join(
+                f"{planned_group_label(group)}: {why}" for _place, group, why in refused_groups)
+                + "\n\n" + details["source"])
+            skipped = skipped or refused_groups  # the header keeps no check mark
         if warned:  # the Source header warns in the brief's words, naming the scans, whatever else it needs
             warning = no_ub_warning(missing)
             details["source"] = f"{warning}\n\n{details['source']}" if skipped else (
@@ -2692,10 +2703,17 @@ class RSMPage(QtWidgets.QWidget):
         folder = self._inside(project, str(self._value("output_path")).strip(), "Save Path")
         places = self._groups[4] or tuple(range(len(forms)))
         jobs = list(zip(places, forms, strict=True))
+        taken = {_output_key(form.output_path): place for place, form in jobs}
         for place, planned, reason in refused:
             pairs = tuple((member.path, member.key if member.kind is SourceKind.SPEC else None)
                           for member in planned.members)
             (_family, output), = queue_output_slots(project, folder, (pairs,))
+            key = _output_key(output)
+            if key in taken:  # two RSMs naming one slot: refused before any Preview, as build_forms refuses them
+                first, second = sorted((taken[key], place))
+                raise ValueError(f"RSMs {first + 1} and {second + 1} would both write {output.name}: "
+                                 "combine their scans in brackets, or select them separately")
+            taken[key] = place
             jobs.append((place, _RefusedRSM(planned, reason, output.name)))
         return [job for _place, job in sorted(jobs, key=lambda item: item[0])]
 
@@ -2725,7 +2743,15 @@ class RSMPage(QtWidgets.QWidget):
             self._notice("The Source changed while the queue ran: Run again")
             return
         if terminal.status is OperationTerminalStatus.RETURNED and terminal.payload is not None:
-            self._job_turn, self._job_form = None, terminal.payload
+            form, ubs = terminal.payload
+            if (self._value("coordinates") == RSMCoordinateFrame.HKL.display_name
+                    and self._value("ub_from") == _UB_SOURCE and any(ub is None for ub in ubs)):  # C4
+                missing = tuple(member for member, ub in zip(form.members, ubs) if ub is None)
+                self._record_job_problem("Refused", f"RSM_UB_MISSING: {no_ub_warning(missing)}", name=job.name)
+                self._job_turn = None
+                self._next_job()
+                return
+            self._job_turn, self._job_form = None, form
             self._begin_preflight(run=self._job_action == "run", form=self._job_form)
             if not self._owner.busy:
                 self._clear_jobs()

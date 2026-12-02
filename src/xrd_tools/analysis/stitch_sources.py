@@ -460,12 +460,16 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
                 raise
             refused.append((len(places) + len(refused), group, str(error)))
             continue
-        if collect and typed and not pending and len(group_sources) < len(group.members):
+        if (collect_refusals and planned_group is None and typed and not pending
+                and len(group_sources) < len(group.members)):
             # a required member with no images: the whole output is refused, never stitched without it
             why = "; ".join(f"scan {scan}: {reason}" for _path, scan, reason in skipped[before:])
-            del skipped[before:]
-            refused.append((len(places) + len(refused), group, why or "a required member is unavailable"))
-            continue
+            if collect:
+                del skipped[before:]
+                refused.append((len(places) + len(refused), group, why or "a required member is unavailable"))
+                continue
+            if group_sources:  # one group found in part: refused whole (one found empty stays today's skip)
+                raise ValueError("A required member of this output is unavailable" + (f": {why}" if why else ""))
         if planned_group is not None and len(group_sources) != len(group.members):
             if not pending:  # named with why, as the search's skips say it
                 why = "; ".join(f"scan {scan}: {reason}" for _path, scan, reason in skipped)

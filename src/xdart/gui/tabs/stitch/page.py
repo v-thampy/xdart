@@ -3003,30 +3003,33 @@ class StitchPage(QtWidgets.QWidget):
         say what the queue did."""
         if self._closing:
             return
-        if self._job_stopping:  # Stop: the output at its turn settled, and nothing starts after it
-            self._stop_outputs("Stopped")
-            return
-        if not self._queued_jobs:
-            self._finish_outputs()
-            return
-        output = self._queued_jobs.pop(0)
-        self._job_output = output
-        if not output.family:  # refused in the search before it could be named: refused at its turn, by its scans
-            self._record_output_problem("Refused", output.refusal, name=output.label)
-            return
+        while True:  # a loop, not recursion: a long run of unnamed refused outputs stays flat
+            if self._job_stopping:  # Stop: the output at its turn settled, and nothing starts after it
+                self._stop_outputs("Stopped")
+                return
+            if not self._queued_jobs:
+                self._finish_outputs()
+                return
+            output = self._queued_jobs.pop(0)
+            self._job_output = output
+            if output.family:
+                break
+            # refused in the search before it could be named: refused at its turn, by its scans
+            self._record_output_problem("Refused", output.refusal, name=output.label, advance=False)
         self._prepared_notes = self._queue_notes()
         if not self._start(f"Checking · {self._mode} · {output.index + 1}/{self._job_total}{self._skip_note()}"
                            f"{self._prepared_notes}",
                            lambda: self._owner.begin_preflight(planned_output=output)):
             self._clear_outputs()  # a whole-run cause (an open editor, a busy owner): the queue stops
 
-    def _record_output_problem(self, kind, reason, name=None):
+    def _record_output_problem(self, kind, reason, name=None, advance=True):
         """Name the output at its turn as refused or failed (``kind``) with its reason, in the summary and the
-        Preview, and go on to the next."""
+        Preview, and (``advance``) go on to the next."""
         name = name or self._output_name(self._job_output)
         (self._job_refusals if kind == "Refused" else self._job_failures).append((name, reason))
         self._preview_lines.append(f"\n{self._job_output.index + 1}. {name} · {kind}: {reason}")
-        self._prepare_next_output()
+        if advance:
+            self._prepare_next_output()
 
     def _working(self):
         """The owner works, or a Preview's or Run's queue is under way between its operations (its plan, or the output
