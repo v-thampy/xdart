@@ -115,3 +115,26 @@ def test_the_listing_reports_an_unreadable_matching_file(tmp_path):
             output_preflight._directory_matching_paths(source, cancelled=lambda: False)
     finally:
         inaccessible.chmod(0o700)
+
+
+
+def test_a_cancelled_recursive_listing_does_not_read_the_remaining_siblings(tmp_path, monkeypatch):
+    root = tmp_path / "samples"
+    for name in ("a", "b", "c"):
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / "frame.tif").write_bytes(b"frame")
+    source = DirectorySourceSpec(root, recursive=True, suffixes=(".tif",))
+    opened = []
+    scandir = os.scandir
+
+    def cancel_during_first_child(path):
+        opened.append(Path(path))
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", cancel_during_first_child)
+        with pytest.raises(RuntimeError, match="admission cancelled"):
+            output_preflight._directory_matching_paths(source, cancelled=lambda: len(opened) > 1)
+    assert len(opened) == 2
+    assert opened[0] == root and opened[1].parent == root
