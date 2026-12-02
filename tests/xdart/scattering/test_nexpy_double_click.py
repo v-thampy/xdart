@@ -61,13 +61,32 @@ def _row(browser, path):
     return next((scans.item(row) for row in range(scans.count()) if scans.item(row).data(_ROLE) == str(path)), None)
 
 
-def _double_click(browser, item):
-    """A person's double-click: a press and release (the click), then the double-click event. Qt's test
-    ``mouseDClick`` sends only the last, which a list ignores without the press before it."""
-    viewport, button, plain = browser.scans.viewport(), QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier(0)
-    center = browser.scans.visualItemRect(item).center()
-    QtTest.QTest.mouseClick(viewport, button, plain, center)
-    QtTest.QTest.mouseDClick(viewport, button, plain, center)
+def _double_click(qapp, browser, item, gap=.2):
+    """A person's double-click: a press and release (the click), about ``gap`` seconds in which the page handles
+    that click, then the double-click event and its release. (Qt's test ``mouseDClick`` sends only the double-click
+    event, which a list ignores without the press before it.) Returns the recheck commands the list sent meanwhile
+    (BROWSE-CLICK-128's path for a click on the result already open)."""
+    from xdart.gui.tabs.scattering.shell_values import ShellCommandKind
+    rechecks = []
+
+    def observe(command):
+        if command.kind is ShellCommandKind.SELECT_SCAN and command.path == ("artifact", "recheck"):
+            rechecks.append(command.value)
+    browser.commandRequested.connect(observe)
+    try:
+        viewport, button = browser.scans.viewport(), QtCore.Qt.MouseButton.LeftButton
+        plain, center = QtCore.Qt.KeyboardModifier(0), browser.scans.visualItemRect(item).center()
+        QtTest.QTest.mouseClick(viewport, button, plain, center)
+        deadline = time.monotonic() + gap
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(.005)
+        QtTest.QTest.mouseDClick(viewport, button, plain, center)
+        QtTest.QTest.mouseRelease(viewport, button, plain, center)
+        qapp.processEvents()
+    finally:
+        browser.commandRequested.disconnect(observe)
+    return rechecks
 
 
 def _refusal(browser):
@@ -116,11 +135,14 @@ def test_int_double_click_opens_the_clicked_result_in_nexpy_and_in_xdart(qapp, t
     _reopen(qapp, page, first)
     assert _loaded(page) == str(first)
     assert _pump(qapp, lambda: _row(shell.browser, second) is not None), "the folder never listed the second result"
-    _double_click(shell.browser, _row(shell.browser, second))
+    assert _double_click(qapp, shell.browser, _row(shell.browser, second)) == []
     assert calls == [(nexpy, str(second))], page._notice_text  # the row's own file, whichever was loaded
     assert page._notice_text == _ACCEPTED and _refusal(shell.browser) is None
     assert _pump(qapp, lambda: _loaded(page) == str(second)), page._notice_text  # its first click opened it here
     assert calls == [(nexpy, str(second))]
+    # On the result already open, the click rechecks it once, as a single click does; the double-click does not.
+    assert _double_click(qapp, shell.browser, _row(shell.browser, second)) == [str(second)]
+    assert calls == [(nexpy, str(second))] * 2
 
 
 def test_int_double_click_refusal_is_said_and_stays_said_once_the_result_opens(qapp, tmp_path, int_page):
@@ -130,7 +152,7 @@ def test_int_double_click_refusal_is_said_and_stays_said_once_the_result_opens(q
     page, shell = int_page(intent, registry)
     _reopen(qapp, page, first)
     assert _pump(qapp, lambda: _row(shell.browser, second) is not None)
-    _double_click(shell.browser, _row(shell.browser, second))
+    _double_click(qapp, shell.browser, _row(shell.browser, second))
     refusal = "Configured executable from XDART_NEXPY_EXECUTABLE is unavailable."
     assert calls == [] and page._notice_text == refusal
     assert _refusal(shell.browser) == ("NeXpy did not open", refusal)
@@ -184,15 +206,15 @@ def test_stitch_and_rsm_double_click_open_a_result_in_nexpy_and_refuse_while_wri
                      is not None), "the results folder was never listed"
         page.browser.scans.itemDoubleClicked.emit(_row(page.browser, folder / "inner"))  # a folder opens, as before
         assert calls == []
-        page.browser.scans.itemDoubleClicked.emit(_row(page.browser, result))
-        assert calls == [(nexpy, str(result))]
-        assert page.run_bar.readinessLabel.full_text() == _ACCEPTED and _refusal(page.browser) is None
+        # a person's double-click: its first click selects the result, which the page tries to open (this
+        # placeholder file is empty, so that read fails and says so), and the double-click still reaches the row
+        _double_click(qapp, page.browser, _row(page.browser, result))
+        assert calls == [(nexpy, str(result))] and _refusal(page.browser) is None
         assert page.browser.scans_label.toolTip() == _tip()
         monkeypatch.setattr(type(page._live_watcher), "busy", property(lambda _self: True))
-        page.browser.scans.itemDoubleClicked.emit(_row(page.browser, result))
+        _double_click(qapp, page.browser, _row(page.browser, result))
         assert calls == [(nexpy, str(result))]
         writing = "A Run is writing results; wait for it to finish."
-        assert page.run_bar.readinessLabel.full_text() == writing
         assert _refusal(page.browser) == ("NeXpy did not open", writing)
         monkeypatch.undo()
     finally:
