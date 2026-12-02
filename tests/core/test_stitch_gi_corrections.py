@@ -16,8 +16,14 @@ from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused  # noqa:
 #: GI-CORRECTIONS-1222 event 4, B1 (maintainer, 2026-12-01: "Hold Stitch refraction (Recommended)"). These rows pin
 #: Stitch refraction's science, held in 1.2.23 until per-output bounds give the measured q_ip cut its own coordinates.
 #: They are strict: once the hold lifts they pass, and the strict XPASS fails until the marker goes.
-_REFRACTION_HELD = pytest.mark.xfail(strict=True, raises=(StitchToolPreflightRefused, StitchOperationRefused),
-                                     reason="Stitch refraction is held in 1.2.23 (GI-CORRECTIONS-1222 event 4, B1)")
+_REFRACTION_HELD = pytest.mark.xfail(
+    strict=True,
+    raises=pytest.RaisesExc(
+        (StitchToolPreflightRefused, StitchOperationRefused),
+        check=lambda error: error.code == "STITCH_GI_REFRACTION_HELD",
+    ),
+    reason="Stitch refraction is held (GI-CORRECTIONS-1222 event 4, B1)",
+)
 
 CXRO_SI = (4.88892465e-06, 7.37899413e-08)
 CXRO_HFO2 = (1.51052745e-05, 1.90960441e-06)
