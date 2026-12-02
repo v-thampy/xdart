@@ -1,5 +1,55 @@
 # Release notes
 
+## 1.2.26 (2026-12-02)
+
+### Changes
+
+- **A series of scans keeps going past one that fails:** RSM queues,
+  Stitch outputs and Int Folder Runs now check each RSM, output or scan
+  when its turn comes. One that is refused or fails is named and skipped,
+  and the next one runs. At the end the run bar says how many were saved
+  and names each skipped one with its reason, and its tooltip lists every
+  reason. A problem with what every item shares still stops the Run: the
+  Project, the calibration or geometry, the Save Path folder or an
+  unsupported runtime. So does a cleanup or verification that needs its
+  Retry. A Run with a single output reports as before.
+- **Processing starts sooner:** before the first item, a Run now only
+  finds the scans and names the outputs. On local copies, an Int GI
+  Folder of 100 scans was ready to process its first scan after 0.35 s
+  (11.7 s in 1.2.25). A Stitch of a 72-scan SPEC file had the first of
+  its 62 outputs ready after 1.0 s (8.4 s in 1.2.25). On a network share
+  the old waits were longer.
+- **RSM checks each RSM at its turn:** a missing or incomplete scan
+  refuses only its own RSM, and the names of the RSMs after it stay as
+  they were. A scan whose images arrive before its RSM's turn is gridded.
+  An HKL map whose scans record no UB is skipped and named. If no RSM in
+  the queue has a UB, the UB warning still asks for one, as before.
+- **Stitch runs each output at its turn:** outputs keep today's names.
+  Each output's own scans decide its grazing circles. An output with no
+  recorded circles uses zero, with its own warning.
+- **Int Folder Runs skip a scan instead of stopping:**
+  - A scan whose output cannot be written, for example on a full disk or
+    a lost share, is skipped once its output has been rolled back.
+  - A GI Folder checks each scan when it is reached, including the
+    selected incidence motor. A frame without a finite value for that
+    motor skips its scan.
+  - A scan that changed after the Run started is checked when its turn
+    comes, and no longer stops the whole Run.
+  - In a Folder, the GI motor list in Controls shows every motor seen in
+    the Folder preview, and the Run checks each scan for the chosen one.
+
+### Fixes
+
+- **Stitch XYE files stay inside the Project:** Stitch writes its XYE
+  companion files only inside the Run's Project, and only for a result
+  that has not changed since it was saved.
+
+### Notes
+
+- **Other reduction failures still stop an Int Folder Run:** a scan whose
+  reduction fails for another reason, such as an unexpected value in one
+  frame, stops the Run with its message, as before.
+
 ## 1.2.25 (2026-12-02)
 
 ### New
