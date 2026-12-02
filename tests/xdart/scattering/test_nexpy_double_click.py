@@ -92,6 +92,8 @@ def _double_click(qapp, browser, item, gap=.2):
 def _refusal(browser):
     """The text of the refusal box a double-click opened beside the Data Browser, or None."""
     boxes = [box for box in browser.findChildren(QtWidgets.QMessageBox, "browserRefusalBox") if box.isVisible()]
+    # window-modal and non-blocking beside the Data Browser, as QDialog.open() would make it
+    assert all(box.windowModality() == QtCore.Qt.WindowModality.WindowModal for box in boxes)
     return None if not boxes else (boxes[-1].text(), boxes[-1].informativeText())
 
 

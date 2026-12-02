@@ -2185,3 +2185,13 @@ def test_a_table_from_frames_in_memory_reads_rows_as_a_processed_result_and_refu
     assert table.storage_bytes > 0 and table.selected_scanned_positioner is None
     assert metadata_table_from_frames([(1, {}), (1, {})]).code == "INVALID_CANONICAL_VALUE"
     assert metadata_table_from_frames([(1, {3: 1.0})]).code == "INVALID_CANONICAL_VALUE"
+    # the display catalog hands over published frame views; their raw metadata makes the same table
+    from xrd_tools.analysis.scan_operations import metadata_table_from_frame_views
+    from xrd_tools.core import FrameView
+    viewed = metadata_table_from_frame_views([
+        (2, FrameView(label=2, metadata_raw={"I0": 2.0, "note": "b"})),
+        (1, FrameView(label=1, metadata_raw={"I0": 1.0, "th": 0.5, "point_images": {"x": 1}}))])
+    assert viewed.disposition is AnalysisDisposition.COMPLETED and viewed.labels == table.labels
+    assert [(column.name, column.kind) for column in viewed.columns] == [
+        (column.name, column.kind) for column in table.columns]
+    assert viewed.table_fingerprint == table.table_fingerprint and viewed.storage_bytes == table.storage_bytes

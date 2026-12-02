@@ -54,6 +54,7 @@ __all__ = [
     "run_metadata_table_requalification", "run_scan_plot", "run_roi_preview", "run_roi_scan",
     "numeric_scan_columns", "scan_plot_defaults", "scan_frame_rows",
     "scan_table_columns", "write_scan_table_csv", "metadata_plot_columns", "metadata_table_from_frames",
+    "metadata_table_from_frame_views",
     "analysis_canonical_fingerprint", "requalified_analysis_source", "metadata_receipt_answers",
 ]
 # SSRL SPEC scans commonly expose roughly 60 point columns plus the complete
@@ -1633,6 +1634,13 @@ def metadata_table_from_frames(frames) -> MetadataTableResult:
         })
     except _Refusal as error:
         return MetadataTableResult(AnalysisDisposition.REFUSED, error.code, diagnostics=error.diagnostics)
+
+
+def metadata_table_from_frame_views(frames) -> MetadataTableResult:
+    """RUN-METADATA-IN-MEMORY: :func:`metadata_table_from_frames` from (label, frame view) pairs, each view's raw
+    metadata as its row. The display catalog hands over the views it holds and reads no metadata itself, so its
+    normalization census stays free of the raw channel."""
+    return metadata_table_from_frames(tuple((label, view.metadata_raw) for label, view in frames))
 
 
 def metadata_plot_columns(

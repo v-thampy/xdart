@@ -1720,7 +1720,9 @@ class BrowserView(QtWidgets.QFrame):
         box.setObjectName("browserRefusalBox")
         box.setInformativeText(reason)
         box.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        box.open()
+        # Window-modal and non-blocking, as QDialog.open() makes it; a view calls no ``open`` (the file-I/O guard)
+        box.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        box.show()
         self._refusal_box = box
 
     def _open_in_nexpy(self, item) -> None:
