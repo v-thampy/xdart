@@ -205,7 +205,9 @@ def test_file_save_and_load_through_the_settings_port_and_what_is_refused(qapp, 
                  "Source: 'TIFF stack' is not one of its choices"),
                 ({**good, "fields": {**good["fields"], "refinement": "yes"}},
                  "Use the calibration's refinement: 'yes' is not on or off"),
-                ({**good, "fields": {**good["fields"], "scan": [43]}}, "Selection: [43] is not text or a number")):
+                ({**good, "fields": {**good["fields"], "scan": [43]}}, "Selection: [43] is not text or a number"),
+                ({**good, "fields": {**good["fields"], "k_range_low": "wide"}},  # RSM-HKL-GRID-RANGE-1228
+                 "Grid range Qy Low: 'wide' is not a number")):
             before = other.settings()
             foreign.write_text(json.dumps(document))
             assert handle.settings_io.load() == ActionRefused(reason), reason

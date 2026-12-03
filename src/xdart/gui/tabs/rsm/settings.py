@@ -74,6 +74,22 @@ def apply_page_settings(page, document: Any) -> None:
         page._edited()
 
 
+def _check_grid_ranges(page, fields):
+    """A saved grid-range bound (RSM-HKL-GRID-RANGE-1228) is blank or a number, refused before anything is applied, as a
+    choice is: the page holds the bounds as numbers."""
+    from xdart.gui.tabs.rsm.page import _FRAMES, _GRID_RANGE_KEYS
+    symbols = _FRAMES[fields.get("coordinates", page._value("coordinates"))].axis_symbols
+    for (low, high, _auto), symbol in zip(_GRID_RANGE_KEYS, symbols, strict=True):
+        for key, part in ((low, "Low"), (high, "High")):
+            value = fields.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            try:
+                float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"Grid range {symbol} {part}: {value!r} is not a number") from None
+
+
 def _apply_settings_fields(page, document):
     preview_enabled = page._live_preview.settings_enabled(document)
     formats, conflict = document_data_format(document)  # first: an older document's Source kind, migrated (or refused)
@@ -100,6 +116,7 @@ def _apply_settings_fields(page, document):
         for key, value in zip(_GRID_FIELDS, _GRIDS[legacy], strict=True):
             fields.setdefault(key, str(value))
     check_fields(page, fields, _OPEN_CHOICES)
+    _check_grid_ranges(page, fields)
     first = ("data_format", "nexus_entry", "input_mode")  # before sources: format and optional entry
     for key in first:
         if key in fields:

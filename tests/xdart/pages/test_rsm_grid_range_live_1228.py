@@ -1,5 +1,5 @@
 """RSM-HKL-GRID-RANGE-1228 in Live: the provisional grid keeps a manual axis fixed at its range (it never grows along
-it, while Auto axes grow as before), and the final result is the same form and operation."""
+it, while Auto axes grow as before). The finished result is the form's, as a Run's; this row does not drive it."""
 from __future__ import annotations
 
 from tests.xdart.pages.live_preview_support import start_preview, unimplemented_preview
