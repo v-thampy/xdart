@@ -1,0 +1,248 @@
+"""RSM-STITCH-OVERLAY-1228, RSM's half (the maintainer, 2026-12-02: "overlay mode in RSM/stitch - like in int 2d,
+overlay only overlays the 1d plots. for the 2d plots the last chosen point is shown"; his pick "Single and Overlay
+(Recommended)").
+
+RSM's six panels are Int's keyed layout. In Overlay the three slices show the result chosen last (the Results list's
+current result) and each 1-D panel draws every selected result's mean projection along its axis, at the display
+ranges the shown result is drawn with. Int's own plot-mode combo and Clear sit on the keyed row, only for a keyed
+projection that names its modes. Results are read by the page's real single-worker reader (stand-in payloads, as
+``test_rsm_page`` reads them); the user's gestures go through Int's combo, the Results list and Clear.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+from pyqtgraph.Qt import QtCore, QtTest
+
+from xdart.gui.pages.operation_owner import SingleWorkerOwner
+from xdart.gui.tabs.rsm import page as page_module
+from xdart.gui.tabs.rsm.display import rsm_keyed_projection
+from xdart.gui.tabs.scattering.scientific_view import ScientificView
+from xrd_tools.session.rsm_viewer_model import RSMViewerModel
+from tests.xdart.pages.test_rsm_page import (  # noqa: F401
+    _Owner, _close, _grid_values, _keys, _page, _q_values, _wait, qapp,
+)
+
+
+def _projections(values, bounds=None):
+    """``values``' three 1-D mean projections (H, K, L), as an independent viewer model draws them."""
+    snapshot = RSMViewerModel().snapshot(values, coordinate_ranges=bounds)
+    return [np.asarray(product.values, dtype=float) for product in snapshot.products[3:]]
+
+
+def _overlay_page(qapp, tmp_path, monkeypatch, shown):
+    reads = []
+
+    def read(path, _cancel, _progress):
+        reads.append(Path(path).name)
+        return Path(path).name.split("_")[0]
+    monkeypatch.setattr(page_module, "make_rsm_viewer_values", shown.__getitem__)
+    page = _page(qapp, owner=_Owner(), reader=SingleWorkerOwner(read))
+    page.resize(1400, 900)
+    page.show()
+    paths = []
+    for name in shown:
+        path = str(tmp_path / f"{name}_rsm.nexus")
+        assert page.reopen(path)
+        _wait(page, qapp, lambda: not page.active())
+        paths.append(path)
+    return page, paths, reads
+
+
+def _visit(page, qapp, path):
+    """A plain click on a result in the Results list."""
+    _click(page, qapp, path, QtCore.Qt.KeyboardModifier.NoModifier)
+
+
+def _click(page, qapp, path, modifier):
+    scans = page.browser.scans
+    item = next(scans.item(row) for row in range(scans.count())
+                if scans.item(row).data(QtCore.Qt.ItemDataRole.UserRole) == path)
+    QtTest.QTest.mouseClick(scans.viewport(), QtCore.Qt.MouseButton.LeftButton, modifier,
+                            scans.visualItemRect(item).center())
+    _wait(page, qapp, lambda: not page.active())
+
+
+def _drawn(page):
+    """Each 1-D panel's curves as (name, y) pairs: the shown result's own curve, then the overlaid ones."""
+    view = page.view
+    panels = [view.keyed_panel(key) for key in _keys(view)[3:]]
+    return [[(item.name(), np.asarray(item.yData, dtype=float)) for item in panel.overlay_curves]
+            for panel in panels], [np.asarray(panel.curve.yData, dtype=float) for panel in panels]
+
+
+def _assert_overlay(page, values, shown_name, overlaid_names, bounds=None):
+    overlays, own = _drawn(page)
+    assert page.shown[0] is values[shown_name]  # the slices are the last chosen result's
+    for axis, expected in enumerate(_projections(values[shown_name], bounds)):
+        np.testing.assert_allclose(own[axis], expected, equal_nan=True)
+    for axis in range(3):  # the Results list's order sets the colours; compared by name here
+        curves = dict(overlays[axis])
+        assert len(curves) == len(overlays[axis])
+        assert sorted(curves) == sorted(f"{name}_rsm.nexus" for name in overlaid_names)
+        for name in overlaid_names:
+            np.testing.assert_allclose(curves[f"{name}_rsm.nexus"], _projections(values[name], bounds)[axis],
+                                       equal_nan=True)
+
+
+def test_rsm_offers_single_and_overlay_on_the_keyed_row_with_tips(qapp, tmp_path, monkeypatch):
+    values = {"one": _grid_values(1.0)}
+    page, _paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        view = page.view
+        combo = view.plot_mode
+        assert [combo.itemText(index) for index in range(combo.count())] == ["Single", "Overlay"]
+        assert combo.currentText() == "Single"
+        for widget in (combo, view.clear):
+            assert widget.isVisibleTo(view), widget
+            assert widget.toolTip()
+            assert view.viewer_intensity_row.isAncestorOf(widget)  # on the keyed row, below the panels
+        assert view.keyed_projection.plot_modes == ("Single", "Overlay")
+    finally:
+        _close(page, qapp)
+
+
+def test_a_keyed_host_that_names_no_modes_shows_no_plot_mode_combo(qapp):
+    view = ScientificView()
+    view.resize(1000, 700)
+    view.show()
+    try:
+        values = _grid_values(1.0)
+        view.reconcile_keyed(rsm_keyed_projection(values, RSMViewerModel().snapshot(values)))
+        assert view.keyed_projection.plot_modes == ()
+        assert not view.plot_mode.isVisibleTo(view) and not view.clear.isVisibleTo(view)
+        assert [view.keyed_panel(key).overlay_curves for key in _keys(view)[3:]] == [[], [], []]
+    finally:
+        view.close()
+        view.deleteLater()
+        qapp.processEvents()
+
+
+def test_rsm_overlay_draws_every_chosen_result_and_the_last_chosen_slices(qapp, tmp_path, monkeypatch):
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        one, two, three = paths
+        _visit(page, qapp, one)
+        page.view.plot_mode.setCurrentText("Overlay")  # Int's combo, as a user picks it
+        qapp.processEvents()
+        _assert_overlay(page, values, "one", [])
+        _visit(page, qapp, two)
+        _visit(page, qapp, three)  # Overlay visits add, as Int's browser does
+        assert set(page.browser.selected_results()) == {one, two, three}
+        _assert_overlay(page, values, "three", ["one", "two"])
+        _visit(page, qapp, one)  # revisiting a member: the slices follow it, the curves stay
+        assert set(page.browser.selected_results()) == {one, two, three}
+        _assert_overlay(page, values, "one", ["two", "three"])
+        # a Control-click toggles "two" out of the selection and, as Qt's list does, makes it current: it is the
+        # result chosen last, so the slices and its own curve show it and the other two are overlaid
+        _click(page, qapp, two, QtCore.Qt.KeyboardModifier.ControlModifier)
+        assert set(page.browser.selected_results()) == {one, three} and page.browser.current_result() == two
+        _assert_overlay(page, values, "two", ["one", "three"])
+    finally:
+        _close(page, qapp)
+
+
+def test_clear_and_single_keep_the_shown_result_and_drop_the_other_curves(qapp, tmp_path, monkeypatch):
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        one, two, three = paths
+        page.view.plot_mode.setCurrentText("Overlay")
+        for path in (one, two, three):
+            _visit(page, qapp, path)
+        _assert_overlay(page, values, "three", ["one", "two"])
+        page.view.clear.click()  # Int's Clear: the shown result stays, the other curves go
+        qapp.processEvents()
+        assert page.browser.selected_results() == (three,) and page.browser.current_result() == three
+        _assert_overlay(page, values, "three", [])
+        for path in (one, two):
+            _visit(page, qapp, path)
+        _assert_overlay(page, values, "two", ["one", "three"])
+        page.view.plot_mode.setCurrentText("Single")
+        qapp.processEvents()
+        assert page.browser.selected_results() == (two,)
+        _assert_overlay(page, values, "two", [])
+        _visit(page, qapp, one)  # Single visits replace
+        assert page.browser.selected_results() == (one,)
+        _assert_overlay(page, values, "one", [])
+    finally:
+        _close(page, qapp)
+
+
+def test_a_selected_result_no_longer_in_memory_is_read_again_and_joins(qapp, tmp_path, monkeypatch):
+    names = ("one", "two", "three", "four", "five", "six", "seven")
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(names)}
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        assert page._results[paths[0]] is None and page._results[paths[1]] is None  # five kept, as before
+        page.view.plot_mode.setCurrentText("Overlay")
+        _visit(page, qapp, paths[6])
+        before = len(reads)
+        _click(page, qapp, paths[0], QtCore.Qt.KeyboardModifier.ControlModifier)  # selected, not visited
+        _click(page, qapp, paths[1], QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: len(_drawn(page)[0][0]) == 2)
+        assert reads[before:] == ["one_rsm.nexus", "two_rsm.nexus"]
+        assert page.browser.current_result() == paths[6]
+        _assert_overlay(page, values, "seven", ["one", "two"])
+        assert all(page._results[path] is not None for path in page.browser.selected_results())
+    finally:
+        _close(page, qapp)
+
+
+def test_a_result_in_the_other_coordinate_frame_is_left_out_and_said(qapp, tmp_path, monkeypatch):
+    values = {"one": _grid_values(1.0), "two": _q_values(), "three": _grid_values(3.0)}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        for path in paths:
+            if path != paths[2]:
+                _visit(page, qapp, path)
+        _visit(page, qapp, paths[2])
+        _assert_overlay(page, values, "three", ["one"])
+        status = page.view.keyed_projection.status
+        assert "two_rsm.nexus" in status and "coordinate" in status.lower()
+    finally:
+        _close(page, qapp)
+
+
+def test_overlaid_curves_follow_the_shown_results_display_ranges(qapp, tmp_path, monkeypatch):
+    values = {"one": _grid_values(1.0), "two": _grid_values(2.0)}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        for path in paths:
+            _visit(page, qapp, path)
+        bounds = ((0.25, 1.0), (1.0, 2.0), (2.25, 2.75))
+        page.view.coordinateRangesChanged.emit(bounds)  # the shared range bar's edit
+        qapp.processEvents()
+        _assert_overlay(page, values, "two", ["one"], bounds)
+    finally:
+        _close(page, qapp)
+
+
+def test_set_bg_subtracts_from_every_overlaid_curve_on_its_grid(qapp, tmp_path, monkeypatch):
+    values = {"one": _grid_values(1.0), "two": _grid_values(2.0), "three": _grid_values(3.0, axis_offset=5.0)}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        _visit(page, qapp, paths[0])
+        page.view.background.click()  # Set BG takes "one", the result shown
+        qapp.processEvents()
+        _visit(page, qapp, paths[1])
+        _visit(page, qapp, paths[2])  # "three" sits on another grid
+        _visit(page, qapp, paths[1])
+        overlays, own = _drawn(page)
+        background = _projections(values["one"])
+        for axis in range(3):
+            np.testing.assert_allclose(own[axis], _projections(values["two"])[axis] - background[axis],
+                                       equal_nan=True)
+            curves = dict(overlays[axis])
+            np.testing.assert_allclose(curves["one_rsm.nexus"], np.zeros_like(background[axis]) * background[axis],
+                                       equal_nan=True)
+            np.testing.assert_allclose(curves["three_rsm.nexus"], _projections(values["three"])[axis],
+                                       equal_nan=True)  # another grid: drawn as it is
+        assert "three_rsm.nexus" in page.view.keyed_projection.status
+    finally:
+        _close(page, qapp)
