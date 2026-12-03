@@ -127,6 +127,20 @@ jobs:
         env:
           XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-spec-occurrence-session.json
           XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-spec-occurrence-settings.ini
+      # The SPEC picker lists a folder of thousands of .raw/.pdi images without opening any file
+      # (SPEC-PICKER-FREEZE-1228): Qt's own file type read every .pdi on the GUI thread, which froze the picker for a
+      # minute or more on a slow Windows PC. -rA prints the big-folder row's timings on this runner.
+      - name: SPEC picker in a big image folder on Windows
+        if: ${{ !cancelled() }}
+        run: >-
+          pixi run --locked python scripts/ci_pytest.py
+          tests/xdart/test_file_dialogs.py::test_spec_picker_filters_real_directory_and_preserves_picks
+          tests/xdart/test_file_dialogs.py::test_spec_picker_types_files_by_name_without_reading_them
+          tests/xdart/test_file_dialogs.py::test_spec_picker_goes_up_from_a_big_image_folder
+          -q -rA --timeout=300
+        env:
+          XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-spec-picker-session.json
+          XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-spec-picker-settings.ini
       # Average, Stitch and RSM publication on the runner's local NTFS; SMB needs an actual share.
       - name: Publish and reopen finite results without directory descriptors
         run: >-

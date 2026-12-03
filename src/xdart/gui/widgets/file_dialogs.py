@@ -136,12 +136,47 @@ def save_later(parent, title: str, *, file_filter=ANY_FILTER, opts=None, on_sele
     return dialog
 
 
+#: The type the SPEC picker gives a file it does not list: one with an extension other than .spec (any case).
+_NOT_SPEC = "Not a SPEC file"
+_SPEC_ICONS = []  # the SPEC picker's one icon provider, kept for the process: a closing dialog's model may still ask it
+
+
+def _spec_icons():
+    """Types every listed entry by its name and gives it a cached icon (SPEC-PICKER-FREEZE-1228).
+
+    Qt's own provider reads the start of each file whose extension it does not know, such as the .pdi beside every
+    beamline image, on the GUI thread: a folder of thousands of images froze the picker for a minute or more on a slow
+    Windows PC. The type also carries the picker's filter, so its proxy filters in Qt without Python per row.
+    """
+    if not _SPEC_ICONS:
+        from pathlib import PurePath
+
+        from pyqtgraph.Qt import QtCore, QtWidgets
+
+        Kind = QtWidgets.QFileIconProvider.IconType
+
+        class SpecIcons(QtWidgets.QFileIconProvider):
+            def icon(self, entry):
+                if isinstance(entry, QtCore.QFileInfo):
+                    entry = Kind.Drive if entry.isRoot() else Kind.Folder if entry.isDir() else Kind.File
+                return super().icon(entry)
+
+            def type(self, info):
+                if info.isDir():
+                    return "Folder"
+                return "SPEC file" if PurePath(info.fileName()).suffix.lower() in ("", ".spec") else _NOT_SPEC
+
+        _SPEC_ICONS.append(SpecIcons())
+    return _SPEC_ICONS[0]
+
+
 def browse_spec(parent, title: str, *, many: bool = False, current: str = "",
                 fallback: str = "") -> list[str]:
     """Show folders, extensionless files and case-insensitive .spec files; validate picked content.
 
     SPEC alone uses Qt's widget dialog: native wildcard filters cannot express extensionless
     files without also listing other extensions. The shared Browse start/pick rule still applies.
+    Listing opens no file (:func:`_spec_icons`), so a big image folder stays quick.
     """
     from pathlib import Path
 
@@ -149,16 +184,16 @@ def browse_spec(parent, title: str, *, many: bool = False, current: str = "",
 
     from xrd_tools.io.spec import is_spec_file
 
-    class SpecFiles(QtCore.QSortFilterProxyModel):
-        def filterAcceptsRow(self, row, parent):
-            model = self.sourceModel()
-            info = model.fileInfo(model.index(row, 0, parent))
-            return info.isDir() or Path(info.fileName()).suffix.lower() in ("", ".spec")
-
     dialog = QtWidgets.QFileDialog(parent, title, browse_start_dir(current, fallback=fallback))
     dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog, True)
     dialog.setFileMode(QtWidgets.QFileDialog.ExistingFiles if many else QtWidgets.QFileDialog.ExistingFile)
-    dialog.setProxyModel(SpecFiles(dialog))
+    dialog.setIconProvider(_spec_icons())
+    listed = QtCore.QSortFilterProxyModel(dialog)
+    # QFileSystemModel's Type column. Only what the provider marks is hidden: the dialog types the start folder's
+    # parents with Qt's own provider before this one is set ("Drive", "File Folder"), and they stay listed.
+    listed.setFilterKeyColumn(2)
+    listed.setFilterRegularExpression(QtCore.QRegularExpression(f"^(?!{_NOT_SPEC}$)"))
+    dialog.setProxyModel(listed)
     try:
         picks = dialog.selectedFiles() if dialog.exec() == QtWidgets.QDialog.Accepted else []
     finally:

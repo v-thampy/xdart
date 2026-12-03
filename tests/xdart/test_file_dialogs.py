@@ -81,6 +81,115 @@ def test_spec_picker_filters_real_directory_and_preserves_picks(qapp, tmp_path, 
         assert picked == [] and last_browse_dir() == "" and not warnings
 
 
+def _drive_spec_picker(step, *, limit_s=90.0):
+    """Call ``step(dialog)`` every 20 ms while the SPEC picker is open; ``step`` closes it. Returns the longest gap
+    between ticks (how long the event loop stalled) and keeps the first error for the caller to raise."""
+    import time
+
+    from pyqtgraph.Qt import QtCore
+
+    state = {"start": time.perf_counter(), "last": None, "stall": 0.0, "errors": []}
+
+    def tick():
+        now = time.perf_counter()
+        if state["last"] is not None:
+            state["stall"] = max(state["stall"], now - state["last"])
+        state["last"] = now
+        dialog = QtWidgets.QApplication.activeModalWidget()
+        if not isinstance(dialog, QtWidgets.QFileDialog):
+            return
+        try:
+            if now - state["start"] > limit_s:
+                raise AssertionError(f"the SPEC picker did not finish within {limit_s} s")
+            step(dialog)
+        except BaseException as exc:
+            state["errors"].append(exc)
+            dialog.reject()
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(tick)
+    timer.start(20)
+    return timer, state
+
+
+def _shown_names(dialog):
+    view = dialog.findChild(QtWidgets.QListView, "listView")
+    model, root = view.model(), view.rootIndex()
+    return {model.index(row, 0, root).data() for row in range(model.rowCount(root))}
+
+
+def test_spec_picker_types_files_by_name_without_reading_them(qapp, tmp_path, monkeypatch):
+    """SPEC-PICKER-FREEZE-1228: Qt's default file type reads the start of every file whose extension it does not
+    know (the .pdi beside each beamline image), on the GUI thread. The picker types files by name alone."""
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    folder = tmp_path / "images"
+    folder.mkdir()
+    (folder / "a.pdi").write_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    (folder / "b.pdi").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(32))
+    (folder / "scan").write_text("#F scan\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    types = {}
+
+    def step(dialog):
+        model = dialog.findChild(QtWidgets.QFileSystemModel)
+        root = model.index(dialog.directory().absolutePath())
+        rows = {model.index(row, 0, root).data(): model.index(row, 2, root).data() for row in range(model.rowCount(root))}
+        if len(rows) == 3 and all(rows.values()):
+            types.update(rows)
+            dialog.reject()
+
+    timer, state = _drive_spec_picker(step)
+    try:
+        assert browse_spec(None, "Choose SPEC files", current=str(folder)) == []
+    finally:
+        timer.stop()
+    if state["errors"]:
+        raise state["errors"][0]
+    assert types["a.pdi"] == types["b.pdi"]  # one name pattern, one type: neither file's content was read
+
+
+def test_spec_picker_goes_up_from_a_big_image_folder(qapp, tmp_path, monkeypatch):
+    """SPEC-PICKER-FREEZE-1228: the picker opens in a folder of thousands of .raw/.pdi pairs (the shared rule starts
+    in the last pick), and going up at once, while it still lists, shows and picks the parent's SPEC file."""
+    import time
+
+    from pyqtgraph.Qt import QtCore
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    beamline = tmp_path / "beamline"
+    images = beamline / "images"
+    images.mkdir(parents=True)
+    pairs = 5000
+    for index in range(pairs):
+        (images / f"scan1_{index:05d}.raw").write_bytes(bytes(64))
+        (images / f"scan1_{index:05d}.pdi").write_text("All Counters;\n")
+    (beamline / "scan1").write_text("#F scan1\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    went_up = {}
+
+    def step(dialog):
+        if not went_up:
+            went_up["at"] = time.perf_counter()
+            dialog.findChild(QtWidgets.QToolButton, "toParentButton").click()
+        elif _shown_names(dialog) >= {"images", "scan1"}:
+            went_up.setdefault("listed", time.perf_counter())
+            dialog.findChild(QtWidgets.QLineEdit, "fileNameEdit").setText("scan1")
+            dialog.accept()
+
+    timer, state = _drive_spec_picker(step)
+    try:
+        picked = browse_spec(None, "Choose SPEC files", many=True, current=str(images))
+    finally:
+        timer.stop()
+    if state["errors"]:
+        raise state["errors"][0]
+    assert picked == [str(beamline / "scan1")]
+    QtCore.QMimeDatabase().mimeTypeForFile(QtCore.QFileInfo(str(images / "scan1_00000.pdi")))  # loads the database
+    started = time.perf_counter()  # what Qt's default type costs here: it reads every .pdi
+    sniffed = [QtCore.QMimeDatabase().mimeTypeForFile(QtCore.QFileInfo(str(path))) for path in images.glob("*.pdi")]
+    print(f"SPEC picker, {2 * pairs} files: parent listed {went_up['listed'] - went_up['at']:.2f} s after going up; "
+          f"longest stall {state['stall']:.2f} s; Qt's default type for {len(sniffed)} .pdi files "
+          f"{time.perf_counter() - started:.2f} s")
+
+
 def test_stitch_spec_sources_use_the_spec_picker_and_keep_every_pick(qapp, tmp_path, monkeypatch):
     from xdart.gui.pages.services import empty_host_services
     from xdart.gui.tabs.stitch.page import StitchPage
