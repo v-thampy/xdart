@@ -81,8 +81,11 @@ def test_an_auto_form_and_common_grid_keep_todays_canonicals(project):
 def test_an_auto_plan_keeps_its_fingerprints(project):
     """All Auto is today's request: the plan and its common grid keep their fingerprints, so an output gridded
     before 1.2.28 stays "already gridded" in Append."""
-    base = prepare_rsm_tool_v2(_named(project, "keep")).request
+    prepared = prepare_rsm_tool_v2(_named(project, "keep"))
+    base = prepared.request
     again = prepare_rsm_tool_v2(replace(_named(project, "keep"), grid_range=(None, None, None))).request
+    # the summary's data union is the Auto grid's bounds, by one helper (the summary's fingerprint stays today's)
+    assert prepared.summary.union_q_bounds == base.preflight.common_grid.bounds
     assert again.plan.fingerprint == base.plan.fingerprint
     assert again.plan.common_grid.fingerprint == base.plan.common_grid.fingerprint
     assert base.plan.common_grid.grid_range is None

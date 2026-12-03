@@ -737,6 +737,7 @@ class RSMPage(QtWidgets.QWidget):
             self._fields[low] = self._new_field(SectionId.PROCESSING, low, "Low", None)
             self._fields[high] = self._new_field(SectionId.PROCESSING, high, "High", None)
         self._data_ranges = None  # the last Preview's data range per axis: the union over its RSMs
+        self._ranges_fresh = True  # the next Preview's range replaces the hint (a queue's later RSMs join it)
         self._ranges_frame = self._value("coordinates")
         rows = self.controls.render_processing_rows(self.controls.processing_card, self._grid_range_fields())
         self.grid_ranges = tuple(rows[("RSM", low)] for low, _high, _auto in _GRID_RANGE_KEYS)
@@ -764,9 +765,9 @@ class RSMPage(QtWidgets.QWidget):
         """Project the range fields onto their rows in place (Int's same-schema update), with each row's label and
         purpose tooltip following the Coordinates."""
         by_path = {field.path: field for field in self._grid_range_fields()}
-        for row in self.grid_ranges:
+        for row, (low, _high, _auto) in zip(self.grid_ranges, _GRID_RANGE_KEYS, strict=True):
             row.apply_fields(by_path)
-            label = by_path[row._low_path].label.removesuffix(" Low")
+            label = by_path[("RSM", low)].label.removesuffix(" Low")
             row.label.setText(label)
             row.set_purpose_tooltip(
                 f"The {label} range the grid spans. Auto: the data's own range, which Preview finds and shows here "
@@ -830,9 +831,11 @@ class RSMPage(QtWidgets.QWidget):
             axes.append(bounds)
         return None if all(item is None for item in axes) else tuple(axes)
 
-    def _note_data_range(self, bounds, first):
-        """Preview's data range for the range rows' hint: this RSM's, joined to the earlier ones of its queue."""
+    def _note_data_range(self, bounds):
+        """Preview's data range for the range rows' hint: this RSM's, joined to the earlier ones of its queue (a
+        queue's first RSM replaces the last gesture's, even when an RSM before it was refused)."""
         bounds = tuple((float(low), float(high)) for low, high in bounds)
+        first, self._ranges_fresh = self._job_form is None or self._ranges_fresh, False
         if not first and self._data_ranges is not None:
             bounds = tuple((min(old[0], new[0]), max(old[1], new[1]))
                            for old, new in zip(self._data_ranges, bounds, strict=True))
@@ -3003,6 +3006,7 @@ class RSMPage(QtWidgets.QWidget):
     def _clear_jobs(self):
         self._jobs, self._job_action, self._job_form = [], None, None
         self._job_total, self._job_failures, self._job_lines, self._job_skipped, self._job_warnings = 0, [], [], 0, {}
+        self._ranges_fresh = True  # a queue starts here: its first Preview's range replaces the grid ranges' hint
         self._job_refusals, self._job_ub_refusals, self._job_turn = [], {}, None
 
     def _begin_preflight(self, *, run, form=None):
@@ -3151,8 +3155,7 @@ class RSMPage(QtWidgets.QWidget):
                 return
             self._prepared_fingerprint = preflight.form.fingerprint
             summary = preflight.summary
-            self._note_data_range(summary.union_q_bounds, self._job_form is None
-                                  or self._job_total - len(self._jobs) <= 1)  # a queue's first RSM starts it
+            self._note_data_range(summary.union_q_bounds)
             bound = preflight.request.plan.corrections
             saturation = None if bound is None else bound.saturation
             self._show_auto_ceiling(() if saturation is None else tuple(

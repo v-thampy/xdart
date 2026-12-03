@@ -39,6 +39,7 @@ from xrd_tools.analysis.rsm_geometry_asset import (
 )
 from xrd_tools.analysis.stitch_native import capture_mask, detector_image_warnings
 from xrd_tools.analysis.rsm_operation import (
+    _rsm_union_bounds,
     RSMDetectorGeometry,
     RSMFrameCorrections,
     RSMUBOverride,
@@ -2288,7 +2289,7 @@ def _prepare_rsm_tool_v2(
         str(project),
         output_relative,
         member_summaries,
-        _union_bounds(item.member_q_bounds for item in request.preflight.members),  # the data's, not the grid's
+        _rsm_union_bounds(tuple(item.member_q_bounds for item in request.preflight.members)),  # the data's, not the grid's
         request.preflight.common_grid.bins,
         expected_shape,
         request.module.source.selected_frame_count,
@@ -2353,13 +2354,6 @@ def _source_ub_text(member) -> str:
     except (OSError, KeyError, ValueError) as error:
         return f"unreadable ({error})"
     return "none recorded" if own is None else "a #G3 that does not parse" if not own else _ub_text(own)
-
-
-def _union_bounds(member_bounds) -> tuple[tuple[float, float], ...]:
-    """The members' exact union, axis by axis."""
-    bounds = tuple(member_bounds)
-    return tuple((float(min(item[axis][0] for item in bounds)), float(max(item[axis][1] for item in bounds)))
-                 for axis in range(3))
 
 
 def _grid_range_line(summary, axis_symbols) -> str:

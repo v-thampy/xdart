@@ -140,6 +140,37 @@ def test_preview_hints_the_datas_range_and_turning_auto_off_fills_it(qapp, tmp_p
         _close(page, qapp)
 
 
+def test_a_queues_hint_is_its_own_even_when_its_first_rsm_is_refused(qapp, tmp_path):
+    """The hint is the last Preview's: a queue whose first RSM is refused does not join its range to an earlier
+    gesture's."""
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2
+    refusing = []
+
+    def preflight(form, **kwargs):
+        if Path(form.output_path) in refusing:
+            raise RSMToolPreflightRefused("RSM_GRID_RANGE_OUTSIDE_DATA", "refused for this row")
+        return prepare_rsm_tool_v2(form, **kwargs)
+    page = _page(qapp, owner=rsm_owner.RSMToolOwner.v2(preflight_runner=preflight))
+    try:
+        _synthetic_source(tmp_path, scans=(1, 2, 3), full=True)
+        _with_source(page, tmp_path, scans="1")
+        earlier = prepare_rsm_tool_v2(page.build_form()).summary.union_q_bounds
+        page.begin_preview()
+        _wait(page, qapp, lambda: not page.active() and "Grid range:" in page.preview_text.toPlainText())
+        page.set_field("scan", "2,3")
+        page.resolve_source()
+        second, third = page.build_forms()
+        refusing.append(Path(second.output_path))
+        own = prepare_rsm_tool_v2(third).summary.union_q_bounds  # the oracle, headless
+        assert own != earlier  # else the row could not tell a stale join from the queue's own range
+        page.begin_preview()
+        _wait(page, qapp, lambda: not page.active() and Path(third.output_path).name in page.preview_text.toPlainText())
+        for row, (low, high) in zip(_rows(page), own, strict=True):
+            assert (row._low.placeholderText(), row._high.placeholderText()) == (f"{low:.6g}", f"{high:.6g}")
+    finally:
+        _close(page, qapp)
+
+
 def test_run_grids_a_manual_range_append_skips_it_in_a_fresh_page_and_a_changed_range_regrids(qapp, tmp_path):
     page = _page(qapp)
     label = page.run_bar.readinessLabel
