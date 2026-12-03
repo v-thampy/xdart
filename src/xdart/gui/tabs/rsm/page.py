@@ -2954,6 +2954,7 @@ class RSMPage(QtWidgets.QWidget):
         self._sync_actions()
 
     def _poll(self):
+        waiting = False
         try:
             update = self._owner.poll()
             if update is not None:
@@ -2963,11 +2964,12 @@ class RSMPage(QtWidgets.QWidget):
             self._poll_metadata()
             self._live_watcher.pump()
             self._read_next_overlay()  # one waiting for a Run, a queue or a Preview to end
-        except Exception as error:
+            waiting = self._reading is None and self._next_overlay_read() is not None
+        except Exception as error:  # a failure here never keeps the timer running
             _LOG.exception("RSM page update failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
         if (not self._owner.busy and self._reading is None and self._resolving is None
-                and self._metadata_reading is None and self._next_overlay_read() is None):
+                and self._metadata_reading is None and not waiting):
             self._timer.stop()
         self._sync_actions()
 
@@ -3353,8 +3355,9 @@ class RSMPage(QtWidgets.QWidget):
     def _next_overlay_read(self, shown=None):
         """The selected result an Overlay reads next, or None: the first not in memory in the Results list's order,
         within the Overlay's allowance, and not skipped (its read did not return it, or it did not fit once read)
-        until the selection changes."""
-        if self._plot_mode != "Overlay" or self._closing or self._live_volume is not None:
+        until the selection changes. None during Live: its own result, shown when it ends, reads the rest."""
+        if (self._plot_mode != "Overlay" or self._closing or self._live_volume is not None
+                or self._live_watcher.busy):
             return None
         used = 0
         for path in self._overlay_paths(shown):
@@ -3379,7 +3382,11 @@ class RSMPage(QtWidgets.QWidget):
             self._timer.start()  # _poll calls this again each tick until the page is idle
             return
         identity = self._reader.begin(str(missing))
-        if identity is None:
+        if identity is None:  # the reader refused it: said and not retried; the next tick tries the next one
+            self._overlay_skipped.setdefault(str(missing), "not read")
+            if shown is None:
+                self._redraw()
+            self._timer.start()
             return
         self._reading = (identity, str(missing), "")
         self._status(f"Reading {Path(missing).name} for the Overlay…")

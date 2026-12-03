@@ -70,6 +70,15 @@ def _wait_events(page, qapp, done, seconds=20.0):
     raise AssertionError(page.run_bar.readinessLabel.full_text())
 
 
+def _pump(qapp, seconds=0.25):
+    """Run the event loop alone for a few of the page timer's 50 ms intervals."""
+    import time
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+
+
 def _visit(page, qapp, path):
     """A plain click on a result in the Results list."""
     _click(page, qapp, path, QtCore.Qt.KeyboardModifier.NoModifier)
@@ -326,9 +335,8 @@ def test_an_overlay_past_its_allowance_reads_in_list_order_and_settles(qapp, tmp
         before = len(reads)
         page.view.plot_mode.setCurrentText("Overlay")
         _wait(page, qapp, lambda: not page.active())
-        for _ in range(20):  # nothing more is read
-            qapp.processEvents()
-        assert not page.active() and len(reads) - before <= 3
+        _pump(qapp)  # nothing more is read, and the page's timer has stopped
+        assert not page.active() and len(reads) - before <= 3 and not page._timer.isActive()
         others = [Path(path).name for path in page.browser.listed_results() if path != paths[6]]
         overlays, _own = _drawn(page)
         assert [[name for name, _ in curves] for curves in overlays] == [others[:2]] * 3
@@ -412,13 +420,15 @@ def test_no_overlay_read_starts_between_a_queues_rsms(qapp, tmp_path, monkeypatc
         before = len(reads)
         page._job_form = SimpleNamespace(output_path=str(tmp_path / "queued_rsm.nexus"))  # a queue between RSMs
         page.view.plot_mode.setCurrentText("Overlay")
-        for _ in range(20):
-            qapp.processEvents()
+        _pump(qapp)  # several timer ticks
         assert reads[before:] == [] and page._reading is None
+        assert page._timer.isActive()  # polling while the read waits
         assert "(waiting to be read)" in page.view.keyed_projection.status
         page._job_form = None  # the queue is over; nothing is clicked, nothing but the page's own timer polls
         _wait_events(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6)
         assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]
+        _pump(qapp)
+        assert not page._timer.isActive()  # nothing waits: the timer stops
     finally:
         page._job_form = None
         _close(page, qapp)
@@ -436,9 +446,9 @@ def test_an_overlay_read_that_fails_is_said_and_not_tried_again(qapp, tmp_path, 
         failing.add("one_rsm.nexus")
         page.view.plot_mode.setCurrentText("Overlay")
         _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 5)
-        for _ in range(20):
-            qapp.processEvents()
+        _pump(qapp)
         assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]  # each once
+        assert not page._timer.isActive()
         assert "one_rsm.nexus (could not be read)" in page.view.keyed_projection.status
         assert "one_rsm.nexus" not in dict(_drawn(page)[0][0])
     finally:
@@ -498,4 +508,45 @@ def test_an_overlay_read_the_selection_moves_past_still_joins(qapp, tmp_path, mo
     finally:
         for gate in gates.values():
             gate.set()
+        _close(page, qapp)
+
+
+def test_an_overlay_read_the_reader_refuses_is_said_and_the_timer_stops(qapp, tmp_path, monkeypatch):
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(_SEVEN)}
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        _visit(page, qapp, paths[6])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        before = len(reads)
+        monkeypatch.setattr(page._reader, "begin", lambda *_args, **_kwargs: None)
+        page.view.plot_mode.setCurrentText("Overlay")
+        _pump(qapp)
+        assert reads[before:] == [] and not page._timer.isActive()
+        status = page.view.keyed_projection.status
+        assert "one_rsm.nexus (not read)" in status and "two_rsm.nexus (not read)" in status, status
+    finally:
+        _close(page, qapp)
+
+
+def test_a_failure_while_an_overlay_read_waits_does_not_keep_the_timer_running(qapp, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(_SEVEN)}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        _visit(page, qapp, paths[6])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        page._job_form = SimpleNamespace(output_path=str(tmp_path / "queued_rsm.nexus"))  # the read waits
+        page.view.plot_mode.setCurrentText("Overlay")
+        _pump(qapp)
+        assert page._timer.isActive()
+
+        def failing(*_args, **_kwargs):
+            raise RuntimeError("viewer values failed")
+        monkeypatch.setattr(page, "_next_overlay_read", failing)
+        _pump(qapp)
+        assert not page._timer.isActive()
+    finally:
+        page._job_form = None
         _close(page, qapp)
