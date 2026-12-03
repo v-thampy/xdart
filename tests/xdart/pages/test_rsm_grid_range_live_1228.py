@@ -1,5 +1,5 @@
 """RSM-HKL-GRID-RANGE-1228 in Live: the provisional grid keeps a manual axis fixed at its range (it never grows along
-it, while Auto axes grow as before). The finished result is the form's, as a Run's; this row does not drive it."""
+it, while Auto axes grow as before); a sealed scan saves and reopens the manual grid, as a finite Run does."""
 from __future__ import annotations
 
 from pathlib import Path
