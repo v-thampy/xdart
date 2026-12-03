@@ -178,13 +178,15 @@ def _same_keyed_grid(shown, background) -> bool:
 
 def apply_keyed_presentation_background(
     shown: KeyedPanelsProjection, background: KeyedPanelsProjection | None, name: str = "",
+    *, overlay_background: tuple[KeyedTraceProjection, ...] | None = None,
 ) -> KeyedPanelsProjection:
     """A keyed layout drawn minus its presentation background, panel by panel (AUD-9 stage 2b G8d): each
     slice minus the background's slice at the same index, each 1-D panel minus the background's. Display
     only. ``background`` is the background result's own panels, built by the same projection authority at the
     indices ``shown`` draws, so a result shown against itself draws zeros. A background on another grid (other
     keys, axes, edges or index count) is not subtracted: the panels are drawn as they are, and the status and
-    the button's tip say why. None: no background."""
+    the button's tip say why. For overlays, a host can supply background traces cropped to the same physical
+    ranges as the overlay traces. An empty tuple means the background has no support in those ranges."""
     if background is None:
         return replace(shown, background_set=False)
     label = name or "the background"
@@ -195,9 +197,12 @@ def apply_keyed_presentation_background(
     # background's axis grids (one result: the same place in every 1-D panel's overlays), whatever the shown does
     traces = [panel for panel in shown.panels if type(panel) is KeyedTraceProjection]
     count = min((len(panel.overlays) for panel in traces), default=0)
-    overlaid = [all(type(by_key.get(panel.key)) is KeyedTraceProjection and _same_axis(
-        panel.overlays[index].axis, by_key[panel.key].axis) for panel in traces) for index in range(count)] \
-        if same_keys else [False] * count
+    overlay_by_key = by_key if overlay_background is None else {panel.key: panel for panel in overlay_background}
+    overlaid = [
+        all(type(overlay_by_key.get(panel.key)) is KeyedTraceProjection
+            and _same_axis(panel.overlays[index].axis, overlay_by_key[panel.key].axis) for panel in traces)
+        for index in range(count)
+    ]
     if not fits and not any(overlaid):
         reason = f"{label} is on another grid: not subtracted (Clear BG to drop it)"
         reason += _overlays_note(traces, overlaid)
@@ -214,8 +219,9 @@ def apply_keyed_presentation_background(
             changes = ({"intensity": np.subtract(panel.intensity, other.intensity),
                         "title": f"{panel.title} − background"} if fits else {})
             if any(overlaid) and type(panel) is KeyedTraceProjection:
+                reference = overlay_by_key[panel.key].intensity
                 changes["overlays"] = tuple(
-                    replace(overlay, intensity=np.subtract(overlay.intensity, other.intensity))
+                    replace(overlay, intensity=np.subtract(overlay.intensity, reference))
                     if index < count and overlaid[index] else overlay
                     for index, overlay in enumerate(panel.overlays))
             panels.append(replace(panel, **changes))

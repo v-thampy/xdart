@@ -572,7 +572,7 @@ class RSMPage(QtWidgets.QWidget):
         self.browser.metadata.setToolTip("Inspect and plot experimental metadata, including motor positions, "
             "for the displayed RSM's contributors, or the first selected source scan when no result is shown.")
         self._result_browser = ResultDirectoryBrowser(self.browser, processing_mode="RSM")
-        self._result_browser.changed.connect(self._publish_results)
+        self._result_browser.changed.connect(self._catalog_changed)
         self._result_browser.notice.connect(self._notice)
         self.browser.commandRequested.connect(self._browser_command)
         from xdart.gui.tabs.scattering.tools_view import BrowserToolsColumn, ToolsView
@@ -3287,11 +3287,17 @@ class RSMPage(QtWidgets.QWidget):
         elif command.kind is ShellCommandKind.SHOW_METADATA:
             self._show_metadata()
 
+    def _catalog_changed(self):
+        prior = self._overlay_paths() if self._plot_mode == "Overlay" else ()
+        self._publish_results()
+        if self._plot_mode == "Overlay" and (current := self._overlay_paths()) != prior:
+            if set(current) != set(prior):
+                self._overlay_skipped.clear()
+            self._selection_changed()
+
     def _publish_results(self):
         self.browser.directory_label.set_path(self._result_browser.directory or "")
-        self.browser.reconcile_results(
-            self._result_browser.entries(self._listed),
-            self._requested if self._requested in self._listed else None)
+        self.browser.reconcile_results(self._result_browser.entries(self._listed), self._requested)
 
     def _show_metadata(self):
         from xdart.gui.tabs.scattering.analysis_mount import MetadataResultDialog, open_metadata_plot
@@ -3409,8 +3415,9 @@ class RSMPage(QtWidgets.QWidget):
         # The selection moved on while this was read: the result now asked for is read next, after a failed
         # read as well (Codex's stage-2 review S2-F1). Never the same failed record again, never while closing.
         latest = self._requested
-        if (latest != path and not self._closing and latest in self._results
-                and self._results[latest] is None):
+        if (latest is not None and latest != path and not self._closing
+                and latest not in self._overlay_skipped
+                and self._results.get(latest) is None and latest == self.browser.current_result()):
             self.reopen(latest)
         self._read_next_overlay()
 
@@ -3425,20 +3432,27 @@ class RSMPage(QtWidgets.QWidget):
         self._results[path] = payload
         self._viewers.pop(path, None)  # a result admitted again (Replace, a read back) is drawn from itself
         self._results.move_to_end(path)
-        resident = [key for key, value in self._results.items() if value is not None]
-        excess = len(resident) - _RESIDENT_RESULTS
-        kept = {self._requested, self._shown_path, *self._overlay_kept()}
-        for key in resident:
-            if excess > 0 and key not in kept:
-                self._results[key] = None
-                self._viewers.pop(key, None)
-                excess -= 1
+        self._trim_results()
         if path not in self._listed:
             self._listed.append(path)
         self._result_browser.follow_result(path)
         self._publish_results()
         if show:
             self._show(path, payload)
+
+    def _trim_results(self):
+        resident = [key for key, value in self._results.items() if value is not None]
+        if len(resident) <= _RESIDENT_RESULTS:
+            return
+        overlays = self._overlay_kept()
+        kept = {self._requested, self._shown_path, *overlays}
+        candidates = [key for key in resident if key not in kept]
+        # Overlay pins have their own byte allowance. Keep the ordinary recent results alongside them.
+        recent = candidates if overlays else resident
+        excess = max(0, len(recent) - _RESIDENT_RESULTS)
+        for key in candidates[:excess]:
+            self._results[key] = None
+            self._viewers.pop(key, None)
 
     def _result_selected(self, path):
         if self._live_watcher.busy:
@@ -3458,6 +3472,7 @@ class RSMPage(QtWidgets.QWidget):
     def _selection_changed(self):
         """The Results list's selection changed (Int's native gestures, Select All): an Overlay draws it."""
         if self._plot_mode == "Overlay" and self._live_volume is None:
+            self._trim_results()
             self._redraw()
             self._read_next_overlay()
 
@@ -3547,10 +3562,11 @@ class RSMPage(QtWidgets.QWidget):
                             f"{name} (waiting to be read)")
                 continue
             _payload, other, _model = self._viewer(path, payload)
+            # Charge resident selections in the same order as retention and the reader, including other frames.
+            used += int(other.intensity.nbytes)
             if other.coordinate_frame is not values.coordinate_frame:
                 left.append(f"{name} (in another coordinate frame, {other.coordinate_frame.display_name})")
                 continue
-            used += int(other.intensity.nbytes)
             if used > _OVERLAY_BYTES:
                 left.append(f"{name} (past the 1 GiB Overlay allowance)")
                 continue
@@ -3606,6 +3622,8 @@ class RSMPage(QtWidgets.QWidget):
         _payload, values, model = self._viewer(path, payload)
         self._draw(values, model.current_snapshot, path)
         self._shown_path = path
+        if self._plot_mode == "Overlay":
+            self._trim_results()
         self._follow_tools()
 
     def _present_live_preview(self, preview):
@@ -3645,14 +3663,16 @@ class RSMPage(QtWidgets.QWidget):
         if left:
             state = replace(state, status=f"{state.status} · {left}")
         source = None if provisional else self._background.keyed_source()
-        background = name = None
+        background = name = overlay_background = None
         if source is not None:
             background_path, background_payload, background_values, model = source
             name = f"the background {Path(background_path).name}"
             if background_path == path and background_payload is self._results.get(path):
                 name += " (this result: every panel is zero)"
             background = self._background_panels(background_values, model, snapshot)
-        state = apply_keyed_presentation_background(state, background, name or "")
+            if overlays and bounds is not None:
+                overlay_background = self._overlay_background(background_values, bounds)
+        state = apply_keyed_presentation_background(state, background, name or "", overlay_background=overlay_background)
         self.view.expect_display_background(self._background.active_key)
         self.view.reconcile_keyed(state)
         self.view.set_coordinate_ranges(axes, values.coordinate_frame.axis_symbols, bounds)
@@ -3692,6 +3712,17 @@ class RSMPage(QtWidgets.QWidget):
                        for (_, axis), (first, stop) in zip(values.axes, ranges, strict=True)) if ranges else None
         return rsm_keyed_projection(values, model.snapshot(values, h_index=indices[0], k_index=indices[1],
             l_index=indices[2], projection=snapshot.state.projection, coordinate_ranges=bounds))
+
+    def _overlay_background(self, values, bounds):
+        """Project the background at the physical crop used for the other selected results' traces."""
+        try:
+            snapshot = RSMViewerModel().snapshot(values, coordinate_ranges=bounds)
+        except RSMViewerRefused as error:
+            if error.code == "RSM_VIEW_RANGE_EMPTY":
+                return ()
+            raise
+        return tuple(panel for panel in rsm_keyed_projection(values, snapshot).panels
+                     if panel.key.role is PanelRole.PROJ_1D)
 
     def _toggle_background(self):
         """Int's Set BG and Clear BG, display only, for the six panels: Set BG takes the result shown as the
@@ -3744,7 +3775,8 @@ class RSMPage(QtWidgets.QWidget):
             self._set_plot_mode(str(command.value))
         elif kind is ShellCommandKind.CLEAR_1D:
             # Int's Clear: the shown result stays, the other curves go
-            self.browser.set_current_result(self.browser.current_result(), keep_selection=False)
+            self.browser.set_current_result(self._shown_path, keep_selection=False)
+            self._trim_results()
             self._redraw()
         elif kind is ShellCommandKind.SET_COLOR_MAP:
             self._color_map = str(command.value)
@@ -3770,7 +3802,8 @@ class RSMPage(QtWidgets.QWidget):
         self._plot_mode = mode
         self.browser.set_result_plot_mode(mode)
         if mode == "Single":
-            self.browser.set_current_result(self.browser.current_result(), keep_selection=False)
+            self.browser.set_current_result(self._shown_path, keep_selection=False)
+            self._trim_results()
         if self.shown is None and self._live_volume is None:
             self._show_empty_view()
         else:
