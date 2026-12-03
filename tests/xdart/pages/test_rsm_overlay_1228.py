@@ -19,6 +19,7 @@ from xdart.gui.pages.operation_owner import SingleWorkerOwner
 from xdart.gui.tabs.rsm import page as page_module
 from xdart.gui.tabs.rsm.display import rsm_keyed_projection
 from xdart.gui.tabs.scattering.scientific_view import ScientificView
+from xdart.gui.tabs.scattering.shell_values import FrameNavigationProjection, ScientificProjection
 from xrd_tools.session.rsm_viewer_model import RSMViewerModel
 from tests.xdart.pages.test_rsm_page import (  # noqa: F401
     _Owner, _close, _grid_values, _keys, _page, _q_values, _wait, qapp,
@@ -85,12 +86,16 @@ def _visit(page, qapp, path):
 
 
 def _click(page, qapp, path, modifier):
+    _click_result(page, path, modifier)
+    _wait(page, qapp, lambda: not page.active())
+
+
+def _click_result(page, path, modifier=QtCore.Qt.KeyboardModifier.NoModifier):
     scans = page.browser.scans
     item = next(scans.item(row) for row in range(scans.count())
                 if scans.item(row).data(QtCore.Qt.ItemDataRole.UserRole) == path)
     QtTest.QTest.mouseClick(scans.viewport(), QtCore.Qt.MouseButton.LeftButton, modifier,
                             scans.visualItemRect(item).center())
-    _wait(page, qapp, lambda: not page.active())
 
 
 def _drawn(page):
@@ -239,6 +244,24 @@ def test_a_result_in_the_other_coordinate_frame_is_left_out_and_said(qapp, tmp_p
         _close(page, qapp)
 
 
+def test_overlay_status_and_reader_share_the_resident_allowance(qapp, tmp_path, monkeypatch):
+    names = ("c", "d", "a", "b", "e", "f", "z")
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(names)}
+    values["a"] = _q_values()
+    monkeypatch.setattr(page_module, "_OVERLAY_BYTES", values["a"].intensity.nbytes)
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        assert page.browser.listed_results()[0] == paths[2]
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        page.view.plot_mode.setCurrentText("Overlay")
+        assert _drawn(page)[0] == [[], [], []]
+        assert "c_rsm.nexus (past the 1 GiB Overlay allowance)" in page.view.keyed_projection.status
+        assert "a_rsm.nexus (in another coordinate frame" in page.view.keyed_projection.status
+        assert len(reads) == len(paths) and not page._timer.isActive()
+    finally:
+        _close(page, qapp)
+
+
 def test_overlaid_curves_follow_the_shown_results_display_ranges(qapp, tmp_path, monkeypatch):
     values = {"one": _grid_values(1.0), "two": _grid_values(2.0)}
     page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
@@ -294,9 +317,11 @@ def test_leaving_the_keyed_layout_gives_ints_plot_mode_and_clear_back_with_every
                                                   plot_modes=("Single", "Overlay"), plot_mode="Overlay"))
         assert group.indexOf(view.plot_mode) == -1 and view.viewer_intensity_row_layout.indexOf(view.plot_mode) >= 0
         assert view.plot_mode.currentText() == "Overlay" and "Waterfall" not in view.plot_mode.toolTip()
-        view._apply_processing_layout("Int 1D")
+        view.reconcile(ScientificProjection(processing_mode="Int 1D", plot_mode="Average"),
+                       FrameNavigationProjection(), completed=0, total=0, detail="")
         assert (group.indexOf(view.plot_mode), group.indexOf(view.clear)) == homes
         assert [view.plot_mode.itemText(index) for index in range(view.plot_mode.count())] == every
+        assert view.plot_mode.currentText() == "Average"
         assert view.plot_mode.toolTip() == int_tip and "Waterfall" in int_tip and view.clear.toolTip()
     finally:
         view.deleteLater()
@@ -404,7 +429,151 @@ def test_a_display_range_that_misses_an_overlaid_result_leaves_it_out_and_says_s
         _close(page, qapp)
 
 
+def test_overlay_background_uses_the_same_physical_crop_as_the_overlaid_result(qapp, tmp_path, monkeypatch):
+    values = {"bg": _grid_values(1.0), "match": _grid_values(2.0),
+              "shift": _grid_values(3.0, axis_offset=0.5)}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        _visit(page, qapp, paths[0])
+        page.view.background.click()
+        _visit(page, qapp, paths[1])
+        _visit(page, qapp, paths[2])
+        bounds = ((0.5, 1.0), (1.5, 2.0), (2.5, 3.0))
+        page.view.coordinateRangesChanged.emit(bounds)
+        overlays, own = _drawn(page)
+        for axis, (match, background) in enumerate(zip(_projections(values["match"], bounds),
+                                                       _projections(values["bg"], bounds), strict=True)):
+            np.testing.assert_allclose(dict(overlays[axis])["match_rsm.nexus"], match - background)
+            np.testing.assert_allclose(own[axis], _projections(values["shift"], bounds)[axis])
+    finally:
+        _close(page, qapp)
+
+
 _SEVEN = ("one", "two", "three", "four", "five", "six", "seven")
+
+
+def _open_saved_results(qapp, folder, count):
+    from tests.core.test_analysis_artifact import (
+        test_analysis_artifact_v2_rsm_round_trip_is_a_closed_exact_branch as write_record,
+    )
+
+    page = _page(qapp)
+    page.resize(1400, 900)
+    page.show()
+    paths = []
+    for index in range(count):
+        root = folder / f"receipt{index}"
+        root.mkdir()
+        path = str(folder / f"r{index}_rsm.nexus")
+        write_record(root, False, target=path)
+        assert page.reopen(path)
+        _wait(page, qapp, lambda: not page.active())
+        paths.append(path)
+    return page, paths
+
+
+def test_directory_change_drops_unlisted_overlay_curves(qapp, tmp_path):
+    page, paths = _open_saved_results(qapp, tmp_path, 2)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        _visit(page, qapp, paths[0])
+        assert all(len(curves) == 1 for curves in _drawn(page)[0])
+        shown = page.shown[0]
+        other_folder = tmp_path / "other"
+        other_folder.mkdir()
+        page._result_browser.set_directory(str(other_folder))
+        _wait_events(page, qapp, lambda: not page._result_browser.busy)
+        assert page.browser.selected_results() == () and page.browser.current_result() is None
+        assert page.shown[0] is shown and _drawn(page)[0] == [[], [], []]
+    finally:
+        _close(page, qapp)
+
+
+def test_clear_releases_old_overlay_residency(qapp, tmp_path):
+    page, paths = _open_saved_results(qapp, tmp_path, len(_SEVEN))
+    try:
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        page.view.plot_mode.setCurrentText("Overlay")
+        _wait_events(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == len(paths) - 1)
+        page.view.clear.click()
+        assert page.browser.selected_results() == (paths[-1],)
+        assert _drawn(page)[0] == [[], [], []]
+        assert sum(payload is not None for payload in page._results.values()) == page_module._RESIDENT_RESULTS
+        assert set(page._viewers) <= {path for path, payload in page._results.items() if payload is not None}
+    finally:
+        _close(page, qapp)
+
+
+def test_clear_keeps_the_shown_result_after_the_current_read_fails(qapp, tmp_path):
+    page, paths = _open_saved_results(qapp, tmp_path, len(_SEVEN))
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        Path(paths[0]).unlink()
+        _visit(page, qapp, paths[0])
+        assert page.browser.current_result() == paths[0] and page._shown_path == paths[-1]
+        page.view.clear.click()
+        assert page.browser.selected_results() == (paths[-1],)
+        assert page.browser.current_result() == page._shown_path == paths[-1]
+    finally:
+        _close(page, qapp)
+
+
+def test_latest_catalog_result_opens_after_an_earlier_overlay_visit_is_read(qapp, tmp_path):
+    from threading import Event
+    from tests.core.test_analysis_artifact import (
+        test_analysis_artifact_v2_rsm_round_trip_is_a_closed_exact_branch as write_record,
+    )
+
+    paths = [str(tmp_path / f"{name}_rsm.nexus") for name in ("first", "middle", "last")]
+    for index, path in enumerate(paths):
+        root = tmp_path / str(index)
+        root.mkdir()
+        write_record(root, False, target=path)
+    first, middle, last = paths
+    started, release = Event(), Event()
+
+    def read(path, cancel, progress):
+        if path == middle:
+            started.set()
+            assert release.wait(10)
+        return page_module._read_rsm_record(path, cancel, progress)
+
+    page = _page(qapp, reader=SingleWorkerOwner(read))
+    page.resize(1400, 900)
+    page.show()
+    try:
+        page._result_browser.set_directory(str(tmp_path))
+        _wait_events(page, qapp, lambda: set(paths) <= set(page.browser.listed_results()))
+        _visit(page, qapp, first)
+        page.view.plot_mode.setCurrentText("Overlay")
+        _click_result(page, middle)
+        assert started.wait(3)
+        _click_result(page, last)
+        assert page.browser.current_result() == last
+        release.set()
+        _wait_events(page, qapp, lambda: not page.active())
+        assert page.browser.current_result() == page._shown_path == last
+        assert {name for name, _ in _drawn(page)[0][0]} == {Path(first).name, Path(middle).name}
+    finally:
+        release.set()
+        _close(page, qapp)
+
+
+def test_legend_click_cannot_hide_the_curve_after_leaving_overlay(qapp, tmp_path):
+    page, paths = _open_saved_results(qapp, tmp_path, 2)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        _visit(page, qapp, paths[0])
+        panel = page.view.keyed_panel(_keys(page.view)[3])
+        sample, _label = panel.legend.items[0]
+        point = panel.plot.mapFromScene(sample.sceneBoundingRect().center())
+        QtTest.QTest.mouseClick(panel.plot.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=point)
+        assert not panel.curve.isVisible()
+        page.view.plot_mode.setCurrentText("Single")
+        assert panel.curve.isVisible() and not panel.legend.isVisible()
+    finally:
+        _close(page, qapp)
 
 
 def test_no_overlay_read_starts_between_a_queues_rsms(qapp, tmp_path, monkeypatch):

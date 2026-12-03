@@ -562,6 +562,7 @@ class _KeyedTracePanel:
 
     def draw(self, panel, color, log_scale=False, overlay_colors=()) -> None:
         scale = "Log" if log_scale else "Linear"
+        self.curve.setVisible(True)
         self.curve.setData(np.asarray(panel.axis.values, dtype=float),
                            _scaled_intensity(np.asarray(panel.intensity, dtype=float), scale),
                            name=panel.name or None, **data_curve_style(color))
@@ -586,10 +587,10 @@ class _KeyedTracePanel:
         while len(self.overlay_curves) < len(overlays):
             item = (self._spare_curves.pop() if self._spare_curves
                     else segmented_data_curve(self.plot.plot(connect="finite")))
-            item.setVisible(True)
             item.setZValue(-1)  # under the shown result's curve
             self.overlay_curves.append(item)
         for item, overlay, color in zip(self.overlay_curves, overlays, colors, strict=True):
+            item.setVisible(True)
             item.setData(np.asarray(overlay.axis.values, dtype=float),
                          _scaled_intensity(np.asarray(overlay.intensity, dtype=float), scale),
                          name=overlay.name, **data_curve_style(color))
@@ -1635,7 +1636,7 @@ class ScientificView(QtWidgets.QFrame):
         )
         self.plot_options_dialog.rejected.connect(self._sync_share_axis_options)
         self.plot_mode.setToolTip(_plot_mode_tip(self._PLOT_MODES))
-        self.clear.setToolTip("Clear the other curves from the 1-D plot, keeping the frame or result shown.")
+        self.clear.setToolTip("Clear the 1-D display.")
         self.clear.clicked.connect(
             lambda: self._emit(ShellCommandKind.CLEAR_1D)
         )
@@ -2242,15 +2243,15 @@ class ScientificView(QtWidgets.QFrame):
             self._reconcile_axis_choices(state)
         self._set_data_combo(self.image_axis, state.image_axis)
         self._set_data_combo(self.plot_axis, state.plot_axis)
-        index = self.plot_mode.findText(state.plot_mode)
-        if index >= 0:
-            self.plot_mode.setCurrentIndex(index)
         self.slice.setChecked(state.slice_enabled)
         self.slice_center.setValue(state.slice_center)
         self.slice_width.setValue(state.slice_width)
         self.share_axis.setChecked(state.share_axis)
         self.plot_options_dialog.reconcile(state.plot_options)
         self._apply_processing_layout(state.processing_mode)
+        index = self.plot_mode.findText(state.plot_mode)
+        if index >= 0:
+            self.plot_mode.setCurrentIndex(index)
         self.raw_popup_button.setEnabled(state.detector_available)
         explanation = state.detector_diagnostic if not state.detector_available else ""
         self.raw_popup_button.setToolTip(explanation or "Show exact-current raw image")
@@ -4965,10 +4966,12 @@ class ScientificView(QtWidgets.QFrame):
             mode_home, clear_home = self.plot_mode.parentWidget().layout(), self.clear.parentWidget().layout()
             offered = tuple(self.plot_mode.itemText(index) for index in range(self.plot_mode.count()))
             self._keyed_plot_home = (mode_home, mode_home.indexOf(self.plot_mode), not self.plot_mode.isHidden(),
-                                     clear_home, clear_home.indexOf(self.clear), not self.clear.isHidden(), offered)
+                                     clear_home, clear_home.indexOf(self.clear), not self.clear.isHidden(),
+                                     self.clear.toolTip(), offered)
             at = max(self.viewer_intensity_row_layout.indexOf(self.share_axis), 0)
             self.viewer_intensity_row_layout.insertWidget(at, self.plot_mode)
             self.viewer_intensity_row_layout.insertWidget(at + 1, self.clear)
+            self.clear.setToolTip("Clear the other curves, keeping the result shown.")
         if tuple(self.plot_mode.itemText(index) for index in range(self.plot_mode.count())) != state.plot_modes:
             self.set_plot_modes(*state.plot_modes)
         blocker = QtCore.QSignalBlocker(self.plot_mode)
@@ -4981,12 +4984,13 @@ class ScientificView(QtWidgets.QFrame):
         """Int's plot-mode combo and Clear back where Int's plot bar keeps them, offering what they offered."""
         if self._keyed_plot_home is None:
             return
-        mode_home, mode_index, mode_shown, clear_home, clear_index, clear_shown, offered = self._keyed_plot_home
+        mode_home, mode_index, mode_shown, clear_home, clear_index, clear_shown, clear_tip, offered = self._keyed_plot_home
         self._keyed_plot_home = None
         mode_home.insertWidget(mode_index, self.plot_mode)
         clear_home.insertWidget(clear_index, self.clear)
         if offered and offered != tuple(self.plot_mode.itemText(index) for index in range(self.plot_mode.count())):
             self.set_plot_modes(*offered)
+        self.clear.setToolTip(clear_tip)
         self.plot_mode.setVisible(mode_shown)
         self.clear.setVisible(clear_shown)
 
