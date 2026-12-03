@@ -303,6 +303,70 @@ def test_b_a_scan_whose_images_are_not_its_points_is_found_in_full(qapp, tmp_pat
         _close(page, qapp)
 
 
+def test_b_a_grouped_scan_with_its_stored_choice_is_decided_from_the_listing(qapp, tmp_path, caplog):
+    """Several images per point: a scan gridded with its confirmed grouping (two images a point, averaged) is decided
+    from the listing at the next Append, as a scan of one image a point is; the grouping question is not asked again
+    and its output stays as it was."""
+    import logging
+
+    from pyqtgraph.Qt import QtCore, QtWidgets
+    from xdart.gui.tabs.scattering.point_images_editor import PointImagesDialog
+    _write_scans(tmp_path, {1: (_FRAMES, _FRAMES), 2: (_FRAMES, _FRAMES), 3: (_FRAMES, 2 * _FRAMES),
+                            4: (_FRAMES, 2 * _FRAMES)})
+    page, prepared = _counted_page(qapp)
+    asked = []
+    timer = QtCore.QTimer()
+
+    def answer():
+        dialog = qapp.activeModalWidget()
+        if isinstance(dialog, PointImagesDialog) and dialog not in asked:
+            asked.append(dialog)
+            dialog.apply_remaining.editor.setChecked(True)
+            dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).click()
+    timer.timeout.connect(answer)
+    timer.start(5)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        page.set_field("scan", "1,2,3")  # found by the Run's own search, which asks about scan 3's grouping
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        assert len(asked) == 1
+        assert [(scan, policy.images_per_point) for _uri, scan, policy in page.point_images.choices] == [("3.1", 2)]
+        kept = _revision(_slot(tmp_path, 3))
+        page.set_field("scan_mode", "All Scans")
+        asked.clear()
+        prepared.clear()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="xdart.gui.tabs.rsm.page"):
+            assert _run(page, qapp) == "Saved 1 of 4 RSMs · 3 already gridded with these settings, skipped"
+        assert any(record.getMessage() == "[RSM-APPEND] 2 checked from the listing, 1 checked in full "
+                   "(no reference yet 1) · 3 of 4 RSMs had an output, 3 found from their image names"
+                   for record in caplog.records), [record.getMessage() for record in caplog.records]
+        assert prepared == ["source-RSM_synth-1_rsm.nexus", "source-RSM_synth-4_rsm.nexus"]
+        assert _revision(_slot(tmp_path, 3)) == kept
+        # a different grouping choice for that scan is not its record: the member differs
+        from dataclasses import replace
+
+        from xrd_tools.analysis.rsm_append import rsm_append_listed_current, rsm_append_settings
+        from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+        forms = [page._with_calibration_expectations(form) for form in page.build_forms()]
+        reference = rsm_append_settings(prepare_rsm_tool_v2(forms[0]).request.provenance)
+        images = tmp_path / "source" / "images"
+        with os.scandir(images) as listing:
+            entries = {entry.name: entry for entry in listing}
+
+        def check(form):
+            return rsm_append_listed_current(form, selection=page._resolution_request()[0], reference=reference,
+                                             folders={os.fspath(images): entries})
+        grouped = forms[2]
+        assert check(grouped) is None
+        member = grouped.members[0]
+        regrouped = replace(member, point_images={**dict(member.point_images), "operation": "difference"})
+        assert check(replace(grouped, members=(regrouped,))) == "member"
+    finally:
+        timer.stop()
+        _close(page, qapp)
+
+
 def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
     """The check itself (``rsm_append_listed_current``) on real records: current when nothing changed, and the first
     reason otherwise."""

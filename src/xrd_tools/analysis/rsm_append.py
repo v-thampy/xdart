@@ -32,7 +32,9 @@ _PER_SCAN_MEMBER = frozenset({
     "primary_revision", "table_fingerprint", "member_form_fingerprint", "member_q_bounds", "energy_eV",
     "coordinate_matrix", "ordinal", "source_scan", "source_relative_path",
 })
-_PER_SCAN_SOURCE_OPTIONS = frozenset({"scan", "image_stem"})
+# a scan's own grouping choice (several images per point): compared per member through ``member_form_fingerprint``,
+# which holds it, so a grouped scan and a plain one of the same Run share their settings
+_PER_SCAN_SOURCE_OPTIONS = frozenset({"scan", "image_stem", "point_images"})
 _PER_SCAN_BINDING = frozenset({"member_ordinal"})
 
 
@@ -133,13 +135,19 @@ def rsm_append_listed_current(form, *, selection, reference, folders, names=None
 
 def _used_files(contributions):
     """The file ordinals a member's frames read: each contribution's own and its constituents' (several images per
-    point), as Append's own check counts them (``_manifest_currency_projection``)."""
+    point), exactly as Append's own check counts them (``stitch_operation._manifest_currency_projection``)."""
     used = set()
-    for contribution in contributions:
-        used.add(contribution["file_ordinal"])
+    for contribution in contributions if type(contributions) is list else ():
+        if type(contribution) is not dict:
+            continue
+        ordinal = contribution.get("file_ordinal")
+        if type(ordinal) is int:
+            used.add(ordinal)
         for field in ("constituents", "point_raw_locators"):
-            for locator in contribution.get(field) or ():
-                used.add(locator["file_ordinal"])
+            locators = contribution.get(field, ())
+            for locator in (locators if type(locators) is list else ()):
+                if type(locator) is dict and type(locator.get("file_ordinal")) is int:
+                    used.add(locator["file_ordinal"])
     return used
 
 

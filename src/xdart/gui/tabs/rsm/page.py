@@ -3032,11 +3032,6 @@ class RSMPage(QtWidgets.QWidget):
         """A listed RSM's full path: its own preflight, and Append's own check (``rsm_output_current``)."""
         self._append_counts[1] += 1
         self._job_turn, self._job_form = None, job.form
-        reason = self._job_ub_refusals.get(id(job.form))
-        if reason is not None:  # C4: an HKL map whose member records no UB is skipped and named
-            self._record_job_problem("Refused", f"RSM_UB_MISSING: {reason}")
-            self._next_job()
-            return
         self._begin_preflight(run=self._job_action == "run", form=job.form)
         if not self._owner.busy:  # it could not start: the queue stops
             self._clear_jobs()
@@ -3128,6 +3123,11 @@ class RSMPage(QtWidgets.QWidget):
         while self._jobs:
             job = self._jobs.pop(0)
             if type(job) is _ListedRSM:
+                reason = self._job_ub_refusals.get(id(job.form))
+                if reason is not None:  # C4, as for any other form: skipped and named, no check and no preflight
+                    self._job_form = job.form
+                    self._record_job_problem("Refused", f"RSM_UB_MISSING: {reason}")
+                    continue
                 self._job_form, self._job_turn = job.form, job
                 if not self._check_listed(job):
                     self._clear_jobs()
