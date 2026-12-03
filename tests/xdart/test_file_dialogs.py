@@ -192,11 +192,13 @@ def test_spec_picker_goes_up_from_a_big_image_folder(qapp, tmp_path, monkeypatch
     assert [Path(path) for path in picked] == [beamline / "scan1"]  # Qt spells C:/ on Windows
 
 
-@pytest.mark.parametrize("held", ("file", "empty", "folder", "missing", "relative"))
+@pytest.mark.parametrize("held", ("file", "empty", "folder", "missing", "relative", "home"))
 def test_spec_picker_opens_beside_the_spec_file_its_field_holds(qapp, tmp_path, monkeypatch, held):
     """SPEC-PICKER-FREEZE-1228 (maintainer, 2026-12-03, "Change it in 1.2.28"): when the SPEC field holds a file,
     the SPEC picker opens in that file's folder, not in the last folder picked (often a big images folder).
     Otherwise, a bare relative name included, the shared rule stands: the last pick first."""
+    import os
+
     from xdart.utils.browse import remember_browse_path
 
     monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
@@ -206,8 +208,10 @@ def test_spec_picker_opens_beside_the_spec_file_its_field_holds(qapp, tmp_path, 
     (beamline / "scan1").write_text("#F scan1\n#E 1\n#S 1 ascan del 0 1 1 1\n")
     remember_browse_path(str(images))  # the images folder was the last pick
     monkeypatch.chdir(beamline)  # "relative" names a file that exists from here
+    if held == "home":
+        monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(tmp_path))
     current = {"file": beamline / "scan1", "empty": "", "folder": beamline, "missing": beamline / "gone",
-               "relative": "scan1"}[held]
+               "relative": "scan1", "home": "~/beamline/scan1"}[held]
     opened = []
 
     def step(dialog):
@@ -221,7 +225,55 @@ def test_spec_picker_opens_beside_the_spec_file_its_field_holds(qapp, tmp_path, 
         timer.stop()
     if state["errors"]:
         raise state["errors"][0]
-    assert opened[:1] == [beamline if held == "file" else images]
+    assert opened == [beamline if held in {"file", "home"} else images]
+
+
+@pytest.mark.parametrize("field", ("spec_path", "ub_spec_path"))
+def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_path, monkeypatch, field):
+    from tests.xdart.pages.test_rsm_page import _close
+    from xdart.gui.pages.services import empty_host_services
+    from xdart.gui.tabs.rsm.page import RSMPage
+    from xdart.utils.browse import remember_browse_path
+
+    class Status:
+        def show(self, text, timeout_ms=0):
+            pass
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    project = tmp_path / "project"
+    cwd = tmp_path / "working"
+    for root in (project, cwd):
+        (root / "source").mkdir(parents=True)
+        (root / "source" / "scan").write_text("#F scan\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    images = tmp_path / "images"
+    images.mkdir()
+    monkeypatch.chdir(cwd)
+    page = RSMPage(empty_host_services(Status()))
+    opened = []
+
+    def step(dialog):
+        opened.append(Path(dialog.directory().absolutePath()))
+        dialog.reject()
+
+    try:
+        page.set_field("project_root", str(project))
+        page.set_field("source_kind", "Spec")
+        if field == "spec_path":
+            page.set_sources(("source/scan", str(cwd / "source" / "scan")))
+        else:
+            page.set_field("ub_from", "A SPEC scan's")
+            page.set_field(field, "source/scan")
+        remember_browse_path(images)
+        timer, state = _drive_spec_picker(step)
+        try:
+            page._rows[field].browse_button.click()
+        finally:
+            timer.stop()
+        if state["errors"]:
+            raise state["errors"][0]
+        assert opened == [project / "source"]
+    finally:
+        _close(page, qapp)
 
 
 def test_stitch_spec_sources_use_the_spec_picker_and_keep_every_pick(qapp, tmp_path, monkeypatch):

@@ -66,10 +66,10 @@ def browse_start_dir(current='', fallback='', *, field_file_first=False) -> str:
     file's folder before the last pick. The SPEC picker asks for this
     (SPEC-PICKER-FREEZE-1228), so it opens beside the SPEC file, not in the
     last folder picked, often a big images folder."""
-    held = str(current or '').strip()
-    if field_file_first and held and os.path.isfile(held):
-        folder = _existing_dir_of(held)  # '' for a bare relative name: the shared rule then decides
-        if folder:
+    if field_file_first:
+        held = os.path.expanduser(str(current or '').strip())
+        folder = os.path.dirname(held)
+        if folder and os.path.isfile(held) and os.path.isdir(folder):
             return folder
     last = last_browse_dir()
     if last:
