@@ -443,21 +443,48 @@ class KeyedImageProjection:
             raise TypeError("a keyed image's index is one of its captions")
 
 
+#: The plot modes a keyed layout may offer (Int's ``scientific_preferences.PLOT_MODES``, in the combo's order).
+KEYED_PLOT_MODES = ("Single", "Overlay", "Average", "Sum", "Waterfall")
+
+
+@dataclass(frozen=True, slots=True)
+class KeyedOverlayCurve:
+    """Another result's curve drawn over a keyed 1-D panel (RSM-STITCH-OVERLAY-1228: an Overlay's other selected
+    results), named in the panel's legend by ``name``, on its own ``axis``."""
+
+    name: str
+    axis: AxisProjection
+    intensity: np.ndarray
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not str or not self.name:
+            raise TypeError("a keyed overlay curve is named")
+        if (type(self.axis) is not AxisProjection or type(self.intensity) is not np.ndarray
+                or self.intensity.shape != self.axis.values.shape):
+            raise TypeError("a keyed overlay curve's intensity follows its axis")
+
+
 @dataclass(frozen=True, slots=True)
 class KeyedTraceProjection:
-    """One 1-D panel of a keyed layout: an RSM mean projection along ``axis``."""
+    """One 1-D panel of a keyed layout: an RSM mean projection along ``axis``. ``overlays`` are other results'
+    curves drawn over it (an Overlay); with any, the legend names this curve ``name`` and each overlay by its own."""
 
     key: PanelKey
     title: str
     axis: AxisProjection
     intensity: np.ndarray
     y_label: str
+    overlays: tuple[KeyedOverlayCurve, ...] = ()
+    name: str = ""
 
     def __post_init__(self) -> None:
         if type(self.key) is not PanelKey or self.key.role is not PanelRole.PROJ_1D:
             raise TypeError("a keyed trace panel is a PROJ_1D PanelKey")
         if type(self.intensity) is not np.ndarray or self.intensity.shape != self.axis.values.shape:
             raise TypeError("a keyed trace's intensity follows its axis")
+        if (type(self.overlays) is not tuple or any(type(item) is not KeyedOverlayCurve for item in self.overlays)
+                or type(self.name) is not str):
+            raise TypeError("a keyed trace's overlays are KeyedOverlayCurves and its name is text")
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,10 +520,20 @@ class KeyedPanelsProjection:
     #: why the background is (or is not) drawn, for the Set BG button's tip (``apply_keyed_presentation_background``)
     background_note: str = ""
     share_axis: bool = False
+    #: The plot modes the host offers on the keyed row (RSM-STITCH-OVERLAY-1228; an explicit opt-in): Int's own
+    #: plot-mode combo and Clear show beside Share Axis only when this names modes, ``plot_mode`` the one chosen.
+    #: Empty (every other keyed host): neither shows.
+    plot_modes: tuple[str, ...] = ()
+    plot_mode: str = "Single"
 
     def __post_init__(self) -> None:
         if type(self.share_axis) is not bool:
             raise TypeError("a keyed layout's share_axis is a bool")
+        if (type(self.plot_modes) is not tuple or any(mode not in KEYED_PLOT_MODES for mode in self.plot_modes)
+                or len(set(self.plot_modes)) != len(self.plot_modes)
+                or (self.plot_modes and self.plot_mode not in self.plot_modes)
+                or (not self.plot_modes and self.plot_mode != "Single")):
+            raise TypeError("a keyed layout's plot modes are Int's, its plot mode one of them")
         keys = [key for row in self.layout for key in row]
         if (type(self.layout) is not tuple or not keys
                 or any(type(row) is not tuple for row in self.layout)
@@ -1087,7 +1124,9 @@ __all__ = [
     "KEYED_IMAGE_PRESENTATIONS",
     "KeyedImageProjection",
     "KeyedFigureProjection",
+    "KeyedOverlayCurve",
     "KeyedPanelsProjection",
+    "KEYED_PLOT_MODES",
     "KeyedTraceProjection",
     "ProgressProjection",
     "PinnedTraceProjection",

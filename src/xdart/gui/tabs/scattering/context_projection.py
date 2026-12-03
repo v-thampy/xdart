@@ -194,15 +194,28 @@ def apply_keyed_presentation_background(
         reason = f"{label} is on another grid: not subtracted (Clear BG to drop it)"
         return replace(shown, background_set=True, background_note=reason,
                        status=f"{shown.status} · {reason}" if shown.status else reason)
-    panels = []
+    panels, unsubtracted = [], []
     for panel in shown.panels:
         other = by_key[panel.key]
         if type(panel) is KeyedImageProjection:
             panels.append(replace(panel, image=np.subtract(panel.image, other.image)))
         else:
+            # an Overlay's other curves: each minus the background's curve on the same axis grid, else as it is
+            overlays = []
+            for overlay in getattr(panel, "overlays", ()):
+                if (overlay.axis.values.shape == other.axis.values.shape
+                        and np.array_equal(overlay.axis.values, other.axis.values)):
+                    overlays.append(replace(overlay, intensity=np.subtract(overlay.intensity, other.intensity)))
+                else:
+                    overlays.append(overlay)
+                    unsubtracted.append(overlay.name)
+            changes = {"overlays": tuple(overlays)} if overlays else {}
             panels.append(replace(panel, intensity=np.subtract(panel.intensity, other.intensity),
-                                  title=f"{panel.title} − background"))
+                                  title=f"{panel.title} − background", **changes))
     note = f"minus {label}"
+    if unsubtracted:
+        note += (f"; {', '.join(dict.fromkeys(unsubtracted))} on another grid: drawn as "
+                 f"{'it is' if len(set(unsubtracted)) == 1 else 'they are'}")
     return replace(shown, panels=tuple(panels), background_set=True, background_note=note,
                    status=f"{shown.status} · {note}" if shown.status else note)
 

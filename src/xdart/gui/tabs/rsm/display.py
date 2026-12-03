@@ -13,7 +13,7 @@ from __future__ import annotations
 import numpy as np
 
 from xdart.gui.tabs.scattering.shell_values import (
-    AxisProjection, KeyedImageProjection, KeyedPanelsProjection, KeyedTraceProjection,
+    AxisProjection, KeyedImageProjection, KeyedOverlayCurve, KeyedPanelsProjection, KeyedTraceProjection,
 )
 from xrd_tools.session.display_logic import PanelRole
 from xrd_tools.session.rsm_viewer_model import rsm_axis_bounds, rsm_viewer_layout
@@ -53,10 +53,19 @@ def rsm_slice_normals(values) -> dict[str, int]:
             if key.role is PanelRole.SLICE_2D}
 
 
+#: The plot modes RSM offers on its keyed row (RSM-STITCH-OVERLAY-1228; the maintainer's pick "Single and Overlay").
+RSM_PLOT_MODES = ("Single", "Overlay")
+
+
 def rsm_keyed_projection(values, snapshot, *, color_map: str = "Default", log_scale: bool = False,
                          title: str = "", background_enabled: bool = False,
-                         background_set: bool = False, share_axis: bool = False) -> KeyedPanelsProjection:
-    """The six products of ``snapshot`` (``values``' viewer-model snapshot) as a keyed layout."""
+                         background_set: bool = False, share_axis: bool = False,
+                         plot_modes: tuple[str, ...] = (), plot_mode: str = "Single", overlays=(),
+                         name: str = "") -> KeyedPanelsProjection:
+    """The six products of ``snapshot`` (``values``' viewer-model snapshot) as a keyed layout, offering
+    ``plot_modes`` (the page passes ``RSM_PLOT_MODES``; another host none) with ``plot_mode`` chosen. ``overlays`` are other results' products whose 1-D ones are drawn over the
+    three 1-D panels (an Overlay): (name, their snapshot's products, matched to the panels by key); ``name`` names
+    the shown result's curves in the legend."""
     labels = values.coordinate_frame.axis_labels
     symbols = values.coordinate_frame.axis_symbols
     axes = tuple(np.asarray(axis) for _name, axis in values.axes)
@@ -93,13 +102,18 @@ def rsm_keyed_projection(values, snapshot, *, color_map: str = "Default", log_sc
             panels.append(KeyedTraceProjection(
                 key, "",
                 AxisProjection(np.asarray(product.x_axis), labels[horizontal], ""),
-                np.asarray(product.values), "Mean I"))
+                np.asarray(product.values), "Mean I",
+                overlays=tuple(KeyedOverlayCurve(
+                    other, AxisProjection(np.asarray(drawn.x_axis), labels[horizontal], ""), np.asarray(drawn.values))
+                    for other, products in overlays for drawn in products if drawn.panel_key == key),
+                name=name))
     status = (f"{values.coordinate_frame.display_name} · shape {values.shape} · "
               + " · ".join(f"{symbol} {axis[0]:.3f}..{axis[-1]:.3f}"
                            for symbol, axis in zip(symbols, axes, strict=True)))
     return KeyedPanelsProjection(layout, tuple(panels), title=title, status=status, color_map=color_map,
                                  log_scale=bool(log_scale), background_enabled=background_enabled,
-                                 background_set=background_set, share_axis=bool(share_axis))
+                                 background_set=background_set, share_axis=bool(share_axis),
+                                 plot_modes=tuple(plot_modes), plot_mode=plot_mode)
 
 
 def _cropped_bounds(axis, source):

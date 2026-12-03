@@ -177,15 +177,18 @@ def test_a_selected_result_no_longer_in_memory_is_read_again_and_joins(qapp, tmp
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
     try:
         assert page._results[paths[0]] is None and page._results[paths[1]] is None  # five kept, as before
-        page.view.plot_mode.setCurrentText("Overlay")
         _visit(page, qapp, paths[6])
         before = len(reads)
-        _click(page, qapp, paths[0], QtCore.Qt.KeyboardModifier.ControlModifier)  # selected, not visited
-        _click(page, qapp, paths[1], QtCore.Qt.KeyboardModifier.ControlModifier)
-        _wait(page, qapp, lambda: len(_drawn(page)[0][0]) == 2)
-        assert reads[before:] == ["one_rsm.nexus", "two_rsm.nexus"]
+        # Select All in Single (Int's list, its own key): the current result stays, nothing is read for Single
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        assert set(page.browser.selected_results()) == set(paths) and reads[before:] == []
+        _assert_overlay(page, values, "seven", [])
+        page.view.plot_mode.setCurrentText("Overlay")  # the two no longer in memory are read, one at a time
+        _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6)
+        assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]
         assert page.browser.current_result() == paths[6]
-        _assert_overlay(page, values, "seven", ["one", "two"])
+        _assert_overlay(page, values, "seven", ["one", "two", "three", "four", "five", "six"])
         assert all(page._results[path] is not None for path in page.browser.selected_results())
     finally:
         _close(page, qapp)
@@ -244,5 +247,46 @@ def test_set_bg_subtracts_from_every_overlaid_curve_on_its_grid(qapp, tmp_path, 
             np.testing.assert_allclose(curves["three_rsm.nexus"], _projections(values["three"])[axis],
                                        equal_nan=True)  # another grid: drawn as it is
         assert "three_rsm.nexus" in page.view.keyed_projection.status
+    finally:
+        _close(page, qapp)
+
+
+def test_leaving_the_keyed_layout_gives_ints_plot_mode_and_clear_back_with_every_mode(qapp):
+    """Int's own combo and Clear, borrowed by a keyed projection that names its modes, go back to Int's plot bar
+    where they were, offering Int's five modes again, as Share Axis does."""
+    view = ScientificView()
+    try:
+        group = view.plot_action_group.layout()
+        homes = group.indexOf(view.plot_mode), group.indexOf(view.clear)
+        every = [view.plot_mode.itemText(index) for index in range(view.plot_mode.count())]
+        int_tip = view.plot_mode.toolTip()
+        values = _grid_values(1.0)
+        view.reconcile_keyed(rsm_keyed_projection(values, RSMViewerModel().snapshot(values),
+                                                  plot_modes=("Single", "Overlay"), plot_mode="Overlay"))
+        assert group.indexOf(view.plot_mode) == -1 and view.viewer_intensity_row_layout.indexOf(view.plot_mode) >= 0
+        assert view.plot_mode.currentText() == "Overlay" and "Waterfall" not in view.plot_mode.toolTip()
+        view._apply_processing_layout("Int 1D")
+        assert (group.indexOf(view.plot_mode), group.indexOf(view.clear)) == homes
+        assert [view.plot_mode.itemText(index) for index in range(view.plot_mode.count())] == every
+        assert view.plot_mode.toolTip() == int_tip and "Waterfall" in int_tip and view.clear.toolTip()
+    finally:
+        view.deleteLater()
+        qapp.processEvents()
+
+
+def test_results_past_the_overlay_allowance_are_left_out_and_said(qapp, tmp_path, monkeypatch):
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    monkeypatch.setattr(page_module, "_OVERLAY_BYTES", int(values["one"].intensity.nbytes))  # room for one
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        for path in paths:
+            _visit(page, qapp, path)
+        overlays, _own = _drawn(page)
+        listed = [path for path in page.browser.listed_results() if path != paths[2]]
+        first, second = (Path(path).name for path in listed)
+        assert [[name for name, _ in curves] for curves in overlays] == [[first]] * 3
+        status = page.view.keyed_projection.status
+        assert second in status and "allowance" in status and first not in status
     finally:
         _close(page, qapp)

@@ -40,7 +40,9 @@ from xdart.gui.pages.values import (
     ActionAccepted, ActionCompleted, ActionRefused, CloseReceipt, PageCleanup,
     RSM_TOOL_KEY, SCATTERING_PAGE_KEY, STITCH_TOOL_KEY,
 )
-from xdart.gui.tabs.rsm.display import rsm_empty_projection, rsm_keyed_projection, rsm_slice_normals
+from xdart.gui.tabs.rsm.display import (
+    RSM_PLOT_MODES, rsm_empty_projection, rsm_keyed_projection, rsm_slice_normals,
+)
 from xdart.gui.tabs.rsm.settings import RSM_SETTINGS, apply_page_settings, page_settings
 from xdart.gui.tabs.scattering.point_images_editor import PointImagesSettings
 from xrd_tools.sources.point_images import PointImagesRequired
@@ -98,7 +100,8 @@ from xrd_tools.sources.selection import (
     DATA_FORMAT_LABELS, DATA_FORMAT_PURPOSE, DATA_FORMATS, DEFAULT_DATA_FORMAT, INPUT_MODE_LABELS,
     INPUT_MODE_PURPOSE, INPUT_MODES, page_source_kind,
 )
-from xrd_tools.session.rsm_viewer_model import RSMViewerModel, make_rsm_viewer_values
+from xrd_tools.session.rsm_viewer_model import RSMViewerModel, RSMViewerRefused, make_rsm_viewer_values
+from xrd_tools.session.display_logic import PanelRole
 from xrd_tools.session.threshold_editing import (
     ThresholdEditRefusal, ThresholdState, auto_ceiling_hint, threshold_transition,
 )
@@ -118,6 +121,7 @@ _BROWSER = BrowserProfile(
     menus=(("File", ("Open Folder", "Open result…", "Integration workspace")), ("Config", ()), ("Help", ())),
     raw_resolution_menus=False, list_caption="Results", directory=True, frames=False, actions=("Open…", "Metadata"),
     date_sort=True, refresh=True, results=True, nexpy_double_click=True,
+    result_selection="extended",  # Int's Overlay gestures (RSM-STITCH-OVERLAY-1228)
 )
 #: The operation's stages in words (its progress counts frames plus the masks and four steps).
 _STAGE_TEXT = {"revalidate": "Checking the inputs", "static-mask": "Masking hot pixels", "science": "Gridding",
@@ -127,6 +131,10 @@ _STAGE_TEXT = {"revalidate": "Checking the inputs", "static-mask": "Masking hot 
 #: its buffer, and its six products are 0.5 MB (probe 3). Another is read again from its file, off the GUI
 #: thread, when it is shown.
 _RESIDENT_RESULTS = 5
+#: What an Overlay keeps in memory and draws of the other selected results, in viewer-value bytes
+#: (RSM-STITCH-OVERLAY-1228): an RSM is 0.25 MB at 40³ and 32 MB at the 8,000,000-voxel limit. Results past it are
+#: left out of the Overlay, said, and are not read.
+_OVERLAY_BYTES = 1 << 30
 #: The detector and camera RSM's calibration window starts on when the page has no saved window settings
 #: (AUD-9 stage 2b item 10; the maintainer: "is this the camera orientation that works for the test data? If yes,
 #: then start with this orientation"): the canonical geometry's (ssrl17_2_psic_pilatus300k_sto_v1: 195 × 487 at
@@ -495,6 +503,13 @@ class RSMPage(QtWidgets.QWidget):
         self._tool_windows = {}
         self._shown_path = None
         self._shown = None  # (values, snapshot) drawn now
+        #: Int's plot mode for the six panels, of RSM_PLOT_MODES: Overlay draws every selected result's 1-D curves
+        #: over the shown result's, the slices staying the shown result's (RSM-STITCH-OVERLAY-1228)
+        self._plot_mode = "Single"
+        #: an Overlay's other results' 1-D products, by (path, their viewer values' id, the display ranges)
+        self._overlay_traces = {}
+        #: selected results whose Overlay read failed: not read again until the selection changes
+        self._overlay_unreadable = set()
         self._color_map = "Default"  # Int's top bar: viridis
         self._log_scale = False
         self._share_axis = True  # Corresponding slices and projections pan and zoom together by default.
@@ -3117,7 +3132,12 @@ class RSMPage(QtWidgets.QWidget):
         elif command.kind is ShellCommandKind.MENU and command.value == "File:Open Folder":
             self._result_browser.request()
         elif command.kind is ShellCommandKind.SELECT_RESULT:
-            self._result_selected(command.value)
+            self._overlay_unreadable.clear()
+            if command.value is not None and command.value == self.browser.current_result():
+                self._result_selected(command.value)
+        elif command.kind is ShellCommandKind.SELECT_RESULTS:
+            self._overlay_unreadable.clear()
+            self._selection_changed()
         elif command.kind is ShellCommandKind.OPEN_RESULT or (
                 command.kind is ShellCommandKind.MENU and command.value == "File:Open result…"):
             self.open_result()
@@ -3233,7 +3253,10 @@ class RSMPage(QtWidgets.QWidget):
                 self._status(message or f"Opened {Path(path).name}", ready=True)
             else:
                 self._show_readiness()
+                if path in self._overlay_paths() and self._live_volume is None:
+                    self._redraw()  # an Overlay's result, back from its file, joins
         elif terminal.status is OperationTerminalStatus.FAILED:
+            self._overlay_unreadable.add(path)
             self._notice(f"Could not open {Path(path).name}: {terminal.failure_message or terminal.failure_type}")
         # The selection moved on while this was read: the result now asked for is read next, after a failed
         # read as well (Codex's stage-2 review S2-F1). Never the same failed record again, never while closing.
@@ -3241,6 +3264,7 @@ class RSMPage(QtWidgets.QWidget):
         if (latest != path and not self._closing and latest in self._results
                 and self._results[latest] is None):
             self.reopen(latest)
+        self._read_next_overlay()
 
     def _add_result(self, path, payload, *, show=True):
         """List a result and keep its payload; the oldest beyond the newest few are read again when shown
@@ -3255,8 +3279,9 @@ class RSMPage(QtWidgets.QWidget):
         self._results.move_to_end(path)
         resident = [key for key, value in self._results.items() if value is not None]
         excess = len(resident) - _RESIDENT_RESULTS
+        kept = {self._requested, self._shown_path, *self._overlay_kept()}
         for key in resident:
-            if excess > 0 and key != self._requested:
+            if excess > 0 and key not in kept:
                 self._results[key] = None
                 self._viewers.pop(key, None)
                 excess -= 1
@@ -3282,6 +3307,105 @@ class RSMPage(QtWidgets.QWidget):
             _LOG.exception("RSM result presentation failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
 
+    def _selection_changed(self):
+        """The Results list's selection changed (Int's native gestures, Select All): an Overlay draws it."""
+        if self._plot_mode == "Overlay" and self._live_volume is None:
+            self._redraw()
+            self._read_next_overlay()
+
+    def _overlay_paths(self, shown=None):
+        """The other selected results an Overlay draws over the shown one (``shown``, else the result shown now),
+        in the Results list's order."""
+        shown = self._shown_path if shown is None else shown
+        selected = set(self.browser.selected_results())
+        return tuple(path for path in self.browser.listed_results() if path in selected and path != shown)
+
+    def _result_bytes(self, path):
+        viewer = self._viewers.get(path)
+        intensity = viewer[1].intensity if viewer is not None else getattr(self._results.get(path), "intensity", None)
+        return 0 if intensity is None else int(np.asarray(intensity).nbytes)
+
+    def _overlay_kept(self):
+        """The selected results kept in memory for an Overlay: those within its allowance, in list order."""
+        kept, used = [], 0
+        for path in self._overlay_paths():
+            if self._results.get(path) is None:
+                continue
+            used += self._result_bytes(path)
+            if used > _OVERLAY_BYTES:
+                break
+            kept.append(path)
+        return kept
+
+    def _read_next_overlay(self):
+        """Read the next selected result not in memory, for an Overlay: one at a time on the shared reader, never
+        during a Run or Live, nor past the Overlay's allowance."""
+        if (self._plot_mode != "Overlay" or self._reading is not None or self._closing
+                or self._live_watcher.busy or self._live_volume is not None or self._owner.busy):
+            return
+        used = sum(self._result_bytes(path) for path in self._overlay_kept())
+        if used >= _OVERLAY_BYTES:
+            return
+        missing = next((path for path in self._overlay_paths()
+                        if self._results.get(path) is None and path not in self._overlay_unreadable), None)
+        if missing is None:
+            return
+        identity = self._reader.begin(str(missing))
+        if identity is None:
+            return
+        self._reading = (identity, str(missing), "")
+        self._status(f"Reading {Path(missing).name} for the Overlay…")
+        self._timer.start()
+        self._sync_actions()
+
+    def _overlay_curves(self, values, bounds, shown):
+        """An Overlay's other results' 1-D products at the display ranges of ``shown`` (the result drawn, whose
+        values are ``values``), and what is left out. Single: none."""
+        if self._plot_mode != "Overlay":
+            self._overlay_traces.clear()
+            return (), ""
+        curves, left, used, keys = [], [], 0, set()
+        reading = None if self._reading is None else self._reading[1]
+        for path in self._overlay_paths(shown):
+            name = Path(path).name
+            payload = self._results.get(path)
+            if payload is None:
+                left.append(f"{name} (being read)" if path == reading else
+                            f"{name} (could not be read)" if path in self._overlay_unreadable else
+                            f"{name} (past the 1 GiB Overlay allowance)" if used >= _OVERLAY_BYTES else
+                            f"{name} (waiting to be read)")
+                continue
+            _payload, other, _model = self._viewer(path, payload)
+            if other.coordinate_frame is not values.coordinate_frame:
+                left.append(f"{name} (in another coordinate frame, {other.coordinate_frame.display_name})")
+                continue
+            used += int(other.intensity.nbytes)
+            if used > _OVERLAY_BYTES:
+                left.append(f"{name} (past the 1 GiB Overlay allowance)")
+                continue
+            key = (path, id(other), bounds)
+            keys.add(key)
+            products = self._overlay_traces.get(key)
+            if products is None:
+                try:  # its own model, so its view keeps its own ranges; only the three 1-D products are kept
+                    products = tuple(product for product in
+                                     RSMViewerModel().snapshot(other, coordinate_ranges=bounds).products
+                                     if product.panel_key.role is PanelRole.PROJ_1D)
+                except RSMViewerRefused as error:
+                    left.append(f"{name} (outside the display ranges)" if error.code == "RSM_VIEW_RANGE_EMPTY"
+                                else f"{name} ({error.code})")
+                    continue
+                self._overlay_traces[key] = products
+            curves.append((name, products))
+        for key in [key for key in self._overlay_traces if key not in keys]:
+            del self._overlay_traces[key]
+        return tuple(curves), (f"Not overlaid: {'; '.join(left)}" if left else "")
+
+    @property
+    def plot_mode(self):
+        """Int's plot mode the six panels are drawn in: "Single" or "Overlay"."""
+        return self._plot_mode
+
     @property
     def shown(self):
         """The result drawn now: (its viewer values, the viewer-model snapshot drawn), or None."""
@@ -3290,7 +3414,8 @@ class RSMPage(QtWidgets.QWidget):
     def _show_empty_view(self):
         self.view.reconcile_keyed(replace(rsm_empty_projection(_FRAMES[self._value("coordinates")]),
                                          color_map=self._color_map, log_scale=self._log_scale,
-                                         share_axis=self._share_axis))
+                                         share_axis=self._share_axis, plot_modes=RSM_PLOT_MODES,
+                                         plot_mode=self._plot_mode))
         self.view.set_coordinate_ranges((), ())
 
     def _viewer(self, path, payload):
@@ -3334,9 +3459,18 @@ class RSMPage(QtWidgets.QWidget):
 
     def _draw(self, values, snapshot, path=None, *, provisional=False):
         path = self._shown_path if path is None else path
+        axes = tuple(axis for _, axis in values.axes)
+        bounds = tuple((float(axis[pair[0]]), float(axis[pair[1]-1]))
+                       for axis, pair in zip(axes, snapshot.state.ranges, strict=True)) if snapshot.state.ranges else None
+        # an Overlay: the other selected results' 1-D curves at these display ranges (Live's map shows alone)
+        overlays, left = ((), "") if provisional else self._overlay_curves(values, bounds, path)
         state = rsm_keyed_projection(
             values, snapshot, color_map=self._color_map, log_scale=self._log_scale,
-            title=Path(path).name if path else "", background_enabled=not provisional, share_axis=self._share_axis)
+            title=Path(path).name if path else "", background_enabled=not provisional, share_axis=self._share_axis,
+            plot_modes=RSM_PLOT_MODES, plot_mode=self._plot_mode, overlays=overlays,
+            name=Path(path).name if path else "")
+        if left:
+            state = replace(state, status=f"{state.status} · {left}")
         source = None if provisional else self._background.keyed_source()
         background = name = None
         if source is not None:
@@ -3348,9 +3482,6 @@ class RSMPage(QtWidgets.QWidget):
         state = apply_keyed_presentation_background(state, background, name or "")
         self.view.expect_display_background(self._background.active_key)
         self.view.reconcile_keyed(state)
-        axes = tuple(axis for _, axis in values.axes)
-        bounds = tuple((float(axis[pair[0]]), float(axis[pair[1]-1]))
-                       for axis, pair in zip(axes, snapshot.state.ranges, strict=True)) if snapshot.state.ranges else None
         self.view.set_coordinate_ranges(axes, values.coordinate_frame.axis_symbols, bounds)
         self._shown = (values, snapshot)
 
@@ -3432,11 +3563,17 @@ class RSMPage(QtWidgets.QWidget):
 
     def _view_command(self, command):
         """Int's view's commands for the RSM drawn: its colour map, Log and Share Axis (as Int's bars set them),
-        and a slice stepped along its normal."""
+        a slice stepped along its normal, and Int's plot mode and Clear (RSM-STITCH-OVERLAY-1228)."""
         kind = command.kind
         if self._live_volume is not None and kind in {ShellCommandKind.PAGE_TOOL, ShellCommandKind.SET_BACKGROUND}:
             return
-        if kind is ShellCommandKind.SET_COLOR_MAP:
+        if kind is ShellCommandKind.SET_PLOT_MODE:
+            self._set_plot_mode(str(command.value))
+        elif kind is ShellCommandKind.CLEAR_1D:
+            # Int's Clear: the shown result stays, the other curves go
+            self.browser.set_current_result(self.browser.current_result(), keep_selection=False)
+            self._redraw()
+        elif kind is ShellCommandKind.SET_COLOR_MAP:
             self._color_map = str(command.value)
             self._redraw()
         elif kind is ShellCommandKind.SET_LOG_SCALE:
@@ -3451,6 +3588,21 @@ class RSMPage(QtWidgets.QWidget):
             self._page_tool(str(command.value))
         elif kind is ShellCommandKind.SET_BACKGROUND:
             self._toggle_background()
+
+    def _set_plot_mode(self, mode):
+        """Int's plot mode, as Stitch sets it: Overlay visits add to the selection; Single keeps only the result
+        shown."""
+        if mode not in RSM_PLOT_MODES or mode == self._plot_mode:
+            return
+        self._plot_mode = mode
+        self.browser.set_result_plot_mode(mode)
+        if mode == "Single":
+            self.browser.set_current_result(self.browser.current_result(), keep_selection=False)
+        if self.shown is None and self._live_volume is None:
+            self._show_empty_view()
+        else:
+            self._redraw()
+        self._read_next_overlay()
 
     def _capture_run_workflow(self):
         from xrd_tools.analysis.rsm_values import bind_rsm_form_assets

@@ -265,6 +265,21 @@ class _CompactMenuButton(QtWidgets.QPushButton):
         )
 
 
+_PLOT_MODE_TIPS = {
+    "Single": "Single draws the frame or result shown",
+    "Overlay": "Overlay draws every selected one's 1-D curve, and a 2-D view shows the one chosen last",
+    "Average": "Average draws their mean",
+    "Sum": "Sum draws their sum",
+    "Waterfall": "Waterfall stacks their curves with an offset",
+}
+
+
+def _plot_mode_tip(modes) -> str:
+    """The plot-mode combo's tip for the modes it offers."""
+    return ("How the 1-D plot shows the chosen frames or results. "
+            + "; ".join(_PLOT_MODE_TIPS[mode] for mode in _PLOT_MODE_TIPS if mode in modes) + ".")
+
+
 def _plot_toolbar_group(
     object_name: str,
     widgets: tuple[QtWidgets.QWidget, ...],
@@ -530,7 +545,8 @@ class _KeyedImagePanel:
 
 class _KeyedTracePanel:
     """A keyed layout's 1-D panel: a plot styled as Int's 1-D plot (box zoom, the seaborn style, the cursor
-    readout), one curve."""
+    readout), one curve, and in an Overlay the other results' curves over it (``overlay_curves``), each in Int's
+    trace colours and named in the panel's legend (RSM-STITCH-OVERLAY-1228)."""
 
     def __init__(self, key: PanelKey) -> None:
         self.key = key
@@ -539,20 +555,58 @@ class _KeyedTracePanel:
         apply_seaborn_plot_style(self.plot.getPlotItem(), grid=True)
         self.readout = PlotCursorReadout(self.plot)
         self.curve = segmented_data_curve(self.plot.plot(connect="finite"))
+        #: the overlaid curves drawn now, in the projection's order (empty: none)
+        self.overlay_curves: list[pg.PlotDataItem] = []
+        self._spare_curves: list[pg.PlotDataItem] = []
+        self.legend = None
 
-    def draw(self, panel, color, log_scale=False) -> None:
+    def draw(self, panel, color, log_scale=False, overlay_colors=()) -> None:
         scale = "Log" if log_scale else "Linear"
         self.curve.setData(np.asarray(panel.axis.values, dtype=float),
                            _scaled_intensity(np.asarray(panel.intensity, dtype=float), scale),
-                           **data_curve_style(color))
+                           name=panel.name or None, **data_curve_style(color))
+        self._draw_overlays(panel.overlays, panel.name, overlay_colors, scale)
         self.plot.setTitle(panel.title)
-        self.plot.setToolTip(f"{panel.title}. Drag to zoom into this curve; right-click for plot controls.")
+        tip = f"{panel.title}. " if panel.title else ""
+        if panel.overlays:
+            tip += (f"The shown result{f' ({panel.name})' if panel.name else ''} and {len(panel.overlays)} other "
+                    "selected result(s), named in the legend. ")
+        self.plot.setToolTip(f"{tip}Drag to zoom into this curve; right-click for plot controls.")
         label, unit = _axis_presentation(panel.axis.label, panel.axis.unit)
         self.plot.setLabel("bottom", label, units=unit or None)
         self.plot.setLabel("left", _scaled_intensity_label(panel.y_label, scale))
 
+    def _draw_overlays(self, overlays, name, colors, scale) -> None:
+        """The other results' curves (an Overlay's), reusing the panel's items, and the legend that names them."""
+        while len(self.overlay_curves) > len(overlays):
+            item = self.overlay_curves.pop()
+            item.setData([], [])
+            item.setVisible(False)
+            self._spare_curves.append(item)
+        while len(self.overlay_curves) < len(overlays):
+            item = (self._spare_curves.pop() if self._spare_curves
+                    else segmented_data_curve(self.plot.plot(connect="finite")))
+            item.setVisible(True)
+            item.setZValue(-1)  # under the shown result's curve
+            self.overlay_curves.append(item)
+        for item, overlay, color in zip(self.overlay_curves, overlays, colors, strict=True):
+            item.setData(np.asarray(overlay.axis.values, dtype=float),
+                         _scaled_intensity(np.asarray(overlay.intensity, dtype=float), scale),
+                         name=overlay.name, **data_curve_style(color))
+        if overlays and self.legend is None:
+            self.legend = self.plot.getPlotItem().addLegend()
+            self.legend.setToolTip("The curves drawn: the shown result first, then the other selected results.")
+        if self.legend is not None:
+            self.legend.clear()
+            if overlays:
+                self.legend.addItem(self.curve, name or "Shown")
+                for item, overlay in zip(self.overlay_curves, overlays, strict=True):
+                    self.legend.addItem(item, overlay.name)
+            self.legend.setVisible(bool(overlays))
+
     def clear(self) -> None:
         self.curve.setData([], [])
+        self._draw_overlays((), "", (), "Linear")
         self.plot.setTitle("")
 
 
@@ -676,6 +730,9 @@ class ScientificView(QtWidgets.QFrame):
         self._keyed_panels: dict[PanelKey, _KeyedImagePanel | _KeyedTracePanel] = {}
         self._keyed_shown: KeyedPanelsProjection | None = None
         self._keyed_hidden: tuple[QtWidgets.QWidget, ...] = ()
+        #: where Int's plot-mode combo and Clear came from (layout, index, shown) and the modes the combo offered,
+        #: while a keyed projection that names its modes has them on the keyed row (``_show_keyed_plot_modes``)
+        self._keyed_plot_home: tuple | None = None
         self._figure_hidden: tuple[QtWidgets.QWidget, ...] = ()
         # Share Axis over it: the axes drawing each coordinate shared by two or more, the range links made, and
         # where Share Axis sits in Int's plot bar while the keyed row borrows it
@@ -1577,6 +1634,8 @@ class ScientificView(QtWidgets.QFrame):
             self._accept_plot_options
         )
         self.plot_options_dialog.rejected.connect(self._sync_share_axis_options)
+        self.plot_mode.setToolTip(_plot_mode_tip(self._PLOT_MODES))
+        self.clear.setToolTip("Clear the other curves from the 1-D plot, keeping the frame or result shown.")
         self.clear.clicked.connect(
             lambda: self._emit(ShellCommandKind.CLEAR_1D)
         )
@@ -4627,9 +4686,14 @@ class ScientificView(QtWidgets.QFrame):
             if type(panel) is KeyedImageProjection:
                 widgets.draw(panel, state.color_map, state.log_scale)
             elif type(widgets) is _KeyedTracePanel:
-                widgets.draw(panel, color, state.log_scale)
+                if panel.overlays:  # the shown result's curve first, then the others, in Int's trace colours
+                    shown, *others = trace_colors(state.color_map, 1 + len(panel.overlays))
+                    widgets.draw(panel, shown, state.log_scale, tuple(others))
+                else:
+                    widgets.draw(panel, color, state.log_scale)
             else:
                 widgets.draw(panel, color)
+        self._show_keyed_plot_modes(state)
         blockers = [QtCore.QSignalBlocker(widget) for widget in (self.color_map, self.log_scale, self.share_axis)]
         set_combo_value(self.color_map, state.color_map, fallback="Default")
         self.log_scale.setChecked(state.log_scale)
@@ -4873,6 +4937,7 @@ class ScientificView(QtWidgets.QFrame):
 
     def _leave_keyed_layout(self) -> None:
         self._restore_figure_chrome()
+        self._restore_keyed_plot_modes()
         self._link_keyed_axes(False)
         if self._keyed_area is not None:
             self._keyed_area.setVisible(False)
@@ -4886,6 +4951,44 @@ class ScientificView(QtWidgets.QFrame):
         options_layout, options_index = self._options_home
         options_layout.insertWidget(options_index, self.options)
         self.viewer_intensity_row.setVisible(False)
+
+    def _show_keyed_plot_modes(self, state: KeyedPanelsProjection) -> None:
+        """Int's own plot-mode combo and Clear on the keyed row beside Share Axis, offering ``state.plot_modes``
+        with ``state.plot_mode`` chosen, for a keyed projection that names its modes (RSM-STITCH-OVERLAY-1228);
+        hidden there for one that names none. ``_leave_keyed_layout`` gives them back to Int's plot bar."""
+        if not state.plot_modes:
+            if self._keyed_plot_home is not None:
+                self.plot_mode.setVisible(False)
+                self.clear.setVisible(False)
+            return
+        if self._keyed_plot_home is None:
+            mode_home, clear_home = self.plot_mode.parentWidget().layout(), self.clear.parentWidget().layout()
+            offered = tuple(self.plot_mode.itemText(index) for index in range(self.plot_mode.count()))
+            self._keyed_plot_home = (mode_home, mode_home.indexOf(self.plot_mode), not self.plot_mode.isHidden(),
+                                     clear_home, clear_home.indexOf(self.clear), not self.clear.isHidden(), offered)
+            at = max(self.viewer_intensity_row_layout.indexOf(self.share_axis), 0)
+            self.viewer_intensity_row_layout.insertWidget(at, self.plot_mode)
+            self.viewer_intensity_row_layout.insertWidget(at + 1, self.clear)
+        if tuple(self.plot_mode.itemText(index) for index in range(self.plot_mode.count())) != state.plot_modes:
+            self.set_plot_modes(*state.plot_modes)
+        blocker = QtCore.QSignalBlocker(self.plot_mode)
+        self.plot_mode.setCurrentIndex(self.plot_mode.findText(state.plot_mode))
+        del blocker
+        self.plot_mode.setVisible(True)
+        self.clear.setVisible(True)
+
+    def _restore_keyed_plot_modes(self) -> None:
+        """Int's plot-mode combo and Clear back where Int's plot bar keeps them, offering what they offered."""
+        if self._keyed_plot_home is None:
+            return
+        mode_home, mode_index, mode_shown, clear_home, clear_index, clear_shown, offered = self._keyed_plot_home
+        self._keyed_plot_home = None
+        mode_home.insertWidget(mode_index, self.plot_mode)
+        clear_home.insertWidget(clear_index, self.clear)
+        if offered and offered != tuple(self.plot_mode.itemText(index) for index in range(self.plot_mode.count())):
+            self.set_plot_modes(*offered)
+        self.plot_mode.setVisible(mode_shown)
+        self.clear.setVisible(clear_shown)
 
     def _restore_figure_chrome(self):
         for widget in self._figure_hidden:
@@ -4939,6 +5042,7 @@ class ScientificView(QtWidgets.QFrame):
         self.plot_mode.addItems([mode for mode in self._PLOT_MODES if mode in names])
         self.plot_mode.setCurrentIndex(max(0, self.plot_mode.findText(current)))
         del blocker
+        self.plot_mode.setToolTip(_plot_mode_tip(names))
         self.plot_options_dialog.set_waterfall_visible("Waterfall" in names)
 
     def set_hidden_tools(self, *names: str) -> None:
