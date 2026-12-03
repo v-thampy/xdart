@@ -229,7 +229,8 @@ def test_spec_picker_opens_beside_the_spec_file_its_field_holds(qapp, tmp_path, 
 
 
 @pytest.mark.parametrize("field", ("spec_path", "ub_spec_path"))
-def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_path, monkeypatch, field):
+@pytest.mark.parametrize("held", ("source/scan", "./scan"), ids=("subfolder", "explicit-dot"))
+def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_path, monkeypatch, field, held):
     from tests.xdart.pages.test_rsm_page import _close
     from xdart.gui.pages.services import empty_host_services
     from xdart.gui.tabs.rsm.page import RSMPage
@@ -243,11 +244,13 @@ def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_pa
     project = tmp_path / "project"
     cwd = tmp_path / "working"
     for root in (project, cwd):
-        (root / "source").mkdir(parents=True)
-        (root / "source" / "scan").write_text("#F scan\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+        scan = root / held
+        scan.parent.mkdir(parents=True)
+        scan.write_text("#F scan\n#E 1\n#S 1 ascan del 0 1 1 1\n")
     images = tmp_path / "images"
     images.mkdir()
-    monkeypatch.chdir(cwd)
+    explicit_dot = held == "./scan"
+    monkeypatch.chdir(project if explicit_dot else cwd)
     page = RSMPage(empty_host_services(Status()))
     opened = []
 
@@ -256,13 +259,13 @@ def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_pa
         dialog.reject()
 
     try:
-        page.set_field("project_root", str(project))
+        page.set_field("project_root", "." if explicit_dot else str(project))
         page.set_field("source_kind", "Spec")
         if field == "spec_path":
-            page.set_sources(("source/scan", str(cwd / "source" / "scan")))
+            page.set_sources((held, str(cwd / held)))
         else:
             page.set_field("ub_from", "A SPEC scan's")
-            page.set_field(field, "source/scan")
+            page.set_field(field, held)
         remember_browse_path(images)
         timer, state = _drive_spec_picker(step)
         try:
@@ -271,7 +274,7 @@ def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_pa
             timer.stop()
         if state["errors"]:
             raise state["errors"][0]
-        assert opened == [project / "source"]
+        assert opened == [(project / held).parent]
     finally:
         _close(page, qapp)
 

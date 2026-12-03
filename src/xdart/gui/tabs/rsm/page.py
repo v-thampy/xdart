@@ -3578,7 +3578,7 @@ class RSMPage(QtWidgets.QWidget):
         spec_picker = key == "ub_spec_path" or (key == "spec_path" and kind == "Spec")
         if spec_picker and project.strip() and dirname(current.strip()):
             try:
-                current = str(self._inside(Path(project.strip()), current, "SPEC file").expanduser())
+                current = str(self._inside(Path(project.strip()), current, "SPEC file").expanduser().absolute())
             except RuntimeError:  # An unresolved home directory leaves the picker free to use Browse history.
                 current = ""
         common = dict(current=current, fallback=project)
