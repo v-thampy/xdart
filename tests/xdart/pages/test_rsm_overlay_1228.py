@@ -453,12 +453,12 @@ def test_overlay_background_uses_the_same_physical_crop_as_the_overlaid_result(q
 _SEVEN = ("one", "two", "three", "four", "five", "six", "seven")
 
 
-def _open_saved_results(qapp, folder, count):
+def _open_saved_results(qapp, folder, count, *, reader=None):
     from tests.core.test_analysis_artifact import (
         test_analysis_artifact_v2_rsm_round_trip_is_a_closed_exact_branch as write_record,
     )
 
-    page = _page(qapp)
+    page = _page(qapp, reader=reader)
     page.resize(1400, 900)
     page.show()
     paths = []
@@ -515,6 +515,53 @@ def test_clear_keeps_the_shown_result_after_the_current_read_fails(qapp, tmp_pat
         page.view.clear.click()
         assert page.browser.selected_results() == (paths[-1],)
         assert page.browser.current_result() == page._shown_path == paths[-1]
+    finally:
+        _close(page, qapp)
+
+
+def test_failed_current_result_is_not_retried_after_a_background_read(qapp, tmp_path):
+    from threading import Event
+
+    started, release = Event(), Event()
+    reads = []
+
+    def read(path, cancel, progress):
+        reads.append(path)
+        if Path(path).name == "r0_rsm.nexus" and reads.count(path) == 2:
+            started.set()
+            assert release.wait(10)
+        return page_module._read_rsm_record(path, cancel, progress)
+
+    page, paths = _open_saved_results(qapp, tmp_path, len(_SEVEN), reader=SingleWorkerOwner(read))
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        _click_result(page, paths[0])
+        assert started.wait(3)
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        assert page.browser.current_result() == paths[0] and paths[1] in page.browser.selected_results()
+        Path(paths[0]).unlink()
+        release.set()
+        _wait_events(page, qapp, lambda: not page.active() and not page._timer.isActive())
+        assert reads.count(paths[1]) == 2
+        assert page._shown_path == paths[-1]
+        assert reads.count(paths[0]) == 2
+    finally:
+        release.set()
+        _close(page, qapp)
+
+
+def test_recent_results_stay_resident_when_toggled_out_of_a_large_overlay(qapp, tmp_path):
+    page, paths = _open_saved_results(qapp, tmp_path, len(_SEVEN))
+    try:
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        page.view.plot_mode.setCurrentText("Overlay")
+        _wait_events(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == len(paths) - 1)
+        first, second = paths[0], paths[1]
+        resident = page._results[first]
+        for path in (first, second):
+            _click(page, qapp, path, QtCore.Qt.KeyboardModifier.ControlModifier)
+        assert page._shown_path == second and first not in page.browser.selected_results()
+        assert page._results[first] is resident and resident is not None
     finally:
         _close(page, qapp)
 

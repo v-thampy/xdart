@@ -3280,6 +3280,7 @@ class RSMPage(QtWidgets.QWidget):
         # read as well (Codex's stage-2 review S2-F1). Never the same failed record again, never while closing.
         latest = self._requested
         if (latest is not None and latest != path and not self._closing
+                and latest not in self._overlay_skipped
                 and self._results.get(latest) is None and latest == self.browser.current_result()):
             self.reopen(latest)
         self._read_next_overlay()
@@ -3305,15 +3306,17 @@ class RSMPage(QtWidgets.QWidget):
 
     def _trim_results(self):
         resident = [key for key, value in self._results.items() if value is not None]
-        excess = len(resident) - _RESIDENT_RESULTS
-        if excess <= 0:
+        if len(resident) <= _RESIDENT_RESULTS:
             return
-        kept = {self._requested, self._shown_path, *self._overlay_kept()}
-        for key in resident:
-            if excess > 0 and key not in kept:
-                self._results[key] = None
-                self._viewers.pop(key, None)
-                excess -= 1
+        overlays = self._overlay_kept()
+        kept = {self._requested, self._shown_path, *overlays}
+        candidates = [key for key in resident if key not in kept]
+        # Overlay pins have their own byte allowance. Keep the ordinary recent results alongside them.
+        recent = candidates if overlays else resident
+        excess = max(0, len(recent) - _RESIDENT_RESULTS)
+        for key in candidates[:excess]:
+            self._results[key] = None
+            self._viewers.pop(key, None)
 
     def _result_selected(self, path):
         if self._live_watcher.busy:
