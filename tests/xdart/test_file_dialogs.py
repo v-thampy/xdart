@@ -1,4 +1,6 @@
 """Shared file pickers, including SPEC filename visibility and content validation."""
+from pathlib import Path
+
 import pytest
 from pyqtgraph.Qt import QtWidgets
 
@@ -48,7 +50,7 @@ def test_spec_picker_filters_real_directory_and_preserves_picks(qapp, tmp_path, 
             return  # QFileSystemModel populates asynchronously.
         try:
             assert names == visible
-            assert dialog.directory().absolutePath() == str(folder)
+            assert Path(dialog.directory().absolutePath()) == folder  # Qt spells C:/ on Windows
             assert dialog.fileMode() == (QtWidgets.QFileDialog.ExistingFiles if many
                                          else QtWidgets.QFileDialog.ExistingFile)
             if action == "cancel":
@@ -72,13 +74,209 @@ def test_spec_picker_filters_real_directory_and_preserves_picks(qapp, tmp_path, 
         raise errors[0]
     if action == "valid":
         expected = [folder / name for name in (["direct_beam", "two.SPEC"] if many else ["three.SpEc"])]
-        assert picked == [str(path) for path in expected]
-        assert last_browse_dir() == str(folder) and not warnings
+        assert [Path(path) for path in picked] == expected
+        assert Path(last_browse_dir()) == folder and not warnings
     elif action == "invalid":
         assert picked == [] and warnings == ["Not a SPEC file, so not added: bad_spec"]
-        assert last_browse_dir() == str(folder)  # retain the existing picked-path rule
+        assert Path(last_browse_dir()) == folder  # retain the existing picked-path rule
     else:
         assert picked == [] and last_browse_dir() == "" and not warnings
+
+
+def _drive_spec_picker(step, *, limit_s=90.0):
+    """Call ``step(dialog)`` every 20 ms while the SPEC picker is open; ``step`` closes it. Returns the longest gap
+    between ticks (how long the event loop stalled) and keeps the first error for the caller to raise."""
+    import time
+
+    from pyqtgraph.Qt import QtCore
+
+    state = {"start": time.perf_counter(), "last": None, "stall": 0.0, "errors": []}
+
+    def tick():
+        now = time.perf_counter()
+        if state["last"] is not None:
+            state["stall"] = max(state["stall"], now - state["last"])
+        state["last"] = now
+        dialog = QtWidgets.QApplication.activeModalWidget()
+        if not isinstance(dialog, QtWidgets.QFileDialog):
+            return
+        try:
+            if now - state["start"] > limit_s:
+                raise AssertionError(f"the SPEC picker did not finish within {limit_s} s")
+            step(dialog)
+        except BaseException as exc:
+            state["errors"].append(exc)
+            dialog.reject()
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(tick)
+    timer.start(20)
+    return timer, state
+
+
+def _shown_names(dialog):
+    view = dialog.findChild(QtWidgets.QListView, "listView")
+    model, root = view.model(), view.rootIndex()
+    return {model.index(row, 0, root).data() for row in range(model.rowCount(root))}
+
+
+def test_spec_picker_types_files_by_name_without_reading_them(qapp, tmp_path, monkeypatch):
+    """SPEC-PICKER-FREEZE-1228: Qt's default file type reads the start of every file whose extension it does not
+    know (the .pdi beside each beamline image), on the GUI thread. The picker types files by name alone."""
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    folder = tmp_path / "images"
+    folder.mkdir()
+    (folder / "a.pdi").write_bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    (folder / "b.pdi").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(32))
+    (folder / "scan").write_text("#F scan\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    types = {}
+
+    def step(dialog):
+        model = dialog.findChild(QtWidgets.QFileSystemModel)
+        root = model.index(dialog.directory().absolutePath())
+        rows = {model.index(row, 0, root).data(): model.index(row, 2, root).data() for row in range(model.rowCount(root))}
+        if len(rows) == 3 and all(rows.values()):
+            types.update(rows)
+            dialog.reject()
+
+    timer, state = _drive_spec_picker(step)
+    try:
+        assert browse_spec(None, "Choose SPEC files", current=str(folder)) == []
+    finally:
+        timer.stop()
+    if state["errors"]:
+        raise state["errors"][0]
+    assert types["a.pdi"] == types["b.pdi"]  # one name pattern, one type: neither file's content was read
+
+
+def test_spec_picker_goes_up_from_a_big_image_folder(qapp, tmp_path, monkeypatch):
+    """SPEC-PICKER-FREEZE-1228: the picker opens in a folder of thousands of .raw/.pdi pairs (the shared rule starts
+    in the last pick), and going up at once, while it still lists, shows and picks the parent's SPEC file."""
+    import time
+
+    from pyqtgraph.Qt import QtCore
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    beamline = tmp_path / "beamline"
+    images = beamline / "images"
+    images.mkdir(parents=True)
+    pairs = 5000
+    for index in range(pairs):
+        (images / f"scan1_{index:05d}.raw").write_bytes(bytes(64))
+        (images / f"scan1_{index:05d}.pdi").write_text("All Counters;\n")
+    (beamline / "scan1").write_text("#F scan1\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    went_up = {}
+
+    def step(dialog):
+        if not went_up:
+            went_up["at"] = time.perf_counter()
+            dialog.findChild(QtWidgets.QToolButton, "toParentButton").click()
+        elif _shown_names(dialog) >= {"images", "scan1"}:
+            went_up.setdefault("listed", time.perf_counter())
+            dialog.findChild(QtWidgets.QLineEdit, "fileNameEdit").setText("scan1")
+            dialog.accept()
+
+    timer, state = _drive_spec_picker(step)
+    try:
+        picked = browse_spec(None, "Choose SPEC files", many=True, current=str(images))
+    finally:
+        timer.stop()
+    if state["errors"]:
+        raise state["errors"][0]
+    QtCore.QMimeDatabase().mimeTypeForFile(QtCore.QFileInfo(str(images / "scan1_00000.pdi")))  # loads the database
+    started = time.perf_counter()  # what Qt's default type costs here: it reads every .pdi
+    sniffed = [QtCore.QMimeDatabase().mimeTypeForFile(QtCore.QFileInfo(str(path))) for path in images.glob("*.pdi")]
+    print(f"SPEC picker, {2 * pairs} files: parent listed {went_up['listed'] - went_up['at']:.2f} s after going up; "
+          f"longest stall {state['stall']:.2f} s; Qt's default type for {len(sniffed)} .pdi files "
+          f"{time.perf_counter() - started:.2f} s")
+    assert [Path(path) for path in picked] == [beamline / "scan1"]  # Qt spells C:/ on Windows
+
+
+@pytest.mark.parametrize("held", ("file", "empty", "folder", "missing", "relative", "home"))
+def test_spec_picker_opens_beside_the_spec_file_its_field_holds(qapp, tmp_path, monkeypatch, held):
+    """SPEC-PICKER-FREEZE-1228 (maintainer, 2026-12-03, "Change it in 1.2.28"): when the SPEC field holds a file,
+    the SPEC picker opens in that file's folder, not in the last folder picked (often a big images folder).
+    Otherwise, a bare relative name included, the shared rule stands: the last pick first."""
+    import os
+
+    from xdart.utils.browse import remember_browse_path
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    beamline = tmp_path / "beamline"
+    images = beamline / "images"
+    images.mkdir(parents=True)
+    (beamline / "scan1").write_text("#F scan1\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    remember_browse_path(str(images))  # the images folder was the last pick
+    monkeypatch.chdir(beamline)  # "relative" names a file that exists from here
+    if held == "home":
+        monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", str(tmp_path))
+    current = {"file": beamline / "scan1", "empty": "", "folder": beamline, "missing": beamline / "gone",
+               "relative": "scan1", "home": "~/beamline/scan1"}[held]
+    opened = []
+
+    def step(dialog):
+        opened.append(Path(dialog.directory().absolutePath()))  # Qt spells C:/ on Windows
+        dialog.reject()
+
+    timer, state = _drive_spec_picker(step)
+    try:
+        assert browse_spec(None, "Choose SPEC files", current=str(current), fallback=str(beamline)) == []
+    finally:
+        timer.stop()
+    if state["errors"]:
+        raise state["errors"][0]
+    assert opened == [beamline if held in {"file", "home"} else images]
+
+
+@pytest.mark.parametrize("field", ("spec_path", "ub_spec_path"))
+@pytest.mark.parametrize("held", ("source/scan", "./scan"), ids=("subfolder", "explicit-dot"))
+def test_rsm_spec_picker_resolves_the_field_relative_to_the_project(qapp, tmp_path, monkeypatch, field, held):
+    from tests.xdart.pages.test_rsm_page import _close
+    from xdart.gui.pages.services import empty_host_services
+    from xdart.gui.tabs.rsm.page import RSMPage
+    from xdart.utils.browse import remember_browse_path
+
+    class Status:
+        def show(self, text, timeout_ms=0):
+            pass
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    project = tmp_path / "project"
+    cwd = tmp_path / "working"
+    for root in (project, cwd):
+        scan = root / held
+        scan.parent.mkdir(parents=True)
+        scan.write_text("#F scan\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    images = tmp_path / "images"
+    images.mkdir()
+    explicit_dot = held == "./scan"
+    monkeypatch.chdir(project if explicit_dot else cwd)
+    page = RSMPage(empty_host_services(Status()))
+    opened = []
+
+    def step(dialog):
+        opened.append(Path(dialog.directory().absolutePath()))
+        dialog.reject()
+
+    try:
+        page.set_field("project_root", "." if explicit_dot else str(project))
+        page.set_field("source_kind", "Spec")
+        if field == "spec_path":
+            page.set_sources((held, str(cwd / held)))
+        else:
+            page.set_field("ub_from", "A SPEC scan's")
+            page.set_field(field, held)
+        remember_browse_path(images)
+        timer, state = _drive_spec_picker(step)
+        try:
+            page._rows[field].browse_button.click()
+        finally:
+            timer.stop()
+        if state["errors"]:
+            raise state["errors"][0]
+        assert opened == [(project / held).parent]
+    finally:
+        _close(page, qapp)
 
 
 def test_stitch_spec_sources_use_the_spec_picker_and_keep_every_pick(qapp, tmp_path, monkeypatch):

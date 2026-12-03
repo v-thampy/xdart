@@ -30,6 +30,7 @@ from collections import Counter
 import logging
 import math
 import os
+from os.path import dirname
 from pathlib import Path
 import re
 
@@ -4167,14 +4168,21 @@ class RSMPage(QtWidgets.QWidget):
 
     # ── paths ──
     def _browse(self, key):
-        """Browse as Int and Stitch do: the last folder picked, the same file types for the same inputs; the
-        Source's files by its kind (SPEC files, NeXus files, or a folder)."""
+        """Use the shared picker for each input, with RSM's Project-relative SPEC paths."""
         if self._live_watcher.busy:
             return
         from xdart.gui.widgets import file_dialogs as dialogs
         kind = self._value("source_kind")
         current = self._source_paths[0] if key == "spec_path" and self._source_paths else self._value(key)
-        common = dict(current=str(current or ""), fallback=str(self._value("project_root") or ""))
+        current = str(current or "")
+        project = str(self._value("project_root") or "")
+        spec_picker = key == "ub_spec_path" or (key == "spec_path" and kind == "Spec")
+        if spec_picker and project.strip() and dirname(current.strip()):
+            try:
+                current = str(self._inside(Path(project.strip()), current, "SPEC file").expanduser().absolute())
+            except RuntimeError:  # An unresolved home directory leaves the picker free to use Browse history.
+                current = ""
+        common = dict(current=current, fallback=project)
         if key in {"project_root", "image_dir", "output_path"} or key == "spec_path" and kind == "Directory":
             picks = dialogs.browse(self, {"image_dir": "Choose images folder",
                                           "output_path": "Choose processed-data folder"}.get(key, "Choose folder"),

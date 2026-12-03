@@ -7,6 +7,8 @@ sessions (``session.json`` key ``last_browse_dir``).  Fallbacks: the current
 field's own folder, then the caller's fallback (e.g. the Project Folder),
 then Qt's default.  Every dialog SEEDS from :func:`browse_start_dir` and
 RECORDS its pick with :func:`remember_browse_path`; the rule lives here only.
+One exception (maintainer, 2026-12-03): the SPEC picker opens beside the file
+its field holds, before the last pick (``field_file_first``).
 
 Qt-free on purpose: dialogs stay at the call sites, persistence rides the
 existing merge-on-write :mod:`xdart.utils.session` store.
@@ -56,9 +58,19 @@ def remember_browse_path(path) -> None:
             save_session({_SESSION_KEY: d})
 
 
-def browse_start_dir(current='', fallback='') -> str:
+def browse_start_dir(current='', fallback='', *, field_file_first=False) -> str:
     """Start directory for a file dialog: last pick > current field's folder
-    > ``fallback`` (expanded) > '' (Qt decides)."""
+    > ``fallback`` (expanded) > '' (Qt decides).
+
+    ``field_file_first``: a field that holds an existing file opens in that
+    file's folder before the last pick. The SPEC picker asks for this
+    (SPEC-PICKER-FREEZE-1228), so it opens beside the SPEC file, not in the
+    last folder picked, often a big images folder."""
+    if field_file_first:
+        held = os.path.expanduser(str(current or '').strip())
+        folder = os.path.dirname(held)
+        if folder and os.path.isfile(held) and os.path.isdir(folder):
+            return folder
     last = last_browse_dir()
     if last:
         return last

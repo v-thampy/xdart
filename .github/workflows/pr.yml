@@ -150,6 +150,22 @@ jobs:
         env:
           XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-updater-session.json
           XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-updater-settings.ini
+      # Exercise parent navigation from thousands of .raw/.pdi images and check filename-based file types
+      # (SPEC-PICKER-FREEZE-1228). -rA prints the big-folder row's timings on this runner.
+      # Run last so a failure here does not skip another check.
+      - name: SPEC picker in a big image folder on Windows
+        if: ${{ !cancelled() }}
+        run: >-
+          pixi run --locked python scripts/ci_pytest.py
+          tests/xdart/test_file_dialogs.py::test_spec_picker_filters_real_directory_and_preserves_picks
+          tests/xdart/test_file_dialogs.py::test_spec_picker_types_files_by_name_without_reading_them
+          tests/xdart/test_file_dialogs.py::test_spec_picker_goes_up_from_a_big_image_folder
+          tests/xdart/test_file_dialogs.py::test_spec_picker_opens_beside_the_spec_file_its_field_holds
+          tests/xdart/test_file_dialogs.py::test_rsm_spec_picker_resolves_the_field_relative_to_the_project
+          -q -rA --timeout=300
+        env:
+          XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-spec-picker-session.json
+          XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-spec-picker-settings.ini
 
   architecture-guards:
     runs-on: ubuntu-latest
