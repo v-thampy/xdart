@@ -144,9 +144,9 @@ _SPEC_ICONS = []  # the SPEC picker's one icon provider, kept for the process: a
 def _spec_icons():
     """Types every listed entry by its name and gives it a cached icon (SPEC-PICKER-FREEZE-1228).
 
-    Qt's own provider reads the start of each file whose extension it does not know, such as the .pdi beside every
-    beamline image, on the GUI thread: a folder of thousands of images froze the picker for a minute or more on a slow
-    Windows PC. The type also carries the picker's filter, so its proxy filters in Qt without Python per row.
+    Qt's default provider can read file contents to identify an unknown extension, such as the .pdi beside each
+    beamline image. Those reads happen on the GUI thread and can delay navigation in large image folders. The type
+    also carries the picker's filter, so its proxy filters in Qt without Python per row.
     """
     if not _SPEC_ICONS:
         from pathlib import PurePath
@@ -176,7 +176,7 @@ def browse_spec(parent, title: str, *, many: bool = False, current: str = "",
 
     SPEC alone uses Qt's widget dialog: native wildcard filters cannot express extensionless
     files without also listing other extensions. The shared Browse start/pick rule still applies.
-    Listing opens no file (:func:`_spec_icons`), so a big image folder stays quick.
+    The icon provider avoids MIME content reads and per-file shell icon lookups during listing.
     """
     from pathlib import Path
 

@@ -150,10 +150,9 @@ jobs:
         env:
           XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-updater-session.json
           XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-updater-settings.ini
-      # The SPEC picker lists a folder of thousands of .raw/.pdi images without opening any file
-      # (SPEC-PICKER-FREEZE-1228): Qt's own file type read every .pdi on the GUI thread, which froze the picker for a
-      # minute or more on a slow Windows PC. -rA prints the big-folder row's timings on this runner;
-      # last in the job, so a failure here never skips another step.
+      # Exercise parent navigation from thousands of .raw/.pdi images and check filename-based file types
+      # (SPEC-PICKER-FREEZE-1228). -rA prints the big-folder row's timings on this runner.
+      # Run last so a failure here does not skip another check.
       - name: SPEC picker in a big image folder on Windows
         if: ${{ !cancelled() }}
         run: >-
