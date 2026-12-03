@@ -506,10 +506,11 @@ class RSMPage(QtWidgets.QWidget):
         #: Int's plot mode for the six panels, of RSM_PLOT_MODES: Overlay draws every selected result's 1-D curves
         #: over the shown result's, the slices staying the shown result's (RSM-STITCH-OVERLAY-1228)
         self._plot_mode = "Single"
-        #: an Overlay's other results' 1-D products, by (path, their viewer values' id, the display ranges)
+        #: an Overlay's other results' 1-D products, by (path, the display ranges): (their viewer values, products)
         self._overlay_traces = {}
-        #: selected results whose Overlay read failed: not read again until the selection changes
-        self._overlay_unreadable = set()
+        #: selected results an Overlay does not read again until the selection changes, with why: a read that
+        #: failed, or one that did not fit the allowance once read
+        self._overlay_skipped = {}
         self._color_map = "Default"  # Int's top bar: viridis
         self._log_scale = False
         self._share_axis = True  # Corresponding slices and projections pan and zoom together by default.
@@ -2961,6 +2962,8 @@ class RSMPage(QtWidgets.QWidget):
             self._poll_resolver()
             self._poll_metadata()
             self._live_watcher.pump()
+            if not self._owner.busy and self._reading is None and self._plot_mode == "Overlay":
+                self._read_next_overlay()  # one waiting for a Run or Preview to end
         except Exception as error:
             _LOG.exception("RSM page update failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
@@ -3132,11 +3135,11 @@ class RSMPage(QtWidgets.QWidget):
         elif command.kind is ShellCommandKind.MENU and command.value == "File:Open Folder":
             self._result_browser.request()
         elif command.kind is ShellCommandKind.SELECT_RESULT:
-            self._overlay_unreadable.clear()
+            self._overlay_skipped.clear()
             if command.value is not None and command.value == self.browser.current_result():
                 self._result_selected(command.value)
         elif command.kind is ShellCommandKind.SELECT_RESULTS:
-            self._overlay_unreadable.clear()
+            self._overlay_skipped.clear()
             self._selection_changed()
         elif command.kind is ShellCommandKind.OPEN_RESULT or (
                 command.kind is ShellCommandKind.MENU and command.value == "File:Open result…"):
@@ -3253,10 +3256,13 @@ class RSMPage(QtWidgets.QWidget):
                 self._status(message or f"Opened {Path(path).name}", ready=True)
             else:
                 self._show_readiness()
-                if path in self._overlay_paths() and self._live_volume is None:
-                    self._redraw()  # an Overlay's result, back from its file, joins
+                if path in self._overlay_paths():
+                    if self._results.get(path) is None:  # read, but past the allowance: not read again
+                        self._overlay_skipped[path] = "past the 1 GiB Overlay allowance"
+                    if self._live_volume is None:
+                        self._redraw()  # an Overlay's result, back from its file, joins
         elif terminal.status is OperationTerminalStatus.FAILED:
-            self._overlay_unreadable.add(path)
+            self._overlay_skipped[path] = "could not be read"
             self._notice(f"Could not open {Path(path).name}: {terminal.failure_message or terminal.failure_type}")
         # The selection moved on while this was read: the result now asked for is read next, after a failed
         # read as well (Codex's stage-2 review S2-F1). Never the same failed record again, never while closing.
@@ -3321,14 +3327,17 @@ class RSMPage(QtWidgets.QWidget):
         return tuple(path for path in self.browser.listed_results() if path in selected and path != shown)
 
     def _result_bytes(self, path):
-        viewer = self._viewers.get(path)
-        intensity = viewer[1].intensity if viewer is not None else getattr(self._results.get(path), "intensity", None)
-        return 0 if intensity is None else int(np.asarray(intensity).nbytes)
+        """A resident result's viewer-value bytes (its viewer values built, as an Overlay draws them)."""
+        payload = self._results.get(path)
+        return 0 if payload is None else int(self._viewer(path, payload)[1].intensity.nbytes)
 
-    def _overlay_kept(self):
-        """The selected results kept in memory for an Overlay: those within its allowance, in list order."""
+    def _overlay_kept(self, shown=None):
+        """The selected results kept in memory for an Overlay (Single: none): in the Results list's order, those
+        within its allowance; the first past it ends them."""
+        if self._plot_mode != "Overlay":
+            return []
         kept, used = [], 0
-        for path in self._overlay_paths():
+        for path in self._overlay_paths(shown):
             if self._results.get(path) is None:
                 continue
             used += self._result_bytes(path)
@@ -3337,17 +3346,23 @@ class RSMPage(QtWidgets.QWidget):
             kept.append(path)
         return kept
 
-    def _read_next_overlay(self):
-        """Read the next selected result not in memory, for an Overlay: one at a time on the shared reader, never
-        during a Run or Live, nor past the Overlay's allowance."""
+    def _read_next_overlay(self, shown=None):
+        """Read the next selected result not in memory, for an Overlay: in the Results list's order, one at a time
+        on the shared reader, never during a Run or Live, never past the Overlay's allowance, and never again one
+        skipped (its read failed, or it did not fit once read) until the selection changes."""
         if (self._plot_mode != "Overlay" or self._reading is not None or self._closing
                 or self._live_watcher.busy or self._live_volume is not None or self._owner.busy):
             return
-        used = sum(self._result_bytes(path) for path in self._overlay_kept())
-        if used >= _OVERLAY_BYTES:
-            return
-        missing = next((path for path in self._overlay_paths()
-                        if self._results.get(path) is None and path not in self._overlay_unreadable), None)
+        used, missing = 0, None
+        for path in self._overlay_paths(shown):
+            if path in self._overlay_skipped:
+                continue
+            if self._results.get(path) is None:
+                missing = path if used < _OVERLAY_BYTES else None
+                break
+            used += self._result_bytes(path)
+            if used > _OVERLAY_BYTES:
+                break
         if missing is None:
             return
         identity = self._reader.begin(str(missing))
@@ -3371,7 +3386,7 @@ class RSMPage(QtWidgets.QWidget):
             payload = self._results.get(path)
             if payload is None:
                 left.append(f"{name} (being read)" if path == reading else
-                            f"{name} (could not be read)" if path in self._overlay_unreadable else
+                            f"{name} ({self._overlay_skipped[path]})" if path in self._overlay_skipped else
                             f"{name} (past the 1 GiB Overlay allowance)" if used >= _OVERLAY_BYTES else
                             f"{name} (waiting to be read)")
                 continue
@@ -3383,9 +3398,10 @@ class RSMPage(QtWidgets.QWidget):
             if used > _OVERLAY_BYTES:
                 left.append(f"{name} (past the 1 GiB Overlay allowance)")
                 continue
-            key = (path, id(other), bounds)
+            key = (path, bounds)
             keys.add(key)
-            products = self._overlay_traces.get(key)
+            cached = self._overlay_traces.get(key)
+            products = cached[1] if cached is not None and cached[0] is other else None
             if products is None:
                 try:  # its own model, so its view keeps its own ranges; only the three 1-D products are kept
                     products = tuple(product for product in
@@ -3395,7 +3411,7 @@ class RSMPage(QtWidgets.QWidget):
                     left.append(f"{name} (outside the display ranges)" if error.code == "RSM_VIEW_RANGE_EMPTY"
                                 else f"{name} ({error.code})")
                     continue
-                self._overlay_traces[key] = products
+                self._overlay_traces[key] = (other, products)
             curves.append((name, products))
         for key in [key for key in self._overlay_traces if key not in keys]:
             del self._overlay_traces[key]
@@ -3430,6 +3446,7 @@ class RSMPage(QtWidgets.QWidget):
 
     def _show(self, path, payload):
         self._live_volume = None
+        self._read_next_overlay(path)
         _payload, values, model = self._viewer(path, payload)
         self._draw(values, model.current_snapshot, path)
         self._shown_path = path

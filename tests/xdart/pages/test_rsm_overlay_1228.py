@@ -290,3 +290,87 @@ def test_results_past_the_overlay_allowance_are_left_out_and_said(qapp, tmp_path
         assert second in status and "allowance" in status and first not in status
     finally:
         _close(page, qapp)
+
+
+def test_an_overlay_past_its_allowance_reads_in_list_order_and_settles(qapp, tmp_path, monkeypatch):
+    """Results past the allowance are neither kept nor read again and again: the reads stop where the allowance
+    ends, in the Results list's order, and the page settles."""
+    names = ("one", "two", "three", "four", "five", "six", "seven")
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(names)}
+    monkeypatch.setattr(page_module, "_OVERLAY_BYTES", int(2.5 * values["one"].intensity.nbytes))  # two and a half
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        _visit(page, qapp, paths[6])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        before = len(reads)
+        page.view.plot_mode.setCurrentText("Overlay")
+        _wait(page, qapp, lambda: not page.active())
+        for _ in range(20):  # nothing more is read
+            qapp.processEvents()
+        assert not page.active() and len(reads) - before <= 3
+        others = [Path(path).name for path in page.browser.listed_results() if path != paths[6]]
+        overlays, _own = _drawn(page)
+        assert [[name for name, _ in curves] for curves in overlays] == [others[:2]] * 3
+        status = page.view.keyed_projection.status
+        assert all(name in status for name in others[2:]) and "allowance" in status
+    finally:
+        _close(page, qapp)
+
+
+def test_set_bg_subtracts_a_result_only_when_all_its_curves_sit_on_the_backgrounds_grids(
+        qapp, tmp_path, monkeypatch):
+    """A result sharing the background's H and K axes but not its L axis is drawn as it is on every panel (its
+    H curve is a mean over another volume); with the result shown on another grid, the overlaid results on the
+    background's grid are still drawn minus it."""
+    values = {"one": _grid_values(1.0), "two": _grid_values(2.0), "three": _grid_values(3.0, axis_offset=5.0),
+              "four": _grid_values(4.0, shape=(5, 7, 11))}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        one, two, three, four = paths
+        page.view.plot_mode.setCurrentText("Overlay")
+        _visit(page, qapp, one)
+        page.view.background.click()
+        qapp.processEvents()
+        for path in (four, two):
+            _visit(page, qapp, path)
+        background = _projections(values["one"])
+        overlays, own = _drawn(page)
+        for axis in range(3):
+            np.testing.assert_allclose(own[axis], _projections(values["two"])[axis] - background[axis],
+                                       equal_nan=True)
+            curves = dict(overlays[axis])
+            np.testing.assert_allclose(curves["four_rsm.nexus"], _projections(values["four"])[axis], equal_nan=True)
+            np.testing.assert_allclose(curves["one_rsm.nexus"], _projections(values["one"])[axis] - background[axis],
+                                       equal_nan=True)
+        assert "four_rsm.nexus" in page.view.keyed_projection.status
+        _visit(page, qapp, three)  # the result shown on another grid: it is drawn as it is, the others minus it
+        overlays, own = _drawn(page)
+        for axis in range(3):
+            np.testing.assert_allclose(own[axis], _projections(values["three"])[axis], equal_nan=True)
+            curves = dict(overlays[axis])
+            np.testing.assert_allclose(curves["two_rsm.nexus"], _projections(values["two"])[axis] - background[axis],
+                                       equal_nan=True)
+            np.testing.assert_allclose(curves["four_rsm.nexus"], _projections(values["four"])[axis], equal_nan=True)
+        status = page.view.keyed_projection.status
+        assert "not subtracted" in status and "four_rsm.nexus" in status
+    finally:
+        _close(page, qapp)
+
+
+def test_a_display_range_that_misses_an_overlaid_result_leaves_it_out_and_says_so(qapp, tmp_path, monkeypatch):
+    values = {"near": _grid_values(1.0), "far": _grid_values(2.0, axis_offset=5.0)}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        near, far = paths
+        page.view.plot_mode.setCurrentText("Overlay")
+        for path in (far, near):
+            _visit(page, qapp, path)
+        _assert_overlay(page, values, "near", ["far"])  # no display ranges: drawn whole
+        bounds = ((0.25, 1.0), (1.0, 2.0), (2.25, 2.75))
+        page.view.coordinateRangesChanged.emit(bounds)
+        qapp.processEvents()
+        _assert_overlay(page, values, "near", [], bounds)
+        assert "far_rsm.nexus (outside the display ranges)" in page.view.keyed_projection.status
+    finally:
+        _close(page, qapp)

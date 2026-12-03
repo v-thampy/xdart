@@ -46,7 +46,7 @@ from .shell_projection import (
 )
 from .shell_values import (
     AxisProjection, BrowserScanIndex, DirectoryFileProgress, FrameNavigationProjection, HeavyProjection,
-    KeyedImageProjection, KeyedPanelsProjection, ProgressProjection, ScientificProjection,
+    KeyedImageProjection, KeyedPanelsProjection, KeyedTraceProjection, ProgressProjection, ScientificProjection,
     ShellProjection, TraceProjection,
 )
 from .state_machine import RunPhase
@@ -189,35 +189,59 @@ def apply_keyed_presentation_background(
         return replace(shown, background_set=False)
     label = name or "the background"
     by_key = {panel.key: panel for panel in background.panels}
-    if set(by_key) != {panel.key for panel in shown.panels} or not all(
-            _same_keyed_grid(panel, by_key[panel.key]) for panel in shown.panels):
+    same_keys = set(by_key) == {panel.key for panel in shown.panels}
+    fits = same_keys and all(_same_keyed_grid(panel, by_key[panel.key]) for panel in shown.panels)
+    # an Overlay's other results (RSM-STITCH-OVERLAY-1228): each is subtracted only when all its curves sit on the
+    # background's axis grids (one result: the same place in every 1-D panel's overlays), whatever the shown does
+    traces = [panel for panel in shown.panels if type(panel) is KeyedTraceProjection]
+    count = min((len(panel.overlays) for panel in traces), default=0)
+    overlaid = [all(type(by_key.get(panel.key)) is KeyedTraceProjection and _same_axis(
+        panel.overlays[index].axis, by_key[panel.key].axis) for panel in traces) for index in range(count)] \
+        if same_keys else [False] * count
+    if not fits and not any(overlaid):
         reason = f"{label} is on another grid: not subtracted (Clear BG to drop it)"
+        reason += _overlays_note(traces, overlaid)
         return replace(shown, background_set=True, background_note=reason,
                        status=f"{shown.status} · {reason}" if shown.status else reason)
-    panels, unsubtracted = [], []
+    panels = []
     for panel in shown.panels:
-        other = by_key[panel.key]
-        if type(panel) is KeyedImageProjection:
+        other = by_key.get(panel.key)
+        if not fits and type(panel) is not KeyedTraceProjection:
+            panels.append(panel)
+        elif type(panel) is KeyedImageProjection:
             panels.append(replace(panel, image=np.subtract(panel.image, other.image)))
         else:
-            # an Overlay's other curves: each minus the background's curve on the same axis grid, else as it is
-            overlays = []
-            for overlay in getattr(panel, "overlays", ()):
-                if (overlay.axis.values.shape == other.axis.values.shape
-                        and np.array_equal(overlay.axis.values, other.axis.values)):
-                    overlays.append(replace(overlay, intensity=np.subtract(overlay.intensity, other.intensity)))
-                else:
-                    overlays.append(overlay)
-                    unsubtracted.append(overlay.name)
-            changes = {"overlays": tuple(overlays)} if overlays else {}
-            panels.append(replace(panel, intensity=np.subtract(panel.intensity, other.intensity),
-                                  title=f"{panel.title} − background", **changes))
-    note = f"minus {label}"
-    if unsubtracted:
-        note += (f"; {', '.join(dict.fromkeys(unsubtracted))} on another grid: drawn as "
-                 f"{'it is' if len(set(unsubtracted)) == 1 else 'they are'}")
+            changes = ({"intensity": np.subtract(panel.intensity, other.intensity),
+                        "title": f"{panel.title} − background"} if fits else {})
+            if any(overlaid) and type(panel) is KeyedTraceProjection:
+                changes["overlays"] = tuple(
+                    replace(overlay, intensity=np.subtract(overlay.intensity, other.intensity))
+                    if index < count and overlaid[index] else overlay
+                    for index, overlay in enumerate(panel.overlays))
+            panels.append(replace(panel, **changes))
+    note = (f"minus {label}" if fits else
+            f"{label} is on another grid: the result shown is not subtracted (Clear BG to drop it)")
+    note += _overlays_note(traces, overlaid)
     return replace(shown, panels=tuple(panels), background_set=True, background_note=note,
                    status=f"{shown.status} · {note}" if shown.status else note)
+
+
+def _same_axis(left, right) -> bool:
+    return left.values.shape == right.values.shape and np.array_equal(left.values, right.values)
+
+
+def _overlays_note(traces, overlaid) -> str:
+    """What a background does to an Overlay's other results: those on another grid are drawn as they are."""
+    if not traces or not overlaid:
+        return ""
+    names = [traces[0].overlays[index].name for index, fit in enumerate(overlaid) if not fit]
+    subtracted = len(overlaid) - len(names)
+    note = ""
+    if subtracted:
+        note += f"; {subtracted} overlaid result{'s' if subtracted > 1 else ''} minus it"
+    if names:
+        note += f"; {', '.join(names)} on another grid: drawn as {'it is' if len(names) == 1 else 'they are'}"
+    return note
 
 
 def _terminal_timing_tooltip(progress: ProgressProjection) -> str:
