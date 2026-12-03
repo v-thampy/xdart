@@ -17,7 +17,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.xdart.pages.test_rsm_page import _canonical_partner, _close, _page, _spec_file, _with_source, qapp  # noqa: F401
+from tests.xdart.pages.test_rsm_page import (  # noqa: F401
+    _canonical_partner, _close, _page, _spec_file, _wait, _with_source, qapp)
 
 _FRAMES = 6
 
@@ -129,9 +130,10 @@ def _spec_text(scan, rows):
             f"#L eta  Seconds  Seconds  foil status\n{lines}")
 
 
-def _write_scans(root, counts):
+def _write_scans(root, counts, ext=".raw"):
     """The SPEC file and images for ``counts``: scan -> (SPEC rows, images); images already written are kept, so a
-    scan that grows keeps its earlier files (their sizes and times)."""
+    scan that grows keeps its earlier files (their sizes and times). ``.raw`` (one frame a file, the beamline's: only
+    such images are found from their names) unless ``ext`` says ``.tif``."""
     import tifffile
     images = root / "source" / "images"
     if not images.exists():
@@ -139,9 +141,14 @@ def _write_scans(root, counts):
         images.mkdir(parents=True)
     for scan, (_rows, count) in counts.items():
         for label in range(count):
-            path = images / f"RSM_synth_scan{scan}_{label:04d}.tif"
-            if not path.exists():
-                tifffile.imwrite(path, np.full((195, 487), 9 + scan + label, dtype=np.uint16))
+            path = images / f"RSM_synth_scan{scan}_{label:04d}{ext}"
+            if path.exists():
+                continue
+            frame = np.full((195, 487), 9 + scan + label, dtype=np.uint16)
+            if ext == ".raw":
+                frame.tofile(path)
+            else:
+                tifffile.imwrite(path, frame)
     _spec_file(root / "source" / "RSM_synth", [_spec_text(scan, rows) for scan, (rows, _count) in counts.items()])
     return images
 
@@ -201,7 +208,8 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
                             "source-RSM_synth-6_rsm.nexus"]
         assert not [name for name in reads.headers if name.startswith(("RSM_synth_scan2_", "RSM_synth_scan3_",
                                                                        "RSM_synth_scan4_"))]
-        assert {count for name, count in reads.headers.items() if name.startswith("RSM_synth_scan1_")} == {1}
+        # the first gridded RSM, with no reference yet, is found again in full and prepared: its headers twice
+        assert {count for name, count in reads.headers.items() if name.startswith("RSM_synth_scan1_")} == {2}
         assert {scan: _revision(_slot(tmp_path, scan)) for scan in range(1, 5)} == kept
         assert any(record.getMessage() == "[RSM-APPEND] 3 checked from the listing, 1 checked in full "
                    "(no reference yet 1) · 4 of 6 RSMs had an output, 4 found from their image names"
@@ -212,8 +220,8 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
         caplog.clear()
         assert _run(page, qapp) == "Saved 0 of 6 RSMs · 6 already gridded with these settings, skipped"
         assert prepared == ["source-RSM_synth-1_rsm.nexus"]
-        assert reads.listings == 2
-        assert sorted(reads.headers) == [f"RSM_synth_scan1_{label:04d}.tif" for label in range(_FRAMES)]
+        assert reads.listings == 3  # the Run's search, then the first RSM's own search and preflight
+        assert sorted(reads.headers) == [f"RSM_synth_scan1_{label:04d}.raw" for label in range(_FRAMES)]
         assert any(record.getMessage() == "[RSM-APPEND] 5 checked from the listing, 1 checked in full "
                    "(no reference yet 1) · 6 of 6 RSMs had an output, 6 found from their image names"
                    for record in caplog.records)
@@ -289,7 +297,7 @@ def test_b_a_scan_whose_images_are_not_its_points_is_found_in_full(qapp, tmp_pat
                 return rsm_member_groups(selection, **options, collect_refusals=True, listed=lambda group: True)
 
         reads = _Reads(monkeypatch, images)
-        groups, skipped, _places, refused, flags = search("1,2,3")
+        groups, skipped, _places, refused, flags, _planned = search("1,2,3")
         assert [(group[0].scan, flag) for group, flag in zip(groups, flags)] == [("1.1", True), ("3.1", True)]
         # scan 2, 7 points and 6 images, was searched in full and refused as before (its images were read)
         assert [place for place, _group, _reason in refused] == [1] and not skipped
@@ -367,6 +375,83 @@ def test_b_a_grouped_scan_with_its_stored_choice_is_decided_from_the_listing(qap
         _close(page, qapp)
 
 
+def test_b_tiff_scans_are_found_in_full(qapp, tmp_path):
+    """A TIFF file may hold several frames, so its count says nothing about the scan's points: TIFF scans are found by
+    the full search even when their output exists (Codex event 1)."""
+    from xrd_tools.analysis.rsm_values import rsm_member_groups
+    from xrd_tools.io.image import shared_image_listings
+    _write_scans(tmp_path, {1: (_FRAMES, _FRAMES), 2: (_FRAMES, _FRAMES)}, ext=".tif")
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        selection, options, _queue = page._resolution_request(outputs=False)
+        with shared_image_listings(folder_entries=True):
+            found = rsm_member_groups(selection, **options, collect_refusals=True, listed=lambda group: True)
+        assert len(found[0]) == 2 and found[4] == (False, False)
+    finally:
+        _close(page, qapp)
+
+
+def test_b_a_single_rsm_is_found_in_full(qapp, tmp_path, monkeypatch):
+    """One RSM is not a queue: its Append Run finds it with the full search and its preflight decides, as before (a form
+    found from names alone is never prepared)."""
+    images = _write_scans(tmp_path, {1: (_FRAMES, _FRAMES)})
+    page, prepared = _counted_page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1")
+        assert _run(page, qapp).startswith("Saved")
+        kept = _revision(_slot(tmp_path, 1))
+        prepared.clear()
+        reads = _Reads(monkeypatch, images)
+        assert _run(page, qapp).startswith("Up to date")
+        assert prepared == ["source-RSM_synth-1_rsm.nexus"]
+        assert {count for count in reads.headers.values()} == {2}  # the full search's read, then the preflight's
+        assert _revision(_slot(tmp_path, 1)) == kept
+    finally:
+        _close(page, qapp)
+
+
+@pytest.mark.parametrize("turns_before", [0, 1])
+def test_b_a_shared_calibration_changed_mid_queue_stops_the_queue(qapp, tmp_path, turns_before):
+    """The queue's fast turns re-stat the files every RSM shares, against their state when the reference was made. A
+    calibration rewritten after the reference (before the first fast turn, or after one) is seen at the next turn:
+    that RSM is found again in full and its preflight refuses the changed calibration, which stops the queue as
+    1.2.27 did; no later RSM is decided against the old calibration (Codex event 1)."""
+    from xdart.gui.pages.operation_owner import SingleWorkerOwner
+    from xdart.gui.tabs.rsm import page as rsm_page
+    import tests.core.test_rsm_calibration_geometry as geometry
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 5)})
+    checks = []
+
+    def worker(arguments, cancel, progress):
+        if type(arguments) is not rsm_page._AppendCheck:
+            return rsm_page._resolve_rsm_groups(arguments, cancel, progress)
+        if len(checks) == turns_before:  # the calibration partner is rewritten after the reference was made
+            authored = geometry.authored_surface_calibration
+            try:
+                geometry.authored_surface_calibration = lambda **values: authored(**{**values, "distance_m": 1.1})
+                geometry._canonical_partner(tmp_path)
+            finally:
+                geometry.authored_surface_calibration = authored
+        found = rsm_page._resolve_rsm_groups(arguments, cancel, progress)
+        checks.append(found[0])
+        return found
+    page = _page(qapp, resolver=SingleWorkerOwner(worker))
+    try:
+        _with_source(page, tmp_path, scans="1,2,3,4")
+        assert _run(page, qapp).startswith("Saved 4 of 4 RSMs")
+        kept = {scan: _revision(_slot(tmp_path, scan)) for scan in range(1, 5)}
+        label = page.run_bar.readinessLabel
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and page._job_total == 0 and page._resolving is None
+              and not page._owner.busy, seconds=120)
+        assert checks == [None] * turns_before + ["shared file"]  # earlier turns skipped; the next sees the change
+        assert "RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH" in label.full_text() + label.toolTip(), label.full_text()
+        assert {scan: _revision(_slot(tmp_path, scan)) for scan in range(1, 5)} == kept
+    finally:
+        _close(page, qapp)
+
+
 def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
     """The check itself (``rsm_append_listed_current``) on real records: current when nothing changed, and the first
     reason otherwise."""
@@ -384,12 +469,14 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
         reference = rsm_append_settings(prepare_rsm_tool_v2(first).request.provenance)
         assert rsm_append_settings(prepare_rsm_tool_v2(second).request.provenance) == reference
 
-        def check(form=second, settings=reference):
+        def check(form=second, settings=reference, names=None):
             with os.scandir(images) as listing:
                 entries = {entry.name: entry for entry in listing}
             return rsm_append_listed_current(form, selection=selection, reference=settings,
-                                             folders={os.fspath(images): entries})
+                                             folders={os.fspath(images): entries}, names=names)
         assert check() is None
+        # the search's names must be the stored images exactly: none found (a stem spelled otherwise) is a miss
+        assert check(names=((),)) == "removed"
         page.set_field("grid_h", 32)
         changed = page._with_calibration_expectations(page.build_forms()[1])
         assert check(settings=rsm_append_settings(prepare_rsm_tool_v2(changed).request.provenance)) == "settings"
@@ -397,19 +484,19 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
         assert check(form=replace(second, members=(member,))) in {"member", "frame range"}
         assert check(form=replace(second, output_path=tmp_path / "xdart_processed_data" / "none_rsm.nexus",
                                   output_family=None)) == "record"
-        image = images / "RSM_synth_scan2_0003.tif"
+        image = images / "RSM_synth_scan2_0003.raw"
         stat = image.stat()
         os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
         assert check() == "changed"
         os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         assert check() is None
-        extra = images / "RSM_synth_scan2_0006.tif"
+        extra = images / "RSM_synth_scan2_0006.raw"
         extra.write_bytes(image.read_bytes())
         assert check() == "new image"
         extra.unlink()
-        image.rename(images / "moved.tif")
+        image.rename(images / "moved.raw")
         assert check() == "removed"
-        image.with_name("moved.tif").rename(image)
+        image.with_name("moved.raw").rename(image)
         assert check() is None
         # the calibration's content changed at the same path (its distance): the settings differ
         import tests.core.test_rsm_calibration_geometry as geometry
@@ -424,5 +511,24 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
         page._set_calibration_result(_read_calibration_selection(page._calibration_request()))  # selected again
         recalibrated = page._with_calibration_expectations(page.build_forms()[1])
         assert check(settings=rsm_append_settings(prepare_rsm_tool_v2(recalibrated).request.provenance)) == "settings"
+        # the output as the full preparation admits it: a symbolic link at its slot is not a record
+        output = Path(second.output_path)
+        moved = output.with_name("moved.nexus")
+        output.rename(moved)
+        output.symlink_to(moved)
+        try:
+            assert check() == "record"
+        finally:
+            output.unlink()
+            moved.rename(output)
+        assert check() is None
+        # an envelope whose plan fingerprint is not its record's own
+        import xrd_tools.io.analysis_artifact as artifact
+        real = artifact.rsm_record_identity
+        try:
+            artifact.rsm_record_identity = lambda path: ("0" * 64, real(path)[1])
+            assert check() == "record"
+        finally:
+            artifact.rsm_record_identity = real
     finally:
         _close(page, qapp)

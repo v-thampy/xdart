@@ -9,7 +9,14 @@ alone, and at its turn its record is compared:
   the page's settings), the per-scan fields left out of both (``rsm_append_settings``);
 - its members by their form fingerprints (SPEC file, scan, image folder and stem, frame range, shape, decoder, angle
   mapping, images-per-point choice);
-- its images by the Run's listing: names, sizes and modification times, as the record keeps them.
+- its images by the Run's listing: names, sizes and modification times, as the record keeps them;
+- its output as the full preparation admits it (inside the Project, no symbolic link, a previous RSM result, the
+  envelope's plan fingerprint the record's own);
+- the shared files the queue's reference read (calibration and its partner, mask, dark, flat), by their size and
+  modification time at each turn (``rsm_append_file_revisions``).
+
+Only ``.raw`` images (one frame a file) are found from their names, and an RSM that misses is found again by the full
+search before its preflight: a form found from names alone is never prepared or gridded (Codex event 1).
 
 The scan's metadata is not read again: motor readings, energy, its own UB, its Q extent. A SPEC file only grows, and
 a scan gridded while it ran shows more images now than its record holds. Anything else, or any doubt, takes the full
@@ -100,17 +107,18 @@ def rsm_append_listed_current(form, *, selection, reference, folders, names=None
     listing, {folder: {name: ``os.DirEntry``}}. ``names``: each member's image names as the search found them
     (``rsm_append_found_names``); None finds them again from ``folders``."""
     from xrd_tools.analysis.rsm_values import RSMFrameSelector, RSMScanMemberForm
-    from xrd_tools.io.analysis_artifact import rsm_record_identity
 
     if reference is None:
         return "settings"
-    identity = rsm_record_identity(form.output_path)
+    identity = _admitted_record(form)
     if identity is None:
         return "record"
     try:
         provenance = json.loads(identity[1])
         stored_members = provenance["members"]
         settings = rsm_append_settings(provenance)
+        if identity[0] != provenance["plan"]["fingerprint"]:  # the envelope and its record disagree
+            return "record"
     except (ValueError, KeyError, TypeError):
         return "record"
     if settings != reference:
@@ -131,6 +139,58 @@ def rsm_append_listed_current(form, *, selection, reference, folders, names=None
         if reason is not None:
             return reason
     return None
+
+
+def _admitted_record(form):
+    """The output's (plan fingerprint, provenance) when the full preparation would admit its target (inside the
+    resolved Project, not a symbolic link, a previous RSM result: ``prepare_rsm_tool_v2``), else None."""
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, _inside_project
+    from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, analysis_output_refusal, rsm_record_identity
+    try:
+        project = Path(form.project_root).resolve(strict=True)
+        target = project / _inside_project(form.output_path, project, "output")
+    except (OSError, RSMToolPreflightRefused):
+        return None
+    if Path(form.output_path).is_symlink() or not target.is_file() or target.is_symlink():
+        return None
+    if analysis_output_refusal(target, AnalysisArtifactKind.RSM) is not None:
+        return None
+    return rsm_record_identity(target)
+
+
+def rsm_append_shared_files(form, provenance, setup=None) -> tuple[str, ...]:
+    """The files every RSM of a queue shares and its full preparation reads: the calibration setup's bound files
+    (``setup``, the page's accepted one), the geometry asset or partner the provenance names, and the mask, dark and
+    flat files. Absolute and sorted."""
+    project = Path(form.project_root)
+    found = {os.fspath(Path(path)) for path, _digest in (getattr(setup, "bindings", None) or ())}
+    asset = provenance.get("asset") if type(provenance) is dict else None
+    for key in ("lexical_relative_path", "resolved_relative_path"):
+        value = asset.get(key) if type(asset) is dict else None
+        if type(value) is str and value:
+            found.add(os.fspath(project / value))
+    locator = getattr(form.geometry_asset, "locator", None)
+    if locator:
+        found.add(os.fspath(project / locator))
+    for name in ("mask_path", "dark_path", "flat_path"):
+        value = getattr(form.corrections, name, None)
+        if value:
+            found.add(os.fspath(project / value))
+    return tuple(sorted(found))
+
+
+def rsm_append_file_revisions(paths) -> tuple:
+    """Each path's (size, modification time) now, None for one that cannot be read: a fast turn compares them with the
+    ones its queue's reference saw."""
+    revisions = []
+    for path in paths:
+        try:
+            state = os.stat(path)
+        except OSError:
+            revisions.append(None)
+            continue
+        revisions.append((state.st_size, state.st_mtime_ns))
+    return tuple(revisions)
 
 
 def _used_files(contributions):
@@ -157,8 +217,9 @@ def _images_unchanged(stored, member, project, selection, folders, found):
     from xrd_tools.io.image import shared_image_listings
 
     folder, _options = _member_folder(member, selection)
-    entries = folders.get(folder)
-    if entries is None or folder != os.fspath(Path(member.image_dir)):
+    member_folder = os.fspath(Path(member.image_dir))
+    entries = folders.get(member_folder)
+    if entries is None or not _same_path(folder, member_folder):
         return "unlisted"
     if found is None:
         with shared_image_listings(folder_entries={folder: entries}):  # the Run's listing: no folder is listed again
@@ -170,7 +231,7 @@ def _images_unchanged(stored, member, project, selection, folders, found):
             if dependency["relative_path"] == primary:
                 continue
             path = project / Path(dependency["relative_path"])
-            if os.path.normcase(os.fspath(path.parent)) != os.path.normcase(folder):
+            if not _same_path(os.fspath(path.parent), member_folder):
                 return "unlisted"
             images[os.path.normcase(path.name)] = (index, dependency["revision"], path.name)
         used = _used_files(stored["contributions"])
@@ -178,8 +239,11 @@ def _images_unchanged(stored, member, project, selection, folders, found):
         return "record"
     if {index for index, _revision, _name in images.values()} != used:
         return "unused image"
-    if not {os.path.normcase(name) for name in found} <= set(images):
+    listed_names = {os.path.normcase(name) for name in found}
+    if not listed_names <= set(images):
         return "new image"
+    if listed_names != set(images):  # a stored image the scan's listing no longer holds (or holds none at all)
+        return "removed"
     folded = None  # the listing by case-folded name, built only when an exact name is missing
     for name, (_index, revision, spelled) in images.items():
         entry = entries.get(spelled)
@@ -201,4 +265,10 @@ def _images_unchanged(stored, member, project, selection, folders, found):
     return None
 
 
-__all__ = ["rsm_append_found_names", "rsm_append_listed_current", "rsm_append_settings"]
+def _same_path(first, second) -> bool:
+    """Two spellings of one folder, compared as the file system names them (case-blind on Windows)."""
+    return os.path.normcase(os.path.normpath(first)) == os.path.normcase(os.path.normpath(second))
+
+
+__all__ = ["rsm_append_file_revisions", "rsm_append_found_names", "rsm_append_listed_current", "rsm_append_settings",
+           "rsm_append_shared_files"]

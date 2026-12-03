@@ -616,7 +616,7 @@ def shared_image_listings(*, all_stems=False, folder_entries=None):
         shared = {"all_stems": all_stems, "entries": folder_entries is not None and folder_entries is not False}
         if isinstance(folder_entries, dict):
             for folder, entries in folder_entries.items():
-                shared["folder-entries", os.fspath(Path(folder))] = entries
+                shared["folder-entries", os.path.normcase(os.fspath(Path(folder)))] = entries
         token = _SHARED_LISTINGS.set(shared)
     else:
         token = None
@@ -633,7 +633,7 @@ def shared_folder_entries(directory):
     shared = _SHARED_LISTINGS.get()
     if shared is None or not shared.get("entries"):
         return None
-    key = ("folder-entries", os.fspath(Path(directory)))
+    key = ("folder-entries", os.path.normcase(os.fspath(Path(directory))))  # one listing per folder, any spelling
     if key not in shared:
         try:
             with os.scandir(directory) as listing:

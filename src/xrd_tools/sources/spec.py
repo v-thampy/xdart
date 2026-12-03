@@ -52,11 +52,11 @@ def find_spec_image_files(directory: str | Path, spec_stem: str, scan: Any,
 
     def is_file(path):
         """A file, by the scope's listing when it holds the folder (RSM-APPEND-FAST-SKIP-1228), else by the path."""
-        if entries is None or path.parent != folder:
+        entry = None if entries is None or path.parent != folder else entries.get(path.name)
+        if entry is None:  # not listed under this exact name (another case on Windows): the file system says
             return path.is_file()
-        entry = entries.get(path.name)
         try:
-            return entry is not None and entry.is_file()
+            return entry.is_file()
         except OSError:
             return False
 

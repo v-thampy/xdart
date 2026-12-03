@@ -386,7 +386,7 @@ def rsm_member_groups(
     returns (groups, skipped, places, refused), where a typed group that cannot be lowered or converted whole is
     recorded as (place, planned group, reason) instead of raising or shrinking. ``listed`` (RSM-APPEND-FAST-SKIP-1228,
     with ``collect_refusals``): the planned groups to build from their image names alone (``resolve_stitch_sources``);
-    the result then ends with each group's flag, True for one so built."""
+    the result then ends with each group's flag, True for one so built, and each group's planned group."""
     from xrd_tools.io.image import shared_image_listings
     with shared_image_listings():
         return _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw_header_skip,
@@ -412,7 +412,7 @@ def _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw
     places_in_step = resolution.places if len(resolution.places) == count else tuple(range(count))
     planned_in_step = resolution.planned if len(resolution.planned) == count else (None,) * count
     listed_in_step = resolution.listed if len(resolution.listed) == count else (False,) * count
-    flags = []
+    flags, planned_groups = [], []
     for place, planned, group, is_listed in zip(places_in_step, planned_in_step, resolution.groups, listed_in_step,
                                                 strict=True):
         try:
@@ -427,9 +427,10 @@ def _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw
             groups.append(tuple(members))
             places.append(place)
             flags.append(bool(is_listed))
+            planned_groups.append(planned)
     if collect_refusals:
         found = tuple(groups), tuple(skipped), tuple(places), tuple(sorted(refused, key=lambda item: item[0]))
-        return found if listed is None else (*found, tuple(flags))
+        return found if listed is None else (*found, tuple(flags), tuple(planned_groups))
     return tuple(groups), tuple(skipped)
 
 

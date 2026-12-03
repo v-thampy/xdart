@@ -221,6 +221,11 @@ def list_planned_stitch_groups(selection, *, check=lambda: None, allow_pending=F
                 yield PlannedStitchGroup(("directory-nexus", resolved), nexus_members(path), (path,))
 
 
+#: RSM-APPEND-FAST-SKIP-1228: image files that hold exactly one frame by construction (``read_detector_image_layout``
+#: admits a .raw file only at one frame's exact size), so a scan's file count is its frame count
+_ONE_FRAME_SUFFIXES = frozenset({".raw"})
+
+
 @functools.lru_cache(maxsize=8)
 def _spec_frame_counts(path, _state, scans):
     """Cheap SPEC point counts, invalidated when the source file changes."""
@@ -488,6 +493,8 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
                 return None
             if not files or not points or len(files) != points * (1 if policy is None else policy.images_per_point):
                 return None
+            if any(path.suffix.lower() not in _ONE_FRAME_SUFFIXES for path in files):
+                return None  # a TIFF or HDF5 file may hold several frames: its count says nothing (Codex event 1)
             names[id(spec)] = int_scan_name(files[0])
             sources.append(spec)
         return tuple(sources)
