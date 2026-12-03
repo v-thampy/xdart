@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from collections import Counter
 import logging
 import math
 import os
@@ -271,14 +272,16 @@ def _resolve_rsm_groups(arguments, cancel, _progress):
     if type(arguments) is _AppendCheck:  # a listed RSM at its turn: its record against the Run's listing
         from xrd_tools.analysis.rsm_append import rsm_append_listed_current
         return (rsm_append_listed_current(arguments.form, selection=arguments.selection,
-                                          reference=arguments.reference, folders=arguments.folders),)
+                                          reference=arguments.reference, folders=arguments.folders,
+                                          names=arguments.names),)
     with spec_capture_scope():
         return _resolve_rsm_groups_once(arguments, cancel, _progress)
 
 
-def _listed_slots(queue):
+def _listed_slots(queue, hits):
     """RSM-APPEND-FAST-SKIP-1228: for an Append Run, the planned groups whose output slot is in the Save Path folder's
-    one listing (``listed`` for ``rsm_member_groups``), or None when the folder lists no file."""
+    one listing (``listed`` for ``rsm_member_groups``; each one counted in ``hits[0]``), or None when the folder lists
+    no file."""
     from xrd_tools.core.scan import SourceKind
     project, folder = queue
     try:
@@ -296,7 +299,9 @@ def _listed_slots(queue):
             (_family, output), = queue_output_slots(project, folder, (pairs,))
         except (TypeError, ValueError, OSError):
             return False
-        return os.path.normcase(Path(output).name) in existing
+        hit = os.path.normcase(Path(output).name) in existing
+        hits[0] += hit
+        return hit
     return listed
 
 
@@ -317,22 +322,26 @@ def _resolve_rsm_groups_once(arguments, cancel, _progress):
             return form if live else (form, _source_ubs(groups, cancel))
         except InterruptedError as error:
             raise OperationCancelled("the Live scan search was stopped") from error
+    from xrd_tools.analysis.rsm_append import rsm_append_found_names
     from xrd_tools.io.image import shared_folder_entries, shared_image_listings
     selection, options, queue, *append = arguments
     # RSM-APPEND-FAST-SKIP-1228: an Append Run finds an RSM whose output exists from its image names alone, from one
     # listing of each image folder kept for the queue's checks; every other RSM is found as before
-    listed = _listed_slots(queue) if append and append[0] and queue is not None else None
+    hits = [0]
+    listed = _listed_slots(queue, hits) if append and append[0] and queue is not None else None
     try:  # C-16: Stop is checked between scans, and the scans searched are counted
         with shared_image_listings(folder_entries=True if listed is not None else None):
             found = rsm_member_groups(
                 selection, **options, cancelled=cancel.is_set, collect_refusals=True, listed=listed,
                 progress=lambda done, total: _progress(_SEARCHING, done, total))
             groups, skipped, places, refused = found[:4]
-            folders = {}
+            folders, names = {}, []
             for group, flag in zip(groups, found[4] if listed is not None else ()):
                 for member in group if flag else ():
                     folder = os.fspath(Path(member.image_dir))
                     folders[folder] = shared_folder_entries(folder)
+                # each listed member's image names, as the search found them (its scope's own lists, read again)
+                names.append(rsm_append_found_names(group, selection) if flag else None)
         ubs = _source_ubs(groups, cancel)
     except PointImagesRequired as error:
         if cancel.is_set():
@@ -342,10 +351,13 @@ def _resolve_rsm_groups_once(arguments, cancel, _progress):
         raise OperationCancelled(str(error)) from error
     if listed is None:
         return groups, skipped, ubs, places, refused
-    return groups, skipped, ubs, places, refused, (found[4], folders)
+    return groups, skipped, ubs, places, refused, (found[4], folders, tuple(names), hits[0])
 
 
 _SEARCHING = "Finding the source's scans"
+#: the reasons ``rsm_append_listed_current`` gives, as the log counts them (any other is "check failed")
+_APPEND_REASONS = frozenset({"record", "settings", "members", "member", "frame range", "unlisted", "unused image",
+                             "new image", "removed", "changed"})
 
 
 class _RefusedRSM:
@@ -369,8 +381,8 @@ class _ListedRSM:
     turn its record is checked against the Run's listing and the reference settings (``_AppendCheck``): it holds this
     RSM, and it is skipped with no source opened; else it is prepared and gridded as any other."""
 
-    def __init__(self, form):
-        self.form = form
+    def __init__(self, form, names):
+        self.form, self.names = form, names
 
     @property
     def output_path(self):
@@ -380,8 +392,9 @@ class _ListedRSM:
 class _AppendCheck:
     """A listed RSM's check, for the shared worker (``rsm_append_listed_current``)."""
 
-    def __init__(self, form, selection, reference, folders):
+    def __init__(self, form, selection, reference, folders, names):
         self.form, self.selection, self.reference, self.folders = form, selection, reference, folders
+        self.names = names
 
 
 class _ListedTurn(_QueueTurn):
@@ -563,9 +576,11 @@ class RSMPage(QtWidgets.QWidget):
         self._job_turn = None  # the refused RSM whose own search runs at its turn
         # RSM-APPEND-FAST-SKIP-1228: an Append Run's listed RSMs (found from their image names): the search's flags and
         # listing until the queue starts; then the Run's listing and selection, the reference settings of the
-        # queue's latest full preflight, and how many were checked from the listing and in full
+        # queue's latest full preflight, and for the log how many were checked from the listing and in full, why,
+        # and how many RSMs had an output and were found from their names
         self._append_listing = None
         self._job_folders, self._job_selection, self._append_reference, self._append_counts = None, None, None, [0, 0]
+        self._append_reasons, self._append_found = Counter(), None
         self._form_revision = 0
         self._grouping_question = None
         self._active_revision = None
@@ -2957,28 +2972,32 @@ class RSMPage(QtWidgets.QWidget):
         """RSM-APPEND-FAST-SKIP-1228: the queue with each RSM the Append search found from its image names (its output
         exists) as a ``_ListedRSM``, and the Run's listing and selection kept for their checks; unchanged without
         such a search."""
-        if listing is None or listing[0] != self._group_key() or not any(listing[1]):
+        if listing is None or listing[0] != self._group_key():
             return jobs
-        _key, flags, folders = listing
-        if len(flags) != len(forms):
+        _key, flags, folders, names, outputs = listing
+        if len(flags) != len(forms) or len(names) != len(forms):
             return jobs
-        listed = {id(form) for form, flag in zip(forms, flags) if flag}
+        self._append_found = (outputs, sum(flags), len(forms))
+        if not any(flags):
+            return jobs
+        listed = {id(form): found for form, flag, found in zip(forms, flags, names) if flag}
         try:
             self._job_selection = self._resolution_request(outputs=False)[0]
         except (TypeError, ValueError):
             return jobs
         self._job_folders = folders
-        return [_ListedRSM(job) if id(job) in listed else job for job in jobs]
+        return [_ListedRSM(job, listed[id(job)]) if id(job) in listed else job for job in jobs]
 
     def _check_listed(self, job):
         """A listed RSM at its turn: checked on the shared worker against the Run's listing and the reference
         settings; before any full preflight in the queue (no reference yet) it takes the full path, which sets the
         reference. False when the check cannot start."""
         if self._append_reference is None:
+            self._append_reasons["no reference yet"] += 1
             self._listed_full(job)
             return True
         identity = self._resolver.begin(_AppendCheck(job.form, self._job_selection, self._append_reference,
-                                                     self._job_folders))
+                                                     self._job_folders, job.names))
         if identity is None:
             self._notice("RSM is busy · try again once it is done")
             return False
@@ -3006,6 +3025,7 @@ class RSMPage(QtWidgets.QWidget):
             self._next_job()
             return
         _LOG.debug("[RSM-APPEND] %s: %s, checked in full", Path(job.form.output_path).name, reason)
+        self._append_reasons[reason if reason in _APPEND_REASONS else "check failed"] += 1
         self._listed_full(job)
 
     def _listed_full(self, job):
@@ -3144,8 +3164,12 @@ class RSMPage(QtWidgets.QWidget):
         total, skipped, last_form = self._job_total, self._job_skipped, self._job_form
         action, lines, warned = self._job_action, self._job_lines, len(self._job_warnings)
         failures, refusals = tuple(self._job_failures), tuple(self._job_refusals)
-        if self._job_folders is not None:  # RSM-APPEND-FAST-SKIP-1228: a machine whose listing times differ shows it
-            _LOG.info("[RSM-APPEND] %d checked from the listing, %d checked in full", *self._append_counts)
+        if self._append_found is not None:  # RSM-APPEND-FAST-SKIP-1228: one beamline Run shows why the fast path missed
+            outputs, named, total = self._append_found
+            reasons = ", ".join(f"{reason} {count}" for reason, count in sorted(self._append_reasons.items()))
+            _LOG.info("[RSM-APPEND] %d checked from the listing, %d checked in full (%s) · "
+                      "%d of %d RSMs had an output, %d found from their image names",
+                      *self._append_counts, reasons or "none", outputs, total, named)
         self._clear_jobs()
         if not done:
             return
@@ -3191,6 +3215,7 @@ class RSMPage(QtWidgets.QWidget):
         self._ranges_fresh = True  # a queue starts here: its first Preview's range replaces the grid ranges' hint
         self._job_refusals, self._job_ub_refusals, self._job_turn = [], {}, None
         self._job_folders, self._job_selection, self._append_reference, self._append_counts = None, None, None, [0, 0]
+        self._append_reasons, self._append_found = Counter(), None
 
     def _begin_preflight(self, *, run, form=None):
         if self._owner.busy:  # a running result keeps its form

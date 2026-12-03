@@ -514,6 +514,8 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
             is_listed = group_sources is not None
             if is_listed:
                 step()
+                if group.spec_searches:
+                    searched[1] = group.spec_total  # as ``lower_group`` counts the scans to search
                 for _member in group.members:
                     searched_one()
             else:

@@ -203,7 +203,8 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
                                                                        "RSM_synth_scan4_"))]
         assert {count for name, count in reads.headers.items() if name.startswith("RSM_synth_scan1_")} == {1}
         assert {scan: _revision(_slot(tmp_path, scan)) for scan in range(1, 5)} == kept
-        assert any("[RSM-APPEND] 3 checked from the listing, 1 checked in full" in record.getMessage()
+        assert any(record.getMessage() == "[RSM-APPEND] 3 checked from the listing, 1 checked in full "
+                   "(no reference yet 1) · 4 of 6 RSMs had an output, 4 found from their image names"
                    for record in caplog.records)
         # every scan gridded: the Run lists the image folder once, and only the first RSM's preflight lists it again
         prepared.clear()
@@ -213,7 +214,8 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
         assert prepared == ["source-RSM_synth-1_rsm.nexus"]
         assert reads.listings == 2
         assert sorted(reads.headers) == [f"RSM_synth_scan1_{label:04d}.tif" for label in range(_FRAMES)]
-        assert any("[RSM-APPEND] 5 checked from the listing, 1 checked in full" in record.getMessage()
+        assert any(record.getMessage() == "[RSM-APPEND] 5 checked from the listing, 1 checked in full "
+                   "(no reference yet 1) · 6 of 6 RSMs had an output, 6 found from their image names"
                    for record in caplog.records)
     finally:
         _close(page, qapp)
@@ -343,5 +345,20 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
         extra.unlink()
         image.rename(images / "moved.tif")
         assert check() == "removed"
+        image.with_name("moved.tif").rename(image)
+        assert check() is None
+        # the calibration's content changed at the same path (its distance): the settings differ
+        import tests.core.test_rsm_calibration_geometry as geometry
+        page.set_field("grid_h", 16)
+        authored = geometry.authored_surface_calibration
+        try:
+            geometry.authored_surface_calibration = lambda **values: authored(**{**values, "distance_m": 1.1})
+            assert geometry._canonical_partner(tmp_path) == page._value("geometry_path")
+        finally:
+            geometry.authored_surface_calibration = authored
+        from xdart.gui.tabs.rsm.page import _read_calibration_selection
+        page._set_calibration_result(_read_calibration_selection(page._calibration_request()))  # selected again
+        recalibrated = page._with_calibration_expectations(page.build_forms()[1])
+        assert check(settings=rsm_append_settings(prepare_rsm_tool_v2(recalibrated).request.provenance)) == "settings"
     finally:
         _close(page, qapp)

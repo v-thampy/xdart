@@ -67,14 +67,36 @@ def rsm_append_settings(provenance) -> str:
     return _canonical([top, sorted(members)])
 
 
-def rsm_append_listed_current(form, *, selection, reference, folders) -> str | None:
+def rsm_append_found_names(members, selection) -> tuple[tuple[str, ...], ...]:
+    """Each SPEC member's image file names as the Run's search found them (call it inside that search's listing scope:
+    its folders are not listed again), for ``rsm_append_listed_current``."""
+    from xrd_tools.sources.spec import find_spec_image_files
+    found = []
+    for member in members:
+        folder, options = _member_folder(member, selection)
+        files = find_spec_image_files(folder, Path(member.spec_path).stem, member.scan, options.get("image_stem"))
+        found.append(tuple(path.name for path in files))
+    return tuple(found)
+
+
+def _member_folder(member, selection):
+    """The member's image folder and source options as the Run's search plans them (names only, nothing read)."""
+    from xrd_tools.analysis.stitch_sources import PlannedStitchMember, planned_member_source
+    from xrd_tools.core.scan import SourceKind
+    spec = planned_member_source(selection, {}, PlannedStitchMember(Path(member.spec_path), member.scan,
+                                                                    SourceKind.SPEC))
+    return os.fspath(Path(spec.options["image_dir"])), spec.options
+
+
+def rsm_append_listed_current(form, *, selection, reference, folders, names=None) -> str | None:
     """None when ``form``'s output already holds its RSM as the Run's listing and the output's record show it, with no
     source opened; else the first reason, a word for the log: record, settings, members, member, frame range,
     unlisted, unused image, new image, removed, changed.
 
     ``selection``: the Run's Stitch source selection (its image folder and stem rule). ``reference``: the settings of a
     full preflight in the same Run (``rsm_append_settings``), or None before there is one. ``folders``: the Run's one
-    listing, {folder: {name: ``os.DirEntry``}}."""
+    listing, {folder: {name: ``os.DirEntry``}}. ``names``: each member's image names as the search found them
+    (``rsm_append_found_names``); None finds them again from ``folders``."""
     from xrd_tools.analysis.rsm_values import RSMFrameSelector, RSMScanMemberForm
     from xrd_tools.io.analysis_artifact import rsm_record_identity
 
@@ -93,35 +115,46 @@ def rsm_append_listed_current(form, *, selection, reference, folders) -> str | N
         return "settings"
     if type(stored_members) is not list or len(stored_members) != len(form.members):
         return "members"
-    for stored, member in zip(stored_members, form.members):
+    if names is not None and len(names) != len(form.members):
+        return "members"
+    for ordinal, (stored, member) in enumerate(zip(stored_members, form.members)):
         if type(member) is not RSMScanMemberForm or type(stored) is not dict:
             return "member"
         if stored.get("member_form_fingerprint") != member.fingerprint:
             return "member"
         if member.frame_selector != RSMFrameSelector():
             return "frame range"
-        reason = _images_unchanged(stored, member, Path(form.project_root), selection, folders)
+        reason = _images_unchanged(stored, member, Path(form.project_root), selection, folders,
+                                   None if names is None else names[ordinal])
         if reason is not None:
             return reason
     return None
 
 
-def _images_unchanged(stored, member, project, selection, folders):
+def _used_files(contributions):
+    """The file ordinals a member's frames read: each contribution's own and its constituents' (several images per
+    point), as Append's own check counts them (``_manifest_currency_projection``)."""
+    used = set()
+    for contribution in contributions:
+        used.add(contribution["file_ordinal"])
+        for field in ("constituents", "point_raw_locators"):
+            for locator in contribution.get(field) or ():
+                used.add(locator["file_ordinal"])
+    return used
+
+
+def _images_unchanged(stored, member, project, selection, folders, found):
     """None when the member's images are the record's: the scan's listed images are exactly its stored images, each
     stored image was used by a frame, and each has its stored size and modification time in the listing."""
-    from xrd_tools.analysis.stitch_sources import PlannedStitchMember, planned_member_source
-    from xrd_tools.core.scan import SourceKind
     from xrd_tools.io.image import shared_image_listings
-    from xrd_tools.sources.spec import find_spec_image_files
 
-    spec = planned_member_source(selection, {}, PlannedStitchMember(Path(member.spec_path), member.scan,
-                                                                    SourceKind.SPEC))
-    folder = os.fspath(Path(spec.options["image_dir"]))
+    folder, _options = _member_folder(member, selection)
     entries = folders.get(folder)
     if entries is None or folder != os.fspath(Path(member.image_dir)):
         return "unlisted"
-    with shared_image_listings(folder_entries={folder: entries}):  # the Run's listing: no folder is listed again
-        files = find_spec_image_files(folder, Path(member.spec_path).stem, member.scan, spec.options.get("image_stem"))
+    if found is None:
+        with shared_image_listings(folder_entries={folder: entries}):  # the Run's listing: no folder is listed again
+            (found,) = rsm_append_found_names((member,), selection)
     try:
         primary = stored["source_relative_path"]
         images = {}
@@ -131,17 +164,21 @@ def _images_unchanged(stored, member, project, selection, folders):
             path = project / Path(dependency["relative_path"])
             if os.path.normcase(os.fspath(path.parent)) != os.path.normcase(folder):
                 return "unlisted"
-            images[os.path.normcase(path.name)] = (index, dependency["revision"])
-        used = {contribution["file_ordinal"] for contribution in stored["contributions"]}
-    except (KeyError, TypeError):
+            images[os.path.normcase(path.name)] = (index, dependency["revision"], path.name)
+        used = _used_files(stored["contributions"])
+    except (KeyError, TypeError, AttributeError):
         return "record"
-    if {index for index, _revision in images.values()} != used:
+    if {index for index, _revision, _name in images.values()} != used:
         return "unused image"
-    if not {os.path.normcase(path.name) for path in files} <= set(images):
+    if not {os.path.normcase(name) for name in found} <= set(images):
         return "new image"
-    listed = {os.path.normcase(name): entry for name, entry in entries.items()}
-    for name, (_index, revision) in images.items():
-        entry = listed.get(name)
+    folded = None  # the listing by case-folded name, built only when an exact name is missing
+    for name, (_index, revision, spelled) in images.items():
+        entry = entries.get(spelled)
+        if entry is None:
+            if folded is None:
+                folded = {os.path.normcase(listed): value for listed, value in entries.items()}
+            entry = folded.get(name)
         try:
             state = None if entry is None else entry.stat()  # on Windows the listing's own size and time
         except OSError:
@@ -156,4 +193,4 @@ def _images_unchanged(stored, member, project, selection, folders):
     return None
 
 
-__all__ = ["rsm_append_listed_current", "rsm_append_settings"]
+__all__ = ["rsm_append_found_names", "rsm_append_listed_current", "rsm_append_settings"]
