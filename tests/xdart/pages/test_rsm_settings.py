@@ -66,6 +66,10 @@ def _every_input(root):
         "adv_foil_occurrence": "1", "adv_exposure_occurrence": "1", "adv_monitor_occurrence": "2",
         "solid_angle": "Off", "polarization": "0.95", "dark_path": "dark.npy", "flat_path": "flat.npy",
         "flat_cutoff": "25", "adv_chunk": "4", "adv_max_frame_mib": "32", "adv_max_chunk_mib": "128",
+        # RSM-HKL-GRID-RANGE-1228: the grid ranges under the Grid (set after Coordinates, which returns them to Auto)
+        "h_range_auto": False, "h_range_low": 0.25, "h_range_high": 0.75,
+        "k_range_auto": False, "k_range_low": -1.5, "k_range_high": 2.5,
+        "l_range_auto": False, "l_range_low": 1.0, "l_range_high": 3.0,
     }
 
 

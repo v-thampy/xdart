@@ -2314,10 +2314,14 @@ class RSMCommonGrid:
     empty_policy: str
     fingerprint: str
     _claim: InitVar[object] = None
+    #: RSM-HKL-GRID-RANGE-1228: per axis None (Auto: the members' exact union) or the (low, high) given; None when
+    #: every axis is Auto, so an Auto grid keeps its canonical and provenance.
+    grid_range: tuple[tuple[float, float] | None, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self, _claim: object) -> None:
         if (
             _claim is not _RSM_V2_FACTORY
+            or self.grid_range != normalize_rsm_grid_range(self.grid_range)
             or type(self.bounds) is not tuple
             or len(self.bounds) != 3
             or any(
@@ -2343,21 +2347,16 @@ class RSMCommonGrid:
         ):
             raise TypeError("RSM common grid is not factory-owned")
         _require_rsm_v2_digest(self.fingerprint, "RSM common-grid fingerprint")
-        for bounds, count in zip(self.bounds, self.bins, strict=True):
-            axis64 = np.linspace(bounds[0], bounds[1], count, dtype=np.float64)
-            axis32 = np.ascontiguousarray(axis64, dtype="<f4")
-            if (
-                axis32.shape != (count,)
-                or not np.all(np.isfinite(axis32))
-                or not np.all(np.diff(axis32.astype(np.float64)) > 0.0)
-            ):
+        for symbol, bounds, count in zip(self.coordinate_frame.axis_symbols, self.bounds, self.bins, strict=True):
+            if not rsm_axis_resolves(bounds, count):
                 raise RSMOperationRefused(
                     "RSM_COMMON_GRID_INVALID",
-                    "common grid collapses or becomes nonfinite in float32",
+                    f"common grid: the {symbol} grid range collapses or becomes nonfinite in float32 at {count} "
+                    "points",
                 )
 
     def to_provenance(self) -> dict[str, object]:
-        return {
+        provenance = {
             "bounds": [list(item) for item in self.bounds],
             "bins": list(self.bins),
             "coordinate_frame": self.coordinate_frame.value,
@@ -2368,6 +2367,9 @@ class RSMCommonGrid:
             "empty_policy": self.empty_policy,
             "fingerprint": self.fingerprint,
         }
+        if self.grid_range is not None:  # additive: an Auto grid keeps the provenance it had
+            provenance["grid_range"] = [None if item is None else list(item) for item in self.grid_range]
+        return provenance
 
     (
         __copy__,
@@ -2378,22 +2380,41 @@ class RSMCommonGrid:
     ) = _rsm_v2_uncopyable("RSM common grid")
 
 
-def make_rsm_common_grid(
-    member_bounds: tuple[
-        tuple[tuple[float, float], tuple[float, float], tuple[float, float]], ...
-    ],
-    bins: tuple[int, int, int],
-    *,
-    coordinate_frame: RSMCoordinateFrame = RSMCoordinateFrame.HKL,
-) -> RSMCommonGrid:
-    if type(member_bounds) is not tuple or not member_bounds:
-        raise TypeError("RSM common grid requires exact ordered member bounds")
-    if type(bins) is not tuple:
-        raise TypeError("RSM common grid bins must be an exact tuple")
-    if type(coordinate_frame) is not RSMCoordinateFrame:
-        raise TypeError("RSM common grid coordinate frame must be exact")
+def normalize_rsm_grid_range(value: object) -> tuple[tuple[float, float] | None, ...] | None:
+    """A grid range as forms and grids hold it (RSM-HKL-GRID-RANGE-1228): None, or three entries, each None (Auto)
+    or a finite (low, high) with low < high; every axis Auto is None. TypeError or ValueError otherwise."""
+    if value is None:
+        return None
+    if type(value) is not tuple or len(value) != 3:
+        raise ValueError("an RSM grid range has one entry per axis (three)")
+    axes = []
+    for item in value:
+        if item is None:
+            axes.append(None)
+            continue
+        if type(item) is not tuple or len(item) != 2:
+            raise ValueError("an RSM grid range's axis is None (Auto) or (low, high)")
+        if any(type(bound) not in (int, float) for bound in item):
+            raise TypeError("an RSM grid range's bounds must be numbers")
+        low, high = (float(bound) for bound in item)
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ValueError("an RSM grid range's bounds must be finite")
+        if not low < high:
+            raise ValueError("an RSM grid range's Low must be below its High")
+        axes.append((low, high))
+    return None if all(item is None for item in axes) else tuple(axes)
+
+
+def rsm_axis_resolves(bounds: tuple[float, float], count: int) -> bool:
+    """Whether ``count`` points from low to high stay finite and distinct once stored as float32."""
+    axis32 = np.ascontiguousarray(np.linspace(bounds[0], bounds[1], count, dtype=np.float64), dtype="<f4")
+    return bool(axis32.shape == (count,) and np.all(np.isfinite(axis32))
+                and np.all(np.diff(axis32.astype(np.float64)) > 0.0))
+
+
+def _rsm_union_bounds(member_bounds) -> tuple[tuple[float, float], ...]:
     try:
-        bounds = tuple(
+        return tuple(
             (
                 float(min(item[axis][0] for item in member_bounds)),
                 float(max(item[axis][1] for item in member_bounds)),
@@ -2405,22 +2426,61 @@ def make_rsm_common_grid(
             "RSM_MEMBER_Q_BOUNDS_INVALID",
             "member q bounds cannot form one exact union",
         ) from error
+
+
+def _rsm_grid_bounds(union, grid_range):
+    """The common grid's bounds: a manual axis's range, else the members' union on it."""
+    return union if grid_range is None else tuple(
+        data if given is None else given for data, given in zip(union, grid_range, strict=True))
+
+
+def _rsm_common_grid_fingerprint(coordinate_frame, bounds, bins, policies, grid_range) -> str:
+    canonical = (
+        coordinate_frame,
+        coordinate_frame.axis_names,
+        coordinate_frame.axis_units,
+        bounds,
+        bins,
+        *policies,
+    )
+    if grid_range is not None:  # additive: an Auto grid keeps today's canonical
+        canonical += (("grid-range", grid_range),)
+    return analysis_canonical_fingerprint("rsm-common-grid-v2", canonical)
+
+
+def make_rsm_common_grid(
+    member_bounds: tuple[
+        tuple[tuple[float, float], tuple[float, float], tuple[float, float]], ...
+    ],
+    bins: tuple[int, int, int],
+    *,
+    coordinate_frame: RSMCoordinateFrame = RSMCoordinateFrame.HKL,
+    grid_range: tuple[tuple[float, float] | None, ...] | None = None,
+) -> RSMCommonGrid:
+    """The one common grid: the members' exact union, or on a manual axis of ``grid_range`` the range given, which
+    must overlap the data on that axis (RSM_GRID_RANGE_OUTSIDE_DATA names the axis and the data's range)."""
+    if type(member_bounds) is not tuple or not member_bounds:
+        raise TypeError("RSM common grid requires exact ordered member bounds")
+    if type(bins) is not tuple:
+        raise TypeError("RSM common grid bins must be an exact tuple")
+    if type(coordinate_frame) is not RSMCoordinateFrame:
+        raise TypeError("RSM common grid coordinate frame must be exact")
+    grid_range = normalize_rsm_grid_range(grid_range)
+    union = _rsm_union_bounds(member_bounds)
+    for symbol, data, given in zip(coordinate_frame.axis_symbols, union, grid_range or (None,) * 3, strict=True):
+        if given is not None and (given[1] <= data[0] or given[0] >= data[1]):
+            raise RSMOperationRefused(
+                "RSM_GRID_RANGE_OUTSIDE_DATA",
+                f"the {symbol} grid range {given[0]:.6g}..{given[1]:.6g} misses the data's {symbol} range "
+                f"{data[0]:.6g}..{data[1]:.6g}",
+            )
+    bounds = _rsm_grid_bounds(union, grid_range)
     policies = (
         "numpy-linspace-f8-v1",
         "xrayutilities-gridder3d-sum-raw-sum-norm-v1",
         "NaN-empty-v1",
     )
-    fingerprint = analysis_canonical_fingerprint(
-        "rsm-common-grid-v2",
-        (
-            coordinate_frame,
-            coordinate_frame.axis_names,
-            coordinate_frame.axis_units,
-            bounds,
-            bins,
-            *policies,
-        ),
-    )
+    fingerprint = _rsm_common_grid_fingerprint(coordinate_frame, bounds, bins, policies, grid_range)
     return RSMCommonGrid(
         bounds,
         bins,
@@ -2428,6 +2488,7 @@ def make_rsm_common_grid(
         *policies,
         fingerprint,
         _RSM_V2_FACTORY,
+        grid_range=grid_range,
     )
 
 
@@ -3101,25 +3162,12 @@ def _make_rsm_group_preflight_v2(
     observed_member_sources = tuple(
         item.module_source_fingerprint for item in members
     )
-    expected_bounds = tuple(
-        (
-            float(min(item.member_q_bounds[axis][0] for item in members)),
-            float(max(item.member_q_bounds[axis][1] for item in members)),
-        )
-        for axis in range(3)
-    )
-    expected_grid_fingerprint = analysis_canonical_fingerprint(
-        "rsm-common-grid-v2",
-        (
-            common_grid.coordinate_frame,
-            common_grid.coordinate_frame.axis_names,
-            common_grid.coordinate_frame.axis_units,
-            expected_bounds,
-            common_grid.bins,
-            common_grid.linspace_policy,
-            common_grid.accumulation_policy,
-            common_grid.empty_policy,
-        ),
+    expected_bounds = _rsm_grid_bounds(  # the members' union, or the grid's own manual axes
+        _rsm_union_bounds(tuple(item.member_q_bounds for item in members)), common_grid.grid_range)
+    expected_grid_fingerprint = _rsm_common_grid_fingerprint(
+        common_grid.coordinate_frame, expected_bounds, common_grid.bins,
+        (common_grid.linspace_policy, common_grid.accumulation_policy, common_grid.empty_policy),
+        common_grid.grid_range,
     )
     if (
         observed_member_sources != expected_member_sources
@@ -4762,10 +4810,12 @@ def prepare_rsm_operation_v2(
     corrections: RSMFrameCorrections | None = None,
     ub_override: RSMUBOverride | None = None,
     expected_mask_sha256: str | None = None,
+    grid_range: tuple[tuple[float, float] | None, ...] | None = None,
 ) -> RSMOperationRequestV2:
     """Build one ordered, image-free RSM v2 Preview transaction. ``corrections`` (``RSMFrameCorrections``)
     binds the Mask File, dark and flat here, as Stitch's Preview does. ``ub_override`` (``RSMUBOverride``, HKL
-    only) replaces every member's source UB, typed or from a named SPEC scan."""
+    only) replaces every member's source UB, typed or from a named SPEC scan. ``grid_range`` (the form's) fixes
+    the common grid's manual axes."""
 
     if (
         type(source_group) is not ModuleSourceGroupReceipt
@@ -4972,6 +5022,7 @@ def prepare_rsm_operation_v2(
             tuple(item.member_q_bounds for item in member_tuple),
             bins,
             coordinate_frame=coordinate_frame,
+            grid_range=grid_range,
         )
         plan = _make_rsm_operation_plan_v2(
             effective,
@@ -6862,6 +6913,14 @@ class RSMOperationExecutionV2:
             return self._terminal(
                 ModuleDisposition.REFUSED,
                 "RSM_EXECUTION_ATTESTATION_MISMATCH",
+            )
+        if (self.request.plan.common_grid.grid_range is not None
+                and not np.isfinite(volume.intensity).any()):  # RSM-HKL-GRID-RANGE-1228: never save an empty map
+            return self._terminal(
+                ModuleDisposition.REFUSED,
+                "RSM_GRID_RANGE_EMPTY",
+                f"no pixel lands in the {', '.join(self.request.plan.coordinate_frame.axis_symbols)} box the grid "
+                "ranges make; nothing was saved",
             )
         try:
             axis_names = volume.coordinate_frame.axis_names

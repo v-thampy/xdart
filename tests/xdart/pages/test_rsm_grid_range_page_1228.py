@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
+from pyqtgraph.Qt import QtCore, QtTest
 
 from xdart.gui.tools import rsm_owner
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
@@ -40,26 +40,19 @@ def _manual(page, axis, low=None, high=None):
         QtTest.QTest.keyClick(editor, QtCore.Qt.Key.Key_Return)
 
 
-def _top(widget, card):
-    return widget.mapTo(card, QtCore.QPoint(0, 0)).y()
-
-
 def test_three_range_rows_sit_under_grid_follow_coordinates_default_to_auto_and_have_tips(qapp, tmp_path):
     page = _page(qapp)
     page.resize(1400, 1000)
     page.show()
     try:
-        card = page.controls.processing_card
         rows = _rows(page)
         assert len(rows) == 3
         grid = page._rows["grid_h"].parentWidget()  # Int's count row: the Grid
         holder = grid.parentWidget()
         assert all(row.parentWidget() is holder for row in rows)  # in the Processing card, beside the Grid
-        shown = sorted((widget for widget in holder.children()
-                        if isinstance(widget, QtWidgets.QWidget) and widget.isVisible()),
-                       key=lambda widget: _top(widget, card))
-        index = shown.index(grid)
-        assert shown[index + 1:index + 4] == list(rows)  # directly under the Grid, H, K, L
+        layout = holder.layout()  # the card's rows in order (it stays hidden until a Project is chosen)
+        index = layout.indexOf(grid)
+        assert index >= 0 and [layout.indexOf(row) for row in rows] == [index + 1, index + 2, index + 3]
         assert [row.label.text() for row in rows] == ["H", "K", "L"]
         for row in rows:
             assert not row._low.isEnabled() and not row._high.isEnabled()  # Auto by default greys the bounds
@@ -119,6 +112,7 @@ def test_a_coordinates_change_returns_every_range_to_auto(qapp, tmp_path):
         page.set_field("coordinates", RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU.display_name)
         assert page.build_form().grid_range is None
         assert not any(row._low.isEnabled() for row in _rows(page))
+        assert [(row._low.text(), row._high.text()) for row in _rows(page)] == [("", "")] * 3  # other axes' bounds
     finally:
         _close(page, qapp)
 

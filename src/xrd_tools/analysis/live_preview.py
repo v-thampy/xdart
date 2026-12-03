@@ -432,7 +432,7 @@ class RSMPreviewWork:
             return
         mask = self._mask(member, sample[1])
         footprint = self.kernel.footprint(angles, coordinates, session)
-        bounds = enclosing_preview_bounds(footprint, frozenset(footprint), self.bounds)
+        bounds = enclosing_preview_bounds(footprint, self.kernel.automatic_axes, self.bounds)
         grown = self.bounds is not None and bounds != self.bounds
         changed_mask = mask is not None and (mask.due or grown and mask.changed)
         self.tokens = (*self.tokens, point.identity)

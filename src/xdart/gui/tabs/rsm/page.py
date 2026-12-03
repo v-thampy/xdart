@@ -149,6 +149,9 @@ _FIELDS = (
      False),
 )
 _GRID_FIELDS = ("grid_h", "grid_k", "grid_l")
+#: RSM-HKL-GRID-RANGE-1228: each axis's grid range as Int's range rows hold one, (low, high, auto) under ("RSM", key)
+_GRID_RANGE_KEYS = tuple((f"{axis}_range_low", f"{axis}_range_high", f"{axis}_range_auto") for axis in "hkl")
+_GRID_RANGE_FIELDS = frozenset(key for keys in _GRID_RANGE_KEYS for key in keys)
 #: The Conditioning rows Int's processing composer lays out (design §2; the maintainer: "Other processing
 #: options like thresholding, monitor etc should also apply"): Int's Threshold (its RangeRow; "High → NaN" is
 #: its Manual maximum now) and the one Normalization group Stitch has. Offset and All-frame hot are Advanced's
@@ -707,6 +710,7 @@ class RSMPage(QtWidgets.QWidget):
         for key, field in zip(_GRID_FIELDS, fields, strict=True):
             self._bind(key, field, rows[field.path])
         self._render_grid_labels()
+        self._build_grid_ranges()
         self._build_conditioning()
         self._render_ub()  # the Coordinates row is built: what the UB rows read
         buttons = self.controls.render_actions(self.controls.processing_card, tuple(
@@ -723,6 +727,117 @@ class RSMPage(QtWidgets.QWidget):
         # Preview's lines: the shared read-only text window (Codex's combined stage-2b review F2)
         self.preview_dialog = ReadOnlyTextWindow("RSM preview", (760, 560), self)
         self.preview_text = self.preview_dialog.pane
+
+    def _build_grid_ranges(self):
+        """Three of Int's range rows, one per axis, directly under the Grid (relayed, 2026-12-02: "this should go right
+        under the Grid in the processing panel"), laid out by Int's processing composer from the page's fields as
+        Stitch's Grazing ranges are: Low – High with Int's Auto toggle, Auto by default."""
+        for low, high, auto in _GRID_RANGE_KEYS:
+            self._fields[auto] = self._new_field(SectionId.PROCESSING, auto, "Auto", True)
+            self._fields[low] = self._new_field(SectionId.PROCESSING, low, "Low", None)
+            self._fields[high] = self._new_field(SectionId.PROCESSING, high, "High", None)
+        self._data_ranges = None  # the last Preview's data range per axis: the union over its RSMs
+        self._ranges_frame = self._value("coordinates")
+        rows = self.controls.render_processing_rows(self.controls.processing_card, self._grid_range_fields())
+        self.grid_ranges = tuple(rows[("RSM", low)] for low, _high, _auto in _GRID_RANGE_KEYS)
+        for row in self.grid_ranges:
+            row.valueChanged.connect(self._grid_range_edited)
+        self._render_grid_ranges()
+
+    def _grid_range_fields(self):
+        """The range rows' fields as Int's composer and rows take them: labels following the Coordinates, the
+        bounds greyed under Auto, and the last Preview's data range as their grey hint."""
+        labels = _FRAMES[self._value("coordinates")].axis_labels
+        fields = []
+        for (low, high, auto), label, span in zip(_GRID_RANGE_KEYS, labels, self._data_ranges or (None,) * 3,
+                                                  strict=True):
+            automatic = bool(self._fields[auto].value)
+            reason = "Disable Auto to edit this range." if automatic else ""
+            fields.append(replace(self._fields[auto], label=f"{label} Auto"))
+            for key, part, hint in ((low, "Low", None if span is None else span[0]),
+                                    (high, "High", None if span is None else span[1])):
+                fields.append(replace(self._fields[key], label=f"{label} {part}", enabled=not automatic,
+                                      reason=reason, placeholder="" if hint is None else f"{hint:.6g}"))
+        return tuple(fields)
+
+    def _render_grid_ranges(self):
+        """Project the range fields onto their rows in place (Int's same-schema update), with each row's label and
+        purpose tooltip following the Coordinates."""
+        by_path = {field.path: field for field in self._grid_range_fields()}
+        for row in self.grid_ranges:
+            row.apply_fields(by_path)
+            label = by_path[row._low_path].label.removesuffix(" Low")
+            row.label.setText(label)
+            row.set_purpose_tooltip(
+                f"The {label} range the grid spans. Auto: the data's own range, which Preview finds and shows here "
+                "in grey (for a queue, the union over its RSMs: the range one setting needs to cover them all). "
+                "Turn Auto off to set Low and High; the grid's points span them and pixels outside are left out. "
+                "Changing Coordinates returns every range to Auto.")
+
+    def _grid_range_value(self, key, value):
+        """A range field's value as the page holds it: Auto on or off, or a bound (None when blank); ValueError for
+        a bound that is not a number."""
+        if key.endswith("_auto"):
+            return bool(value)
+        text = "" if value is None else str(value).strip()
+        return None if not text else float(text)
+
+    def _grid_range_edited(self, path, value):
+        key = tuple(path)[-1]
+        label = self.grid_ranges["hkl".index(key[0])].label.text()
+        try:
+            value = self._grid_range_value(key, value)
+        except ValueError:
+            self._render_grid_ranges()
+            self._status(f"Grid range {label}: enter a number", ready=False)
+            return
+        self._set_grid_range(key, value)
+
+    def _set_grid_range(self, key, value):
+        changed = value != self._fields[key].value
+        self._fields[key] = replace(self._fields[key], value=value)
+        if key.endswith("_auto") and not value:  # Auto off with blank bounds: the last Preview's data range
+            low, high = key.replace("_auto", "_low"), key.replace("_auto", "_high")
+            span = (self._data_ranges or (None,) * 3)["hkl".index(key[0])]
+            if span is not None and self._fields[low].value is None and self._fields[high].value is None:
+                for name, bound in ((low, span[0]), (high, span[1])):
+                    self._fields[name] = replace(self._fields[name], value=float(bound))
+                changed = True
+        self._render_grid_ranges()
+        if changed:
+            self._edited()
+
+    def _grid_range(self):
+        """The form's grid range (None: every axis Auto); ValueError naming the axis of a range that cannot grid."""
+        from xrd_tools.analysis.rsm_operation import rsm_axis_resolves
+        axes = []
+        symbols = _FRAMES[self._value("coordinates")].axis_symbols
+        for (low, high, auto), symbol, count_key in zip(_GRID_RANGE_KEYS, symbols, _GRID_FIELDS, strict=True):
+            if self._fields[auto].value:
+                axes.append(None)
+                continue
+            bounds = self._fields[low].value, self._fields[high].value
+            if None in bounds:
+                raise ValueError(f"Grid range {symbol}: enter Low and High")
+            if not bounds[0] < bounds[1]:
+                raise ValueError(f"Grid range {symbol}: Low must be below High")
+            try:
+                count = int(self._value(count_key))
+            except (TypeError, ValueError):
+                count = None  # the Grid row names its own refusal
+            if count is not None and count >= 2 and not rsm_axis_resolves(bounds, count):
+                raise ValueError(f"Grid range {symbol}: too narrow for {count} points")
+            axes.append(bounds)
+        return None if all(item is None for item in axes) else tuple(axes)
+
+    def _note_data_range(self, bounds, first):
+        """Preview's data range for the range rows' hint: this RSM's, joined to the earlier ones of its queue."""
+        bounds = tuple((float(low), float(high)) for low, high in bounds)
+        if not first and self._data_ranges is not None:
+            bounds = tuple((min(old[0], new[0]), max(old[1], new[1]))
+                           for old, new in zip(self._data_ranges, bounds, strict=True))
+        self._data_ranges = bounds
+        self._render_grid_ranges()
 
     def _build_conditioning(self):
         """Int's Conditioning rows, laid out by Int's processing composer: the Threshold (Int's RangeRow, driven by
@@ -1210,7 +1325,8 @@ class RSMPage(QtWidgets.QWidget):
         for key, name in zip(_GRID_FIELDS, names, strict=True):
             self._rows[key].label.setText(name)
             self._tip(key, f"Number of {name} grid points, including both endpoints (at least 2). "
-                      "Preview determines the range from the selected frames and calibration. "
+                      "Preview determines the range from the selected frames and calibration, unless its range "
+                      "row below is set. "
                       "The three counts together may contain at most 8,000,000 voxels.")
 
     def _grid_bins(self):
@@ -1233,6 +1349,8 @@ class RSMPage(QtWidgets.QWidget):
 
     # ── values ──
     def _value(self, key):
+        if key in _GRID_RANGE_FIELDS:  # Int's range rows hold three fields each: the page's fields are the values
+            return self._fields[key].value
         if key == "grid":  # old scripted callers and saved presets
             bins = tuple(int(self._rows[name].current_value()) for name in _GRID_FIELDS)
             return next((name for name, value in _GRIDS.items() if bins == value), "Custom")
@@ -1247,6 +1365,9 @@ class RSMPage(QtWidgets.QWidget):
             return
         if key == "source_kind":  # no row of its own: the Data format and Files/Folder make it
             self._set_source_kind(value)
+            return
+        if key in _GRID_RANGE_FIELDS:
+            self._set_grid_range(key, self._grid_range_value(key, value))
             return
         if key in {"ub_row1", "ub_row2", "ub_row3"} and self._value("ub_from") != _UB_TYPED:
             rows = list(self._ub_typed_rows)
@@ -1298,6 +1419,14 @@ class RSMPage(QtWidgets.QWidget):
             self._render_ub()
         if key == "coordinates" or key in _GRID_FIELDS:
             self._render_grid_labels()
+        if key == "coordinates" and self._value("coordinates") != self._ranges_frame:
+            # his pick, "Back to Auto (Recommended)": a range in other axes means nothing in these
+            self._ranges_frame, self._data_ranges = self._value("coordinates"), None
+            for low, high, auto in _GRID_RANGE_KEYS:  # the other axes' bounds go too: Auto off fills from Preview
+                self._fields[auto] = replace(self._fields[auto], value=True)
+                for key in (low, high):
+                    self._fields[key] = replace(self._fields[key], value=None)
+            self._render_grid_ranges()
         if key == "coordinates" and self._shown is None:
             self._show_empty_view()
         self._edited()
@@ -1914,6 +2043,7 @@ class RSMPage(QtWidgets.QWidget):
             max_frame_bytes=int(self._value("adv_max_frame_mib")) * _MIB, max_chunk_bytes=self._max_chunk_bytes(),
             overwrite=AnalysisArtifactOverwrite.REPLACE,
             coordinate_frame=_FRAMES[self._value("coordinates")], corrections=corrections, ub=ub,
+            grid_range=self._grid_range(),
         )
 
     # ── readiness ──
@@ -2028,6 +2158,10 @@ class RSMPage(QtWidgets.QWidget):
         except ValueError as error:
             need("processing", str(error))
             grid = "invalid"
+        try:
+            self._grid_range()
+        except ValueError as error:  # it names the axis
+            need("processing", str(error))
         ready_detail = {"project": "Project folder and Output are ready.",
                         "experiment": "The Calibration (and any Mask File) is ready.",
                         "source": "The source, its Selection and the frames are ready; Preview finds the scans.",
@@ -2487,7 +2621,7 @@ class RSMPage(QtWidgets.QWidget):
             science = RSMPreviewOptions(**{key: values[key] for key in (
                 "project_root", "geometry_asset", "coordinate_frame", "conditioning", "normalization", "bins",
                 "max_frame_bytes", "max_chunk_bytes", "corrections", "ub",
-                "expected_calibration_assets", "expected_mask_sha256",
+                "expected_calibration_assets", "expected_mask_sha256", "grid_range",
             )}, motor_selectors=options["motor_selectors"], detector_shape=options["detector_shape"],
                 raw_dtype=options["raw_dtype"])
         except (OSError, ValueError, TypeError) as error:
@@ -3017,6 +3151,8 @@ class RSMPage(QtWidgets.QWidget):
                 return
             self._prepared_fingerprint = preflight.form.fingerprint
             summary = preflight.summary
+            self._note_data_range(summary.union_q_bounds, self._job_form is None
+                                  or self._job_total - len(self._jobs) <= 1)  # a queue's first RSM starts it
             bound = preflight.request.plan.corrections
             saturation = None if bound is None else bound.saturation
             self._show_auto_ceiling(() if saturation is None else tuple(

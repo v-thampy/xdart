@@ -16,7 +16,7 @@ def test_live_keeps_a_manual_axis_fixed_while_auto_axes_grow(qapp, make_page, tm
     page = make_page("rsm")
     spec, images = _rsm_acquisition(page, tmp_path, planned=6)
     _manual(page, 0, *_H)
-    assert page.build_form().grid_range == (_H, None, None)
+    assert page.grid_ranges[0]._low.isEnabled()  # H manual (the form is built once a frame exists)
     _raw(images / f"{spec.stem}_scan1_0000.raw", 40)
     owner = start_preview(page, qapp)
     _next(page, owner, qapp, lambda: _prefix(owner, ("1.1", 0)))

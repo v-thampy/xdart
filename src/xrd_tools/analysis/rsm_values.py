@@ -727,9 +727,14 @@ class RSMToolFormV2:
     expected_calibration_assets: tuple[tuple[str, str | None], ...] = ()
     #: Byte identity of an applied calibration mask, or the active mask captured for Live or replay.
     expected_mask_sha256: str | None = None
+    #: RSM-HKL-GRID-RANGE-1228: per axis None (Auto: the members' data, as before) or the (low, high) the common
+    #: grid takes on it. Every axis Auto is None, which keeps an Auto form's bytes.
+    grid_range: tuple[tuple[float, float] | None, ...] | None = None
     fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
+        from xrd_tools.analysis.rsm_operation import normalize_rsm_grid_range
+        object.__setattr__(self, "grid_range", normalize_rsm_grid_range(self.grid_range))
         project = _absolute_path(self.project_root, "Project root")
         output = _absolute_path(self.output_path, "RSM v2 output path")
         if Path(output).suffix.casefold() != ".nexus":
@@ -811,6 +816,8 @@ class RSMToolFormV2:
             else (("ub-override", repr(self.ub)),))
         if self.expected_calibration_assets or self.expected_mask_sha256 is not None:
             canonical += (("asset-bindings-v1", self.expected_calibration_assets, self.expected_mask_sha256),)
+        if self.grid_range is not None:  # additive: an Auto form keeps its bytes
+            canonical += (("grid-range", self.grid_range),)
         object.__setattr__(
             self,
             "fingerprint",
@@ -1755,6 +1762,10 @@ class RSMToolPreflightSummaryV2:
     #: Display only (item 7): what kind of calibration the Calibration row's pair is, in words, from its provenance
     #: (``rsm_calibration_kind``); None for the canonical asset
     calibration_kind: str | None = None
+    #: Display only (RSM-HKL-GRID-RANGE-1228): the common grid's bounds and the form's grid range (None: every axis
+    #: Auto). ``union_q_bounds`` stays the data's union; the grid's own identity is ``common_grid_fingerprint``.
+    grid_bounds: tuple[tuple[float, float], ...] | None = None
+    grid_range: tuple[tuple[float, float] | None, ...] | None = None
     fingerprint: str = field(init=False)
     _claim: InitVar[object] = None
 
@@ -2195,6 +2206,7 @@ def _prepare_rsm_tool_v2(
             **({} if form.expected_mask_sha256 is None else {"expected_mask_sha256": form.expected_mask_sha256}),
             **({} if form.ub is None or form.coordinate_frame is not RSMCoordinateFrame.HKL
                else {"ub_override": form.ub}),
+            **({} if form.grid_range is None else {"grid_range": form.grid_range}),
         )
         object.__setattr__(request, "live_handoff", live_handoff)
     except (
@@ -2276,7 +2288,7 @@ def _prepare_rsm_tool_v2(
         str(project),
         output_relative,
         member_summaries,
-        request.preflight.common_grid.bounds,
+        _union_bounds(item.member_q_bounds for item in request.preflight.members),  # the data's, not the grid's
         request.preflight.common_grid.bins,
         expected_shape,
         request.module.source.selected_frame_count,
@@ -2304,6 +2316,8 @@ def _prepare_rsm_tool_v2(
         detector_image_warnings=(() if request.plan.corrections is None else detector_image_warnings(
             request.plan.corrections.dark_receipt, request.plan.corrections.flat_receipt)),
         calibration_kind=rsm_calibration_kind(request.preflight.geometry_asset_receipt),
+        grid_bounds=request.preflight.common_grid.bounds,
+        grid_range=request.preflight.common_grid.grid_range,
         _claim=_PREFLIGHT_V2_FACTORY,
     )
     current, revision = live_output_current(
@@ -2339,6 +2353,23 @@ def _source_ub_text(member) -> str:
     except (OSError, KeyError, ValueError) as error:
         return f"unreadable ({error})"
     return "none recorded" if own is None else "a #G3 that does not parse" if not own else _ub_text(own)
+
+
+def _union_bounds(member_bounds) -> tuple[tuple[float, float], ...]:
+    """The members' exact union, axis by axis."""
+    bounds = tuple(member_bounds)
+    return tuple((float(min(item[axis][0] for item in bounds)), float(max(item[axis][1] for item in bounds)))
+                 for axis in range(3))
+
+
+def _grid_range_line(summary, axis_symbols) -> str:
+    """Preview's grid range per axis: Auto's (the data's), or a manual one with the data's beside it."""
+    grid = summary.union_q_bounds if summary.grid_bounds is None else summary.grid_bounds
+    given = summary.grid_range or (None,) * 3
+    return "Grid range: " + ", ".join(
+        f"{name} {low:.6g}..{high:.6g} (auto)" if manual is None
+        else f"{name} {low:.6g}..{high:.6g} (manual; data {data[0]:.6g}..{data[1]:.6g})"
+        for name, (low, high), manual, data in zip(axis_symbols, grid, given, summary.union_q_bounds, strict=True))
 
 
 def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]:
@@ -2402,6 +2433,7 @@ def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]
             else "Union coordinate bounds: "
         )
         + union,
+        _grid_range_line(summary, axis_symbols),
         f"Grid bins: {summary.bins} · detector {summary.detector_shape}",
         (
             f"Normalization: {summary.normalization_mode.value} · divisor "

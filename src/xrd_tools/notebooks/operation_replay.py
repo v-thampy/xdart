@@ -37,7 +37,7 @@ _SCHEMA = "operation-replay-v1"
 _ASSET_BINDING_FIELDS = ("expected_calibration_assets", "expected_mask_sha256")
 _OPTIONAL_FORM_FIELDS = {
     StitchToolForm: ("allow_extrapolation", *_ASSET_BINDING_FIELDS),
-    RSMToolFormV2: _ASSET_BINDING_FIELDS,
+    RSMToolFormV2: (*_ASSET_BINDING_FIELDS, "grid_range"),  # RSM-HKL-GRID-RANGE-1228: Auto omits it
 }
 _TYPES = {cls.__name__: cls for cls in (
     StitchToolForm, StitchFrameSelector, StitchSourceSelection, StitchConditioning, StitchGI, PointImagePolicy,

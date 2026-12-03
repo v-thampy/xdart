@@ -44,6 +44,8 @@ class RSMPreviewOptions:
     raw_dtype: str
     expected_calibration_assets: tuple[tuple[str, str | None], ...] = ()
     expected_mask_sha256: str | None = None
+    #: The form's grid range (RSM-HKL-GRID-RANGE-1228): a manual axis is fixed in the provisional grid.
+    grid_range: tuple[tuple[float, float] | None, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +189,17 @@ class RSMPreviewKernel:
             max_frame_bytes=self.options.max_frame_bytes, max_chunk_bytes=self.max_chunk_bytes,
             runtime_session=session,
         )
-        return dict(zip(self.options.coordinate_frame.axis_names, ranges, strict=True))
+        given = self.options.grid_range or (None,) * 3  # a manual axis is its range, never the frame's
+        return dict(zip(self.options.coordinate_frame.axis_names,
+                        (measured if fixed is None else fixed for measured, fixed in zip(ranges, given, strict=True)),
+                        strict=True))
+
+    @property
+    def automatic_axes(self) -> frozenset[str]:
+        """The axes the provisional grid grows along: those the grid range leaves Auto."""
+        given = self.options.grid_range or (None,) * 3
+        return frozenset(name for name, fixed in zip(self.options.coordinate_frame.axis_names, given, strict=True)
+                         if fixed is None)
 
     def condition(self, point, planes):
         conditioning = self.options.conditioning
