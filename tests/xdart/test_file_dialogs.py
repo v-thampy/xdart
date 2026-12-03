@@ -192,6 +192,38 @@ def test_spec_picker_goes_up_from_a_big_image_folder(qapp, tmp_path, monkeypatch
     assert [Path(path) for path in picked] == [beamline / "scan1"]  # Qt spells C:/ on Windows
 
 
+@pytest.mark.parametrize("held", ("file", "empty", "folder", "missing", "relative"))
+def test_spec_picker_opens_beside_the_spec_file_its_field_holds(qapp, tmp_path, monkeypatch, held):
+    """SPEC-PICKER-FREEZE-1228 (maintainer, 2026-12-03, "Change it in 1.2.28"): when the SPEC field holds a file,
+    the SPEC picker opens in that file's folder, not in the last folder picked (often a big images folder).
+    Otherwise, a bare relative name included, the shared rule stands: the last pick first."""
+    from xdart.utils.browse import remember_browse_path
+
+    monkeypatch.setenv("XDART_SESSION_FILE", str(tmp_path / "session.json"))
+    beamline = tmp_path / "beamline"
+    images = beamline / "images"
+    images.mkdir(parents=True)
+    (beamline / "scan1").write_text("#F scan1\n#E 1\n#S 1 ascan del 0 1 1 1\n")
+    remember_browse_path(str(images))  # the images folder was the last pick
+    monkeypatch.chdir(beamline)  # "relative" names a file that exists from here
+    current = {"file": beamline / "scan1", "empty": "", "folder": beamline, "missing": beamline / "gone",
+               "relative": "scan1"}[held]
+    opened = []
+
+    def step(dialog):
+        opened.append(Path(dialog.directory().absolutePath()))  # Qt spells C:/ on Windows
+        dialog.reject()
+
+    timer, state = _drive_spec_picker(step)
+    try:
+        assert browse_spec(None, "Choose SPEC files", current=str(current), fallback=str(beamline)) == []
+    finally:
+        timer.stop()
+    if state["errors"]:
+        raise state["errors"][0]
+    assert opened[:1] == [beamline if held == "file" else images]
+
+
 def test_stitch_spec_sources_use_the_spec_picker_and_keep_every_pick(qapp, tmp_path, monkeypatch):
     from xdart.gui.pages.services import empty_host_services
     from xdart.gui.tabs.stitch.page import StitchPage

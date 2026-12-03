@@ -175,7 +175,8 @@ def browse_spec(parent, title: str, *, many: bool = False, current: str = "",
     """Show folders, extensionless files and case-insensitive .spec files; validate picked content.
 
     SPEC alone uses Qt's widget dialog: native wildcard filters cannot express extensionless
-    files without also listing other extensions. The shared Browse start/pick rule still applies.
+    files without also listing other extensions. The shared Browse rule applies, except that a
+    field holding a SPEC file opens beside that file first (``field_file_first``).
     The icon provider avoids MIME content reads and per-file shell icon lookups during listing.
     """
     from pathlib import Path
@@ -184,7 +185,8 @@ def browse_spec(parent, title: str, *, many: bool = False, current: str = "",
 
     from xrd_tools.io.spec import is_spec_file
 
-    dialog = QtWidgets.QFileDialog(parent, title, browse_start_dir(current, fallback=fallback))
+    start = browse_start_dir(current, fallback=fallback, field_file_first=True)
+    dialog = QtWidgets.QFileDialog(parent, title, start)
     dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog, True)
     dialog.setFileMode(QtWidgets.QFileDialog.ExistingFiles if many else QtWidgets.QFileDialog.ExistingFile)
     dialog.setIconProvider(_spec_icons())
