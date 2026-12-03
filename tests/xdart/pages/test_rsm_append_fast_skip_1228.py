@@ -118,3 +118,230 @@ def test_a_the_scan_search_and_its_ub_lookups_read_the_spec_file_once(qapp, tmp_
         assert len(parsed) == 1, parsed
     finally:
         _close(page, qapp)
+
+
+# ── B: an RSM already gridded, decided from the Run's listing and its record ──
+
+def _spec_text(scan, rows):
+    lines = "".join(f"{scan - 1 + index / _FRAMES:.4f} {index + 1} {10 + index} 101\n" for index in range(rows))
+    return (f"#S {scan} ascan eta {scan - 1} {scan} {_FRAMES - 1} 1\n#D Mon Jan 15 10:30:00 2024\n"
+            f"#P0 13000.007 {9 + scan} 20 30 40 50\n#G3 1 0 0 0 1 0 0 0 1\n#N 4\n"
+            f"#L eta  Seconds  Seconds  foil status\n{lines}")
+
+
+def _write_scans(root, counts):
+    """The SPEC file and images for ``counts``: scan -> (SPEC rows, images); images already written are kept, so a
+    scan that grows keeps its earlier files (their sizes and times)."""
+    import tifffile
+    images = root / "source" / "images"
+    if not images.exists():
+        _canonical_partner(root)
+        images.mkdir(parents=True)
+    for scan, (_rows, count) in counts.items():
+        for label in range(count):
+            path = images / f"RSM_synth_scan{scan}_{label:04d}.tif"
+            if not path.exists():
+                tifffile.imwrite(path, np.full((195, 487), 9 + scan + label, dtype=np.uint16))
+    _spec_file(root / "source" / "RSM_synth", [_spec_text(scan, rows) for scan, (rows, _count) in counts.items()])
+    return images
+
+
+def _counted_page(qapp):
+    """The page with a preflight that records each output it prepares (the owner's runner)."""
+    from xdart.gui.tools import rsm_owner
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    prepared = []
+
+    def runner(form, **kwargs):
+        prepared.append(Path(form.output_path).name)
+        return prepare_rsm_tool_v2(form, **kwargs)
+    return _page(qapp, owner=rsm_owner.RSMToolOwner.v2(preflight_runner=runner)), prepared
+
+
+def _run(page, qapp, seconds=300):
+    from tests.xdart.pages.test_rsm_page import _wait
+    label = page.run_bar.readinessLabel
+    page.begin_run()
+    _wait(page, qapp, lambda: not page.active() and (label.full_text().startswith(("Saved", "Up to date"))),
+          seconds=seconds)
+    return label.full_text()
+
+
+def _all_scans(page):
+    page.set_field("scan_mode", "All Scans")
+    page.resolve_source()
+
+
+def _slot(root, scan):
+    return root / "xdart_processed_data" / f"source-RSM_synth-{scan}_rsm.nexus"
+
+
+def _revision(path):
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, tmp_path, monkeypatch, caplog):
+    """His scenario in small: a SPEC file whose first scans are gridded, then All in Append. The first gridded RSM
+    takes the full check (it sets the reference settings); every later one is decided from the Run's listing and its
+    record: no preflight and no header read. The new scans are found, prepared and gridded as before."""
+    import logging
+    images = _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 7)})
+    page, prepared = _counted_page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2,3,4")
+        assert _run(page, qapp).startswith("Saved 4 of 4 RSMs")
+        kept = {scan: _revision(_slot(tmp_path, scan)) for scan in range(1, 5)}
+        _all_scans(page)
+        prepared.clear()
+        reads = _Reads(monkeypatch, images)
+        caplog.set_level(logging.INFO, logger="xdart.gui.tabs.rsm.page")
+        assert _run(page, qapp) == "Saved 2 of 6 RSMs · 4 already gridded with these settings, skipped"
+        assert prepared == ["source-RSM_synth-1_rsm.nexus", "source-RSM_synth-5_rsm.nexus",
+                            "source-RSM_synth-6_rsm.nexus"]
+        assert not [name for name in reads.headers if name.startswith(("RSM_synth_scan2_", "RSM_synth_scan3_",
+                                                                       "RSM_synth_scan4_"))]
+        assert {count for name, count in reads.headers.items() if name.startswith("RSM_synth_scan1_")} == {1}
+        assert {scan: _revision(_slot(tmp_path, scan)) for scan in range(1, 5)} == kept
+        assert any("[RSM-APPEND] 3 checked from the listing, 1 checked in full" in record.getMessage()
+                   for record in caplog.records)
+        # every scan gridded: the Run lists the image folder once, and only the first RSM's preflight lists it again
+        prepared.clear()
+        reads.reset()
+        caplog.clear()
+        assert _run(page, qapp) == "Saved 0 of 6 RSMs · 6 already gridded with these settings, skipped"
+        assert prepared == ["source-RSM_synth-1_rsm.nexus"]
+        assert reads.listings == 2
+        assert sorted(reads.headers) == [f"RSM_synth_scan1_{label:04d}.tif" for label in range(_FRAMES)]
+        assert any("[RSM-APPEND] 5 checked from the listing, 1 checked in full" in record.getMessage()
+                   for record in caplog.records)
+    finally:
+        _close(page, qapp)
+
+
+def test_b_a_changed_setting_grids_every_rsm_again(qapp, tmp_path):
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 4)})
+    page, prepared = _counted_page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2,3")
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        page.set_field("grid_h", 32)
+        prepared.clear()
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        assert len(prepared) == 3
+    finally:
+        _close(page, qapp)
+
+
+def test_b_a_scan_gridded_while_it_ran_is_gridded_again_once_it_grew(qapp, tmp_path):
+    """The last scan was gridded while it was still running (four of its six points). Once it has grown it is
+    gridded again; the others are skipped. (A scan with more images than SPEC points is refused by its preflight,
+    so no record holds an image no frame used.)"""
+    counts = {scan: (_FRAMES, _FRAMES) for scan in range(1, 4)}
+    _write_scans(tmp_path, {**counts, 4: (4, 4)})
+    page, prepared = _counted_page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2,3,4")
+        assert _run(page, qapp).startswith("Saved 4 of 4 RSMs")
+        _write_scans(tmp_path, {**counts, 4: (_FRAMES, _FRAMES)})
+        before = _revision(_slot(tmp_path, 4))
+        page.resolve_source()
+        prepared.clear()
+        assert _run(page, qapp) == "Saved 1 of 4 RSMs · 3 already gridded with these settings, skipped"
+        assert prepared == ["source-RSM_synth-1_rsm.nexus", "source-RSM_synth-4_rsm.nexus"]
+        assert _revision(_slot(tmp_path, 4)) != before
+    finally:
+        _close(page, qapp)
+
+
+def test_b_replace_grids_every_rsm(qapp, tmp_path):
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 4)})
+    page, prepared = _counted_page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2,3")
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        page.run_bar.writeModeButton.click()
+        assert page.run_bar.write_mode() == "Overwrite"
+        prepared.clear()
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        assert len(prepared) == 3
+    finally:
+        _close(page, qapp)
+
+
+def test_b_a_scan_whose_images_are_not_its_points_is_found_in_full(qapp, tmp_path, monkeypatch):
+    """Only a scan whose image count is its SPEC point count (times its stored images per point) is built from its
+    names: one still recording, or one whose grouping would be asked about, is found as before."""
+    from xrd_tools.analysis.rsm_values import rsm_member_groups
+    from xrd_tools.io.image import shared_image_listings
+    from xrd_tools.sources.point_images import PointImagesRequired
+    images = _write_scans(tmp_path, {1: (_FRAMES, _FRAMES), 2: (_FRAMES + 1, _FRAMES), 3: (_FRAMES, _FRAMES),
+                                     4: (_FRAMES // 2, _FRAMES)})
+    page = _page(qapp)
+    try:
+        def search(scans):
+            _with_source(page, tmp_path, scans=scans)
+            selection, options, _queue = page._resolution_request(outputs=False)
+            reads.reset()  # the page's own reads as the Source was set are not the search's
+            with shared_image_listings(folder_entries=True):
+                return rsm_member_groups(selection, **options, collect_refusals=True, listed=lambda group: True)
+
+        reads = _Reads(monkeypatch, images)
+        groups, skipped, _places, refused, flags = search("1,2,3")
+        assert [(group[0].scan, flag) for group, flag in zip(groups, flags)] == [("1.1", True), ("3.1", True)]
+        # scan 2, 7 points and 6 images, was searched in full and refused as before (its images were read)
+        assert [place for place, _group, _reason in refused] == [1] and not skipped
+        assert any(name.startswith("RSM_synth_scan2_") for name in reads.headers)
+        assert not any(name.startswith(("RSM_synth_scan1_", "RSM_synth_scan3_")) for name in reads.headers)
+        with pytest.raises(PointImagesRequired) as asked:  # 6 images for 3 points: asked about, as before
+            search("1,3,4")
+        assert [detection.source_spec.options["scan"].split(".")[0] for detection in asked.value.pending] == ["4"]
+    finally:
+        monkeypatch.undo()
+        _close(page, qapp)
+
+
+def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
+    """The check itself (``rsm_append_listed_current``) on real records: current when nothing changed, and the first
+    reason otherwise."""
+    from dataclasses import replace
+
+    from xrd_tools.analysis.rsm_append import rsm_append_listed_current, rsm_append_settings
+    from xrd_tools.analysis.rsm_values import RSMFrameSelector, prepare_rsm_tool_v2
+    images = _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in (1, 2)})
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        assert _run(page, qapp).startswith("Saved 2 of 2 RSMs")
+        first, second = (page._with_calibration_expectations(form) for form in page.build_forms())
+        selection = page._resolution_request()[0]
+        reference = rsm_append_settings(prepare_rsm_tool_v2(first).request.provenance)
+        assert rsm_append_settings(prepare_rsm_tool_v2(second).request.provenance) == reference
+
+        def check(form=second, settings=reference):
+            with os.scandir(images) as listing:
+                entries = {entry.name: entry for entry in listing}
+            return rsm_append_listed_current(form, selection=selection, reference=settings,
+                                             folders={os.fspath(images): entries})
+        assert check() is None
+        page.set_field("grid_h", 32)
+        changed = page._with_calibration_expectations(page.build_forms()[1])
+        assert check(settings=rsm_append_settings(prepare_rsm_tool_v2(changed).request.provenance)) == "settings"
+        member = replace(second.members[0], frame_selector=RSMFrameSelector(1, None, 1))
+        assert check(form=replace(second, members=(member,))) in {"member", "frame range"}
+        assert check(form=replace(second, output_path=tmp_path / "xdart_processed_data" / "none_rsm.nexus",
+                                  output_family=None)) == "record"
+        image = images / "RSM_synth_scan2_0003.tif"
+        stat = image.stat()
+        os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        assert check() == "changed"
+        os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert check() is None
+        extra = images / "RSM_synth_scan2_0006.tif"
+        extra.write_bytes(image.read_bytes())
+        assert check() == "new image"
+        extra.unlink()
+        image.rename(images / "moved.tif")
+        assert check() == "removed"
+    finally:
+        _close(page, qapp)

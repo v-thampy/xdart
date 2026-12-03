@@ -374,6 +374,7 @@ def rsm_member_groups(
     progress=None,
     planned_group=None,
     collect_refusals=False,
+    listed=None,
 ):
     """Stitch's source selection, resolved by Stitch's own owner (``resolve_stitch_sources``: discovery, the
     Selection syntax, Directory mode and its skips), as RSM member groups: one RSM per group, each SPEC scan one
@@ -383,29 +384,37 @@ def rsm_member_groups(
     kind is refused, or skipped in Directory mode. C-16: ``cancelled`` and ``progress`` reach the scan search, and the
     whole call lists each image folder once. ``collect_refusals`` (a finite Run's inventory, SKIP-REFUSED-SCANS-1224):
     returns (groups, skipped, places, refused), where a typed group that cannot be lowered or converted whole is
-    recorded as (place, planned group, reason) instead of raising or shrinking."""
+    recorded as (place, planned group, reason) instead of raising or shrinking. ``listed`` (RSM-APPEND-FAST-SKIP-1228,
+    with ``collect_refusals``): the planned groups to build from their image names alone (``resolve_stitch_sources``);
+    the result then ends with each group's flag, True for one so built."""
     from xrd_tools.io.image import shared_image_listings
     with shared_image_listings():
         return _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw_header_skip,
-                                  motor_selectors, cancelled, progress, planned_group, collect_refusals)
+                                  motor_selectors, cancelled, progress, planned_group, collect_refusals, listed)
 
 
 def _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw_header_skip, motor_selectors,
-                       cancelled, progress, planned_group, collect_refusals=False):
+                       cancelled, progress, planned_group, collect_refusals=False, listed=None):
     from xrd_tools.analysis.stitch_sources import SourceSearchCancelled, StitchSourceSelection, resolve_stitch_sources
     if type(selection) is not StitchSourceSelection:
         raise TypeError("RSM members come from an exact Stitch source selection")
     read_image_kwargs = {"detector_shape": tuple(detector_shape), "raw_dtype": np.dtype(raw_dtype).str,
                          "raw_header_skip": int(raw_header_skip), "threshold": None, "rotation": 0}
+    if listed is not None and not collect_refusals:
+        raise ValueError("listed RSM groups are a finite Run's inventory (collect_refusals)")
     resolution = resolve_stitch_sources(selection, read_image_kwargs, cancelled=cancelled, progress=progress,
-                                        planned_group=planned_group, collect_refusals=collect_refusals)
+                                        planned_group=planned_group, collect_refusals=collect_refusals,
+                                        listed=listed)
     if resolution.pending:
         raise PointImagesRequired(resolution.pending[0], resolution.pending)  # every one, for one question (C-13)
     groups, skipped, places, refused = [], list(resolution.skipped), [], list(resolution.refused)
     count = len(resolution.groups)  # each group's place and planned group, when the search kept them in step
     places_in_step = resolution.places if len(resolution.places) == count else tuple(range(count))
     planned_in_step = resolution.planned if len(resolution.planned) == count else (None,) * count
-    for place, planned, group in zip(places_in_step, planned_in_step, resolution.groups, strict=True):
+    listed_in_step = resolution.listed if len(resolution.listed) == count else (False,) * count
+    flags = []
+    for place, planned, group, is_listed in zip(places_in_step, planned_in_step, resolution.groups, listed_in_step,
+                                                strict=True):
         try:
             members = _rsm_group_members(group, selection, frame_selector, detector_shape, raw_dtype,
                                          raw_header_skip, motor_selectors, read_image_kwargs, cancelled, skipped)
@@ -417,8 +426,10 @@ def _rsm_member_groups(selection, frame_selector, detector_shape, raw_dtype, raw
         if members:
             groups.append(tuple(members))
             places.append(place)
+            flags.append(bool(is_listed))
     if collect_refusals:
-        return tuple(groups), tuple(skipped), tuple(places), tuple(sorted(refused, key=lambda item: item[0]))
+        found = tuple(groups), tuple(skipped), tuple(places), tuple(sorted(refused, key=lambda item: item[0]))
+        return found if listed is None else (*found, tuple(flags))
     return tuple(groups), tuple(skipped)
 
 

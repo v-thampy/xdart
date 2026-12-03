@@ -95,6 +95,9 @@ class StitchSourceResolution:
     #: "Per-output inventory", 2026-12-02)
     places: tuple = ()
     refused: tuple = ()
+    #: with ``listed`` (RSM-APPEND-FAST-SKIP-1228): per good group, in step with ``groups``, True when it was built
+    #: from its planned members and image names alone, no source opened (its caller decides it from its record)
+    listed: tuple = ()
 
 
 def planned_group_label(group) -> str:
@@ -315,7 +318,8 @@ def planned_member_source(selection, read_image_kwargs, member):
 
 
 def resolve_stitch_sources(selection: StitchSourceSelection, read_image_kwargs, *, cancelled=None,
-                           progress=None, planned_group=None, collect_refusals=False) -> StitchSourceResolution:
+                           progress=None, planned_group=None, collect_refusals=False,
+                           listed=None) -> StitchSourceResolution:
     """Freeze discovery and skips once at Preview; never rediscover during Run.
 
     C-16: ``cancelled()`` is checked before each scan (``SourceSearchCancelled``); ``progress(done, total)`` follows the
@@ -324,16 +328,21 @@ def resolve_stitch_sources(selection: StitchSourceSelection, read_image_kwargs, 
     ``collect_refusals`` (a finite Run's inventory, SKIP-REFUSED-SCANS-1224): with several planned groups, a typed
     group that cannot be lowered whole (a scan not in the file, an unusable scan, a required member with no images) is
     recorded with its place and reason in ``refused`` instead of raising or shrinking; ``places`` gives each good
-    group's place. All Scans' and Directory's skips stay skips. Live and notebook callers keep the strict default."""
+    group's place. All Scans' and Directory's skips stay skips. Live and notebook callers keep the strict default.
+
+    ``listed(planned group)`` (RSM-APPEND-FAST-SKIP-1228, an RSM Append Run): a group it accepts is built from its
+    planned SPEC members, its stored images-per-point choices and its image names alone, with no source opened and no
+    header read (``listed`` in the result marks it); its caller decides it from its own record. A group that is not
+    plain present SPEC scans with images is found as any other."""
     from xrd_tools.io.image import shared_image_listings
     from xrd_tools.io.spec import spec_capture_scope
     with shared_image_listings(), spec_capture_scope():  # and each SPEC file read once (NEXT-1219-SPEC-OCCURRENCE)
         return _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group,
-                                       collect_refusals)
+                                       collect_refusals, listed)
 
 
 def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, planned_group=None,
-                            collect_refusals=False):
+                            collect_refusals=False, listed=None):
     if type(selection) is not StitchSourceSelection:
         raise TypeError("exact Stitch source selection required")
     groups, skipped, names, pending, kept = [], [], {}, {}, []
@@ -453,6 +462,36 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
                 members.append(value)
         return tuple(members)
 
+    def listed_group(group):
+        """The group's sources from its planned members and image names (``listed``), or None when it is not plain
+        present SPEC scans whose image count is their point count times their stored images per point (a scan still
+        recording, a grouping to ask about, or one image file per scan is found as any other)."""
+        from dataclasses import replace
+        from silx.io.specfile import SfError
+        from xrd_tools.io.spec import count_spec_scan_points
+        from xrd_tools.sources.spec import find_spec_image_files
+        if (not group.members or any(member.kind is not SourceKind.SPEC for member in group.members)
+                or not all(present for _token, present in group.spec_searches)):
+            return None
+        sources = []
+        for member in group.members:
+            spec = planned_member_source(selection, read_image_kwargs, member)
+            policy = choices.get(choice_key(spec))
+            if policy is not None:  # as stored: a gridded scan's grouping was confirmed when it was gridded
+                spec = replace(spec, options={**spec.options, "point_images": policy.to_dict()})
+            options = spec.options
+            files = find_spec_image_files(options["image_dir"], Path(spec.uri).stem, options["scan"],
+                                          options.get("image_stem"))
+            try:  # the SPEC file this search has already read: no image is opened
+                points = count_spec_scan_points(member.path, (str(member.key),))[str(member.key)]
+            except (OSError, ValueError, LookupError, SfError):
+                return None
+            if not files or not points or len(files) != points * (1 if policy is None else policy.images_per_point):
+                return None
+            names[id(spec)] = int_scan_name(files[0])
+            sources.append(spec)
+        return tuple(sources)
+
     if planned_group is None:
         planned = list_planned_stitch_groups(selection, check=step)
     else:
@@ -464,13 +503,21 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
         first = tuple(islice(planned, 2))
         collect = len(first) > 1
         planned = chain(first, planned)
-    places, refused = [], []
+    places, refused, listed_flags = [], [], []
     for group in planned:
         typed = not group.every_scan and selection.kind != "Directory"
         before = len(skipped)
         refusal = None
         try:
-            group_sources = lower_group(group)
+            group_sources = (listed_group(group)
+                             if listed is not None and planned_group is None and listed(group) else None)
+            is_listed = group_sources is not None
+            if is_listed:
+                step()
+                for _member in group.members:
+                    searched_one()
+            else:
+                group_sources = lower_group(group)
         except InterruptedError:
             raise
         except (ValueError, LookupError, OSError) as error:
@@ -497,6 +544,7 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
             groups.append(group_sources)
             kept.append(group)
             places.append(len(places) + len(refused))
+            listed_flags.append(is_listed)
         if collect_refusals and len(groups) + len(refused) > 4096:
             raise ValueError("Selection exceeds 4096 result groups")
     step()
@@ -507,4 +555,5 @@ def _resolve_stitch_sources(selection, read_image_kwargs, cancelled, progress, p
         return StitchSourceResolution((), tuple(skipped), (), tuple(pending.values()))
     return StitchSourceResolution(tuple(group for group in groups if group), tuple(skipped),
                                   tuple(tuple(names[id(spec)] for spec in group) for group in groups if group),
-                                  planned=tuple(kept), places=tuple(places), refused=tuple(refused))
+                                  planned=tuple(kept), places=tuple(places), refused=tuple(refused),
+                                  listed=tuple(listed_flags) if listed is not None else ())

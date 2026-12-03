@@ -602,17 +602,45 @@ _SHARED_LISTINGS = contextvars.ContextVar("xdart_shared_image_listings", default
 
 
 @contextlib.contextmanager
-def shared_image_listings(*, all_stems=False):
+def shared_image_listings(*, all_stems=False, folder_entries=None):
     """Within this block, :func:`find_image_files` lists each (folder, stem, extensions) once and reuses it
     (NEXT-1210-RESPONSIVENESS C-16: a search of a SPEC file's scans listed a 20,700-image folder twice per scan, about
     0.94 s each). One search's own scope: images that arrive during it are found by the next search. Nested blocks
-    share the outermost one's listings."""
-    token = _SHARED_LISTINGS.set({"all_stems": all_stems}) if _SHARED_LISTINGS.get() is None else None
+    share the outermost one's listings.
+
+    ``folder_entries`` (RSM-APPEND-FAST-SKIP-1228): True for a scope that lists each folder once with ``os.scandir``
+    and keeps its entries (:func:`shared_folder_entries`: names, kinds, sizes and times, which on Windows come with
+    the listing), or a mapping of folder to such entries to start from (a Run's one listing, reused). Image matching
+    and SPEC admission then read the entries instead of globbing and testing each file."""
+    if _SHARED_LISTINGS.get() is None:
+        shared = {"all_stems": all_stems, "entries": folder_entries is not None and folder_entries is not False}
+        if isinstance(folder_entries, dict):
+            for folder, entries in folder_entries.items():
+                shared["folder-entries", os.fspath(Path(folder))] = entries
+        token = _SHARED_LISTINGS.set(shared)
+    else:
+        token = None
     try:
         yield
     finally:
         if token is not None:
             _SHARED_LISTINGS.reset(token)
+
+
+def shared_folder_entries(directory):
+    """Inside a scope with folder entries (``shared_image_listings(folder_entries=...)``): the folder's one
+    ``os.scandir`` as {name: ``os.DirEntry``}, an unreadable folder listing nothing as a glob does; None otherwise."""
+    shared = _SHARED_LISTINGS.get()
+    if shared is None or not shared.get("entries"):
+        return None
+    key = ("folder-entries", os.fspath(Path(directory)))
+    if key not in shared:
+        try:
+            with os.scandir(directory) as listing:
+                shared[key] = {entry.name: entry for entry in listing}
+        except OSError:
+            shared[key] = {}
+    return shared[key]
 
 
 def shared_listing(key, build):
@@ -655,7 +683,12 @@ def find_image_files(
     if shared is not None and key in shared:
         return list(shared[key])
     pattern = f"*{stem}*" if stem else "*"
-    if shared is not None and shared.get("all_stems"):
+    entries = shared_folder_entries(directory) if shared is not None else None
+    if entries is not None:  # the scope's one scandir, matched as a glob of the folder matches (fnmatch's case rule)
+        from fnmatch import fnmatch
+        candidates = [directory / name for name in entries
+                      if Path(name).suffix.lower() in exts and fnmatch(name, pattern)]
+    elif shared is not None and shared.get("all_stems"):
         from fnmatch import fnmatch
         children = shared_listing(("image-folder", directory), lambda: tuple(directory.glob("*")))
         candidates = [p for p in children if p.suffix.lower() in exts and fnmatch(p.name, pattern)]

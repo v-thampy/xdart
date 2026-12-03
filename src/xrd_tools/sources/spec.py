@@ -43,11 +43,22 @@ def find_spec_image_files(directory: str | Path, spec_stem: str, scan: Any,
     Discovery uses filenames only; the existing image reader owns content.
     """
     import re
-    from xrd_tools.io.image import find_image_files, shared_listing
+    from xrd_tools.io.image import find_image_files, shared_folder_entries, shared_listing
 
     folder = Path(directory)
     folder_key = os.fspath(folder)
     scan_number = None if image_stem else str(scan).split(".")[0]
+    entries = shared_folder_entries(folder)
+
+    def is_file(path):
+        """A file, by the scope's listing when it holds the folder (RSM-APPEND-FAST-SKIP-1228), else by the path."""
+        if entries is None or path.parent != folder:
+            return path.is_file()
+        entry = entries.get(path.name)
+        try:
+            return entry is not None and entry.is_file()
+        except OSError:
+            return False
 
     def admitted_files():
         files = find_image_files(folder, stem=image_stem or None)
@@ -57,10 +68,10 @@ def find_spec_image_files(directory: str | Path, spec_stem: str, scan: Any,
             index = shared_listing(("spec-scan-index", folder_key, spec_stem),
                                    lambda: _index_by_scan(listing, spec_stem))
             files = index.get(int(scan_number), ())
-        return tuple(path for path in files if path.is_file() and not (
+        return tuple(path for path in files if is_file(path) and not (
             (match := re.fullmatch(r"(.+)_data_\d+", path.stem))
             and path.suffix.lower() == ".h5"
-            and path.with_name(match[1] + "_master.h5").is_file()))
+            and is_file(path.with_name(match[1] + "_master.h5"))))
 
     key = ("spec-image-files", folder_key, image_stem or "", None if image_stem else spec_stem, scan_number)
     return list(shared_listing(key, admitted_files))
