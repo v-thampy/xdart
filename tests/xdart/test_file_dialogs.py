@@ -1,4 +1,6 @@
 """Shared file pickers, including SPEC filename visibility and content validation."""
+from pathlib import Path
+
 import pytest
 from pyqtgraph.Qt import QtWidgets
 
@@ -48,7 +50,7 @@ def test_spec_picker_filters_real_directory_and_preserves_picks(qapp, tmp_path, 
             return  # QFileSystemModel populates asynchronously.
         try:
             assert names == visible
-            assert dialog.directory().absolutePath() == str(folder)
+            assert Path(dialog.directory().absolutePath()) == folder  # Qt spells C:/ on Windows
             assert dialog.fileMode() == (QtWidgets.QFileDialog.ExistingFiles if many
                                          else QtWidgets.QFileDialog.ExistingFile)
             if action == "cancel":
@@ -72,11 +74,11 @@ def test_spec_picker_filters_real_directory_and_preserves_picks(qapp, tmp_path, 
         raise errors[0]
     if action == "valid":
         expected = [folder / name for name in (["direct_beam", "two.SPEC"] if many else ["three.SpEc"])]
-        assert picked == [str(path) for path in expected]
-        assert last_browse_dir() == str(folder) and not warnings
+        assert [Path(path) for path in picked] == expected
+        assert Path(last_browse_dir()) == folder and not warnings
     elif action == "invalid":
         assert picked == [] and warnings == ["Not a SPEC file, so not added: bad_spec"]
-        assert last_browse_dir() == str(folder)  # retain the existing picked-path rule
+        assert Path(last_browse_dir()) == folder  # retain the existing picked-path rule
     else:
         assert picked == [] and last_browse_dir() == "" and not warnings
 
@@ -181,13 +183,13 @@ def test_spec_picker_goes_up_from_a_big_image_folder(qapp, tmp_path, monkeypatch
         timer.stop()
     if state["errors"]:
         raise state["errors"][0]
-    assert picked == [str(beamline / "scan1")]
     QtCore.QMimeDatabase().mimeTypeForFile(QtCore.QFileInfo(str(images / "scan1_00000.pdi")))  # loads the database
     started = time.perf_counter()  # what Qt's default type costs here: it reads every .pdi
     sniffed = [QtCore.QMimeDatabase().mimeTypeForFile(QtCore.QFileInfo(str(path))) for path in images.glob("*.pdi")]
     print(f"SPEC picker, {2 * pairs} files: parent listed {went_up['listed'] - went_up['at']:.2f} s after going up; "
           f"longest stall {state['stall']:.2f} s; Qt's default type for {len(sniffed)} .pdi files "
           f"{time.perf_counter() - started:.2f} s")
+    assert [Path(path) for path in picked] == [beamline / "scan1"]  # Qt spells C:/ on Windows
 
 
 def test_stitch_spec_sources_use_the_spec_picker_and_keep_every_pick(qapp, tmp_path, monkeypatch):
