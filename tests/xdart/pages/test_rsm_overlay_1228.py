@@ -31,11 +31,16 @@ def _projections(values, bounds=None):
     return [np.asarray(product.values, dtype=float) for product in snapshot.products[3:]]
 
 
-def _overlay_page(qapp, tmp_path, monkeypatch, shown):
+def _overlay_page(qapp, tmp_path, monkeypatch, shown, failing=None):
+    """A page that has opened ``shown``'s results in order (the five most recent stay in memory); reading a name in
+    ``failing`` (a set the row may fill later) fails."""
     reads = []
+    failing = set() if failing is None else failing
 
     def read(path, _cancel, _progress):
         reads.append(Path(path).name)
+        if Path(path).name in failing:
+            raise OSError(f"{Path(path).name} is unreadable")
         return Path(path).name.split("_")[0]
     monkeypatch.setattr(page_module, "make_rsm_viewer_values", shown.__getitem__)
     page = _page(qapp, owner=_Owner(), reader=SingleWorkerOwner(read))
@@ -372,5 +377,77 @@ def test_a_display_range_that_misses_an_overlaid_result_leaves_it_out_and_says_s
         qapp.processEvents()
         _assert_overlay(page, values, "near", [], bounds)
         assert "far_rsm.nexus (outside the display ranges)" in page.view.keyed_projection.status
+    finally:
+        _close(page, qapp)
+
+
+_SEVEN = ("one", "two", "three", "four", "five", "six", "seven")
+
+
+def test_no_overlay_read_starts_between_a_queues_rsms(qapp, tmp_path, monkeypatch):
+    """Between a queue's RSMs the owner is idle but the page is not (``active``): an Overlay reads nothing then,
+    and reads once the queue is over and the user visits a result."""
+    from types import SimpleNamespace
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(_SEVEN)}
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        _visit(page, qapp, paths[6])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        before = len(reads)
+        page._job_form = SimpleNamespace(output_path=str(tmp_path / "queued_rsm.nexus"))  # a queue between RSMs
+        page.view.plot_mode.setCurrentText("Overlay")
+        for _ in range(20):
+            qapp.processEvents()
+        assert reads[before:] == [] and page._reading is None
+        assert "(waiting to be read)" in page.view.keyed_projection.status
+        page._job_form = None  # the queue is over
+        _visit(page, qapp, paths[6])
+        _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6)
+        assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]
+    finally:
+        page._job_form = None
+        _close(page, qapp)
+
+
+def test_an_overlay_read_that_fails_is_said_and_not_tried_again(qapp, tmp_path, monkeypatch):
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(_SEVEN)}
+    failing = set()
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values, failing)
+    try:
+        _visit(page, qapp, paths[6])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        before = len(reads)
+        failing.add("one_rsm.nexus")
+        page.view.plot_mode.setCurrentText("Overlay")
+        _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 5)
+        for _ in range(20):
+            qapp.processEvents()
+        assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]  # each once
+        assert "one_rsm.nexus (could not be read)" in page.view.keyed_projection.status
+        assert "one_rsm.nexus" not in dict(_drawn(page)[0][0])
+    finally:
+        _close(page, qapp)
+
+
+def test_a_finished_open_in_overlay_makes_the_new_result_the_only_selection(qapp, tmp_path, monkeypatch):
+    """Recorded choice 2: as Stitch's list does, a result opened (or a Run's result) becomes the selection alone;
+    the earlier ones are Overlay-visited again to compare."""
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(("one", "two", "three", "four"))}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, {name: values[name] for name in values
+                                                                      if name != "four"})
+    monkeypatch.setattr(page_module, "make_rsm_viewer_values", values.__getitem__)
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        for path in paths:
+            _visit(page, qapp, path)
+        assert len(page.browser.selected_results()) == 3
+        four = str(tmp_path / "four_rsm.nexus")
+        assert page.reopen(four)
+        _wait(page, qapp, lambda: not page.active())
+        assert page.browser.selected_results() == (four,) and page.browser.current_result() == four
+        _assert_overlay(page, values, "four", [])
+        assert page.plot_mode == "Overlay"
     finally:
         _close(page, qapp)

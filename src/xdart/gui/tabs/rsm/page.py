@@ -2962,8 +2962,7 @@ class RSMPage(QtWidgets.QWidget):
             self._poll_resolver()
             self._poll_metadata()
             self._live_watcher.pump()
-            if not self._owner.busy and self._reading is None and self._plot_mode == "Overlay":
-                self._read_next_overlay()  # one waiting for a Run or Preview to end
+            self._read_next_overlay()  # one waiting for a Run, a queue or a Preview to end
         except Exception as error:
             _LOG.exception("RSM page update failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
@@ -3264,6 +3263,10 @@ class RSMPage(QtWidgets.QWidget):
         elif terminal.status is OperationTerminalStatus.FAILED:
             self._overlay_skipped[path] = "could not be read"
             self._notice(f"Could not open {Path(path).name}: {terminal.failure_message or terminal.failure_type}")
+        if not (terminal.status is OperationTerminalStatus.RETURNED and terminal.payload is not None):
+            self._overlay_skipped.setdefault(path, "not read")
+            if path in self._overlay_paths() and self._live_volume is None and not self._closing:
+                self._redraw()  # an Overlay's read that did not return: said, not left "being read"
         # The selection moved on while this was read: the result now asked for is read next, after a failed
         # read as well (Codex's stage-2 review S2-F1). Never the same failed record again, never while closing.
         latest = self._requested
@@ -3348,10 +3351,11 @@ class RSMPage(QtWidgets.QWidget):
 
     def _read_next_overlay(self, shown=None):
         """Read the next selected result not in memory, for an Overlay: in the Results list's order, one at a time
-        on the shared reader, never during a Run or Live, never past the Overlay's allowance, and never again one
-        skipped (its read failed, or it did not fit once read) until the selection changes."""
+        on the shared reader, only while the page is otherwise idle (``active``: never during a Run, a queue
+        between its RSMs, Live or a finalization), never past the Overlay's allowance, and never again one skipped
+        (its read did not return it, or it did not fit once read) until the selection changes."""
         if (self._plot_mode != "Overlay" or self._reading is not None or self._closing
-                or self._live_watcher.busy or self._live_volume is not None or self._owner.busy):
+                or self._live_volume is not None or self.active()):
             return
         used, missing = 0, None
         for path in self._overlay_paths(shown):
