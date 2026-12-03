@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """File-dialog filters and the Browse rule every page shares.
 
-A dialog opens in the directory of the last successful pick, then the field's own
-folder, then the page's fallback (the Project folder); a pick is remembered for the
-next one (:mod:`xdart.utils.browse`). Int and Stitch offer the same file types for
-the same kinds of input. A save offers its default file name in that folder.
+A dialog normally opens in the directory of the last successful pick, then the
+field's own folder, then the page's fallback (the Project folder). The SPEC
+picker first tries the folder of an existing file held in its field. A pick is
+remembered for the next dialog (:mod:`xdart.utils.browse`).
+Int and Stitch offer the same file types for the same kinds of input. A save
+offers its default file name in the starting folder.
 """
 from __future__ import annotations
 
@@ -174,9 +176,9 @@ def browse_spec(parent, title: str, *, many: bool = False, current: str = "",
                 fallback: str = "") -> list[str]:
     """Show folders, extensionless files and case-insensitive .spec files; validate picked content.
 
-    SPEC alone uses Qt's widget dialog: native wildcard filters cannot express extensionless
-    files without also listing other extensions. The shared Browse rule applies, except that a
-    field holding a SPEC file opens beside that file first (``field_file_first``).
+    SPEC alone uses Qt's widget dialog because native wildcard filters cannot express extensionless
+    files without also listing other extensions. The picker starts beside an existing file held in
+    its field when the file's folder is available. Otherwise it uses the shared Browse start rule.
     The icon provider avoids MIME content reads and per-file shell icon lookups during listing.
     """
     from pathlib import Path
