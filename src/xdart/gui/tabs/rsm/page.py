@@ -1424,8 +1424,8 @@ class RSMPage(QtWidgets.QWidget):
             self._ranges_frame, self._data_ranges = self._value("coordinates"), None
             for low, high, auto in _GRID_RANGE_KEYS:  # the other axes' bounds go too: Auto off fills from Preview
                 self._fields[auto] = replace(self._fields[auto], value=True)
-                for key in (low, high):
-                    self._fields[key] = replace(self._fields[key], value=None)
+                for bound in (low, high):
+                    self._fields[bound] = replace(self._fields[bound], value=None)
             self._render_grid_ranges()
         if key == "coordinates" and self._shown is None:
             self._show_empty_view()
