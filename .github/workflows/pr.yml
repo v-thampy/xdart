@@ -112,6 +112,18 @@ jobs:
         env:
           XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-rsm-eiger-session.json
           XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-rsm-eiger-settings.ini
+      # An RSM Append Run decides gridded .raw scans from one folder listing and their records
+      # (RSM-APPEND-FAST-SKIP-1228): its case-blind folder and name comparisons and its shared-file revisions (mode,
+      # device, inode, size, times) are Windows-specific. Runs even when a step above fails.
+      - name: RSM Append fast skip on Windows paths
+        if: ${{ !cancelled() }}
+        run: >-
+          pixi run --locked python scripts/ci_pytest.py
+          tests/xdart/pages/test_rsm_append_fast_skip_1228.py
+          -q -ra --timeout=120
+        env:
+          XDART_SESSION_FILE: ${{ runner.temp }}/xdart-pixi-rsm-append-session.json
+          XDART_SETTINGS_FILE: ${{ runner.temp }}/xdart-pixi-rsm-append-settings.ini
       # RSM and Stitch jobs bind their own SPEC scan (NEXT-1219-SPEC-OCCURRENCE). Windows has no pathname change
       # token and reports a pathname ctime that is not the descriptor's: 1.2.19's first release CI refused an
       # untouched scan here only. Runs even when the step above fails, so one run shows both.
