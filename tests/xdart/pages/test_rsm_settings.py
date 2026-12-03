@@ -479,3 +479,22 @@ def test_a_remembered_grouping_file_is_saved_and_loaded_with_the_settings(qapp, 
     finally:
         _close(page, qapp)
         _close(other, qapp)
+
+
+def test_a_bad_grid_range_leaves_other_settings_sections_untouched(qapp, tmp_path):
+    from xdart.gui.tabs.rsm.settings import apply_page_settings
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    page = _page(qapp)
+    try:
+        before = page.settings()
+        document = page.settings()
+        document["fields"]["h_range_low"] = "wide"
+        document["point_images"]["file_defaults"] = [
+            {"file": str(tmp_path / "RSM_synth"), "policy": PointImagePolicy(2, "average", 1, False).to_dict()}
+        ]
+        with pytest.raises(ValueError, match="Grid range H Low"):
+            apply_page_settings(page, document)  # the native settings callback, before the shared rollback
+        assert page.settings() == before
+    finally:
+        _close(page, qapp)

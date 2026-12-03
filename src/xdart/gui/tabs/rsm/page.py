@@ -736,6 +736,7 @@ class RSMPage(QtWidgets.QWidget):
             self._fields[auto] = self._new_field(SectionId.PROCESSING, auto, "Auto", True)
             self._fields[low] = self._new_field(SectionId.PROCESSING, low, "Low", None)
             self._fields[high] = self._new_field(SectionId.PROCESSING, high, "High", None)
+        self._invalid_grid_bounds = {}
         self._data_ranges = None  # the last Preview's data range per axis: the union over its RSMs
         self._ranges_fresh = True  # the next Preview's range replaces the hint (a queue's later RSMs join it)
         self._ranges_frame = self._value("coordinates")
@@ -757,7 +758,9 @@ class RSMPage(QtWidgets.QWidget):
             fields.append(replace(self._fields[auto], label=f"{label} Auto"))
             for key, part, hint in ((low, "Low", None if span is None else span[0]),
                                     (high, "High", None if span is None else span[1])):
-                fields.append(replace(self._fields[key], label=f"{label} {part}", enabled=not automatic,
+                field = self._fields[key]
+                text = self._invalid_grid_bounds.get(key, field.value)
+                fields.append(replace(field, value=text, label=f"{label} {part}", enabled=not automatic,
                                       reason=reason, placeholder="" if hint is None else f"{hint:.6g}"))
         return tuple(fields)
 
@@ -776,31 +779,40 @@ class RSMPage(QtWidgets.QWidget):
                 "Changing Coordinates returns every range to Auto.")
 
     def _grid_range_value(self, key, value):
-        """A range field's value as the page holds it: Auto on or off, or a bound (None when blank); ValueError for
-        a bound that is not a number."""
+        """Parse a grid-range field as Auto, a finite bound or None for a blank bound."""
         if key.endswith("_auto"):
             return bool(value)
         text = "" if value is None else str(value).strip()
-        return None if not text else float(text)
+        if not text:
+            return None
+        try:
+            bound = float(text)
+        except ValueError:
+            raise ValueError(f"{value!r} is not a number") from None
+        if not math.isfinite(bound):
+            raise ValueError(f"{value!r} is not finite")
+        return bound
 
     def _grid_range_edited(self, path, value):
         key = tuple(path)[-1]
-        label = self.grid_ranges["hkl".index(key[0])].label.text()
         try:
-            value = self._grid_range_value(key, value)
+            accepted = self._grid_range_value(key, value)
         except ValueError:
+            # Keep the rejected text visible and block science until corrected. Settings retain the last valid value.
+            self._invalid_grid_bounds[key] = str(value)
             self._render_grid_ranges()
-            self._status(f"Grid range {label}: enter a number", ready=False)
+            self._edited()
             return
-        self._set_grid_range(key, value)
+        self._set_grid_range(key, accepted)
 
     def _set_grid_range(self, key, value):
-        changed = value != self._fields[key].value
+        changed = self._invalid_grid_bounds.pop(key, None) is not None or value != self._fields[key].value
         self._fields[key] = replace(self._fields[key], value=value)
         if key.endswith("_auto") and not value:  # Auto off with blank bounds: the last Preview's data range
             low, high = key.replace("_auto", "_low"), key.replace("_auto", "_high")
             span = (self._data_ranges or (None,) * 3)["hkl".index(key[0])]
-            if span is not None and self._fields[low].value is None and self._fields[high].value is None:
+            if span is not None and all(bound not in self._invalid_grid_bounds and self._fields[bound].value is None
+                                        for bound in (low, high)):
                 for name, bound in ((low, span[0]), (high, span[1])):
                     self._fields[name] = replace(self._fields[name], value=float(bound))
                 changed = True
@@ -808,25 +820,24 @@ class RSMPage(QtWidgets.QWidget):
         if changed:
             self._edited()
 
-    def _grid_range(self):
+    def _grid_range(self, bins):
         """The form's grid range (None: every axis Auto); ValueError naming the axis of a range that cannot grid."""
         from xrd_tools.analysis.rsm_operation import rsm_axis_resolves
         axes = []
         symbols = _FRAMES[self._value("coordinates")].axis_symbols
-        for (low, high, auto), symbol, count_key in zip(_GRID_RANGE_KEYS, symbols, _GRID_FIELDS, strict=True):
+        for (low, high, auto), symbol, count in zip(_GRID_RANGE_KEYS, symbols, bins, strict=True):
             if self._fields[auto].value:
                 axes.append(None)
                 continue
+            for key, part in ((low, "Low"), (high, "High")):
+                if key in self._invalid_grid_bounds:
+                    raise ValueError(f"Grid range {symbol} {part}: enter a finite number")
             bounds = self._fields[low].value, self._fields[high].value
             if None in bounds:
                 raise ValueError(f"Grid range {symbol}: enter Low and High")
             if not bounds[0] < bounds[1]:
                 raise ValueError(f"Grid range {symbol}: Low must be below High")
-            try:
-                count = int(self._value(count_key))
-            except (TypeError, ValueError):
-                count = None  # the Grid row names its own refusal
-            if count is not None and count >= 2 and not rsm_axis_resolves(bounds, count):
+            if not rsm_axis_resolves(bounds, count):
                 raise ValueError(f"Grid range {symbol}: too narrow for {count} points")
             axes.append(bounds)
         return None if all(item is None for item in axes) else tuple(axes)
@@ -1425,6 +1436,7 @@ class RSMPage(QtWidgets.QWidget):
         if key == "coordinates" and self._value("coordinates") != self._ranges_frame:
             # his pick, "Back to Auto (Recommended)": a range in other axes means nothing in these
             self._ranges_frame, self._data_ranges = self._value("coordinates"), None
+            self._invalid_grid_bounds.clear()
             for low, high, auto in _GRID_RANGE_KEYS:  # the other axes' bounds go too: Auto off fills from Preview
                 self._fields[auto] = replace(self._fields[auto], value=True)
                 for bound in (low, high):
@@ -2039,14 +2051,15 @@ class RSMPage(QtWidgets.QWidget):
             ub = self._ub_override(project)  # a UB given for an HKL map; None in Q (the form takes none there)
         except ValueError as error:
             raise ValueError(f"UB matrix: {error}") from None
+        bins = self._grid_bins()
         return dict(
             project_root=str(self._value("project_root")).strip(), geometry_asset=geometry,
             conditioning=RSMImageConditioning(float(self._value("offset")), None, optional("static_hot")),
-            normalization=policy, bins=self._grid_bins(), chunk_size=int(self._value("adv_chunk")),
+            normalization=policy, bins=bins, chunk_size=int(self._value("adv_chunk")),
             max_frame_bytes=int(self._value("adv_max_frame_mib")) * _MIB, max_chunk_bytes=self._max_chunk_bytes(),
             overwrite=AnalysisArtifactOverwrite.REPLACE,
             coordinate_frame=_FRAMES[self._value("coordinates")], corrections=corrections, ub=ub,
-            grid_range=self._grid_range(),
+            grid_range=self._grid_range(bins),
         )
 
     # ── readiness ──
@@ -2157,14 +2170,16 @@ class RSMPage(QtWidgets.QWidget):
                 if text and not self._inside(root, text, what).is_file():
                     need("processing", f"the {what} ({Path(text).name} not found)")
         try:
-            grid = "×".join(str(size) for size in self._grid_bins())
+            bins = self._grid_bins()
         except ValueError as error:
             need("processing", str(error))
             grid = "invalid"
-        try:
-            self._grid_range()
-        except ValueError as error:  # it names the axis
-            need("processing", str(error))
+        else:
+            grid = "×".join(str(size) for size in bins)
+            try:
+                self._grid_range(bins)
+            except ValueError as error:
+                need("processing", str(error))
         ready_detail = {"project": "Project folder and Output are ready.",
                         "experiment": "The Calibration (and any Mask File) is ready.",
                         "source": "The source, its Selection and the frames are ready; Preview finds the scans.",

@@ -81,24 +81,15 @@ def _check_grid_ranges(page, fields):
     symbols = _FRAMES[fields.get("coordinates", page._value("coordinates"))].axis_symbols
     for (low, high, _auto), symbol in zip(_GRID_RANGE_KEYS, symbols, strict=True):
         for key, part in ((low, "Low"), (high, "High")):
-            value = fields.get(key)
-            if value is None or (isinstance(value, str) and not value.strip()):
-                continue
             try:
-                float(value)
-            except (TypeError, ValueError):
-                raise ValueError(f"Grid range {symbol} {part}: {value!r} is not a number") from None
+                page._grid_range_value(key, fields.get(key))
+            except ValueError as error:
+                raise ValueError(f"Grid range {symbol} {part}: {error}") from None
 
 
 def _apply_settings_fields(page, document):
     preview_enabled = page._live_preview.settings_enabled(document)
     formats, conflict = document_data_format(document)  # first: an older document's Source kind, migrated (or refused)
-    if "point_images" in document:
-        page.point_images.restore(document["point_images"])
-    if "gi_corrections" in document:  # absent from settings older than GI-CORRECTIONS-1222: unchanged
-        from xrd_tools.corrections.grazing import GICorrections
-        saved = document["gi_corrections"]
-        page._apply_gi_corrections(GICorrections.from_dict(saved) if saved else None)
     fields = saved_fields(page, document, _NOT_FIELDS)
     fields.update(formats)
     output = fields.get("output_path")
@@ -117,6 +108,12 @@ def _apply_settings_fields(page, document):
             fields.setdefault(key, str(value))
     check_fields(page, fields, _OPEN_CHOICES)
     _check_grid_ranges(page, fields)
+    if "point_images" in document:
+        page.point_images.restore(document["point_images"])
+    if "gi_corrections" in document:  # absent from settings older than GI-CORRECTIONS-1222: unchanged
+        from xrd_tools.corrections.grazing import GICorrections
+        saved = document["gi_corrections"]
+        page._apply_gi_corrections(GICorrections.from_dict(saved) if saved else None)
     first = ("data_format", "nexus_entry", "input_mode")  # before sources: format and optional entry
     for key in first:
         if key in fields:
