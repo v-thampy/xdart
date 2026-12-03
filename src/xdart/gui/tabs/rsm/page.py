@@ -2966,7 +2966,8 @@ class RSMPage(QtWidgets.QWidget):
         except Exception as error:
             _LOG.exception("RSM page update failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
-        if not self._owner.busy and self._reading is None and self._resolving is None and self._metadata_reading is None:
+        if (not self._owner.busy and self._reading is None and self._resolving is None
+                and self._metadata_reading is None and self._next_overlay_read() is None):
             self._timer.stop()
         self._sync_actions()
 
@@ -3349,25 +3350,33 @@ class RSMPage(QtWidgets.QWidget):
             kept.append(path)
         return kept
 
-    def _read_next_overlay(self, shown=None):
-        """Read the next selected result not in memory, for an Overlay: in the Results list's order, one at a time
-        on the shared reader, only while the page is otherwise idle (``active``: never during a Run, a queue
-        between its RSMs, Live or a finalization), never past the Overlay's allowance, and never again one skipped
-        (its read did not return it, or it did not fit once read) until the selection changes."""
-        if (self._plot_mode != "Overlay" or self._reading is not None or self._closing
-                or self._live_volume is not None or self.active()):
-            return
-        used, missing = 0, None
+    def _next_overlay_read(self, shown=None):
+        """The selected result an Overlay reads next, or None: the first not in memory in the Results list's order,
+        within the Overlay's allowance, and not skipped (its read did not return it, or it did not fit once read)
+        until the selection changes."""
+        if self._plot_mode != "Overlay" or self._closing or self._live_volume is not None:
+            return None
+        used = 0
         for path in self._overlay_paths(shown):
             if path in self._overlay_skipped:
                 continue
             if self._results.get(path) is None:
-                missing = path if used < _OVERLAY_BYTES else None
-                break
+                return path if used < _OVERLAY_BYTES else None
             used += self._result_bytes(path)
             if used > _OVERLAY_BYTES:
-                break
+                return None
+        return None
+
+    def _read_next_overlay(self, shown=None):
+        """Read the next result an Overlay is waiting for (``_next_overlay_read``), one at a time on the shared
+        reader and only while the page is otherwise idle (``active``: never during a Run, a queue between its RSMs,
+        Live, a finalization or a tool's computation). While the page is busy the page's timer keeps polling, so
+        the read starts once it is idle, with no gesture."""
+        missing = None if self._reading is not None else self._next_overlay_read(shown)
         if missing is None:
+            return
+        if self.active():
+            self._timer.start()  # _poll calls this again each tick until the page is idle
             return
         identity = self._reader.begin(str(missing))
         if identity is None:

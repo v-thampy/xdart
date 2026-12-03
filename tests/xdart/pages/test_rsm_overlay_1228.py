@@ -31,14 +31,17 @@ def _projections(values, bounds=None):
     return [np.asarray(product.values, dtype=float) for product in snapshot.products[3:]]
 
 
-def _overlay_page(qapp, tmp_path, monkeypatch, shown, failing=None):
+def _overlay_page(qapp, tmp_path, monkeypatch, shown, failing=None, gates=None):
     """A page that has opened ``shown``'s results in order (the five most recent stay in memory); reading a name in
-    ``failing`` (a set the row may fill later) fails."""
+    ``failing`` (a set the row may fill later) fails, and one in ``gates`` (name to threading.Event) waits for it."""
     reads = []
     failing = set() if failing is None else failing
+    gates = {} if gates is None else gates
 
     def read(path, _cancel, _progress):
         reads.append(Path(path).name)
+        if Path(path).name in gates:
+            assert gates[Path(path).name].wait(20)
         if Path(path).name in failing:
             raise OSError(f"{Path(path).name} is unreadable")
         return Path(path).name.split("_")[0]
@@ -53,6 +56,18 @@ def _overlay_page(qapp, tmp_path, monkeypatch, shown, failing=None):
         _wait(page, qapp, lambda: not page.active())
         paths.append(path)
     return page, paths, reads
+
+
+def _wait_events(page, qapp, done, seconds=20.0):
+    """Wait on the event loop alone: ``_wait`` calls ``page._poll`` itself, which would hide a stopped timer."""
+    import time
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if done():
+            return
+        time.sleep(0.005)
+    raise AssertionError(page.run_bar.readinessLabel.full_text())
 
 
 def _visit(page, qapp, path):
@@ -386,7 +401,7 @@ _SEVEN = ("one", "two", "three", "four", "five", "six", "seven")
 
 def test_no_overlay_read_starts_between_a_queues_rsms(qapp, tmp_path, monkeypatch):
     """Between a queue's RSMs the owner is idle but the page is not (``active``): an Overlay reads nothing then,
-    and reads once the queue is over and the user visits a result."""
+    and reads once the page is idle again, with no gesture (the page keeps polling while a read waits)."""
     from types import SimpleNamespace
     values = {name: _grid_values(float(index + 1)) for index, name in enumerate(_SEVEN)}
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
@@ -401,9 +416,8 @@ def test_no_overlay_read_starts_between_a_queues_rsms(qapp, tmp_path, monkeypatc
             qapp.processEvents()
         assert reads[before:] == [] and page._reading is None
         assert "(waiting to be read)" in page.view.keyed_projection.status
-        page._job_form = None  # the queue is over
-        _visit(page, qapp, paths[6])
-        _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6)
+        page._job_form = None  # the queue is over; nothing is clicked, nothing but the page's own timer polls
+        _wait_events(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6)
         assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]
     finally:
         page._job_form = None
@@ -450,4 +464,38 @@ def test_a_finished_open_in_overlay_makes_the_new_result_the_only_selection(qapp
         _assert_overlay(page, values, "four", [])
         assert page.plot_mode == "Overlay"
     finally:
+        _close(page, qapp)
+
+
+def test_an_overlay_read_the_selection_moves_past_still_joins(qapp, tmp_path, monkeypatch):
+    """A read is never cancelled when the selection moves on: visiting a result not in memory while an Overlay's
+    read is in flight shows that result once read, and the first one joins it (not marked "not read")."""
+    import threading
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(_SEVEN)}
+    gates = {}
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values, gates=gates)
+    try:
+        _visit(page, qapp, paths[6])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        before = len(reads)
+        gates["one_rsm.nexus"] = threading.Event()
+        page.view.plot_mode.setCurrentText("Overlay")
+        _wait(page, qapp, lambda: reads[before:] == ["one_rsm.nexus"])  # in flight, held
+        scans = page.browser.scans
+        item = next(scans.item(row) for row in range(scans.count())
+                    if scans.item(row).data(QtCore.Qt.ItemDataRole.UserRole) == paths[1])
+        QtTest.QTest.mouseClick(scans.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                                QtCore.Qt.KeyboardModifier.NoModifier, scans.visualItemRect(item).center())
+        for _ in range(10):
+            qapp.processEvents()
+        assert page.browser.current_result() == paths[1]
+        gates["one_rsm.nexus"].set()
+        _wait(page, qapp, lambda: not page.active() and page.shown is not None and page.shown[0] is values["two"])
+        _assert_overlay(page, values, "two", ["one", "three", "four", "five", "six", "seven"])
+        assert page._overlay_skipped == {}  # keyed by path: nothing skipped
+        assert "(not read)" not in page.view.keyed_projection.status
+    finally:
+        for gate in gates.values():
+            gate.set()
         _close(page, qapp)
