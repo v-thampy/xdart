@@ -1,5 +1,43 @@
 # Release notes
 
+## 1.2.28 (2026-12-03)
+
+### Changes
+
+- **RSM Overlay:** the RSM page's plots now have Single and Overlay, as in
+  Int. In Overlay, each 1-D panel overlays the curves of every result
+  selected in the browser, and the three 2-D slices show the result chosen
+  last. Single works as before. Stitch is unchanged.
+- **H, K, L grid range:** under Grid in the Processing panel, each axis
+  (H, K and L, or the Q axes) has Auto or a Low and High you set, like
+  Int's q and χ ranges. Auto grids over the data, as before, and the last
+  Preview's data range shows as each row's grey hint. Changing the
+  Coordinates sets every axis back to Auto.
+- **Append reaches new scans sooner:** an RSM Append Run over a SPEC file
+  whose scans are partly gridded now skips the gridded ones quickly when
+  the images are one `.raw` file per point. Each RSM whose output exists is
+  checked against its saved record from one listing of the image folder
+  (image names, sizes and times, and the settings), with no image read.
+  Anything that differs takes the full check as before: a changed image,
+  setting, calibration, mask, dark or flat, and TIFF or HDF5 images. On
+  local copies, 100 scans with 90 gridded, 20 frames each, reached the
+  first new scan after 1.12 s (8.05 s in 1.2.27). Each RSM's own check
+  also lists its image folder once instead of several times.
+- **The SPEC file picker is quicker in a big image folder:** the picker
+  that RSM, Stitch and the calibration window use no longer reads each
+  file in the folder to choose its icon, and it opens beside the SPEC file
+  its field already holds. Folders where every `.raw` has a `.pdi` beside
+  it were the slow case.
+
+### Notes
+
+- **Beamline check pending:** the Append and SPEC picker timings above are
+  from local copies and hosted test machines, not from the beamline
+  Windows machine and its network drive.
+- **Notebook export after an Append Run:** if an Append Run stopped, or
+  found an RSM again and refused it, before every RSM it found from image
+  names was checked, notebook export asks you to Preview the Source first.
+
 ## 1.2.27 (2026-12-02)
 
 ### Fixes
