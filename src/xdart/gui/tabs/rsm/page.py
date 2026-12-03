@@ -3396,9 +3396,14 @@ class RSMPage(QtWidgets.QWidget):
                                                          None if selection is None else selection.setup)
                         # the shared files as this preflight left them (a few stats, once per full preflight): each
                         # later fast turn stats them again, and any change takes that RSM's full path
-                        self._append_shared = (shared, rsm_append_file_revisions(shared))
+                        revisions = rsm_append_file_revisions(shared)
+                        if None in revisions:  # a shared file that cannot be stat'ed: no fast turn (fails closed)
+                            raise ValueError("a shared file cannot be read: " + ", ".join(
+                                path for path, revision in zip(shared, revisions) if revision is None))
+                        self._append_shared = (shared, revisions)
                         self._append_reference = rsm_append_settings(provenance)
-                    except (ValueError, TypeError, AttributeError):
+                    except (ValueError, TypeError, AttributeError) as error:
+                        _LOG.debug("[RSM-APPEND] no reference from this preflight: %s", error)
                         self._append_reference, self._append_shared = None, ((), ())
                 self._job_warnings.update(dict.fromkeys(summary.detector_image_warnings))
                 self._job_lines.extend([f"RSM {self._job_position()} · {Path(current.output_path).name}",

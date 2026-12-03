@@ -180,12 +180,17 @@ def rsm_append_shared_files(form, provenance, setup=None) -> tuple[str, ...]:
 
 
 def rsm_append_file_revisions(paths) -> tuple:
-    """Each path's (size, modification time) now, None for one that cannot be read: a fast turn compares them with the
-    ones its queue's reference saw."""
+    """Each path's (size, modification time) now: "absent" for one that is not there (a calibration setup binds the
+    companions it looked for and did not find, so their absence is part of its identity), None for one that cannot be
+    read (the page then makes no reference: no fast turn). A fast turn compares them with the ones its queue's
+    reference saw."""
     revisions = []
     for path in paths:
         try:
             state = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            revisions.append("absent")
+            continue
         except OSError:
             revisions.append(None)
             continue

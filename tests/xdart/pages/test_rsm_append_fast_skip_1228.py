@@ -452,6 +452,45 @@ def test_b_a_shared_calibration_changed_mid_queue_stops_the_queue(qapp, tmp_path
         _close(page, qapp)
 
 
+def test_b_a_mask_rewritten_mid_queue_is_seen(qapp, tmp_path, caplog):
+    """The Mask File is one of the queue's shared files: rewritten after the reference was made, the next fast turn
+    sees it and that RSM takes its full path; no RSM is decided from the listing against the old mask."""
+    from xdart.gui.pages.operation_owner import SingleWorkerOwner
+    from xdart.gui.tabs.rsm import page as rsm_page
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 5)})
+    mask = tmp_path / "mask.npy"
+    np.save(mask, np.zeros((195, 487), dtype=bool))
+    checks, shared = [], []
+
+    def worker(arguments, cancel, progress):
+        if type(arguments) is not rsm_page._AppendCheck:
+            return rsm_page._resolve_rsm_groups(arguments, cancel, progress)
+        if not checks:
+            shared.append(arguments.shared_paths)
+            masked = np.zeros((195, 487), dtype=bool)
+            masked[0, 0] = True
+            np.save(mask, masked)
+        found = rsm_page._resolve_rsm_groups(arguments, cancel, progress)
+        checks.append(found[0])
+        return found
+    page = _page(qapp, resolver=SingleWorkerOwner(worker))
+    try:
+        _with_source(page, tmp_path, scans="1,2,3,4")
+        page.set_field("mask_path", str(mask))
+        assert _run(page, qapp).startswith("Saved 4 of 4 RSMs")
+        label = page.run_bar.readinessLabel
+        import logging
+        caplog.set_level(logging.DEBUG, logger="xdart.gui.tabs.rsm.page")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active() and page._job_total == 0 and page._resolving is None
+              and not page._owner.busy, seconds=120)
+        assert shared, (label.full_text(), [r.getMessage() for r in caplog.records if "RSM-APPEND" in r.getMessage()])
+        assert os.fspath(mask) in shared[0]
+        assert checks[0] == "shared file" and None not in checks, (checks, label.full_text())
+    finally:
+        _close(page, qapp)
+
+
 def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
     """The check itself (``rsm_append_listed_current``) on real records: current when nothing changed, and the first
     reason otherwise."""
