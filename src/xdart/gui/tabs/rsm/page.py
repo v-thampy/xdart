@@ -3007,7 +3007,7 @@ class RSMPage(QtWidgets.QWidget):
         if (_key != self._group_key() or len(flags) != len(forms) or len(names) != len(forms)
                 or len(planned) != len(forms)):
             return None
-        self._append_found = (outputs, sum(flags), len(forms))
+        self._append_found = (outputs, sum(flags))
         if not any(flags):
             return jobs
         listed = {id(form): (found, group) for form, flag, found, group in zip(forms, flags, names, planned)
@@ -3201,7 +3201,7 @@ class RSMPage(QtWidgets.QWidget):
         action, lines, warned = self._job_action, self._job_lines, len(self._job_warnings)
         failures, refusals = tuple(self._job_failures), tuple(self._job_refusals)
         if self._append_found is not None:  # RSM-APPEND-FAST-SKIP-1228: one beamline Run shows why the fast path missed
-            outputs, named, total = self._append_found
+            outputs, named = self._append_found
             reasons = ", ".join(f"{reason} {count}" for reason, count in sorted(self._append_reasons.items()))
             _LOG.info("[RSM-APPEND] %d checked from the listing, %d checked in full (%s) · "
                       "%d of %d RSMs had an output, %d found from their image names",

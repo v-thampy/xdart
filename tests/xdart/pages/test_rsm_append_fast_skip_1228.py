@@ -582,6 +582,26 @@ def test_b_a_listed_scan_refused_on_refind_cannot_be_exported(qapp, tmp_path):
         _close(page, qapp)
 
 
+def test_b_queue_total_includes_a_refused_source_group(qapp, tmp_path, caplog):
+    import logging
+
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 3)})
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        assert _run(page, qapp).startswith("Saved 2 of 2 RSMs")
+        page.set_field("scan", "1,2,3")  # two current outputs and a missing typed scan
+        caplog.set_level(logging.INFO, logger="xdart.gui.tabs.rsm.page")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        status = page.run_bar.readinessLabel.full_text()
+        assert status.startswith("Saved 0 of 3 RSMs · 2 already gridded with these settings, skipped · Refused:")
+        assert any("2 of 3 RSMs had an output, 2 found from their image names" in record.getMessage()
+                   for record in caplog.records)
+    finally:
+        _close(page, qapp)
+
+
 def test_b_uses_discovery_spelling_after_the_member_path_is_case_normalized(qapp, tmp_path, monkeypatch):
     from xdart.gui.tabs.rsm import page as rsm_page
     from xrd_tools.analysis import rsm_values
