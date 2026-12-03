@@ -1969,9 +1969,14 @@ def prepare_rsm_tool_v2(
     cancel_token: threading.Event | None = None,
     live_handoff=None,
 ) -> RSMToolPreflightV2:
-    """The preparation as one SPEC capture scope (each SPEC file read once; NEXT-1219-SPEC-OCCURRENCE)."""
+    """The preparation as one SPEC capture scope (each SPEC file read once; NEXT-1219-SPEC-OCCURRENCE) and one image
+    listing scope (RSM-APPEND-FAST-SKIP-1228: each image folder listed, and each frame's header read, once; before,
+    each of the four metadata-table snapshots and the requalify did both, five times a scan on a slow share). Each
+    snapshot still takes every file's revision afresh, so a changed image is refused; one that arrives meanwhile is
+    found by the next preparation."""
+    from xrd_tools.io.image import shared_image_listings
     from xrd_tools.io.spec import spec_capture_scope
-    with spec_capture_scope():
+    with spec_capture_scope(), shared_image_listings():
         return _prepare_rsm_tool_v2(form, cancel_token=cancel_token, live_handoff=live_handoff)
 
 

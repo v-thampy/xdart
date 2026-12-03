@@ -262,11 +262,18 @@ def no_ub_warning(members) -> str:
 
 def _resolve_rsm_groups(arguments, cancel, _progress):
     """The member groups of a source selection (``rsm_member_groups``: Stitch's own discovery, the Selection
-    syntax and Directory mode), off the GUI thread: it reads SPEC files and lists images."""
-    from xdart.gui.tools.rsm_values import rsm_member_groups
-    from xrd_tools.analysis.stitch_sources import SourceSearchCancelled
+    syntax and Directory mode), off the GUI thread: it reads SPEC files and lists images. The search and its UB
+    lookups share one SPEC capture (RSM-APPEND-FAST-SKIP-1228: each SPEC file read once, not once per scan's UB)."""
+    from xrd_tools.io.spec import spec_capture_scope
     if cancel.is_set():
         raise OperationCancelled("the scan search was stopped")
+    with spec_capture_scope():
+        return _resolve_rsm_groups_once(arguments, cancel, _progress)
+
+
+def _resolve_rsm_groups_once(arguments, cancel, _progress):
+    from xdart.gui.tools.rsm_values import rsm_member_groups
+    from xrd_tools.analysis.stitch_sources import SourceSearchCancelled
     if len(arguments) == 5:  # one planned group: Live's handoff, or a finite Run's RSM at its turn
         selection, options, queue, values, handoff = arguments
         live = isinstance(handoff, LiveScanHandoff)
@@ -1594,10 +1601,13 @@ class RSMPage(QtWidgets.QWidget):
         if self._live_watcher.busy:
             return (), ()
         from xdart.gui.tools.rsm_values import rsm_member_groups
+        from xrd_tools.io.spec import spec_capture_scope
         key = self._group_key()
         selection, options, _queue = self._resolution_request(outputs=False)
-        groups, skipped, places, refused = rsm_member_groups(selection, **options, collect_refusals=True)
-        self._found(key, groups, skipped, _source_ubs(groups), places, refused)
+        with spec_capture_scope():  # the search and its UB lookups read each SPEC file once, as on the worker
+            groups, skipped, places, refused = rsm_member_groups(selection, **options, collect_refusals=True)
+            ubs = _source_ubs(groups)
+        self._found(key, groups, skipped, ubs, places, refused)
         return groups, skipped
 
     def _found(self, key, groups, skipped, ubs=(), places=(), refused=()):
