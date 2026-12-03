@@ -270,12 +270,19 @@ def _resolve_rsm_groups(arguments, cancel, _progress):
     if cancel.is_set():
         raise OperationCancelled("the scan search was stopped")
     if type(arguments) is _AppendCheck:  # a listed RSM at its turn: its record against the Run's listing
-        from xrd_tools.analysis.rsm_append import rsm_append_file_revisions, rsm_append_listed_current
+        from xrd_tools.analysis.rsm_append import (
+            rsm_append_file_revisions, rsm_append_listed_current, rsm_append_reference_current,
+        )
         if rsm_append_file_revisions(arguments.shared_paths) != arguments.shared_revisions:
             return ("shared file",)  # a calibration, mask, dark or flat file changed since the reference was made
-        return (rsm_append_listed_current(arguments.form, selection=arguments.selection,
-                                          reference=arguments.reference, folders=arguments.folders,
-                                          names=arguments.names),)
+        reason = rsm_append_listed_current(arguments.form, selection=arguments.selection,
+                                           reference=arguments.reference, folders=arguments.folders,
+                                           names=arguments.names)
+        if reason is None and arguments.reference_request is not None and (
+                not rsm_append_reference_current(arguments.reference_request)
+                or rsm_append_file_revisions(arguments.shared_paths) != arguments.shared_revisions):
+            return ("shared file",)  # the snapshot must still name the generation the preflight actually read
+        return (reason,)
     with spec_capture_scope():
         return _resolve_rsm_groups_once(arguments, cancel, _progress)
 
@@ -343,12 +350,12 @@ def _resolve_rsm_groups_once(arguments, cancel, _progress):
                                           progress=lambda done, total: _progress(_SEARCHING, done, total))
             groups, skipped, places, refused = found[:4]
             folders, names = {}, []
-            for group, flag in zip(groups, found[4] if listed is not None else ()):
-                for member in group if flag else ():
-                    folder = os.fspath(Path(member.image_dir))
-                    folders[folder] = shared_folder_entries(folder)
-                # each listed member's image names, as the search found them (its scope's own lists, read again)
-                names.append(rsm_append_found_names(group, selection) if flag else None)
+            if listed is not None:
+                for group, flag, planned in zip(groups, found[4], found[5], strict=True):
+                    for member in group if flag else ():
+                        folder = os.fspath(Path(member.image_dir))
+                        folders[folder] = shared_folder_entries(folder)
+                    names.append(rsm_append_found_names(group, selection, planned=planned) if flag else None)
         ubs = _source_ubs(groups, cancel)
     except PointImagesRequired as error:
         if cancel.is_set():
@@ -399,10 +406,11 @@ class _ListedRSM:
 class _AppendCheck:
     """A listed RSM's check, for the shared worker (``rsm_append_listed_current``)."""
 
-    def __init__(self, form, selection, reference, folders, names, shared):
+    def __init__(self, form, selection, reference, folders, names, shared, reference_request):
         self.form, self.selection, self.reference, self.folders = form, selection, reference, folders
         self.names = names
         self.shared_paths, self.shared_revisions = shared
+        self.reference_request = reference_request
 
 
 class _ListedTurn(_QueueTurn):
@@ -432,6 +440,10 @@ def _output_key(path):
     """The form's absolute, normcased output path, used for both queue lookup and inspection."""
     from xrd_tools.analysis.rsm_values import _absolute_path
     return _absolute_path(path, "output path")
+
+
+def _member_fingerprints(members):
+    return tuple(member.fingerprint for member in members)
 
 
 #: Preflight and run refusals of what every queued RSM shares (the Project, the calibration or geometry asset, the
@@ -590,6 +602,8 @@ class RSMPage(QtWidgets.QWidget):
         self._job_folders, self._job_selection, self._append_reference, self._append_counts = None, None, None, [0, 0]
         self._append_reasons, self._append_found = Counter(), None
         self._append_shared = ((), ())  # the reference's shared files, and their revisions when it was made
+        self._append_request = None  # bind the pathname snapshot to the actual preflight on its first use
+        self._unverified_listed_groups = set()
         self._form_revision = 0
         self._grouping_question = None
         self._active_revision = None
@@ -1705,12 +1719,14 @@ class RSMPage(QtWidgets.QWidget):
         self._found(key, groups, skipped, ubs, places, refused)
         return groups, skipped
 
-    def _found(self, key, groups, skipped, ubs=(), places=(), refused=()):
+    def _found(self, key, groups, skipped, ubs=(), places=(), refused=(), *, listed=()):
         """Member groups found for ``key``: kept for ``build_form`` with the members' own UBs (the Source header's
         warning, and the RSMs a queue skips for want of one), each good group's place among the outputs, and the
         groups the search refused as (place, planned group, reason); the suggested output follows them."""
         key = self._follow_member_shape(key, groups)
         self._groups = (key, tuple(groups), tuple(skipped), tuple(ubs), tuple(places), tuple(refused))
+        self._unverified_listed_groups = {_member_fingerprints(group) for group, from_names in zip(groups, listed)
+                                          if from_names}
         self._render_ub()
         if self._apply_suggestion():
             self._edited()
@@ -2930,7 +2946,7 @@ class RSMPage(QtWidgets.QWidget):
             if key != self._group_key():
                 self._notice("The scans were found, but the Source changed: Preview again")
                 return
-            self._found(key, groups, skipped, ubs, places, refused)
+            self._found(key, groups, skipped, ubs, places, refused, listed=listing[0][0] if listing else ())
             # under the key the groups are kept by (Rows/Columns may have followed the members' shape)
             self._append_listing = (self._groups[0], *listing[0]) if listing else None
             self._continue(action)
@@ -2966,6 +2982,9 @@ class RSMPage(QtWidgets.QWidget):
                 return
             self._clear_jobs()
             jobs = self._listed_jobs(jobs, forms, listing if action == "run" else None)
+            if jobs is None:
+                self._notice("The Append listing no longer matches the Source. Run again.")
+                return
             self._jobs, self._job_action, self._job_total = jobs, action, len(jobs)
             lacking = self._ub_missing_by_rsm()
             self._job_ub_refusals = {id(form): no_ub_warning(members)
@@ -2982,11 +3001,12 @@ class RSMPage(QtWidgets.QWidget):
         """RSM-APPEND-FAST-SKIP-1228: the queue with each RSM the Append search found from its image names (its output
         exists) as a ``_ListedRSM``, and the Run's listing and selection kept for their checks; unchanged without
         such a search."""
-        if listing is None or listing[0] != self._group_key():
+        if listing is None:
             return jobs
         _key, flags, folders, names, outputs, planned = listing
-        if len(flags) != len(forms) or len(names) != len(forms) or len(planned) != len(forms):
-            return jobs
+        if (_key != self._group_key() or len(flags) != len(forms) or len(names) != len(forms)
+                or len(planned) != len(forms)):
+            return None
         self._append_found = (outputs, sum(flags), len(forms))
         if not any(flags):
             return jobs
@@ -2995,7 +3015,7 @@ class RSMPage(QtWidgets.QWidget):
         try:
             self._job_selection = self._resolution_request(outputs=False)[0]
         except (TypeError, ValueError):
-            return jobs
+            return None
         self._job_folders = folders
         return [_ListedRSM(job, *listed[id(job)]) if id(job) in listed else job for job in jobs]
 
@@ -3007,7 +3027,8 @@ class RSMPage(QtWidgets.QWidget):
             self._append_reasons["no reference yet"] += 1
             return self._listed_full(job)
         identity = self._resolver.begin(_AppendCheck(job.form, self._job_selection, self._append_reference,
-                                                     self._job_folders, job.names, self._append_shared))
+                                                     self._job_folders, job.names, self._append_shared,
+                                                     self._append_request))
         if identity is None:
             self._notice("RSM is busy · try again once it is done")
             return False
@@ -3029,6 +3050,8 @@ class RSMPage(QtWidgets.QWidget):
                   and type(terminal.payload) is tuple and len(terminal.payload) == 1
                   else terminal.failure_message or "check failed")
         if reason is None:
+            self._append_request = None  # the first successful turn qualified the shared preflight receipts
+            self._unverified_listed_groups.discard(_member_fingerprints(job.form.members))
             self._append_counts[0] += 1
             self._job_skipped += 1
             self._job_turn = None
@@ -3119,6 +3142,7 @@ class RSMPage(QtWidgets.QWidget):
                 # bound to the selected calibration's assets as the forms found up front are (1.2.25); a calibration
                 # changed meanwhile already refused the turn through the form revision above
                 self._job_turn, self._job_form = None, self._with_calibration_expectations(form)
+                self._unverified_listed_groups.discard(_member_fingerprints(form.members))
                 self._begin_preflight(run=self._job_action == "run", form=self._job_form)
                 if not self._owner.busy:
                     self._clear_jobs()
@@ -3229,6 +3253,7 @@ class RSMPage(QtWidgets.QWidget):
         self._job_folders, self._job_selection, self._append_reference, self._append_counts = None, None, None, [0, 0]
         self._append_reasons, self._append_found = Counter(), None
         self._append_shared = ((), ())
+        self._append_request = None
 
     def _begin_preflight(self, *, run, form=None):
         if self._owner.busy:  # a running result keeps its form
@@ -3391,20 +3416,19 @@ class RSMPage(QtWidgets.QWidget):
                         rsm_append_file_revisions, rsm_append_settings, rsm_append_shared_files)
                     try:
                         provenance = preflight.request.provenance
-                        selection = self._calibration_selection
-                        shared = rsm_append_shared_files(preflight.form, provenance,
-                                                         None if selection is None else selection.setup)
-                        # the shared files as this preflight left them (a few stats, once per full preflight): each
-                        # later fast turn stats them again, and any change takes that RSM's full path
+                        shared = rsm_append_shared_files(preflight)
+                        # The first fast turn verifies this snapshot against the exact receipts on the worker.
                         revisions = rsm_append_file_revisions(shared)
                         if None in revisions:  # a shared file that cannot be stat'ed: no fast turn (fails closed)
                             raise ValueError("a shared file cannot be read: " + ", ".join(
                                 path for path, revision in zip(shared, revisions) if revision is None))
                         self._append_shared = (shared, revisions)
                         self._append_reference = rsm_append_settings(provenance)
+                        self._append_request = preflight.request
                     except (ValueError, TypeError, AttributeError) as error:
                         _LOG.debug("[RSM-APPEND] no reference from this preflight: %s", error)
                         self._append_reference, self._append_shared = None, ((), ())
+                        self._append_request = None
                 self._job_warnings.update(dict.fromkeys(summary.detector_image_warnings))
                 self._job_lines.extend([f"RSM {self._job_position()} · {Path(current.output_path).name}",
                                         *lines, ""])
@@ -4062,6 +4086,8 @@ class RSMPage(QtWidgets.QWidget):
         if refused := self._refused_groups():
             place, _group, reason = refused[0]
             raise ValueError(f"RSM {place + 1} cannot be exported: {reason}. Preview again after fixing the Source.")
+        if (self._groups is not None and self._groups[0] == self._group_key() and self._unverified_listed_groups):
+            raise ValueError("Preview the Source before exporting: Append did not verify every listed RSM.")
         forms = self.build_forms()
         first = bind_rsm_form_assets(self._with_calibration_expectations(forms[0]))
         bound = (first, *(replace(form, expected_calibration_assets=first.expected_calibration_assets,
