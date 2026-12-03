@@ -2414,18 +2414,21 @@ def rsm_axis_resolves(bounds: tuple[float, float], count: int) -> bool:
 
 def _rsm_union_bounds(member_bounds) -> tuple[tuple[float, float], ...]:
     try:
-        return tuple(
+        union = tuple(
             (
                 float(min(item[axis][0] for item in member_bounds)),
                 float(max(item[axis][1] for item in member_bounds)),
             )
             for axis in range(3)
         )
+        if not all(math.isfinite(low) and math.isfinite(high) and low < high for low, high in union):
+            raise ValueError("the union must be finite and increasing on every axis")
     except (IndexError, TypeError, ValueError) as error:
         raise RSMOperationRefused(
             "RSM_MEMBER_Q_BOUNDS_INVALID",
             "member q bounds cannot form one exact union",
         ) from error
+    return union
 
 
 def _rsm_grid_bounds(union, grid_range):
@@ -2468,7 +2471,7 @@ def make_rsm_common_grid(
     grid_range = normalize_rsm_grid_range(grid_range)
     union = _rsm_union_bounds(member_bounds)
     for symbol, data, given in zip(coordinate_frame.axis_symbols, union, grid_range or (None,) * 3, strict=True):
-        if given is not None and (given[1] <= data[0] or given[0] >= data[1]):
+        if given is not None and (given[1] < data[0] or given[0] > data[1]):
             raise RSMOperationRefused(
                 "RSM_GRID_RANGE_OUTSIDE_DATA",
                 f"the {symbol} grid range {given[0]:.6g}..{given[1]:.6g} misses the data's {symbol} range "

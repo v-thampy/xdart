@@ -18,7 +18,7 @@ import pytest
 
 from xrd_tools.analysis.module_transaction import ModuleDisposition
 from xrd_tools.analysis.rsm_geometry_asset import install_canonical_rsm_geometry_asset
-from xrd_tools.analysis.rsm_operation import run_rsm_operation_v2
+from xrd_tools.analysis.rsm_operation import RSMOperationRefused, make_rsm_common_grid, run_rsm_operation_v2
 from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2, rsm_preflight_summary_lines
 from tests.core.test_rsm_nexus_members import _form, _write_rsm_nexus
 
@@ -152,6 +152,27 @@ def test_a_partly_overlapping_range_crops_to_the_range_given(project):
     span = h1 - h0
     manual = prepare_rsm_tool_v2(_named(project, "partial", grid_range=((h0 - span, h0 + 0.5 * span), None, None)))
     assert manual.request.plan.common_grid.bounds[0] == (h0 - span, h0 + 0.5 * span)
+
+
+@pytest.mark.parametrize("side", ("low", "high"))
+def test_a_manual_range_can_keep_only_the_datas_endpoint_pixels(project, side):
+    (h0, h1), _k, _l = _auto_bounds(project)
+    span = h1 - h0
+    bounds, edge = ((h0 - span, h0), -1) if side == "low" else ((h1, h1 + span), 0)
+    form = _named(project, f"endpoint-{side}", grid_range=(bounds, None, None))
+    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    np.testing.assert_array_equal(dict(result.payload.axes)["h"], np.linspace(*bounds, 20).astype(np.float32))
+    finite = np.isfinite(result.payload.intensity)
+    assert finite[edge].any()
+    assert np.count_nonzero(finite) == np.count_nonzero(finite[edge])
+
+
+def test_a_manual_axis_cannot_hide_an_invalid_data_union():
+    invalid = (((float("nan"), 2.0), (0.0, 1.0), (0.0, 1.0)),)
+    with pytest.raises(RSMOperationRefused, match="member q bounds") as refused:
+        make_rsm_common_grid(invalid, (8, 8, 8), grid_range=((0.0, 1.0), None, None))
+    assert refused.value.code == "RSM_MEMBER_Q_BOUNDS_INVALID"
 
 
 def test_a_box_every_axis_overlaps_but_no_pixel_reaches_is_refused_at_the_run(project):

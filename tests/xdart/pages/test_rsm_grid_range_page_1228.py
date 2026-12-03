@@ -102,6 +102,47 @@ def test_the_readiness_line_names_the_axis_of_a_refused_range(qapp, tmp_path):
         _close(page, qapp)
 
 
+@pytest.mark.parametrize("invalid", ("wide", "inf"))
+def test_a_rejected_edit_cannot_run_with_the_previous_manual_range(qapp, tmp_path, invalid):
+    page = _page(qapp)
+    page.show()
+    try:
+        _synthetic_source(tmp_path)
+        _with_source(page, tmp_path, scans="1")
+        _manual(page, 0, 0.25, 0.75)
+        assert page.run_bar.startButton.isEnabled()
+        _manual(page, 0, high=invalid)
+        assert not page.run_bar.startButton.isEnabled()
+        assert "Grid range H High: enter a finite number" in page.run_bar.readinessLabel.full_text()
+        with pytest.raises(ValueError, match="Grid range H High"):
+            page.build_form()
+        page.begin_preview()
+        _wait(page, qapp, lambda: not page.active())
+        assert not page.preview_text.toPlainText()
+        assert page.settings()["fields"]["h_range_high"] == 0.75
+        _manual(page, 0, high=0.75)
+        assert page.run_bar.startButton.isEnabled()
+        assert page.build_form().grid_range == ((0.25, 0.75), None, None)
+    finally:
+        _close(page, qapp)
+
+
+def test_grid_range_validation_does_not_allocate_for_an_invalid_count(qapp, tmp_path):
+    page = _page(qapp)
+    try:
+        _synthetic_source(tmp_path)
+        _with_source(page, tmp_path, scans="1")
+        _manual(page, 0, 0.5, 0.500005)  # 40 points fit in float32, but 1,000 would collapse
+        page.set_field("grid_k", "400")
+        assert "Grid range" not in page.run_bar.readinessLabel.full_text()
+        page.set_field("grid_h", "1000")  # the per-axis counts are valid, but 1000 × 400 × 40 exceeds the cap
+        status = page.run_bar.readinessLabel.full_text()
+        assert "Grid must contain at most 8,000,000 voxels" in status
+        assert "Grid range H" not in status and not page.run_bar.startButton.isEnabled()
+    finally:
+        _close(page, qapp)
+
+
 def test_a_coordinates_change_returns_every_range_to_auto(qapp, tmp_path):
     page = _page(qapp)
     try:
