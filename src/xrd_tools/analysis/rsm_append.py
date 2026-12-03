@@ -12,8 +12,8 @@ alone, and at its turn its record is compared:
 - its images by the Run's listing: names, sizes and modification times, as the record keeps them;
 - its output as the full preparation admits it (inside the Project, no symbolic link, a previous RSM result, the
   envelope's plan fingerprint the record's own);
-- the shared files the queue's reference read (calibration and its partner, mask, dark, flat), by their size and
-  modification time at each turn (``rsm_append_file_revisions``).
+- the queue's bound calibration, corrections and explicit SPEC UB, by their pathname revisions at each turn. The
+  first usable check qualifies the snapshot against the exact preflight receipts.
 
 Only ``.raw`` images (one frame a file) are found from their names, and an RSM that misses is found again by the full
 search before its preflight: a form found from names alone is never prepared or gridded (Codex event 1).
@@ -76,24 +76,27 @@ def rsm_append_settings(provenance) -> str:
     return _canonical([top, sorted(members)])
 
 
-def rsm_append_found_names(members, selection) -> tuple[tuple[str, ...], ...]:
+def rsm_append_found_names(members, selection, *, planned=None) -> tuple[tuple[str, ...], ...]:
     """Each SPEC member's image file names as the Run's search found them (call it inside that search's listing scope:
     its folders are not listed again), for ``rsm_append_listed_current``."""
     from xrd_tools.sources.spec import find_spec_image_files
     found = []
-    for member in members:
-        folder, options = _member_folder(member, selection)
-        files = find_spec_image_files(folder, Path(member.spec_path).stem, member.scan, options.get("image_stem"))
+    paths = (Path(member.spec_path) for member in members) if planned is None else (
+        source.path for source in planned.members)
+    for member, path in zip(members, paths, strict=True):
+        # The form's normalized spelling can lose the case used by automatic SPEC image discovery.
+        folder, options = _member_folder(member, selection, spec_path=path)
+        files = find_spec_image_files(folder, path.stem, member.scan, options.get("image_stem"))
         found.append(tuple(path.name for path in files))
     return tuple(found)
 
 
-def _member_folder(member, selection):
+def _member_folder(member, selection, *, spec_path=None):
     """The member's image folder and source options as the Run's search plans them (names only, nothing read)."""
     from xrd_tools.analysis.stitch_sources import PlannedStitchMember, planned_member_source
     from xrd_tools.core.scan import SourceKind
-    spec = planned_member_source(selection, {}, PlannedStitchMember(Path(member.spec_path), member.scan,
-                                                                    SourceKind.SPEC))
+    path = Path(member.spec_path) if spec_path is None else spec_path
+    spec = planned_member_source(selection, {}, PlannedStitchMember(path, member.scan, SourceKind.SPEC))
     return os.fspath(Path(spec.options["image_dir"])), spec.options
 
 
@@ -158,43 +161,64 @@ def _admitted_record(form):
     return rsm_record_identity(target)
 
 
-def rsm_append_shared_files(form, provenance, setup=None) -> tuple[str, ...]:
-    """The files every RSM of a queue shares and its full preparation reads: the calibration setup's bound files
-    (``setup``, the page's accepted one), the geometry asset or partner the provenance names, and the mask, dark and
-    flat files. Absolute and sorted."""
-    project = Path(form.project_root)
-    found = {os.fspath(Path(path)) for path, _digest in (getattr(setup, "bindings", None) or ())}
-    asset = provenance.get("asset") if type(provenance) is dict else None
-    for key in ("lexical_relative_path", "resolved_relative_path"):
-        value = asset.get(key) if type(asset) is dict else None
-        if type(value) is str and value:
-            found.add(os.fspath(project / value))
-    locator = getattr(form.geometry_asset, "locator", None)
-    if locator:
-        found.add(os.fspath(project / locator))
-    for name in ("mask_path", "dark_path", "flat_path"):
-        value = getattr(form.corrections, name, None)
-        if value:
-            found.add(os.fspath(project / value))
+def rsm_append_shared_files(preflight) -> tuple[str, ...]:
+    """The shared paths actually bound by the full preflight, including any explicit SPEC UB override."""
+    request = preflight.request
+    asset = request.preflight.geometry_asset_receipt
+    setup = getattr(asset, "setup", None)
+    found = {os.fspath(path) for path, _digest in (setup.bindings if setup is not None else ())}
+    project = Path(asset.project_root)
+    found.update(os.fspath(project / path) for path in (asset.lexical_relative_path, asset.resolved_relative_path))
+    found.add(os.fspath(Path(preflight.form.project_root) / preflight.form.geometry_asset.locator))
+    bound = request.plan.corrections
+    if bound is not None:
+        for receipt in (bound.mask_receipt, bound.dark_receipt, bound.flat_receipt):
+            if receipt is not None:
+                found.update((receipt.lexical_path, receipt.resolved_path))
+    ub = request.plan.ub_override
+    if ub is not None and ub.spec_receipt is not None:
+        found.update((ub.override.spec_path, ub.spec_receipt[1]))
     return tuple(sorted(found))
 
 
+def rsm_append_reference_current(request) -> bool:
+    """Check the reference's bound receipts before trusting its later pathname snapshot."""
+    from xrd_tools.analysis.rsm_geometry_asset import revalidate_rsm_geometry_source
+    from xrd_tools.analysis.rsm_operation import _revalidate_rsm_ub
+
+    try:
+        revalidate_rsm_geometry_source(request.preflight.geometry_asset_receipt)
+        _revalidate_rsm_ub(request.plan.ub_override)
+        bound = request.plan.corrections
+        if bound is not None:
+            for receipt in (bound.mask_receipt, bound.dark_receipt, bound.flat_receipt):
+                if receipt is None:
+                    continue
+                lexical = Path(receipt.lexical_path)
+                if (lexical.is_symlink() or lexical.resolve(strict=True) != Path(receipt.resolved_path)
+                        or rsm_append_file_revisions((receipt.resolved_path,)) != (receipt.revision,)):
+                    return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def rsm_append_file_revisions(paths) -> tuple:
-    """Each path's (size, modification time) now: "absent" for one that is not there (a calibration setup binds the
-    companions it looked for and did not find, so their absence is part of its identity), None for one that cannot be
-    read (the page then makes no reference: no fast turn). A fast turn compares them with the ones its queue's
-    reference saw."""
+    """Pathname revisions as the correction receipts record them. Absence and unreadability are distinct."""
+    from xrd_tools.io.stat_identity import identity_ctime_ns
+
     revisions = []
     for path in paths:
         try:
-            state = os.stat(path)
+            state = os.stat(path, follow_symlinks=False)
         except (FileNotFoundError, NotADirectoryError):
             revisions.append("absent")
             continue
         except OSError:
             revisions.append(None)
             continue
-        revisions.append((state.st_size, state.st_mtime_ns))
+        revisions.append((state.st_mode, state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns,
+                          identity_ctime_ns(state.st_ctime_ns)))
     return tuple(revisions)
 
 
@@ -275,5 +299,5 @@ def _same_path(first, second) -> bool:
     return os.path.normcase(os.path.normpath(first)) == os.path.normcase(os.path.normpath(second))
 
 
-__all__ = ["rsm_append_file_revisions", "rsm_append_found_names", "rsm_append_listed_current", "rsm_append_settings",
-           "rsm_append_shared_files"]
+__all__ = ["rsm_append_file_revisions", "rsm_append_found_names", "rsm_append_listed_current",
+           "rsm_append_reference_current", "rsm_append_settings", "rsm_append_shared_files"]

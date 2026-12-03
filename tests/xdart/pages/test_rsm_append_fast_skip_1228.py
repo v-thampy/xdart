@@ -225,6 +225,7 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
         assert any(record.getMessage() == "[RSM-APPEND] 5 checked from the listing, 1 checked in full "
                    "(no reference yet 1) · 6 of 6 RSMs had an output, 6 found from their image names"
                    for record in caplog.records)
+        assert page._capture_run_workflow().mode == "rsm"  # verified fast groups remain exportable
     finally:
         _close(page, qapp)
 
@@ -452,7 +453,8 @@ def test_b_a_shared_calibration_changed_mid_queue_stops_the_queue(qapp, tmp_path
         _close(page, qapp)
 
 
-def test_b_a_mask_rewritten_mid_queue_is_seen(qapp, tmp_path, caplog):
+@pytest.mark.parametrize("restore_mtime", [False, True])
+def test_b_a_mask_rewritten_mid_queue_is_seen(qapp, tmp_path, caplog, restore_mtime):
     """The Mask File is one of the queue's shared files: rewritten after the reference was made, the next fast turn
     sees it and that RSM takes its full path; no RSM is decided from the listing against the old mask."""
     from xdart.gui.pages.operation_owner import SingleWorkerOwner
@@ -469,7 +471,15 @@ def test_b_a_mask_rewritten_mid_queue_is_seen(qapp, tmp_path, caplog):
             shared.append(arguments.shared_paths)
             masked = np.zeros((195, 487), dtype=bool)
             masked[0, 0] = True
-            np.save(mask, masked)
+            if restore_mtime:
+                previous = mask.stat()
+                replacement = mask.with_name("replacement.npy")
+                np.save(replacement, masked)
+                os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                os.replace(replacement, mask)
+                assert _revision(mask)[1:] == (previous.st_size, previous.st_mtime_ns)
+            else:
+                np.save(mask, masked)
         found = rsm_page._resolve_rsm_groups(arguments, cancel, progress)
         checks.append(found[0])
         return found
@@ -487,6 +497,136 @@ def test_b_a_mask_rewritten_mid_queue_is_seen(qapp, tmp_path, caplog):
         assert shared, (label.full_text(), [r.getMessage() for r in caplog.records if "RSM-APPEND" in r.getMessage()])
         assert os.fspath(mask) in shared[0]
         assert checks[0] == "shared file" and None not in checks, (checks, label.full_text())
+    finally:
+        _close(page, qapp)
+
+
+def test_b_does_not_bind_old_preflight_to_a_replaced_calibration(qapp, tmp_path):
+    from xdart.gui.tools.rsm_owner import RSMToolOwner
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 4)})
+    partner = tmp_path / "calibration" / "rsm_canonical.xu.json"
+    change = threading.Event()
+
+    def runner(form, **kwargs):
+        prepared = prepare_rsm_tool_v2(form, **kwargs)
+        if change.is_set():
+            change.clear()
+            assert prepared.output_current
+            partner.write_bytes(partner.read_bytes() + b"\n")
+        return prepared
+
+    page = _page(qapp, owner=RSMToolOwner.v2(preflight_runner=runner))
+    try:
+        _with_source(page, tmp_path, scans="1,2,3")
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        change.set()
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        label = page.run_bar.readinessLabel
+        assert "RSM_GEOMETRY_ASSET_IDENTITY_MISMATCH" in label.full_text() + label.toolTip()
+    finally:
+        _close(page, qapp)
+
+
+def test_b_checks_a_separate_spec_selected_as_the_shared_ub(qapp, tmp_path):
+    from xdart.gui.pages.operation_owner import SingleWorkerOwner
+    from xdart.gui.tabs.rsm import page as rsm_page
+
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 4)})
+    spec = tmp_path / "source" / "override"
+    _spec_file(spec, [_spec_text(1, _FRAMES)])
+    checks = []
+
+    def worker(arguments, cancel, progress):
+        if type(arguments) is not rsm_page._AppendCheck:
+            return rsm_page._resolve_rsm_groups(arguments, cancel, progress)
+        if not checks:
+            spec.write_text(spec.read_text().replace("#G3 1 0 0 0 1 0 0 0 1\n", ""))
+        result = rsm_page._resolve_rsm_groups(arguments, cancel, progress)
+        checks.append(result[0])
+        return result
+
+    page = _page(qapp, resolver=SingleWorkerOwner(worker))
+    try:
+        _with_source(page, tmp_path, scans="1,2,3")
+        page.set_field("ub_from", "A SPEC scan's")
+        page.set_field("ub_spec_path", str(spec))
+        page.set_field("ub_scan", "1")
+        assert _run(page, qapp).startswith("Saved 3 of 3 RSMs")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        label = page.run_bar.readinessLabel
+        assert checks == ["shared file"]
+        assert "RSM_UB_MISSING" in label.full_text() + label.toolTip()
+    finally:
+        _close(page, qapp)
+
+
+def test_b_a_listed_scan_refused_on_refind_cannot_be_exported(qapp, tmp_path):
+    images = _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 3)})
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        assert _run(page, qapp).startswith("Saved 2 of 2 RSMs")
+        assert page._capture_run_workflow().mode == "rsm"
+        (images / "RSM_synth_scan2_0000.raw").write_bytes(b"short RAW")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        label = page.run_bar.readinessLabel
+        assert "Refused" in label.full_text() + label.toolTip()
+        with pytest.raises(ValueError, match="Preview.*before exporting"):
+            page._capture_run_workflow()
+    finally:
+        _close(page, qapp)
+
+
+def test_b_queue_total_includes_a_refused_source_group(qapp, tmp_path, caplog):
+    import logging
+
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 3)})
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        assert _run(page, qapp).startswith("Saved 2 of 2 RSMs")
+        page.set_field("scan", "1,2,3")  # two current outputs and a missing typed scan
+        caplog.set_level(logging.INFO, logger="xdart.gui.tabs.rsm.page")
+        page.begin_run()
+        _wait(page, qapp, lambda: not page.active())
+        status = page.run_bar.readinessLabel.full_text()
+        assert status.startswith("Saved 0 of 3 RSMs · 2 already gridded with these settings, skipped · Refused:")
+        assert any("2 of 3 RSMs had an output, 2 found from their image names" in record.getMessage()
+                   for record in caplog.records)
+    finally:
+        _close(page, qapp)
+
+
+def test_b_uses_discovery_spelling_after_the_member_path_is_case_normalized(qapp, tmp_path, monkeypatch):
+    from xdart.gui.tabs.rsm import page as rsm_page
+    from xrd_tools.analysis import rsm_values
+
+    _write_scans(tmp_path, {scan: (_FRAMES, _FRAMES) for scan in range(1, 3)})
+    page = _page(qapp)
+    try:
+        _with_source(page, tmp_path, scans="1,2")
+        assert _run(page, qapp).startswith("Saved 2 of 2 RSMs")
+        selection, options, queue = page._resolution_request()
+        absolute = rsm_values._absolute_path
+
+        def normalize_form_path(path, name):
+            value = absolute(path, name)
+            return value.lower() if Path(value).name == "RSM_synth" else value
+
+        # Model just the Win32 form normalization. SPEC discovery, its catalog and the resolver are real.
+        monkeypatch.setattr(rsm_values, "_absolute_path", normalize_form_path)
+        groups, *_other, listing = rsm_page._resolve_rsm_groups(
+            (selection, options, queue, True), threading.Event(), lambda *_args: None)
+        flags, _folders, names, *_ = listing
+        assert flags == (True, True)
+        assert all(Path(group[0].spec_path).name == "rsm_synth" for group in groups)
+        assert names == tuple((tuple(f"RSM_synth_scan{scan}_{point:04d}.raw" for point in range(_FRAMES)),)
+                              for scan in (1, 2))
     finally:
         _close(page, qapp)
 
