@@ -11,7 +11,8 @@ from xrd_tools.integrate.direct_beam import calibrate_direct_beam, calibrate_dir
 
 
 def beam_images(angles, *, shape=(45, 161), pitches=(120e-6, 80e-6),
-                distance=.08, zero=7., motion='horizontal', centre=None):
+                distance=.08, zero=7., motion='horizontal', centre=None,
+                widths=(1.6, 1.6), peak=4000., background=True):
     # Lab ray (0,0,1) meets plane normal n at r = D*ray/(ray.n).
     # Its projection along the detector's rotated in-plane axis is the pixel shift.
     axis = 1 if motion == 'horizontal' else 0
@@ -26,7 +27,8 @@ def beam_images(angles, *, shape=(45, 161), pitches=(120e-6, 80e-6),
         hit = distance * ray / np.dot(ray, normal)
         pixel = origin[0 if axis == 1 else 1] + np.dot(hit, tangent) / pitches[axis]
         x, y = (pixel, origin[1]) if axis == 1 else (origin[0], pixel)
-        image = 12 + .015*xx + .02*yy + 4000*np.exp(-.5*(((xx-x)/1.6)**2+((yy-y)/1.6)**2))
+        image = ((12 + .015*xx + .02*yy if background else np.zeros(shape))
+                 + peak*np.exp(-.5*(((xx-x)/widths[0])**2+((yy-y)/widths[1])**2)))
         images.append(image)
         expected.append(pixel)
     return images, np.array(expected), tuple(origin)
@@ -181,9 +183,13 @@ def test_masked_uint32_sentinel_is_not_valid_saturation(damage):
         assert 'saturated' in result.rejection_reasons[1]
     elif damage == 'core':
         assert 'masked/gap' in result.rejection_reasons[2]
-    # Removing the static mask makes the very same sentinel invalid saturation.
+    # Removing the static mask makes the very same sentinel invalid saturation (no hot-pixel pass, v1.2.27) ...
     with pytest.raises(ValueError, match='saturated pixels'):
-        run(angles, images, saturation=200000)
+        run(angles, images, saturation=200000, hot_pixel_cutoff=None)
+    # ... and a hot pixel by HOT-PIXEL-MASK-1229's rule, masked and recorded: the same pixel in every frame, ten times
+    # its neighbours (a saturating beam is never isolated)
+    unmasked = run(angles, images, saturation=200000)
+    assert unmasked.hot_pixels == ((12, 22),) and unmasked.distance_m == pytest.approx(.08, rel=1e-4)
 
 
 def test_linear_notebook_comparison():
@@ -582,7 +588,8 @@ def test_streaming_does_not_retain_input_frames():
             yield image
             del image
     ids = tuple(('run-uid', event) for event in (18, 3, 25, 4, 6))
-    result=run(angles,stream(),frame_ids=ids,point_ids=ids)
+    # finding the scan's hot pixels gathers the rows' items first (lazy references stay undecoded): off, rows stream
+    result=run(angles,stream(),frame_ids=ids,point_ids=ids,hot_pixel_cutoff=None)
     assert result.used.all()
     assert result.frame_ids == result.point_ids == ids
     assert all(ref() is None for ref in previous)
@@ -601,6 +608,112 @@ def test_find_beam_spot_ignores_a_hot_pixel_and_a_gap():
     assert find_beam_spot(image, gap) == pytest.approx((80.3, 22.6), abs=.05)
     with pytest.raises(ValueError, match='no direct-beam spot stands clear'):
         find_beam_spot(12 + .015*xx)
+
+
+#: 17-2's turned Pilatus 100K (oriented 487 rows × 195 columns, 172 µm) about 995 mm out, del −1…1°.
+PILATUS_17_2 = dict(shape=(487, 195), pitches=(172e-6, 172e-6), distance=.995, zero=0., motion='vertical')
+
+
+def stuck_pixel_scan(*, beam=True, stray=.01, seed=20261203):
+    """17-2's attenuated direct-beam scan (maintainer, 2026-12-03): a beam about one row tall whose whole
+    5×5 sum is a tenth of one stuck pixel's reading (945681, once 900700), over sparse stray counts."""
+    angles = np.linspace(-1., 1., 51)
+    images, expected, origin = beam_images(angles, widths=(1.2, .5), peak=25000., background=False,
+                                           **PILATUS_17_2)
+    rng = np.random.default_rng(seed)
+    for index, image in enumerate(images):
+        if not beam:
+            image[:] = 0.
+        image += rng.poisson(stray, image.shape)
+        image[44, 23] = 900700. if index == 28 else 945681.
+    return angles, images, expected, origin
+
+
+def test_find_beam_spot_is_not_carried_by_one_pixel():
+    """The scan's hot pixels (HOT-PIXEL-MASK-1229's owner) are the stuck pixel alone; without it the spot is the
+    beam. Supersedes the held per-frame row: one frame cannot tell a stuck pixel from a narrow beam (Codex event 1)."""
+    from xrd_tools.corrections.hot_pixels import hot_pixel_mask
+    from xrd_tools.integrate.direct_beam import find_beam_spot
+    _, images, expected, origin = stuck_pixel_scan()
+    hot = hot_pixel_mask(images)
+    assert np.argwhere(hot).tolist() == [[44, 23]]
+    assert images[25].sum() - 945681. < 945681. / 8
+    assert find_beam_spot(images[25], hot) == pytest.approx((origin[0], expected[25]), abs=.05)
+
+
+def test_a_stuck_pixel_brighter_than_an_attenuated_scan_is_not_its_beam():
+    """The stuck pixel at both ends and at the zero made the motion check call the scan motionless, and
+    would have put the fit's strip through it."""
+    from xrd_tools.integrate.direct_beam import infer_direct_beam_motion
+    angles, images, expected, origin = stuck_pixel_scan()
+    shape, pitches = PILATUS_17_2['shape'], PILATUS_17_2['pitches']
+    options = dict(detector='Detector', detector_config=config(shape, pitches))
+    motion, delta, ends = infer_direct_beam_motion(images, return_details=True, **options)
+    assert (motion, ends) == ('vertical', (0, 50))
+    assert delta == pytest.approx((0., expected[-1] - expected[0]), abs=.05)
+    found = calibrate_direct_beam(angles, iter(images), motion='vertical', angle_zero_deg=0., **options)
+    assert found.beam_pixel == pytest.approx((origin[0], expected[25]), abs=.05)
+    assert found.used.all() and found.distance_m == pytest.approx(.995, rel=1e-4)
+    assert found.hot_pixels == ((23, 44),)  # the masked pixel is recorded, as oriented (x, y)
+    with pytest.raises(ValueError, match='Ambiguous'):  # with the owner off, v1.2.27's reading of the scan
+        infer_direct_beam_motion(images, hot_pixel_cutoff=None, **options)
+
+
+@pytest.mark.parametrize('stray', [.01, .3, 3.])
+@pytest.mark.parametrize('seed', range(4))
+def test_a_scan_without_a_beam_is_still_refused_beside_a_stuck_pixel(stray, seed):
+    """No false readiness once the stuck pixel stops answering: the same scan without its beam refuses."""
+    from xrd_tools.integrate.direct_beam import infer_direct_beam_motion
+    _, images, _, _ = stuck_pixel_scan(beam=False, stray=stray, seed=seed)
+    with pytest.raises(ValueError, match='No usable|Ambiguous'):
+        infer_direct_beam_motion(images, detector='Detector',
+                                 detector_config=config(PILATUS_17_2['shape'], PILATUS_17_2['pitches']))
+
+
+@pytest.mark.parametrize('case', ['narrow', 'integrating_offset'])
+@pytest.mark.parametrize('consumer', ['motion', 'fit'])
+def test_automatic_direct_beam_preserves_a_valid_gaussian(case, consumer):
+    from xrd_tools.integrate.direct_beam import infer_direct_beam_motion
+
+    pitches = (172e-6, 172e-6)
+    distance = .2
+    angles = np.rad2deg(np.arctan(np.arange(-10, 11, 5) * pitches[1] / distance))
+    widths, peak, offset = ((.32, .32), 150., 0.) if case == 'narrow' else ((.9, .9), 15., 4.)
+    images, expected, origin = beam_images(angles, pitches=pitches, distance=distance, zero=0.,
+                                          widths=widths, peak=peak, background=False)
+    images = [image + offset for image in images]
+    options = dict(detector='Detector', detector_config=config(pitches=pitches))
+    given = calibrate_direct_beam(angles, images, beam_pixel=origin, angle_zero_deg=0., **options)
+    assert given.used.all() and given.distance_m == pytest.approx(distance, rel=1e-4)
+    if consumer == 'motion':
+        motion, delta, endpoints = infer_direct_beam_motion(images, return_details=True, **options)
+        assert (motion, endpoints) == ('horizontal', (0, 4))
+        assert delta == pytest.approx((expected[-1] - expected[0], 0.), abs=.05)
+    else:
+        automatic = calibrate_direct_beam(angles, images, angle_zero_deg=0., **options)
+        assert automatic.used.all() and automatic.distance_m == pytest.approx(distance, rel=1e-4)
+
+
+@pytest.mark.parametrize('hot', [(243, 101), (44, 97)], ids=['centroid', 'strip'])
+def test_automatic_direct_beam_with_a_nearby_stuck_pixel(hot):
+    from xrd_tools.integrate.direct_beam import find_beam_spot
+
+    angles, images, expected, origin = stuck_pixel_scan()
+    for image in images:
+        image[hot], image[44, 23] = image[44, 23], image[hot]
+    options = dict(detector='Detector', detector_config=config(PILATUS_17_2['shape'],
+                                                              PILATUS_17_2['pitches']))
+    beam = None
+    if hot[1] == origin[0]:
+        beam = origin  # isolate the fit strip from the automatic spot finder
+    else:  # the scan's hot pixels, not one frame, set the defect aside (supersedes Codex's unmasked assertion)
+        from xrd_tools.corrections.hot_pixels import hot_pixel_mask
+        masked = hot_pixel_mask(images)
+        assert np.argwhere(masked).tolist() == [list(hot)]
+        assert find_beam_spot(images[25], masked) == pytest.approx((origin[0], expected[25]), abs=.05)
+    found = calibrate_direct_beam(angles, images, beam_pixel=beam, motion='vertical', angle_zero_deg=0., **options)
+    assert found.beam_pixel == pytest.approx((origin[0], expected[25]), abs=.05)
+    assert found.used.all() and found.distance_m == pytest.approx(.995, rel=1e-4)
 
 
 def test_the_beam_pixel_is_found_on_the_frame_nearest_the_zero():
@@ -664,14 +777,20 @@ def _grouped_beam_source(tmp_path, operation, *, damage=None, image_index=2):
     from xrd_tools.sources.registry import open_source
 
     angles = np.array([8., 7.5, 7., 6.5, 6.])
-    images, centres, beam = beam_images(angles)
+    if damage == 'weak_signed':
+        angles = 7. + np.rad2deg(np.arctan(np.arange(20, -21, -10) / 1000.))
+        images, centres, beam = beam_images(angles, widths=(.62, .62), peak=4.9, background=False)
+    else:
+        images, centres, beam = beam_images(angles)
     raw = []
     for image in images:
         first = image.astype(np.uint16)
         second = (2 * image).astype(np.uint16)
-        if damage == 'signed':
+        if damage in {'signed', 'weak_signed'}:
             first = np.full(image.shape, 1200, dtype=np.uint16)
-            second = (1200 + image - 50).astype(np.uint16)
+            second = (1200 + image - (50 if damage == 'signed' else 0)).astype(np.uint16)
+            if damage == 'weak_signed':
+                second[0] -= 1
         raw.extend((first, second))
     if damage in {'cutoff', 'dtype', 'unused'}:
         raw[2][22, 20] = np.iinfo(np.uint16).max if damage == 'dtype' else 9000
@@ -758,6 +877,24 @@ def test_grouped_direct_beam_difference_keeps_signed_background_and_positive_pea
         assert result.used.all()
         assert result.distance_m == pytest.approx(.08, rel=2e-4)
         np.testing.assert_allclose(result.centres_px, centres, atol=.002)
+    finally:
+        getattr(source, 'close', lambda: None)()
+
+
+def test_grouped_direct_beam_difference_preserves_a_weak_automatic_spot(tmp_path):
+    from xrd_tools.integrate.direct_beam import infer_direct_beam_motion, open_direct_beam_scan
+
+    source, _angles, centres, options = _grouped_beam_source(tmp_path, 'difference', damage='weak_signed')
+    try:
+        assert (source.load_frame(0) < 0).any()
+        fitted = calibrate_direct_beam_scan(source, **options)
+        assert fitted.used.all() and fitted.distance_m == pytest.approx(.08, rel=1e-4)
+        options.pop('beam_pixel')
+        options.pop('angle_zero_deg')
+        with open_direct_beam_scan(source) as scan:
+            motion, delta, ends = infer_direct_beam_motion(list(scan.images), return_details=True, **options)
+        assert (motion, ends) == ('horizontal', (0, 4))
+        assert delta == pytest.approx((centres[-1] - centres[0], 0.), abs=.05)
     finally:
         getattr(source, 'close', lambda: None)()
 

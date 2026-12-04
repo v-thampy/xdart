@@ -561,6 +561,8 @@ def test_direct_beam_window_handoff_uses_actual_api_and_seed_not_bounds(tmp_path
     from xrd_tools.integrate.direct_beam import calibrate_direct_beam
     angles = np.array([5.5,6.,6.5,7.,7.5,8.,8.5])
     images, _, beam = beam_images(angles, shape=(195, 487), pitches=(172e-6, 172e-6))
+    for image in images:
+        image[10, 20] = 945681.  # a stuck pixel off the beam's strip (HOT-PIXEL-MASK-1229): masked and recorded
     spec = tmp_path/'direct'
     spec.write_text('#F direct\n#E 1\n#D today\n#C test\n#O0 del\n'
         '#S 1 ascan del 5.5 8.5 6 1\n#D today\n#P0 0\n#N 1\n#L del\n' + '\n'.join(map(str, angles)) + '\n')
@@ -597,6 +599,8 @@ def test_direct_beam_window_handoff_uses_actual_api_and_seed_not_bounds(tmp_path
         assert dialog._text('distance_bounds') == ''
         assert dialog._distance_provenance['regression_std_m'] >= 0
         assert 'residuals_px' in dialog._distance_provenance
+        assert len(result.hot_pixels) == 1
+        assert dialog._distance_provenance['hot_pixels'] == [list(result.hot_pixels[0])]
         dialog.close()
     finally:
         _dispose(dialog)
@@ -692,6 +696,8 @@ def test_a_direct_beam_fit_shows_its_distance_and_the_scan_supplies_the_waveleng
     from xrd_tools.core.energy import energy_eV_to_wavelength_m
     angles = np.array([1., .5, 0., -.5, -1.])
     images, _, beam = beam_images(angles, shape=(65, 487), pitches=(516e-6, 172e-6), distance=.5, zero=0)
+    for image in images:
+        image[5, 400] = 945681.  # a stuck pixel off the beam's path: the summary names it (HOT-PIXEL-MASK-1229)
     spec = tmp_path / 'direct'
     spec.write_text('#F direct\n#E 1\n#D today\n#C test\n#O0 del  nu  energy\n#S 1 ascan del 1 -1 4 1\n'
                     '#D today\n#P0 0 0 17000.018\n#N 1\n#L del\n' + '\n'.join(map(str, angles)) + '\n')
@@ -727,6 +733,7 @@ def test_a_direct_beam_fit_shows_its_distance_and_the_scan_supplies_the_waveleng
         (row, column), _ = _direct_beam_hit(seed, del_motor='del', nu_motor='nu', readings={'del': 0., 'nu': 1.5})
         assert abs(column - x) > 10
         assert dialog.beam_summary.toPlainText().splitlines()[1].startswith('Distance: ')
+        assert dialog.beam_summary.toPlainText().splitlines()[3].startswith('Hot pixels masked in every frame (1): x ')
         window = dialog._direct_beam_fit_window
         assert window is not None and window.isVisible() and dialog.show_fit_button.isEnabled()
         assert window.summary.text().splitlines()[1].startswith(f'Direct-beam distance: {result.distance_mm:.6g} mm')
