@@ -46,21 +46,22 @@ centroid of the 11×11 pixels around it. The result's `beam_pixel` records the p
 decides (`xrd_tools.corrections.hot_pixels`, the owner RSM and Stitch share): a pixel
 above `hot_pixel_cutoff` (default 100, in the prepared frame's units) and more than ten
 times each valid neighbour in at least 90 % of the readable frames is masked in every
-frame: in the spot search, the 11×11 centroid and the strips alike. The result's
-`hot_pixels` lists them as oriented `(x, y)`. The unchanged and dead tests RSM and Stitch
+frame unless it reaches the native or configured saturation limit. The mask applies to the
+spot search, the 11×11 centroid and the strips. The result's `hot_pixels` lists the masked
+pixels as oriented `(x, y)`. The unchanged and dead tests RSM and Stitch
 add, from each scan's first Unchanged frames, are not used here: a stationary beam is
 unchanged too, and every readable frame counts. Finding them reads each frame once
-more and gathers the rows' items first; with lazy references (paths, `ScanFrame`s)
-nothing is decoded early, while in-memory arrays are held until their row is read.
-`hot_pixel_cutoff=None` masks none and streams the rows, as before 1.2.29. The
-calibration window's distance summary names the masked pixels and its record keeps them.
+more. Lazy references (paths and `ScanFrame`s) decode one frame at a time. The default
+`hot_pixel_cutoff="auto"` streams one-shot iterators when the caller supplies a beam pixel.
+Pass a numeric cutoff to request a prepass on those iterators, or `None` to disable it.
+The calibration window and the wrapper's file and FrameSource routes use 100 by default.
+The window's distance summary and saved record include the masked pixels.
 
 `infer_direct_beam_motion` (the window's motion check) masks the same pixels, measures
 the spot at the first and last usable frames, and refuses a stationary or diagonal path.
-Because stray counts on a beamless frame can stand clear of an all-zero background, it
-also asks the frames between the endpoints: at least half of them must show the spot
-within 2 pixels of the segment joining the endpoints, as a beam moving along a line
-does; spots found at random do not.
+When it masks a hot pixel, at least half of the readable frames between the endpoints must
+show the spot within 2 pixels of the segment joining them. This checks that the apparent
+motion after masking follows a beam across the detector.
 
 Use the existing `ImageOrientation` (CCW rotation, transpose and flips) to
 transform raw frames and the detector's native mask once. Supply `beam_pixel`,

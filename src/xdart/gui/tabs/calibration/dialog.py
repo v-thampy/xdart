@@ -323,6 +323,7 @@ def _dispatch_job(request, cancelled, publish):
     if kind in ('beam_detect', 'distance'):
         from xrd_tools.integrate.direct_beam import calibrate_direct_beam, infer_direct_beam_motion
         from xrd_tools.core.geometry import ImageOrientation
+        from xrd_tools.corrections.hot_pixels import DEFAULT_HOT_PIXEL_CUTOFF
         if kind == 'beam_detect':
             spec, detector_motors, options = arguments
             motor = direct_beam_scan_motor(spec, detector_motors)
@@ -341,13 +342,14 @@ def _dispatch_job(request, cancelled, publish):
                 return (motor, motion, delta, tuple(float(inputs.angles_deg[index]) for index in endpoints),
                         len(inputs.angles_deg))
             energy, held_readings = direct_beam_pose(spec, motor, held)
+            options.setdefault('hot_pixel_cutoff', DEFAULT_HOT_PIXEL_CUTOFF)
             def images():
                 for frame in inputs.images:
                     if cancelled.is_set():
                         raise OperationCancelled('direct-beam calibration cancelled')
                     yield frame
             result = calibrate_direct_beam(inputs.angles_deg, images(), orientation=orientation,
-                frame_ids=inputs.frame_ids, point_ids=inputs.point_ids, **options)
+                frame_ids=inputs.frame_ids, point_ids=inputs.point_ids, cancelled=cancelled, **options)
             if cancelled.is_set():
                 raise OperationCancelled('direct-beam calibration cancelled')
             return result, energy, held_readings

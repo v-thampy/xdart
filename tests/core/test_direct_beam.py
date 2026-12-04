@@ -183,13 +183,9 @@ def test_masked_uint32_sentinel_is_not_valid_saturation(damage):
         assert 'saturated' in result.rejection_reasons[1]
     elif damage == 'core':
         assert 'masked/gap' in result.rejection_reasons[2]
-    # Removing the static mask makes the very same sentinel invalid saturation (no hot-pixel pass, v1.2.27) ...
+    # Only the explicit mask can exclude this unregistered sentinel from saturation checks.
     with pytest.raises(ValueError, match='saturated pixels'):
-        run(angles, images, saturation=200000, hot_pixel_cutoff=None)
-    # ... and a hot pixel by HOT-PIXEL-MASK-1229's rule, masked and recorded: the same pixel in every frame, ten times
-    # its neighbours (a saturating beam is never isolated)
-    unmasked = run(angles, images, saturation=200000)
-    assert unmasked.hot_pixels == ((12, 22),) and unmasked.distance_m == pytest.approx(.08, rel=1e-4)
+        run(angles, images, saturation=200000)
 
 
 def test_linear_notebook_comparison():
@@ -588,8 +584,7 @@ def test_streaming_does_not_retain_input_frames():
             yield image
             del image
     ids = tuple(('run-uid', event) for event in (18, 3, 25, 4, 6))
-    # finding the scan's hot pixels gathers the rows' items first (lazy references stay undecoded): off, rows stream
-    result=run(angles,stream(),frame_ids=ids,point_ids=ids,hot_pixel_cutoff=None)
+    result=run(angles,stream(),frame_ids=ids,point_ids=ids)
     assert result.used.all()
     assert result.frame_ids == result.point_ids == ids
     assert all(ref() is None for ref in previous)
@@ -692,6 +687,44 @@ def test_automatic_direct_beam_preserves_a_valid_gaussian(case, consumer):
     else:
         automatic = calibrate_direct_beam(angles, images, angle_zero_deg=0., **options)
         assert automatic.used.all() and automatic.distance_m == pytest.approx(distance, rel=1e-4)
+
+
+@pytest.mark.parametrize('stuck', [False, True])
+def test_motion_uses_available_frames_when_interior_images_are_missing(stuck):
+    from xrd_tools.integrate.direct_beam import infer_direct_beam_motion
+
+    angles = np.linspace(6.25, 7.75, 9)
+    images, centres, _ = beam_images(angles)
+    for image in images:
+        if stuck:
+            image[4, 10] = 950000.
+    for index in (1, 2, 3, 5, 6, 7):
+        images[index] = None
+    motion, displacement, endpoints = infer_direct_beam_motion(
+        images, detector='Detector', detector_config=config(), return_details=True)
+    assert (motion, endpoints) == ('horizontal', (0, 8))
+    assert displacement == pytest.approx((centres[-1] - centres[0], 0.), abs=.05)
+
+
+def test_distance_cancellation_checks_the_lazy_frame_passes():
+    from threading import Event
+
+    from xrd_tools.core.scan import ScanFrame
+
+    angles = np.linspace(6.25, 7.75, 5)
+    images, _, _ = beam_images(angles)
+    cancelled = Event()
+    reads = []
+
+    def load(frame):
+        reads.append(frame.index)
+        cancelled.set()
+        return images[frame.index]
+
+    frames = [ScanFrame(index=index, loader=load) for index in range(len(angles))]
+    with pytest.raises(InterruptedError, match='cancelled'):
+        run(angles, frames, cancelled=cancelled)
+    assert reads == [0]
 
 
 @pytest.mark.parametrize('hot', [(243, 101), (44, 97)], ids=['centroid', 'strip'])
