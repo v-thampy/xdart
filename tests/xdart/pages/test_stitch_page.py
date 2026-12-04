@@ -613,6 +613,8 @@ def test_frame_progress_text_reports_the_frame_count_and_named_stage():
     assert _progress_text("science", 2, 6) == "Stitching · frame 1 of 2"
     assert _progress_text("science", 3, 6) == "Stitching · frame 2 of 2"
     assert _progress_text("projection", 4, 6) == "Building the result…"
+    # HOT-PIXEL-MASK-1229: the mask pass reads only each scan's first Unchanged frames, so it names no frame count
+    assert _progress_text("hot-pixels", 3, 6) == "Masking hot pixels…"
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))

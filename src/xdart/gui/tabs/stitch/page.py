@@ -445,9 +445,10 @@ _STAGE_TEXT = {"calibration": "Checking the calibration", "geometry": "Checking 
 
 def _progress_text(stage, completed, total):
     """A run's progress in words. The operation counts steps, its frames plus four (the geometry,
-    closing the stitch, saving, the check); its "science" stage, and with Mask hot pixels on its
-    "hot-pixels" pass over the same frames before it, report 1 + the frames done."""
-    if stage in ("hot-pixels", "science") and total > 4:
+    closing the stitch, saving, the check); its "science" stage reports 1 + the frames done. The
+    "hot-pixels" pass before it reads only each scan's first Unchanged frames (HOT-PIXEL-MASK-1229),
+    so, as RSM's mask pass, it names no frame count."""
+    if stage == "science" and total > 4:
         return f"{_STAGE_TEXT[stage]} · frame {max(0, min(completed - 1, total - 4))} of {total - 4}"
     return f"{_STAGE_TEXT.get(stage, stage)}…"
 

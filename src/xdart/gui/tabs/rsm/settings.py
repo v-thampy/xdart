@@ -4,8 +4,9 @@ restore covering every input, the Advanced options and any calibration panel ...
 
 The inputs are every row of Project, Experiment (the Calibration, the Mask File and the refinement toggle),
 Source (with the Selection and the UB group), Processing (Coordinates, three grid counts and the
-Normalization group) and Advanced (Offset, the decoder, Angle mapping, frames, column occurrences, Corrections with Mask
-hot pixels, chunk and memory). An older document's All-frame hot becomes Mask hot pixels: blank Off, a cutoff On with it. The Threshold is Int's policy, kept as one state; the calibration window's own ``settings()`` never
+Normalization group) and Advanced (Offset, the decoder, Angle mapping, frames, column occurrences, Corrections with
+Mask hot pixels, chunk and memory). An older document's All-frame hot becomes Mask hot pixels: blank Off, a cutoff
+On with it. The Threshold is Int's policy, kept as one state; the calibration window's own ``settings()`` never
 hold a per-use confirmation.
 
 File ▸ Save/Load Settings writes and reads it, and the page restores the last session's document at start-up,
