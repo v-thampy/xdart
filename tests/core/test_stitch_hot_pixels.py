@@ -131,6 +131,40 @@ def test_a_saved_frames_one_frame_view_leaves_its_hot_pixels_out(tmp_path, backe
         np.testing.assert_array_equal(views[0].raw, expected)
 
 
+@pytest.mark.parametrize(("backend", "turn", "pixel"), (
+    ("multigeometry", {"image_rotation": 180, "image_flip": True}, [134, 100]),
+    ("xu_hist", {}, list(_STUCK)),  # xu_hist takes no turn
+))
+def test_a_grouped_scan_is_masked_named_and_viewed_as_its_frames_are(tmp_path, backend, turn, pixel):
+    """Codex review 1, finding 2: scan 1 grouped two images a point, each point's two images the same frame, is
+    stitched, masked, named and viewed as its frames are ungrouped. MultiGeometry turns both 180° and mirrors them,
+    which puts the stuck raw pixel (60, 100) at (134, 100); a grouped saved frame's one-frame view reads on both."""
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    def stitched(name, grouped):
+        form = _edited_form(tmp_path / name, backend, mode="2d", hot_pixel_cutoff=100., **turn)
+        if grouped:
+            images = Path(form.image_dir)
+            frames = [path.read_bytes() for path in sorted(images.glob("sample_scan1_*.raw"))]
+            for index, data in enumerate(frame for frame in frames for _ in range(2)):
+                (images / f"sample_scan1_{index:04d}.raw").write_bytes(data)
+            form = replace(form, source_selection=replace(form.source_selection, point_image_choices=(
+                (form.spec_path, "1.1", PointImagePolicy(2, "average")),)))
+        return _stitched(replace(form, output_path=Path(form.output_path).with_name("sample_stitch2d.nexus")))
+
+    plain, grouped = stitched("plain", False), stitched("grouped", True)
+    for result in (plain, grouped):
+        assert [row.get("bad_pixels") for row in result.payload.contributing_frames] == [[pixel]] * 2
+    np.testing.assert_allclose(grouped.payload.intensity, plain.payload.intensity, rtol=1e-12, equal_nan=True)
+    for row in plain.payload.contributing_frames:
+        scan, frame = row["key"].split("/")
+        mine, theirs = (read_stitch_contributor_view(result.payload, int(frame[6:]), scan=scan[5:])
+                        for result in (grouped, plain))
+        np.testing.assert_allclose(mine.intensity_2d, theirs.intensity_2d, rtol=1e-12, equal_nan=True)
+        assert np.isnan(theirs.raw[tuple(pixel)])
+        np.testing.assert_array_equal(mine.raw, theirs.raw)
+
+
 def test_each_scan_masks_its_own_hot_pixels(tmp_path):
     """Scan 2 is scan 1's frames without the stuck pixel: only scan 1's frames are masked."""
     result = _stitched(_edited_form(tmp_path / "group", "multigeometry", scans="[1,2]", hot_pixel_cutoff=100.))
