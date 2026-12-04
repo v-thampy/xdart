@@ -134,6 +134,10 @@ class RSMPreviewKernel:
         """What each scan masks, found once from its first Unchanged frames (HOT-PIXEL-MASK-1229)."""
         return self.options.conditioning.bad_pixels
 
+    def dead_floor(self, point):
+        """What a dead pixel reads in ``point``'s signal: the Offset, or 0 in a Difference point (as the Run's)."""
+        return native.rsm_dead_pixel_floor(self.options.conditioning, point.policy)
+
     def verify_assets(self):
         self.asset_witness()()
 

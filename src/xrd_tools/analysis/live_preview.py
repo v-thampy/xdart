@@ -372,13 +372,13 @@ class RSMPreviewWork:
         self.decoded = None
         return self.kernel.condition(point, planes), self.kernel.angles(point), coordinates
 
-    def _mask(self, member, sample):
+    def _mask(self, member, point, sample):
         policy = self.kernel.bad_pixels
         if not policy.active:
             return None
         key = member.key
-        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first
-            self.masks[key] = _HotMask(policy.evidence(floor=self.options.conditioning.additive_offset))
+        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first (0 in a Difference point)
+            self.masks[key] = _HotMask(policy.evidence(floor=self.kernel.dead_floor(point)))
         self.masks[key].add(sample[0])
         return self.masks[key]
 
@@ -440,7 +440,7 @@ class RSMPreviewWork:
                 self._update(replay_target=None, replays=(*self.progress.replays, stage.receipt),
                              replayed_points=self.progress.replayed_points + stage.cursor)
             return
-        mask = self._mask(member, sample[1])
+        mask = self._mask(member, point, sample[1])
         footprint = self.kernel.footprint(angles, coordinates, session)
         bounds = enclosing_preview_bounds(footprint, self.kernel.automatic_axes, self.bounds)
         grown = self.bounds is not None and bounds != self.bounds

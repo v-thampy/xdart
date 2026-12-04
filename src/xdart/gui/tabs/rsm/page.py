@@ -1357,7 +1357,8 @@ class RSMPage(QtWidgets.QWidget):
         # hot-pixel rows (All-frame hot before 1.2.29)
         corrections = correction_rows({"hot_pixels": "A constant reflection can also be removed.",
                                        "hot_cutoff": "RSM adds its Offset first.",
-                                       "dead_pixels": "A dead pixel reads RSM's Offset."})
+                                       "dead_pixels": "A dead pixel reads RSM's Offset (0 in a Difference point, "
+                                                      "whose two Offsets cancel)."})
         groups = (
             ("Source and geometry", SectionId.SOURCE, (
                 ("adv_rows", "Rows", str(preset.detector_shape[0]), ()),
