@@ -642,6 +642,54 @@ def test_p4_stitch_finds_a_scans_mask_once_and_keeps_it(qapp, make_page, tmp_pat
                                rtol=1e-6, equal_nan=True)
 
 
+@pytest.mark.parametrize(("frames", "shown"), (
+    ({0: 1, 1: 2, 3: 1, 4: 2}, [0, 1]),  # the same points: only their values change
+    ({0: 1, 3: 1, 4: 2}, [0]),  # fewer points: point 1 is empty once the stuck pixel goes
+    ({1: {(70, 2): 2}, 2: {(70, 200 + n): 50 for n in range(10)}, 3: 2, 4: 2}, None),  # none: 0, 1 and 2 are empty
+))
+def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, frames, shown):
+    """HOT-PIXEL-MASK-1229 (Codex review 1, finding 1): when Live finds a scan's mask, the view shows the masked science
+    at once, whatever the frame screen then keeps. Screening window 2, Unchanged frames 5: points 0 and 1 are shown
+    before the mask; at point 4 the mask leaves out the stuck pixel (60, 100), which changes every frame's total and so
+    the screen's verdicts. Afterwards the view holds the same points with new values, fewer points, or none. A frame
+    is a uniform value or a few lit pixels on a dark frame; frames not listed are dark."""
+    page = make_page("stitch")
+    form, spec, _ = _stitch_acquisition(page, tmp_path)
+    for key, value in (("hot_pixels", "On"), ("dead_pixels", "Off"), ("unchanged_frames", "5")):
+        page.set_field(key, value)
+
+    def raw(label):
+        lit = frames.get(label, 0)
+        frame = np.full(form.detector_shape, lit if isinstance(lit, int) else 0, dtype=np.int32)
+        for pixel, value in ({} if isinstance(lit, int) else lit).items():
+            frame[pixel] = value
+        frame[60, 100] = 50_000
+        frame.tofile(Path(form.image_dir) / f"sample_scan1_{label:04d}.raw")
+
+    raw(0)
+    owner = start_preview(page, qapp)
+    for label, delta in enumerate((14.2, 14.4, 14.6), 1):
+        _append_spec(spec, f"{delta} -10\n")
+        raw(label)
+        advance_preview(page, owner, qapp)
+    _next(page, owner, qapp, lambda: owner.snapshot is not None
+          and [label for _, label in owner.snapshot.points] == [0, 1])
+    before = owner.snapshot
+    assert before.mask_pending
+    _append_spec(spec, "14.8 -10\n")
+    raw(4)
+    if shown is None:
+        _next(page, owner, qapp, lambda: owner.snapshot is None)
+        assert (owner.progress.included, owner.progress.excluded, owner.progress.held) == (0, 3, 2)
+        return
+    _next(page, owner, qapp, lambda: owner.snapshot is not before and not owner.snapshot.mask_pending)
+    snapshot = owner.snapshot
+    assert [label for _, label in snapshot.points] == shown and snapshot.bounds == before.bounds
+    [mask] = snapshot.member_masks.values()
+    assert np.argwhere(mask).tolist() == [[60, 100]]
+    assert not np.allclose(snapshot.intensity, before.intensity, equal_nan=True)
+
+
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_p5_screen_distinguishes_member_and_motor_row(qapp, make_page, tmp_path, backend):
     page = make_page("stitch")
