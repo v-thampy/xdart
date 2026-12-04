@@ -1,0 +1,160 @@
+"""HOT-PIXEL-MASK-1229, RSM: each scan's hot and dead pixels are found once, from its first Unchanged frames (all of a
+shorter scan's), and masked in every frame (the maintainer, 2026-12-04: "Compute once from the first N frames"). Masking
+off keeps 1.2.28's identity; a dead pixel reads RSM's Offset, which RSM adds first."""
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import tifffile
+
+import xrd_tools.analysis.rsm_operation as rsm_operation
+from tests.core.test_rsm_operation import _synthetic_spec_source, _synthetic_volume
+from xrd_tools.analysis.module_transaction import ModuleDisposition
+from xrd_tools.analysis.rsm_operation import (
+    RSMImageConditioning, prepare_rsm_operation, rsm_static_hot_mask, run_rsm_operation, run_rsm_operation_v2,
+)
+from xrd_tools.analysis.rsm_values import RSMFrameSelector, prepare_rsm_tool_v2
+from xrd_tools.corrections.hot_pixels import BadPixelPolicy, HOT_PIXEL_RULE
+from xrd_tools.sources.spec import SpecSource
+
+
+def test_masking_off_keeps_the_conditioning_identity_and_on_names_the_policy():
+    off = RSMImageConditioning(1e-6, None, None)
+    assert off.bad_pixels == BadPixelPolicy() and not off.bad_pixels.active
+    assert off._canonical_value() == (1e-6, None, None, "exact-all-frames-static-hot-v1")  # 1.2.28's value
+    assert RSMImageConditioning(1e-6, None, None, False, 12)._canonical_value() == off._canonical_value()
+    on = RSMImageConditioning(1e-6, None, 100., True)
+    assert on.bad_pixels == BadPixelPolicy(100., True, 10)
+    assert on._canonical_value() == (1e-6, None, 100., HOT_PIXEL_RULE, True, 10)
+    assert RSMImageConditioning(1e-6, None, 100., True, 12)._canonical_value() != on._canonical_value()
+    assert RSMImageConditioning(1e-6, None, None, True).bad_pixels.active
+    with pytest.raises(ValueError, match="at least 2"):
+        RSMImageConditioning(1e-6, None, 100., False, 1)
+    assert rsm_operation._conditioning_provenance(RSMImageConditioning(1e-6, None, 100., True, 12)) == {
+        "additive_offset": 1e-6, "high_threshold": None, "static_hot_threshold": 100., "static_rule": HOT_PIXEL_RULE,
+        "dead_pixels": True, "unchanged_frames": 12}
+    assert rsm_operation._conditioning_provenance(off) == {  # as 1.2.28 recorded it
+        "additive_offset": 1e-6, "high_threshold": None, "static_hot_threshold": None,
+        "static_rule": "exact-all-selected-frames-static-hot-v1"}
+
+
+def _frames(shape=(4, 5)):
+    """Three frames: pixel (2, 2) stuck high in the first two only, pixel (1, 3) dead throughout."""
+    frames = []
+    for index in range(3):
+        frame = np.full(shape, 30 + index, dtype=np.uint16)
+        frame[2, 2] = 500 if index < 2 else 33
+        frame[1, 3] = 0
+        frames.append(frame)
+    return frames
+
+
+@pytest.mark.parametrize(("hot", "dead", "unchanged", "expected", "loads"), (
+    (100., True, 2, [[1, 3], [2, 2]], [0, 1, 0, 1, 2]),  # from the first two: (2, 2) hot in both, (1, 3) dead
+    (100., False, 2, [[2, 2]], [0, 1, 0, 1, 2]),
+    (None, True, 2, [[1, 3]], [0, 1, 0, 1, 2]),
+    (100., True, 3, [[1, 3]], [0, 1, 2, 0, 1, 2]),  # all three: (2, 2) is hot in 2 of 3, under 90 %
+))
+def test_a_scans_pixels_are_found_once_from_its_first_unchanged_frames(tmp_path, monkeypatch, hot, dead, unchanged,
+                                                                      expected, loads):
+    real = tifffile.imwrite
+
+    def ours(path, _frame, *args, **kwargs):  # the fixture's frames are written before its source is captured
+        return real(path, _frames()[int(Path(path).stem.rsplit("_", 1)[-1])], *args, **kwargs)
+
+    monkeypatch.setattr(tifffile, "imwrite", ours)
+    source, output, plan, _ = _synthetic_spec_source(tmp_path, selected=(0, 1, 2))
+    monkeypatch.setattr(tifffile, "imwrite", real)
+    conditioning = RSMImageConditioning(1.0e-6, 2.0e10, hot, dead, unchanged)
+    request = prepare_rsm_operation(source, output, replace(plan, conditioning=conditioning), project_root=tmp_path)
+    seen, captured = [], {}
+    original = SpecSource.load_frame
+
+    def counting(self, label):
+        seen.append(label)
+        return original(self, label)
+
+    def capture(plan, source, *, scan_labels=None):
+        list(source.iter_chunks(plan.chunk_size))
+        captured["mask"] = plan.static_mask
+        return SimpleNamespace(payload=_synthetic_volume(request))
+
+    monkeypatch.setattr(SpecSource, "load_frame", counting)
+    monkeypatch.setattr(rsm_operation, "run_rsm", capture)
+    result = run_rsm_operation(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED
+    assert seen == loads  # the mask reads the first Unchanged frames, then the science reads every frame
+    assert np.argwhere(captured["mask"]).tolist() == expected
+
+
+def test_the_notebook_mask_reads_only_the_first_unchanged_frames():
+    pulled = []
+
+    def chunks():
+        for index, frame in enumerate(_frames()):
+            pulled.append(index)
+            yield frame[None].astype(float)
+
+    mask = rsm_static_hot_mask(chunks(), RSMImageConditioning(1e-6, None, 100., True, 2))
+    assert pulled == [0, 1]
+    assert np.argwhere(mask).tolist() == [[1, 3], [2, 2]]
+
+
+def test_each_v2_member_reads_its_first_unchanged_frames_for_its_mask(tmp_path, monkeypatch):
+    """Two three-point members: each member's mask comes from its own first two frames (a dead pixel and a pixel stuck
+    high in those two frames only), the science reads all three, and the attestation names the rule."""
+    from tests.core.test_rsm_operation_r2 import _form, _write_member
+
+    monkeypatch.setattr(rsm_operation, "_resolve_exact_rsm_q_bounds_active",
+                        lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
+    members = []
+    for ordinal in (0, 1):
+        member = _write_member(tmp_path, ordinal)
+        spec = Path(member.spec_path)
+        spec.write_text(spec.read_text(encoding="utf-8") + f"{ordinal + 2}.0 3 30 120\n", encoding="utf-8",
+                        newline="\n")
+        tifffile.imwrite(Path(member.image_dir) / f"member{ordinal}_0002.tif", np.zeros((4, 5), dtype=np.uint16))
+        members.append(replace(member, frame_selector=RSMFrameSelector(0, 2, 1)))
+    form = replace(_form(tmp_path, tuple(members)), conditioning=RSMImageConditioning(0.0, None, 100.0, True, 2))
+    prepared = prepare_rsm_tool_v2(form).request
+    r0, _r1, c0, _c1 = prepared.plan.effective_geometry.roi
+    loads = []
+
+    def frames(self, label):
+        ordinal = int(str(self.name).split(" [", 1)[0].rsplit("_", 1)[-1])
+        loads.append((ordinal, int(label)))
+        frame = np.full((195, 487), 10. + ordinal + int(label))
+        frame[r0 + 5 + ordinal, c0 + 5] = 500. if int(label) < 2 else 12.
+        frame[r0 + 9, c0 + 9 + ordinal] = 0.
+        return frame
+
+    monkeypatch.setattr(SpecSource, "load_frame", frames)
+    result = run_rsm_operation_v2(prepared)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    for ordinal in (0, 1):
+        mine = [label for owner, label in loads if owner == ordinal]
+        assert mine[:2] == [0, 1] and sorted(mine[2:]) == [0, 1, 2], mine
+    masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
+    assert [item["mask_policy"] for item in masks] == [HOT_PIXEL_RULE] * 2
+    assert [item["full_masked_pixel_count"] for item in masks] == [2, 2]
+    assert masks[0]["full_raw_digest"] != masks[1]["full_raw_digest"]
+
+
+def test_a_notebook_restores_rsm_conditioning_from_before_and_after_1229(tmp_path):
+    """1.2.28 wrote three conditioning fields; they restore with Mask dead pixels off. The new fields round-trip, and
+    off or default ones are left out, as before."""
+    from xrd_tools.notebooks.operation_replay import _decode, _encode
+
+    old = {"$type": "RSMImageConditioning",
+           "fields": {"additive_offset": 1e-6, "high_threshold": None, "static_hot_threshold": 100.0}}
+    assert _decode(old, tmp_path, tmp_path) == RSMImageConditioning(1e-6, None, 100.)
+    for value, written in ((RSMImageConditioning(1e-6, None, 100.), set()),
+                           (RSMImageConditioning(1e-6, None, None, True), {"dead_pixels"}),
+                           (RSMImageConditioning(1e-6, None, 100., True, 12), {"dead_pixels", "unchanged_frames"})):
+        encoded = json.loads(json.dumps(_encode(value, tmp_path)))
+        assert set(encoded["fields"]) == {"additive_offset", "high_threshold", "static_hot_threshold", *written}
+        assert _decode(encoded, tmp_path, tmp_path) == value

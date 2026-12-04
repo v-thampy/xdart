@@ -63,7 +63,8 @@ def _intent(page, root, locator, spec):
     page.set_field("normalization", "None")
     page.set_field("coordinates", RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU.display_name)
     page.set_field("offset", "0")
-    page.set_field("static_hot", "")
+    page.set_field("hot_pixels", "Off")  # no hot- or dead-pixel mask, as All-frame hot blank was
+    page.set_field("dead_pixels", "Off")
     page._threshold_edited(THRESHOLD_ENABLED, False)
     for key, value in zip(("grid_h", "grid_k", "grid_l"), ("12", "16", "20"), strict=True):
         page.set_field(key, value)

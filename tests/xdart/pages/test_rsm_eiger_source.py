@@ -46,7 +46,8 @@ def _on_source(page, qapp, root, scans, *, rows=None):
     page.set_field("normalization", "None")
     page.set_field("offset", "0")
     page._threshold_edited(THRESHOLD_ENABLED, False)
-    page.set_field("static_hot", "")
+    page.set_field("hot_pixels", "Off")  # no hot- or dead-pixel mask, as All-frame hot blank was
+    page.set_field("dead_pixels", "Off")
     if rows is not None:  # Rows/Columns left from another detector
         page.set_field("adv_rows", str(rows[0])); page.set_field("adv_columns", str(rows[1]))
     if scans == "all":
@@ -253,7 +254,8 @@ def _on_raw_source(page, qapp, root, calibration):
     page.set_field("normalization", "None")
     page.set_field("offset", "0")
     page._threshold_edited(THRESHOLD_ENABLED, False)
-    page.set_field("static_hot", "")
+    page.set_field("hot_pixels", "Off")  # no hot- or dead-pixel mask, as All-frame hot blank was
+    page.set_field("dead_pixels", "Off")
     page.set_field("scan", "1")
 
 

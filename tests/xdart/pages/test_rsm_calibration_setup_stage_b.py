@@ -92,7 +92,8 @@ def _source(page, root):
     page.set_field("project_root", str(root))
     page.set_sources(["source/RSM_synth"])
     for key, value in (("scan", "1"), ("image_dir", "source/images"), ("adv_dtype", "uint16"),
-                       ("normalization", "None"), ("offset", "0"), ("static_hot", "")):
+                       ("normalization", "None"), ("offset", "0"), ("hot_pixels", "Off"),
+                       ("dead_pixels", "Off")):
         page.set_field(key, value)
     page._threshold_edited(THRESHOLD_ENABLED, False)
 

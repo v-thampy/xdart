@@ -1,10 +1,17 @@
-"""HOT-PIXEL-MASK-1229: one scan's hot pixels (``xrd_tools.corrections.hot_pixels``), the owner RSM, Stitch and
-the direct-beam check share. The maintainer's rule: a pixel above the cutoff and ten times brighter than every
-neighbour in at least 90 % of a scan's frames; RSM's exact rule (unchanged and above the cutoff in every frame) stays."""
+"""HOT-PIXEL-MASK-1229: one scan's hot and dead pixels (``xrd_tools.corrections.hot_pixels``), the owner RSM, Stitch
+and the direct-beam check share. The maintainer's rule: a pixel above the cutoff and ten times brighter than every
+neighbour in at least 90 % of a scan's frames. RSM's exact rule (unchanged and above the cutoff in every frame) stays
+once a scan has the Unchanged frames (10 by default; fewer repeat a value by chance), and a dead pixel (0 in all of
+them while each neighbour totals at least 20 counts) is masked from as many. RSM and Stitch find a scan's pixels once,
+from its first Unchanged frames (the maintainer, 2026-12-04)."""
+from dataclasses import FrozenInstanceError
+
 import numpy as np
 import pytest
 
-from xrd_tools.corrections.hot_pixels import HotPixelEvidence, hot_pixel_mask
+from xrd_tools.corrections.hot_pixels import (
+    BadPixelPolicy, DEFAULT_UNCHANGED_FRAMES, HOT_PIXEL_RULE, HotPixelEvidence, hot_pixel_mask,
+)
 
 
 def scan(count, *, level=20., shape=(9, 12), seed=0):
@@ -31,13 +38,29 @@ def test_a_bright_feature_and_a_dim_isolated_pixel_are_kept():
     assert not hot_pixel_mask(frames, 100.).any()
 
 
-def test_the_exact_rule_stays_and_an_invalid_neighbour_is_skipped():
-    frames = scan(6)
+def test_the_exact_rule_joins_at_ten_frames_and_an_invalid_neighbour_is_skipped():
+    frames = scan(11)
     for index, frame in enumerate(frames):
-        frame[5, 5], frame[5, 6] = 300., 290. + index  # unchanged but not isolated: the exact rule masks it
+        frame[5, 5], frame[5, 6] = 300., 290. + index  # unchanged but not isolated: only the exact rule masks it
         frame[0, 11], frame[1, 10] = 500. + index, np.nan  # a corner pixel beside an invalid one
-    assert np.argwhere(hot_pixel_mask(frames, 100.)).tolist() == [[0, 11], [5, 5]]
+    evidence = HotPixelEvidence(100.)
+    for count, frame in enumerate(frames, 1):
+        evidence.add(frame)
+        if count > 1:
+            expected = [[0, 11], [5, 5]] if count >= 10 else [[0, 11]]
+            assert np.argwhere(evidence.mask()).tolist() == expected, count
     assert np.argwhere(hot_pixel_mask(frames, 100., exact=False)).tolist() == [[0, 11]]  # the direct-beam check's
+
+
+def test_a_short_scan_masks_no_pixel_for_repeating_its_value():
+    """Real bright Stitch scans repeat 2,500-6,600 pixels' values in two frames, 0 or 1 in five and none in ten
+    (1229/logs/short-scan-exact.txt): a value seen unchanged in fewer than ten frames is not a stuck pixel."""
+    frame = scan(1, level=400.)[0]  # every pixel above the cutoff
+    for count in (2, 9):
+        assert not hot_pixel_mask([frame] * count, 100.).any()
+    assert hot_pixel_mask([frame] * 10, 100.).all()
+    assert hot_pixel_mask([frame] * 3, 100., unchanged_frames=3).all()  # the Unchanged frames, as typed
+    assert not hot_pixel_mask([frame] * 2, 100., unchanged_frames=3).any()
 
 
 def test_the_mask_builds_up_frame_by_frame_from_two_frames():
@@ -61,3 +84,61 @@ def test_the_mask_builds_up_frame_by_frame_from_two_frames():
 def test_a_cutoff_must_be_finite_and_positive(cutoff):
     with pytest.raises(ValueError, match='finite and positive'):
         HotPixelEvidence(cutoff)
+
+
+def _dead_scan(count, level, *, shape=(7, 8)):
+    """Frames at ``level`` counts a pixel with pixel (3, 4) dead at 0."""
+    frames = [np.full(shape, float(level)) for _ in range(count)]
+    for frame in frames:
+        frame[3, 4] = 0.
+    return frames
+
+
+def test_a_dead_pixel_is_masked_once_its_neighbours_total_twenty_counts_in_the_unchanged_frames():
+    """0 in every frame while each neighbour totals at least 20 counts (2 counts in each of 10 frames); with 19 it is a
+    dim pixel that may count nothing, and with fewer than the Unchanged frames nothing is known (the maintainer's pick,
+    2026-12-04: real STO frames hold 1,352 such zeros beside merely non-zero neighbours, none from 5 counts)."""
+    evidence = HotPixelEvidence(None, dead=True)
+    for count, frame in enumerate(_dead_scan(10, 2.), 1):
+        evidence.add(frame)
+        assert evidence.complete is (count == DEFAULT_UNCHANGED_FRAMES)
+        if count > 1:
+            assert np.argwhere(evidence.mask()).tolist() == ([[3, 4]] if count == 10 else []), count
+    dim = _dead_scan(10, 2.)
+    dim[0][2, 5] = 1.  # one neighbour totals 19
+    assert not hot_pixel_mask(dim, None, dead=True).any()
+    assert np.argwhere(hot_pixel_mask(_dead_scan(4, 5.), None, dead=True, unchanged_frames=4)).tolist() == [[3, 4]]
+    assert not hot_pixel_mask(_dead_scan(10, 2.), 100.).any()  # dead pixels only when asked for
+
+
+def test_a_dead_pixel_reads_the_offset_and_an_invalid_neighbour_keeps_it():
+    """RSM adds its Offset first, and a point's averaged images carry it with rounding: a dead pixel reads the Offset
+    within rounding. A neighbour invalid in every frame (a module gap) counts nothing, so the pixel beside it is kept."""
+    offset = 1e-6
+    frames = [frame + offset for frame in _dead_scan(10, 3.)]
+    for frame in frames:
+        frame[3, 4] = (offset + offset + offset) / 3  # 1.0000000000000002e-06
+        frame[0, 0] = 0.  # a corner pixel beside a gap
+        frame[:, 1] = np.nan
+    assert np.argwhere(hot_pixel_mask(frames, None, dead=True, floor=offset)).tolist() == [[3, 4]]
+    assert not hot_pixel_mask(frames, None, dead=True).any()  # at a floor of 0, an Offset is a count
+
+
+def test_a_policy_names_what_a_run_masks():
+    policy = BadPixelPolicy(100, True, 12)
+    assert (policy.hot_cutoff, policy.dead, policy.unchanged_frames, policy.active) == (100., True, 12, True)
+    assert policy.identity() == (HOT_PIXEL_RULE, 100., True, 12)
+    assert policy.record() == {"rule": HOT_PIXEL_RULE, "hot_cutoff": 100., "dead_pixels": True, "unchanged_frames": 12}
+    assert BadPixelPolicy().active is False and BadPixelPolicy(dead=True).active is True
+    assert BadPixelPolicy().unchanged_frames == DEFAULT_UNCHANGED_FRAMES == 10
+    with pytest.raises(FrozenInstanceError):
+        policy.dead = False
+    evidence = BadPixelPolicy(None, True, 3).evidence(floor=2.)
+    assert (evidence.cutoff, evidence.dead, evidence.unchanged_frames, evidence.floor) == (None, True, 3, 2.)
+    for bad, message in (({"unchanged_frames": 1}, "at least 2"), ({"unchanged_frames": True}, "whole number"),
+                         ({"unchanged_frames": 2.5}, "whole number"), ({"hot_cutoff": 0.}, "finite and positive"),
+                         ({"hot_cutoff": True}, "finite and positive"), ({"dead": 1}, "on or off")):
+        with pytest.raises(ValueError, match=message):
+            BadPixelPolicy(**bad)
+    with pytest.raises(ValueError, match="hot or dead"):
+        HotPixelEvidence(None)

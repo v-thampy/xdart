@@ -43,8 +43,9 @@ def session(tmp_path, monkeypatch):
 
 def _every_input(root):
     """A value other than its default for every saved input: Project, Experiment (with the refinement toggle),
-    Source (the Selection and the UB group), Processing (Coordinates, Grid, Offset, All-frame hot, Normalization)
-    and every Advanced row (decoder, Angle mapping, frames, occurrences, Corrections, chunk and memory)."""
+    Source (the Selection and the UB group), Processing (Coordinates, Grid, Offset, Normalization) and every
+    Advanced row (decoder, Angle mapping, frames, occurrences, Corrections with HOT-PIXEL-MASK-1229's four, chunk
+    and memory)."""
     return {
         "geometry_path": "calibration/rsm_canonical.json", "mask_path": "mask.npy", "refinement": False,
         # LT-SMALL-FIXES-20261014: the page's Data format and Files/Folder are its inputs; they make the source kind
@@ -58,7 +59,8 @@ def _every_input(root):
         "project_root": str(root), "output_path": str(root / "named"),  # a chosen folder (C-6)
         "coordinates": RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU.display_name,
         "grid_h": "60", "grid_k": "70", "grid_l": "80",
-        "offset": "0.5", "static_hot": "", "normalization": "Monitor", "monitor": "I0",
+        "offset": "0.5", "normalization": "Monitor", "monitor": "I0",
+        "hot_pixels": "Off", "hot_cutoff": "250", "dead_pixels": "Off", "unchanged_frames": "12",
         "foil_column": "filters", "exposure_column": "sec", "foil_lengths": "1, 2, 3, 4",
         "adv_rows": "4", "adv_columns": "5", "adv_dtype": "uint16", "adv_header": "8",
         "adv_angle_mapping": "mu=mu, eta=eta, chi=chi, phi=phi, nu=Nu#1, del=del",
@@ -155,6 +157,20 @@ def test_an_older_or_partial_document_loads_what_it_holds(qapp, tmp_path):
                              "fields": {"grid": "Full 200×200×200", "retired_row": "x"}})
         assert page.settings() == {**before, "fields": {**before["fields"],
                                                        "grid_h": "200", "grid_k": "200", "grid_l": "200"}}
+    finally:
+        _close(page, qapp)
+
+
+@pytest.mark.parametrize(("saved", "hot", "cutoff"), (("150", "On", "150"), ("", "Off", "100")))
+def test_an_older_documents_all_frame_hot_loads_as_mask_hot_pixels(qapp, saved, hot, cutoff):
+    """HOT-PIXEL-MASK-1229: All-frame hot, before 1.2.29, loads as Mask hot pixels with its cutoff (blank was off);
+    Mask dead pixels and Unchanged frames, which it never had, keep the page's own."""
+    page = _page(qapp, owner=_Owner())
+    try:
+        before = page.settings()
+        page.apply_settings({"kind": "xdart-rsm-settings", "version": 1, "fields": {"static_hot": saved}})
+        assert page.settings() == {**before, "fields": {**before["fields"], "hot_pixels": hot, "hot_cutoff": cutoff}}
+        assert (page._value("dead_pixels"), page._value("unchanged_frames")) == ("On", "10")
     finally:
         _close(page, qapp)
 
@@ -416,7 +432,8 @@ def test_the_scan43_settings_file_makes_the_retired_presets_form_on_any_project(
     settings file (``fixtures/rsm_scan43_settings.json``, made by the page). It names no Project, calibration
     window or Append/Replace, and its Output follows the Source: loaded onto a page whose Project holds the
     preset's scan and the canonical calibration, it makes the dialog's exact scan-43 form, as the page row does
-    (test_rsm_page: Int's Auto threshold, Replace, the Calibration row's geometry, Max chunk MiB Auto)."""
+    (test_rsm_page: Int's Auto threshold, Replace, the Calibration row's geometry, Max chunk MiB Auto, and Mask
+    dead pixels on, the page's default since 1.2.29, which the file predates)."""
     from xrd_tools.integrate.stitch_conditioning import StitchConditioning
     document = RSM_SETTINGS.load(_SCAN43.read_text(encoding="utf-8"))
     assert "project_root" not in document["fields"] and document["fields"]["output_path"] == ""
@@ -434,7 +451,7 @@ def test_the_scan43_settings_file_makes_the_retired_presets_form_on_any_project(
         assert Path(form.output_path).name == "STO_align-43_rsm.nexus"  # the scan's own slot
         dialog = _scan43_dialog_form(tmp_path, Path(form.output_path))
         assert form.fingerprint == replace(
-            dialog, conditioning=replace(dialog.conditioning, high_threshold=None),
+            dialog, conditioning=replace(dialog.conditioning, high_threshold=None, dead_pixels=True),
             corrections=replace(dialog.corrections, threshold=StitchConditioning("auto")),
             overwrite=AnalysisArtifactOverwrite.REPLACE, geometry_asset=form.geometry_asset, max_chunk_bytes=None,
             output_family=form.output_family).fingerprint

@@ -1258,8 +1258,8 @@ def test_member_static_masks_are_independent_and_attested(tmp_path, monkeypatch)
     attestation = json.loads(result.payload.execution_attestation_json)
     masks = attestation["member_masks"]
     assert [item["mask_policy"] for item in masks] == [  # HOT-PIXEL-MASK-1229's rule (the exact rule extended)
-        "isolated-90-percent-or-exact-all-frames-hot-v2",
-        "isolated-90-percent-or-exact-all-frames-hot-v2",
+        "first-frames-hot-or-dead-pixels-v2",
+        "first-frames-hot-or-dead-pixels-v2",
     ]
     assert [item["full_masked_pixel_count"] for item in masks] == [1, 1]
     assert [item["cropped_masked_pixel_count"] for item in masks] == [1, 1]

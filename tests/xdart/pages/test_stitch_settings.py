@@ -41,7 +41,9 @@ def _edited_page(tmp_path, backend="multigeometry"):
     for key, value in (("frame_check", "Exclude empty and partial frames"),
                        ("sample_position", "On rotation axis"), ("polarization", "0.95"),
                        ("error_model", "Poisson"), ("dark_path", str(dark)), ("flat_cutoff", "25"),
-                       ("npt_1d", "80"), ("output_family", "renamed")):
+                       ("npt_1d", "80"), ("output_family", "renamed"),
+                       # HOT-PIXEL-MASK-1229's four, each other than its default
+                       ("hot_pixels", "On"), ("hot_cutoff", "250"), ("dead_pixels", "Off"), ("unchanged_frames", "12")):
         page.set_field(key, value)
     return page
 
@@ -69,6 +71,7 @@ def test_settings_round_trip_every_input(qapp, tmp_path, backend, manual):
         again = restored.build_form()
         assert again.fingerprint == built.fingerprint
         assert (again.flat_min_fraction, again.polarization_factor, again.npt_1d) == (.25, .95, 80)
+        assert (again.hot_pixel_cutoff, again.dead_pixels, again.unchanged_frames) == (250., False, 12)
         if backend == "xu_hist":  # the asset-owned rows are shown from the asset and locked
             assert restored._value("source_motors") == page._value("source_motors")
             assert not restored._rows["source_motors"].isEnabled()

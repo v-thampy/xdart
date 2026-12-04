@@ -149,7 +149,9 @@ def _synthetic_spec_source(
         np.arange(20, dtype=np.uint16).reshape(4, 5) + 30,
         np.asarray(
             [
-                [200, 22, 23, 24, 25],
+                # HOT-PIXEL-MASK-1229: ten times its neighbours here too, so the two selected frames mask it (the
+                # exact rule, unchanged at 200, needs ten frames since 1.2.29)
+                [300, 22, 23, 24, 25],
                 [26, 27, 28, 29, 30],
                 [31, 32, 33, 34, 35],
                 [36, 37, 38, 39, 40],
@@ -828,7 +830,7 @@ def test_static_hot_preflight_requires_at_least_two_frames(tmp_path):
     )
     with pytest.raises(
         RSMOperationRefused,
-        match="static-hot masking requires at least two frames",
+        match="masking requires at least two frames",  # HOT-PIXEL-MASK-1229 names hot or dead pixels
     ) as refused:
         prepare_rsm_operation(source, output, plan, project_root=tmp_path)
     assert refused.value.code == "STATIC_MASK_REQUIRES_MULTIPLE_FRAMES"

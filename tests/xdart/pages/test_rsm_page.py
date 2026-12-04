@@ -180,13 +180,13 @@ def test_the_page_builds_the_retired_dialogs_exact_scan43_form(qapp, tmp_path):
     (G10); ``_scan43_dialog_form`` composes its form from the shared preset as it did, which G10 proved equal to
     the dialog's own before deleting it. The page's differences are deliberate: it replaces its own result
     (stage 2), its geometry is its Calibration row's (stage 2b C7b), its Max chunk MiB is Auto (S3a), and its
-    threshold is Int's (Auto by default), the dialog's "High → NaN" retired into Int's Manual High (G8b), which
-    ``_as_page`` applies."""
+    threshold is Int's (Auto by default), the dialog's "High → NaN" retired into Int's Manual High (G8b), and it
+    masks dead pixels (HOT-PIXEL-MASK-1229, on by default), which ``_as_page`` applies."""
     from dataclasses import replace as replaced
     from xrd_tools.integrate.stitch_conditioning import StitchConditioning
 
     def _as_page(form, **fields):
-        return replaced(form, conditioning=replaced(form.conditioning, high_threshold=None),
+        return replaced(form, conditioning=replaced(form.conditioning, high_threshold=None, dead_pixels=True),
                         corrections=replaced(form.corrections, threshold=StitchConditioning("auto")), **fields)
     page = _page(qapp, owner=_Owner())
     try:
@@ -269,7 +269,8 @@ def _with_source(page, root, scans="[1-2]"):
     page.set_field("normalization", "None")  # the Normalization group's None (decision 4)
     page.set_field("offset", "0")
     page._threshold_edited(THRESHOLD_ENABLED, False)  # Int's threshold off ("High → NaN" blank before)
-    page.set_field("static_hot", "")
+    page.set_field("hot_pixels", "Off")  # no hot- or dead-pixel mask, as All-frame hot blank was
+    page.set_field("dead_pixels", "Off")
     page.resolve_source()
 
 
@@ -349,11 +350,12 @@ def test_rsm_grid_uses_independent_axis_counts_and_keeps_legacy_presets(qapp, tm
 def test_rsm_notebook_conditioning_is_advanced_and_explained(qapp):
     page = _page(qapp)
     try:
-        for key in ("offset", "static_hot"):
+        for key in ("offset", "hot_pixels", "hot_cutoff", "dead_pixels", "unchanged_frames"):
             assert page.advanced.isAncestorOf(page._rows[key])
             assert not page.controls.processing_card.isAncestorOf(page._rows[key])
             assert page._rows[key].editor.toolTip()
-        assert "unchanged" in page._rows["static_hot"].toolTip()
+        assert "unchanged" in page._rows["hot_pixels"].toolTip()  # HOT-PIXEL-MASK-1229's rows, All-frame hot before
+        assert "Offset" in page._rows["dead_pixels"].toolTip()
         assert "0 disables" in page._rows["offset"].toolTip()
         offset_tip = page._rows["offset"].toolTip()
         page.set_field("offset", "0")
@@ -2861,11 +2863,16 @@ def test_stitch_and_rsm_lay_out_one_corrections_group(qapp):
         cards = {card.title.text(): card for card in page.advanced.findChildren(SubsectionCard)}
         mine, theirs = shown(page, cards["Corrections"]), shown(stitch, stitch.corrections_card)
         assert list(theirs) == ["solid_angle", "polarization", "error_model", "dark_path", "flat_path",
-                                "flat_cutoff"]
+                                "flat_cutoff", "hot_pixels", "hot_cutoff", "dead_pixels", "unchanged_frames"]
         assert theirs.pop("error_model")[:3] == ("Error model", "None", ("None", "Poisson"))
         stacked = " Keep on for a stacked-arm calibration with a sample offset: its frames sit at different distances."
         assert theirs["solid_angle"][4].endswith(stacked)
         theirs["solid_angle"] = (*theirs["solid_angle"][:4], theirs["solid_angle"][4][:-len(stacked)])
+        for key, sentence in (("hot_pixels", " A constant reflection can also be removed."),  # RSM's own sentences
+                              ("hot_cutoff", " RSM adds its Offset first."),  # (HOT-PIXEL-MASK-1229)
+                              ("dead_pixels", " A dead pixel reads RSM's Offset.")):
+            assert mine[key][4].endswith(sentence)
+            mine[key] = (*mine[key][:4], mine[key][4][:-len(sentence)])
         assert list(mine) == list(theirs) and mine == theirs
         assert mine["solid_angle"][1:3] == ("On", ("On", "Off")) and mine["dark_path"][3] and mine["flat_path"][3]
         assert all(entry[4] for entry in mine.values())  # every row says what it does

@@ -64,6 +64,63 @@ def test_advanced_options_reach_the_prepared_plan(qapp, tmp_path):
         _close(page, qapp)
 
 
+_MASKING = ("hot_pixels", "hot_cutoff", "dead_pixels", "unchanged_frames")
+
+
+def test_the_masking_rows_reach_the_form_and_a_form_loads_them(qapp, tmp_path):
+    """HOT-PIXEL-MASK-1229: Corrections' Mask hot pixels (cutoff 100), Mask dead pixels and Unchanged frames (10) are on
+    by default and reach the native plan; a bad entry is named; a form's values load back, and with both masks off
+    the form is the one a page without them made (Unchanged frames is then never read)."""
+    from xrd_tools.corrections.hot_pixels import BadPixelPolicy
+    form = _native_form(tmp_path, "multigeometry", scans="1")
+    page = StitchPage(empty_host_services(_Status()))
+    try:
+        assert [page._value(key) for key in _MASKING] == ["On", "100", "On", "10"]
+        assert all(page.corrections_card.isAncestorOf(page._rows[key]) and page._rows[key].toolTip()
+                   for key in _MASKING)
+        page.load_form(form)  # a form from before 1.2.29: neither mask
+        assert (page._value("hot_pixels"), page._value("dead_pixels")) == ("Off", "Off")
+        plain = page.build_form()
+        assert (plain.hot_pixel_cutoff, plain.dead_pixels) == (None, False)
+        for key, value in zip(_MASKING, ("On", "250", "On", "12"), strict=True):
+            page.set_field(key, value)
+        masked = page.build_form()
+        assert (masked.hot_pixel_cutoff, masked.dead_pixels, masked.unchanged_frames) == (250., True, 12)
+        assert masked.fingerprint != plain.fingerprint
+        assert prepare_stitch_tool(masked).request.plan.bad_pixels == BadPixelPolicy(250., True, 12)
+        page.set_field("unchanged_frames", "1")
+        with pytest.raises(ValueError, match="Unchanged frames must be a whole number, at least 2"):
+            page.build_form()
+        page.load_form(masked)
+        assert [page._value(key) for key in _MASKING] == ["On", "250", "On", "12"]
+        assert page.build_form().fingerprint == masked.fingerprint
+        page.set_field("hot_pixels", "Off")
+        page.set_field("dead_pixels", "Off")
+        page.set_field("unchanged_frames", "oops")
+        assert page.build_form().fingerprint == plain.fingerprint
+    finally:
+        _close(page, qapp)
+
+
+def test_a_run_names_the_pixels_it_masked(qapp, tmp_path):
+    """HOT-PIXEL-MASK-1229: the Run's Complete line names the hot or dead pixels it left out, as (x, y)."""
+    from tests.core.test_stitch_hot_pixels import _edited_form
+    page = StitchPage(empty_host_services(_Status()))
+    try:
+        page.load_form(_edited_form(tmp_path / "stuck", "multigeometry", hot_pixel_cutoff=100.))
+        page.preview_button.click()
+        _wait(page, qapp, catalog=True)
+        page.preview_dialog.close()
+        assert page.run_bar.startButton.isEnabled(), page.run_bar.readinessLabel.full_text()
+        page.run_bar.startButton.click()
+        _wait(page, qapp, catalog=True)
+        shown = page.run_bar.readinessLabel.full_text()
+        assert shown.startswith("Complete · 2 frames · ")
+        assert " s · hot or dead pixels masked (1): x 100, y 60" in shown, shown  # then any warning
+    finally:
+        _close(page, qapp)
+
+
 def test_xu_backend_takes_polarization_dark_and_flat_and_greys_the_rest(qapp, tmp_path):
     form = _native_form(tmp_path, "xu_hist", scans="1")
     dark = tmp_path / "dark.npy"

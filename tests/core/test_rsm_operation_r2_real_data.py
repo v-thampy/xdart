@@ -327,7 +327,7 @@ def test_rsm_v2_matches_independent_authenticated_oracle(
             # HOT-PIXEL-MASK-1229: the stuck pixel raw [23, 442], hot in every frame of scans 42 and 43, which the
             # exact rule missed (test_the_new_rule_masks_scan_43s_stuck_pixel_alone)
             assert item["mask_policy"] == (
-                "isolated-90-percent-or-exact-all-frames-hot-v2"
+                "first-frames-hot-or-dead-pixels-v2"
             )
             assert item["full_shape"] == [195, 487]
             assert item["full_masked_pixel_count"] == 1

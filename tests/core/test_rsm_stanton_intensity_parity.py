@@ -57,7 +57,16 @@ def test_stanton_raw_to_published_volume_matches_explicit_notebook_grid(tmp_path
             raw.append(np.fromfile(copied, dtype="<i4").reshape(195, 487))
         data = np.asarray(raw, dtype=np.float64) + 1e-6
         data[data > 2e10] = np.nan
-        hot = np.all(data > 100, axis=0) & np.all(data == data[0], axis=0)
+        # HOT-PIXEL-MASK-1229 (1.2.29): the scan's pixels found once from its first ten frames, masked in every frame:
+        # above 100 and over ten times each finite neighbour in at least nine of them, or unchanged above 100 in all
+        # ten (1.2.28 masked only the latter, over every frame). Scan 1195's stuck pixel varies and is the former.
+        first = data[:10]
+        padded = np.pad(first, ((0, 0), (1, 1), (1, 1)), constant_values=np.nan)
+        neighbours = np.stack([padded[:, 1 + dr:196 + dr, 1 + dc:488 + dc]
+                               for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc])
+        brightest = np.fmax.reduce(neighbours, axis=0, initial=-np.inf)
+        isolated = np.sum((first > 100) & (first > 10 * brightest), axis=0) >= 9
+        hot = isolated | np.all(first > 100, axis=0) & np.all(first == first[0], axis=0)
         data[:, hot] = np.nan
         scan = spec[f"{number}.1"]
         angles = tuple(scan.data_column_by_name(role) if role in scan.labels else
