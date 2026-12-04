@@ -28,7 +28,7 @@ def test_the_group_declares_its_rows_once_in_order():
 @pytest.mark.parametrize(("rows", "expected"), (
     (("On", "100", "On", "10"), (100., True, 10)),
     (("On", " 250 ", "Off", "12"), (250., False, 12)),
-    (("Off", "100", "On", "3"), (None, True, 3)),
+    (("Off", "100", "On", "5"), (None, True, 5)),
     (("Off", "oops", "Off", "oops"), (None, False, 10)),  # neither mask on: neither entry is read
 ))
 def test_the_four_masking_rows_parse_for_either_page(rows, expected):
@@ -37,8 +37,8 @@ def test_the_four_masking_rows_parse_for_either_page(rows, expected):
 
 @pytest.mark.parametrize(("rows", "message"), (
     (("On", "0", "Off", "10"), "Hot-pixel cutoff must be a positive number"),
-    (("Off", "100", "On", "1"), "Unchanged frames must be a whole number, at least 2"),
-    (("On", "100", "Off", "2.5"), "Unchanged frames must be a whole number, at least 2"),
+    (("Off", "100", "On", "4"), "Unchanged frames must be a whole number, at least 5"),
+    (("On", "100", "Off", "2.5"), "Unchanged frames must be a whole number, at least 5"),
 ))
 def test_a_bad_masking_entry_is_named(rows, message):
     with pytest.raises(ValueError, match=message):

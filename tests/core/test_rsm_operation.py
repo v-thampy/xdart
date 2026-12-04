@@ -113,18 +113,19 @@ def _synthetic_spec_source(
     bins: tuple[int, int, int] = (4, 5, 6),
     max_frame_bytes: int = 1024 * 1024,
     max_chunk_bytes: int = 1024 * 1024,
+    points: int = 3,
 ):
     source_root = tmp_path / "source"
     image_root = source_root / "images"
     image_root.mkdir(parents=True)
     spec_path = source_root / "RSM_synth"
     spec_path.write_text(
-        """#F RSM_synth
+        f"""#F RSM_synth
 #E 1
 #D Mon Jan 15 10:30:00 2024
 #O0 energy  mu  chi  phi  nu  del
 
-#S 1 ascan eta 0 2 2 1
+#S 1 ascan eta 0 {points - 1} {points - 1} 1
 #D Mon Jan 15 10:30:00 2024
 #P0 13000.007 10 20 30 40 50
 #G3 1 0 0 0 1 0 0 0 1
@@ -133,7 +134,8 @@ def _synthetic_spec_source(
 0 1 10 101
 1 2 20 110
 2 3 40 1010
-""",
+"""
+        + "".join(f"{index} {index + 1} {10 * (index + 1)} 101\n" for index in range(3, points)),
         encoding="utf-8", newline="\n",  # a SPEC file: silx misreads CRLF on Windows
     )
     frames = (
@@ -159,6 +161,7 @@ def _synthetic_spec_source(
             dtype=np.uint16,
         ),
     )
+    frames += tuple(np.arange(20, dtype=np.uint16).reshape(4, 5) + 30 + 10 * index for index in range(3, points))
     for index, frame in enumerate(frames):
         tifffile.imwrite(image_root / f"frame_{index:04d}.tif", frame)
     plan = RSMOperationPlan(

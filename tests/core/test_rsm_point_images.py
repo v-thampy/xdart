@@ -32,28 +32,27 @@ MOTORS = tuple((role, MetadataColumnSelector(role))
                for role in ("mu", "eta", "chi", "phi", "nu", "del"))
 
 
-def _member(root, name, images, point_images=None):
+def _member(root, name, images, point_images=None, *, points=2):
     folder = root / name
     folder.mkdir()
     spec = folder / "point_scan"
-    spec.write_text("""#F point_scan
+    spec.write_text(f"""#F point_scan
 #E 1
 #D Mon Jan 15 10:30:00 2024
 #O0 energy  mu  chi  phi  nu  del
 
-#S 1 ascan eta 0 1 1 1
+#S 1 ascan eta 0 {points - 1} {points - 1} 1
 #D Mon Jan 15 10:30:00 2024
 #P0 13000.007 10 20 30 40 50
 #G3 1 0 0 0 1 0 0 0 1
 #N 3
 #L eta  Seconds  foil status
-0 2 0
-1 4 0
-""", encoding="utf-8")
+""" + "".join(f"{index} {2 * (index + 1)} 0\n" for index in range(points)),
+        encoding="utf-8")
     for index, image in enumerate(images):
         tifffile.imwrite(folder / f"point_scan_scan1_{index:04d}.tif", image)
     return RSMScanMemberForm(spec, "1.1", folder, "point_scan_scan1_",
-                             RSMFrameSelector(0, 1, 1), SHAPE, "uint16", 0,
+                             RSMFrameSelector(0, points - 1, 1), SHAPE, "uint16", 0,
                              MOTORS, point_images=point_images)
 
 

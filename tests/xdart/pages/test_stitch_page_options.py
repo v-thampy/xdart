@@ -88,8 +88,8 @@ def test_the_masking_rows_reach_the_form_and_a_form_loads_them(qapp, tmp_path):
         assert (masked.hot_pixel_cutoff, masked.dead_pixels, masked.unchanged_frames) == (250., True, 12)
         assert masked.fingerprint != plain.fingerprint
         assert prepare_stitch_tool(masked).request.plan.bad_pixels == BadPixelPolicy(250., True, 12)
-        page.set_field("unchanged_frames", "1")
-        with pytest.raises(ValueError, match="Unchanged frames must be a whole number, at least 2"):
+        page.set_field("unchanged_frames", "4")
+        with pytest.raises(ValueError, match="Unchanged frames must be a whole number, at least 5"):
             page.build_form()
         page.load_form(masked)
         assert [page._value(key) for key in _MASKING] == ["On", "250", "On", "12"]

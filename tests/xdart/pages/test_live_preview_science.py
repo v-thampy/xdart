@@ -437,16 +437,16 @@ def _rsm_reference(page, snapshot, mask):
 
 def test_p4_a_difference_points_dead_pixel_reads_zero_and_is_found(qapp, make_page, tmp_path):
     """HOT-PIXEL-MASK-1229: a Difference point's two Offsets cancel, so a dead pixel reads 0 there, not RSM's Offset;
-    Live finds it from the member's first Unchanged frames (two points here), as the Run does."""
+    Live finds it from the member's first Unchanged frames (five points here), as the Run does."""
     page = make_page("rsm")
-    spec, images = _rsm_acquisition(page, tmp_path, values=(0, 0.001))
+    spec, images = _rsm_acquisition(page, tmp_path, values=(0, 0.001, 0.002, 0.003, 0.004))
     # the page's default Offset (the shared helper sets 0, which would hide the cancelled Offsets)
-    for field, value in (("offset", "1e-06"), ("hot_pixels", "Off"), ("dead_pixels", "On"), ("unchanged_frames", "2")):
+    for field, value in (("offset", "1e-06"), ("hot_pixels", "Off"), ("dead_pixels", "On"), ("unchanged_frames", "5")):
         page.set_field(field, value)
     page.point_images.restore({"choices": [{
         "uri": str(spec), "scan": "1.1", "policy": PointImagePolicy(2, "difference").to_dict(),
     }]})
-    for index, value in enumerate((40, 65, 41, 66)):  # each point reads 25, (0, 3) reads 0 - 0
+    for index, value in enumerate((40, 65, 41, 66, 42, 67, 43, 68, 44, 69)):  # each point reads 25, (0, 3) 0 - 0
         _raw(images / f"{spec.stem}_scan1_{index:04d}.raw", value, hot=(value, value, value, 0))
     owner = start_preview(page, qapp)
     _next(page, owner, qapp, lambda: owner.snapshot is not None and not owner.snapshot.mask_pending)
@@ -457,16 +457,16 @@ def test_p4_a_difference_points_dead_pixel_reads_zero_and_is_found(qapp, make_pa
 
 def test_p4_a_scans_mask_is_found_once_at_its_unchanged_frames_and_kept(qapp, make_page, tmp_path):
     """HOT-PIXEL-MASK-1229 (compute once): Live finds a scan's hot and dead pixels once, from its first Unchanged frames
-    (3 here), replays the points so far with them, and keeps them, as the finite Run masks them. In those frames
+    (5 here), replays the points so far with them, and keeps them, as the finite Run masks them. In those frames
     (0, 0) is stuck at 500 and (0, 3) reads 0; afterwards (0, 0) reads as its neighbours do and (0, 2) turns hot."""
-    settings = (("hot_pixels", "On"), ("dead_pixels", "On"), ("unchanged_frames", "3"))
+    settings = (("hot_pixels", "On"), ("dead_pixels", "On"), ("unchanged_frames", "5"))
 
     def row(label):
         value = 40 + label
-        return (500, value, value, 0) if label < 3 else (value, value, 500, value)
+        return (500, value, value, 0) if label < 5 else (value, value, 500, value)
 
     page = make_page("rsm")
-    spec, images = _rsm_acquisition(page, tmp_path, planned=6)
+    spec, images = _rsm_acquisition(page, tmp_path, planned=8)
     for field, value in settings:
         page.set_field(field, value)
     _raw(images / f"{spec.stem}_scan1_0000.raw", 40, hot=row(0))
@@ -477,11 +477,11 @@ def test_p4_a_scans_mask_is_found_once_at_its_unchanged_frames_and_kept(qapp, ma
     mask[0, 0] = mask[0, 3] = True
     assert owner.snapshot.mask_pending and not owner.snapshot.member_masks
     np.testing.assert_allclose(owner.snapshot.intensity, _rsm_reference(page, owner.snapshot, none), equal_nan=True)
-    for label, angle in ((1, 0.001), (2, 0.002), (3, 0.003)):
+    for label, angle in ((1, 0.001), (2, 0.002), (3, 0.003), (4, 0.004), (5, 0.005)):
         _append_spec(spec, f"{angle} 1 10 101\n")
         _raw(images / f"{spec.stem}_scan1_{label:04d}.raw", 40 + label, hot=row(label))
         _next(page, owner, qapp, lambda: _prefix(owner, *(("1.1", i) for i in range(label + 1))))
-        found = label >= 2
+        found = label >= 4
         assert owner.snapshot.mask_pending is not found
         if found:
             np.testing.assert_array_equal(owner.snapshot.member_masks["1.1"], mask)
@@ -491,16 +491,16 @@ def test_p4_a_scans_mask_is_found_once_at_its_unchanged_frames_and_kept(qapp, ma
                                    _rsm_reference(page, owner.snapshot, mask if found else none),
                                    rtol=1e-7, equal_nan=True)
     replays = [replay for replay in owner.progress.replays if replay.mask]
-    assert [replay.points for replay in replays] == [3]  # found once, at the third frame
+    assert [replay.points for replay in replays] == [5]  # found once, at the fifth frame
     past = owner.snapshot.bounds
     _append_spec(spec, "55 1 10 101\n")
-    _raw(images / f"{spec.stem}_scan1_0004.raw", 44, hot=row(4))
+    _raw(images / f"{spec.stem}_scan1_0006.raw", 46, hot=row(6))
     _next(page, owner, qapp, lambda: owner.snapshot is not None and owner.snapshot.bounds != past)
     np.testing.assert_array_equal(owner.snapshot.member_masks["1.1"], mask)
     np.testing.assert_allclose(owner.snapshot.intensity, _rsm_reference(page, owner.snapshot, mask),
                                rtol=1e-7, equal_nan=True)
     _append_spec(spec, "56 1 10 101\n")
-    _raw(images / f"{spec.stem}_scan1_0005.raw", 45, hot=row(5))
+    _raw(images / f"{spec.stem}_scan1_0007.raw", 47, hot=row(7))
     for _ in range(3):
         tick_live(page, qapp)
     wait_until(qapp, lambda: not page._owner.busy and bool(_shots(tmp_path / "live")), timeout_ms=60000)
@@ -604,25 +604,25 @@ def test_p5_stitch_growth_preserves_the_screen_tail_and_native_axes(
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_p4_stitch_finds_a_scans_mask_once_and_keeps_it(qapp, make_page, tmp_path, backend):
     """HOT-PIXEL-MASK-1229 (compute once), Stitch: Live finds a scan's hot pixels once, from its first Unchanged frames
-    (3 here), replays the points so far with them, and keeps them: (60, 100), stuck in those frames only, stays masked,
+    (5 here), replays the points so far with them, and keeps them: (60, 100), stuck in those frames only, stays masked,
     and (60, 140), stuck afterwards, is kept. The settled preview equals the finite Run's science on its grid."""
     page = make_page("stitch")
     form, spec, _ = _stitch_acquisition(page, tmp_path, backend=backend)
-    for key, value in (("hot_pixels", "On"), ("dead_pixels", "Off"), ("unchanged_frames", "3")):
+    for key, value in (("hot_pixels", "On"), ("dead_pixels", "Off"), ("unchanged_frames", "5")):
         page.set_field(key, value)
     reference_form = page.build_form()  # the frozen Live inputs, built before Live starts watching
-    assert (reference_form.hot_pixel_cutoff, reference_form.unchanged_frames) == (100., 3)
+    assert (reference_form.hot_pixel_cutoff, reference_form.unchanged_frames) == (100., 5)
 
     def raw(label):
         path = _stitch_raw(form, 1, label, 1 + label)  # scaled: the ring repeats no value above the cutoff
         frame = np.fromfile(path, dtype=np.int32).reshape(form.detector_shape)
-        frame[60, 100 if label < 3 else 140] = 50_000 + 7 * label
+        frame[60, 100 if label < 5 else 140] = 50_000 + 7 * label
         frame.tofile(path)
 
     raw(0)
     owner = start_preview(page, qapp)
     suffix = " -10" if backend == "multigeometry" else " -10 17000.018"
-    for label, delta in enumerate((14.2, 14.4, 14.6, 14.8), 1):
+    for label, delta in enumerate((14.2, 14.4, 14.6, 14.8, 15.0), 1):
         _append_spec(spec, f"{delta}{suffix}\n")
         raw(label)
         advance_preview(page, owner, qapp)
@@ -633,11 +633,11 @@ def test_p4_stitch_finds_a_scans_mask_once_and_keeps_it(qapp, make_page, tmp_pat
     # staged one when its next discovery step consumes the ended scan: let 2 s pass with no discovery step.
     page._live_watcher.clock.advance(2.0)
     owner.poll_due()
-    wait_until(qapp, lambda: owner.snapshot is not None and len(owner.snapshot.points) == 5)
+    wait_until(qapp, lambda: owner.snapshot is not None and len(owner.snapshot.points) == 6)
     snapshot = owner.snapshot
     [mask] = snapshot.member_masks.values()
     assert np.argwhere(mask).tolist() == [[60, 100]] and not snapshot.mask_pending
-    assert [replay.points for replay in owner.progress.replays if replay.mask] == [3]  # found once, at frame 2
+    assert [replay.points for replay in owner.progress.replays if replay.mask] == [5]  # found once, at frame 4
     np.testing.assert_allclose(snapshot.intensity, _stitch_reference(reference_form, tmp_path, snapshot, "1d"),
                                rtol=1e-6, equal_nan=True)
 

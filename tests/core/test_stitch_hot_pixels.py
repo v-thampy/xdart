@@ -25,18 +25,20 @@ def _stuck(frame, index):
     frame[_STUCK] = 50_000 + 7 * index  # never twice the same value: the exact rule alone misses it
 
 
-def _edited_form(root, backend, edit=_stuck, *, scans="1", third=False, **changes):
+def _edited_form(root, backend, edit=_stuck, *, scans="1", extra=0, **changes):
     """The synthetic native scans with ``edit(frame, index)`` applied to scan 1's frames (scan 2 keeps the frames it
-    had); ``third`` adds a third frame to scan 1, a copy of its second at the same pose."""
+    had); ``extra`` adds that many frames to scan 1, copies of its second at the same pose."""
     root.mkdir()
     form = _native_form(root, backend, scans=scans)
     images = Path(form.image_dir)
-    if third:
+    if extra:
         spec = Path(form.spec_path)
         head, tail = spec.read_text().split("#S 2", 1)
         lines = head.rstrip("\n").split("\n")
-        spec.write_text("\n".join((*lines, lines[-1])) + "\n\n#S 2" + tail, encoding="utf-8", newline="\n")
-        (images / "sample_scan1_0002.raw").write_bytes((images / "sample_scan1_0001.raw").read_bytes())
+        spec.write_text("\n".join((*lines, *[lines[-1]] * extra)) + "\n\n#S 2" + tail, encoding="utf-8",
+                        newline="\n")
+        for index in range(2, 2 + extra):
+            (images / f"sample_scan1_{index:04d}.raw").write_bytes((images / "sample_scan1_0001.raw").read_bytes())
     for index, path in enumerate(sorted(images.glob("sample_scan1_*.raw"))):
         frame = np.fromfile(path, dtype=np.int32).reshape(form.detector_shape)
         edit(frame, index)
@@ -71,8 +73,8 @@ def test_a_stuck_pixel_is_left_out_of_stitch_as_an_invalid_pixel_is(tmp_path, ba
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_a_dead_pixel_is_left_out_of_stitch_as_an_invalid_pixel_is(tmp_path, backend):
-    """A pixel reading 0 in both frames while each neighbour totals 30 counts: Mask dead pixels alone (no hot-pixel
-    cutoff) leaves it out once the scan has its Unchanged frames (2 here), as a pixel made invalid is left out."""
+    """A pixel reading 0 in all five frames while each neighbour totals 75 counts: Mask dead pixels alone (no hot-pixel
+    cutoff) leaves it out once the scan has its Unchanged frames (5 here), as a pixel made invalid is left out."""
     def edited(level):
         def edit(frame, _index):
             row, column = _STUCK
@@ -80,34 +82,36 @@ def test_a_dead_pixel_is_left_out_of_stitch_as_an_invalid_pixel_is(tmp_path, bac
             frame[_STUCK] = level
         return edit
 
-    masked = _stitched(_edited_form(tmp_path / "masked", backend, edited(0), dead_pixels=True, unchanged_frames=2))
-    invalid = _stitched(_edited_form(tmp_path / "invalid", backend, edited(50_000), conditioning=_INVALID))
-    plain = _stitched(_edited_form(tmp_path / "plain", backend, edited(0)))
+    masked = _stitched(_edited_form(tmp_path / "masked", backend, edited(0), extra=3, dead_pixels=True,
+                                    unchanged_frames=5))
+    invalid = _stitched(_edited_form(tmp_path / "invalid", backend, edited(50_000), extra=3, conditioning=_INVALID))
+    plain = _stitched(_edited_form(tmp_path / "plain", backend, edited(0), extra=3))
     np.testing.assert_array_equal(masked.payload.intensity, invalid.payload.intensity)
     assert not np.allclose(masked.payload.intensity, plain.payload.intensity, equal_nan=True)
     assert masked.bad_pixels == ((_STUCK[1], _STUCK[0]),)
     assert masked.request.provenance["plan"]["bad_pixels"] == {
-        "rule": HOT_PIXEL_RULE, "hot_cutoff": None, "dead_pixels": True, "unchanged_frames": 2}
-    # with the default ten Unchanged frames, two frames cannot tell a dead pixel from a dim one
-    assert _stitched(_edited_form(tmp_path / "short", backend, edited(0), dead_pixels=True)).bad_pixels == ()
+        "rule": HOT_PIXEL_RULE, "hot_cutoff": None, "dead_pixels": True, "unchanged_frames": 5}
+    # with the default ten Unchanged frames, five frames cannot tell a dead pixel from a dim one
+    assert _stitched(_edited_form(tmp_path / "short", backend, edited(0), extra=3, dead_pixels=True)).bad_pixels == ()
 
 
 def test_a_scans_pixels_are_found_from_its_first_unchanged_frames_only(tmp_path):
-    """Scan 1 has three frames, the pixel stuck high in the first two: found from those two, it is masked in all
-    three frames; found from all three, it is hot in two of three, under 90 %, and is kept."""
-    def first_two(frame, index):
-        # the ring's Poisson noise repeats 1,646 values above the cutoff between two frames, which the exact rule would
-        # mask from two frames; a shift beyond the frames' 509 counts repeats none, so only the stuck pixel is found
+    """Scan 1 has six frames, the pixel stuck high in the first five: found from those five, it is masked in all six
+    frames; found from all six, it is hot in five of six, under 90 %, and is kept."""
+    def first_five(frame, index):
+        # frames 2 to 5 copy frame 1, and the ring's Poisson noise repeats 1,646 values above the cutoff between frames
+        # 0 and 1, which the exact rule would mask; a shift beyond the frames' 509 counts repeats none, so only the
+        # stuck pixel is found
         frame += 1000 * index
-        if index < 2:
+        if index < 5:
             _stuck(frame, index)
 
-    found = _stitched(_edited_form(tmp_path / "two", "multigeometry", first_two, third=True,
-                                   hot_pixel_cutoff=100., unchanged_frames=2))
-    assert [row.get("bad_pixels") for row in found.payload.contributing_frames] == [[list(_STUCK)]] * 3
-    kept = _stitched(_edited_form(tmp_path / "three", "multigeometry", first_two, third=True,
-                                  hot_pixel_cutoff=100., unchanged_frames=3))
-    assert len(kept.payload.contributing_frames) == 3 and kept.bad_pixels == ()
+    found = _stitched(_edited_form(tmp_path / "five", "multigeometry", first_five, extra=4,
+                                   hot_pixel_cutoff=100., unchanged_frames=5))
+    assert [row.get("bad_pixels") for row in found.payload.contributing_frames] == [[list(_STUCK)]] * 6
+    kept = _stitched(_edited_form(tmp_path / "six", "multigeometry", first_five, extra=4,
+                                  hot_pixel_cutoff=100., unchanged_frames=6))
+    assert len(kept.payload.contributing_frames) == 6 and kept.bad_pixels == ()
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
@@ -163,6 +167,15 @@ def test_a_grouped_scan_is_masked_named_and_viewed_as_its_frames_are(tmp_path, b
         np.testing.assert_allclose(mine.intensity_2d, theirs.intensity_2d, rtol=1e-12, equal_nan=True)
         assert np.isnan(theirs.raw[tuple(pixel)])
         np.testing.assert_array_equal(mine.raw, theirs.raw)
+
+
+def test_a_saved_plan_names_a_masking_rule_the_owner_takes():
+    """A saved Stitch plan's record is checked without the owner (and numpy), from 5 Unchanged frames as the owner."""
+    from xrd_tools.analysis.module_transaction import _bad_pixels_record
+    from xrd_tools.corrections.hot_pixels import BadPixelPolicy
+
+    record = BadPixelPolicy(100., True, 5).record()
+    assert _bad_pixels_record(record) and not _bad_pixels_record({**record, "unchanged_frames": 4})
 
 
 def test_each_scan_masks_its_own_hot_pixels(tmp_path):
