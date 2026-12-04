@@ -19,6 +19,7 @@ from scipy.optimize import OptimizeWarning, curve_fit
 
 from xrd_tools.core.geometry.diffractometer import ImageOrientation
 from xrd_tools.core.scan import FrameSource, ScanFrame
+from xrd_tools.corrections.hot_pixels import DEFAULT_HOT_PIXEL_CUTOFF, HotPixelEvidence
 from xrd_tools.integrate.calibration import get_detector
 from xrd_tools.io.image import read_image
 
@@ -54,6 +55,8 @@ class DirectBeamResult:
     beam_pixel: tuple[float, float] | None = None
     #: The direction the spot moves ('horizontal': along x, 'vertical': along y).
     motion: str | None = None
+    #: The scan's hot pixels, masked in every frame, as oriented (x, y) (``xrd_tools.corrections.hot_pixels``).
+    hot_pixels: tuple[tuple[int, int], ...] = ()
 
     @property
     def distance_mm(self) -> float:
@@ -307,13 +310,54 @@ def _prepared_beam_image(item, options, det, orient, mask, state, saturation):
     return oriented, invalid, saturated, grouped and policy.get('operation') == 'difference'
 
 
+def _scan_hot_pixels(items, cutoff, prepare, cancelled=None):
+    """The scan's hot pixels in the oriented frame, from each readable frame once (HOT-PIXEL-MASK-1229's owner, its
+    isolated part alone; invalid pixels are no one's neighbour); None when off, under two readable frames or none."""
+    if cutoff is None:
+        return None
+    evidence = HotPixelEvidence(cutoff, exact=False)  # a stationary beam is unchanged too
+    for item in items:
+        if cancelled is not None and cancelled.is_set():
+            raise ValueError('direct-beam detection cancelled')
+        try:
+            oriented, invalid, _saturated, _signed = prepare(item)
+        except (OSError, ValueError, IndexError, KeyError, RuntimeError):
+            continue
+        evidence.add(np.where(invalid, np.nan, oriented))
+    hot = evidence.mask()
+    return hot if hot is not None and hot.any() else None
+
+
+class _Cancelled(ValueError):
+    pass
+
+
+def _on_segment(point, start, stop, tolerance=2.):
+    """Whether ``point`` lies within ``tolerance`` pixels of the segment from ``start`` to ``stop``."""
+    along = stop - start
+    length = float(np.hypot(*along))
+    offset = point - start
+    position = float(offset @ along) / length
+    across = abs(float(offset[0] * along[1] - offset[1] * along[0])) / length
+    return -tolerance <= position <= length + tolerance and across <= tolerance
+
+
+def _with_hot_pixels(mask, hot):
+    return mask if hot is None else hot if mask is None else np.asarray(mask, dtype=bool) | hot
+
+
+def _hot_pixel_list(hot):
+    return () if hot is None else tuple((int(col), int(row)) for row, col in np.argwhere(hot))
+
+
 def infer_direct_beam_motion(images: Sequence, *, detector, detector_config=None,
         orientation=None, mask=None, saturation=None, roi=None, reader_options=None,
-        cancelled=None, return_details=False):
+        cancelled=None, return_details=False, hot_pixel_cutoff=DEFAULT_HOT_PIXEL_CUTOFF):
     """Measure the dominant displacement between the first and last usable frames.
 
-    Items are lazy references, as in the fitter. Only endpoint candidates are decoded,
-    one at a time. Beam extraction shares the fitter's detector mask, orientation,
+    Items are lazy references, as in the fitter. Each frame is decoded once for the scan's
+    hot pixels (``hot_pixel_cutoff``, None for none), which are masked; then endpoint
+    candidates again, one at a time. Beam extraction shares the fitter's detector mask, orientation,
     Gaussian peak checks and inclusive saturation rejection. A stationary or diagonal
     trajectory cannot select a strip axis safely and is refused.
     """
@@ -325,28 +369,37 @@ def infer_direct_beam_motion(images: Sequence, *, detector, detector_config=None
         det = detector_factory(detector, config=dict(detector_config))
     _uniform_flat(det)
     state = {}
+    options = dict(reader_options or {})
+    mask = _with_hot_pixels(mask, _scan_hot_pixels(
+        images, hot_pixel_cutoff,
+        lambda item: _prepared_beam_image(item, options, det, orient, mask, state, saturation), cancelled))
+
+    def locate(index):
+        if cancelled is not None and cancelled.is_set():
+            raise _Cancelled('direct-beam detection cancelled')
+        image, invalid, native_saturated, signed = _prepared_beam_image(
+            images[index], options, det, orient, mask, state, saturation)
+        if roi is not None:
+            x0, y0, x1, y1 = roi
+            outside = np.ones(image.shape, dtype=bool)
+            outside[y0:y1, x0:x1] = False
+            invalid |= outside
+        spot = find_beam_spot(image, invalid)
+        x, _ = _peak(image, invalid, spot, 'horizontal', 2, roi,
+            None if signed else saturation, native_saturated=native_saturated, signed=signed)
+        y, _ = _peak(image, invalid, spot, 'vertical', 2, roi,
+            None if signed else saturation, native_saturated=native_saturated, signed=signed)
+        return np.array((x, y))
 
     def endpoint(indices, excluded=None):
         reason = 'no direct-beam spot'
         for index in indices:
             if index == excluded:
                 continue
-            if cancelled is not None and cancelled.is_set():
-                raise ValueError('direct-beam detection cancelled')
             try:
-                image, invalid, native_saturated, signed = _prepared_beam_image(
-                    images[index], dict(reader_options or {}), det, orient, mask, state, saturation)
-                if roi is not None:
-                    x0, y0, x1, y1 = roi
-                    outside = np.ones(image.shape, dtype=bool)
-                    outside[y0:y1, x0:x1] = False
-                    invalid |= outside
-                spot = find_beam_spot(image, invalid)
-                x, _ = _peak(image, invalid, spot, 'horizontal', 2, roi,
-                    None if signed else saturation, native_saturated=native_saturated, signed=signed)
-                y, _ = _peak(image, invalid, spot, 'vertical', 2, roi,
-                    None if signed else saturation, native_saturated=native_saturated, signed=signed)
-                return index, np.array((x, y))
+                return index, locate(index)
+            except _Cancelled:
+                raise
             except (ValueError, OSError, RuntimeError) as error:
                 reason = str(error)
         raise ValueError('No usable direct-beam endpoint: ' + reason)
@@ -360,6 +413,20 @@ def infer_direct_beam_motion(images: Sequence, *, detector, detector_config=None
             'displacement=%g,%g orientation=%s', first, last, start, stop, dx, dy, orient)
     if max(dx, dy) < 2 or max(dx, dy) < 3 * min(dx, dy):
         raise ValueError('Ambiguous or insignificant direct-beam endpoint motion')
+    # Scan-level evidence: a beam moves along a line, so most frames between the ends show it on the segment
+    # joining them; spots found at random (stray counts on a beamless scan) do not.
+    between = range(min(first, last) + 1, max(first, last))
+    on_path = 0
+    for index in between:
+        try:
+            on_path += _on_segment(locate(index), start, stop)
+        except _Cancelled:
+            raise
+        except (ValueError, OSError, RuntimeError):
+            pass
+    if 2 * on_path < len(between):
+        raise ValueError(f'Ambiguous direct-beam motion: {on_path} of the {len(between)} frames between the '
+                         'endpoints show the beam on the path joining them')
     motion = 'horizontal' if dx > dy else 'vertical'
     return (motion, tuple(float(value) for value in delta), (first, last)) if return_details else motion
 
@@ -372,7 +439,7 @@ def calibrate_direct_beam(
     orientation: ImageOrientation | None = None, roi: tuple[int,int,int,int] | None = None,
     mask: np.ndarray | None = None, saturation: float | None = None,
     reader_options: Mapping | None = None, frame_ids: Sequence | None = None,
-    point_ids: Sequence | None = None,
+    point_ids: Sequence | None = None, hot_pixel_cutoff: float | None = DEFAULT_HOT_PIXEL_CUTOFF,
 ) -> DirectBeamResult:
     """Fit distance from explicit degree angles and ordered images/references.
 
@@ -402,6 +469,11 @@ def calibrate_direct_beam(
     (``beam_pixel=None``) it is found (:func:`find_beam_spot`) on the frame nearest
     ``angle_zero_deg`` (the middle angle without a zero), a missing or unreadable
     frame passing to the next nearest; the result's ``beam_pixel`` says which.
+
+    The scan's hot pixels (``xrd_tools.corrections.hot_pixels``: above ``hot_pixel_cutoff`` and
+    ten times every neighbour in 90 % of readable frames) are
+    masked in every frame and listed in the result's ``hot_pixels``; finding them reads each
+    frame once more first. ``hot_pixel_cutoff=None`` masks none and streams the rows.
 
     Negative/nonfinite native pixels and masks exclude whole strip-profile bins; invalid
     beam cores and saturation reject a frame. Set ``saturation`` to the detector's
@@ -460,16 +532,29 @@ def calibrate_direct_beam(
     reasons, references = [],[]
     state = {}  # the first readable image's layout: raw shape, effective detector, its mask, the pitch
 
+    used_mask = mask  # the user's, then with the scan's hot pixels
+
     def prepared(item):
-        result = _prepared_beam_image(item, options, det, orient, mask, state, saturation)
+        result = _prepared_beam_image(item, options, det, orient, used_mask, state, saturation)
         state['pitch'] = float(state['pitches'][1 if motion == 'horizontal' else 0])
         return result
 
     iterator = iter(images)  # streamed: no frame is kept past its row
-    if beam is None:  # the zero frame first: the rows' items are gathered (lazy references stay undecoded)
+    hot = None
+    if beam is None or hot_pixel_cutoff is not None:
+        # the hot pixels, then the zero frame: the rows' items are gathered (lazy references stay undecoded)
         items = list(iterator)
         if len(items) != len(angles):
             raise ValueError('image and angle lengths differ')
+        hot = _scan_hot_pixels(items, hot_pixel_cutoff, prepared)
+        used_mask = _with_hot_pixels(mask, hot)
+
+        def released():
+            for index in range(len(items)):
+                item, items[index] = items[index], None
+                yield item
+        iterator = released()
+    if beam is None:
         zero = np.median(angles) if angle_zero_deg is None else angle_zero_deg
         problems = []
         for index in np.argsort(np.abs(angles-zero), kind='stable'):
@@ -483,12 +568,6 @@ def calibrate_direct_beam(
         else:
             raise ValueError('no frame shows the direct beam; enter the beam pixel ('
                              + '; '.join(problems[:3]) + ')')
-
-        def released():
-            for index in range(len(items)):
-                item, items[index] = items[index], None
-                yield item
-        iterator = released()
     for index in range(len(angles)):
         try:
             item = next(iterator)
@@ -557,7 +636,8 @@ def calibrate_direct_beam(
     return DirectBeamResult(float(distance),float(uncertainty),angles,
         tuple(references) if ids is None else ids,points,centres,errors,used,
         tuple(reasons),predictions,centres-predictions,model,angle_zero_deg,pitch,
-        effective_shape,slope_deg,float(intercept_px),(float(beam[0]),float(beam[1])),motion)
+        effective_shape,slope_deg,float(intercept_px),(float(beam[0]),float(beam[1])),motion,
+        _hot_pixel_list(hot))
 
 
 @contextmanager

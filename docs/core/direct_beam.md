@@ -39,11 +39,27 @@ ROI if another bright feature is present. `strip_half_width=2` gives up to five
 rows/columns, clipped to the ROI/image without wrapping at an edge.
 `beam_pixel=None` finds it on the frame nearest `angle_zero_deg` (the middle angle
 without a zero; a missing or unreadable frame passes to the next nearest) with
-`find_beam_spot`: the brightest 5×5 sum, so a lone hot pixel is diluted, refined as
-the background-subtracted centroid of the 11×11 pixels around it. The result's
-`beam_pixel` records the pixel used. Only this search gathers the rows' items before
-reading; with lazy references (paths, `ScanFrame`s) nothing is decoded early, while
-in-memory arrays are held until their row is read.
+`find_beam_spot`: the brightest 5×5 sum, refined as the background-subtracted
+centroid of the 11×11 pixels around it. The result's `beam_pixel` records the pixel used.
+
+**Hot pixels.** One frame cannot tell a stuck pixel from a narrow beam, so the scan
+decides (`xrd_tools.corrections.hot_pixels`, the owner RSM and Stitch share): a pixel
+above `hot_pixel_cutoff` (default 100, in the prepared frame's units) and more than ten
+times each valid neighbour in at least 90 % of the readable frames is masked in every
+frame: in the spot search, the 11×11 centroid and the strips alike. The result's
+`hot_pixels` lists them as oriented `(x, y)`. RSM's exact rule (unchanged in every frame)
+is not used here: a stationary beam is unchanged too. Finding them reads each frame once
+more and gathers the rows' items first; with lazy references (paths, `ScanFrame`s)
+nothing is decoded early, while in-memory arrays are held until their row is read.
+`hot_pixel_cutoff=None` masks none and streams the rows, as before 1.2.29. The
+calibration window's distance summary names the masked pixels and its record keeps them.
+
+`infer_direct_beam_motion` (the window's motion check) masks the same pixels, measures
+the spot at the first and last usable frames, and refuses a stationary or diagonal path.
+Because stray counts on a beamless frame can stand clear of an all-zero background, it
+also asks the frames between the endpoints: at least half of them must show the spot
+within 2 pixels of the segment joining the endpoints, as a beam moving along a line
+does; spots found at random do not.
 
 Use the existing `ImageOrientation` (CCW rotation, transpose and flips) to
 transform raw frames and the detector's native mask once. Supply `beam_pixel`,

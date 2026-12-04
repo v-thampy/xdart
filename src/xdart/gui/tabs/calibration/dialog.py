@@ -4254,6 +4254,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             regression_std_m=result.distance_std_m, angle_zero_deg=result.angle_zero_deg,
             pixel_pitch_m=result.pixel_pitch_m, image_shape=list(result.image_shape),
             beam_pixel=list(result.beam_pixel), zero_beam_pixel=list(result.zero_beam_pixel),
+            hot_pixels=[list(pixel) for pixel in result.hot_pixels],
             model=result.model, frame_ids=[str(v) for v in result.frame_ids],
             point_ids=[tuple(str(value) if isinstance(value, Path) else value for value in point)
                        if isinstance(point, tuple) else point for point in result.point_ids],
@@ -4801,8 +4802,12 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                     rows += [f'Distance: {result.distance_mm:.6g} mm; regression SE: {result.distance_std_m * 1000:.3g} mm',
                             f'Beam pixel at the zero: {result.zero_beam_pixel[0]:.2f}, {result.zero_beam_pixel[1]:.2f} '
                             f'(strips placed at {result.beam_pixel[0]:.1f}, {result.beam_pixel[1]:.1f}'
-                            + (')' if self._text('beam_pixel') else ', found on the frame nearest the zero)'),
-                            'Frame · angle (°) · centre (px) · residual (px) · status']
+                            + (')' if self._text('beam_pixel') else ', found on the frame nearest the zero)')]
+                    if result.hot_pixels:  # HOT-PIXEL-MASK-1229's rule, never silent
+                        shown = ', '.join(f'x {x}, y {y}' for x, y in result.hot_pixels[:5])
+                        rows.append(f'Hot pixels masked in every frame ({len(result.hot_pixels)}): {shown}'
+                                    + (' …' if len(result.hot_pixels) > 5 else ''))
+                    rows += ['Frame · angle (°) · centre (px) · residual (px) · status']
                     rows += [f'{result.point_ids[i]} · {result.angles_deg[i]:.6g} · {result.centres_px[i]:.5g} · {result.residuals_px[i]:.4g} · {"used" if result.used[i] else result.rejection_reasons[i]}' for i in range(len(result.angles_deg))]
                     self.beam_summary.setPlainText('\n'.join(rows))
                     self.beam_summary.verticalScrollBar().setValue(0)  # the distance, first
