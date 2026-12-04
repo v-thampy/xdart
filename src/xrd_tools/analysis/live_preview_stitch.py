@@ -12,9 +12,10 @@ import numpy as np
 
 from xrd_tools.analysis import stitch_operation as native
 from xrd_tools.analysis.live_preview import (
-    MAX_PREVIEW_POINT_BYTES, PreviewGroup, PreviewProgress, PreviewReplay, PreviewSnapshot,
+    MAX_PREVIEW_POINT_BYTES, PreviewGroup, PreviewProgress, PreviewReplay, PreviewSnapshot, _HotMask,
     largest_preview_point_planes, preview_compute_slot,
 )
+from xrd_tools.analysis.plans import stitch_frame_signal
 from xrd_tools.analysis.live_preview_grid import enclosing_preview_bounds
 from xrd_tools.analysis.stitch_native import (
     calibration_detector, geometry_facts, native_detector_image, native_energy_selection,
@@ -26,9 +27,12 @@ from xrd_tools.core.energy import xray_energy_eV
 from xrd_tools.core.geometry.xu_runtime import XuRuntimeUnsupported
 from xrd_tools.core.invalid import resolve_detector_saturation
 from xrd_tools.core.scan import ScanFrame
+from xrd_tools.corrections.hot_pixels import HOT_PIXEL_ADD_BYTES, HOT_PIXEL_STATE_BYTES
 from xrd_tools.integrate.frame_screen import FrameScreen, FrameScreenPolicy
 from xrd_tools.integrate.stitch_stream import StitchPreviewStream
-from xrd_tools.integrate.xu_stitch import XuStitchCancelled, XuStitchScienceRefused, run_xu_hist_stitch_1d
+from xrd_tools.integrate.xu_stitch import (
+    XuStitchCancelled, XuStitchScienceRefused, run_xu_hist_stitch_1d, xu_stitch_frame_signal,
+)
 from xrd_tools.sources.live_preview import (
     PreviewPointPending, preview_prefixes_hold, read_preview_point,
 )
@@ -159,10 +163,18 @@ class _StitchPreviewKernel:
             frame.point_statistics_loader = statistics
         return frame, saturation
 
-    def compute(self, source, stream, screen, saturation, cancel_token):
+    def signal(self, source, label, saturation):
+        """A point's values as ``compute`` integrates them: its scan's hot- and dead-pixel evidence (HOT-PIXEL-MASK-1229)."""
+        if type(self.plan) is native.StitchOperationPlan:
+            return stitch_frame_signal(source, label, replace(self.runtime_plan, saturation=saturation))
+        return xu_stitch_frame_signal(source, label, self.plan.conditioning,
+                                      None if saturation is None else saturation.get(label))
+
+    def compute(self, source, stream, screen, saturation, cancel_token, hot=None):
         plan = self.plan
         if type(plan) is native.StitchOperationPlan:
-            runtime = self.runtime_plan if saturation is None else replace(self.runtime_plan, saturation=saturation)
+            runtime = (self.runtime_plan if saturation is None and hot is None
+                       else replace(self.runtime_plan, saturation=saturation, bad_pixels=hot))
             native.run_stitch(runtime, source, frame_indices=source.frame_indices, frame_screen=screen,
                               collect_frame_records=False, cancel_token=cancel_token, preview=stream)
             return
@@ -171,7 +183,7 @@ class _StitchPreviewKernel:
             monitor_key=None if plan.monitor_selector is None else plan.monitor_selector.name,
             **native._foil_backend_kwargs(plan), npt=plan.npt_1d, max_frame_bytes=plan.max_frame_bytes,
             unit=plan.unit, radial_range=plan.radial_range, conditioning=plan.conditioning,
-            saturation=saturation, mask=self.mask, polarization_factor=plan.polarization_factor,
+            saturation=saturation, bad_pixels=hot, mask=self.mask, polarization_factor=plan.polarization_factor,
             dark=self.dark, flat=self.flat, flat_min_fraction=plan.flat_min_fraction, gi=plan.gi,
             **({} if plan.mode == "1d" else dict(
                 map_grid=native._xu_map_grid(plan), map_unit=plan.map_unit,
@@ -212,6 +224,11 @@ class StitchPreviewWork:
         self.points = ()
         self.saturations = {}
         self.decoded = None
+        # HOT-PIXEL-MASK-1229: each scan's hot- and dead-pixel mask, found once from its first Unchanged frames (RSM
+        # Live's owner), the points whose evidence it took, and whether a found mask waits for its replay
+        self.masks = {}
+        self.evidenced = set()
+        self.mask_due = False
 
     def _update(self, **changes):
         self.progress = replace(self.progress, **changes)
@@ -227,13 +244,19 @@ class StitchPreviewWork:
             profile += image * (1 + (form.gi is not None))
         # Both native grids and their held frame parts can coexist during replay.
         window = FrameScreenPolicy(exclude=form.frame_screen).window
-        return planes + pixels * 128 + profile * 6 * 8 * (4 + 2 * window)
+        # each scan's hot- and dead-pixel evidence and mask, and one point's addition at a time
+        masks = (0 if not form.bad_pixels.active
+                 else pixels * ((HOT_PIXEL_STATE_BYTES + 2) * len(group.members) + HOT_PIXEL_ADD_BYTES))
+        return planes + pixels * 128 + profile * 6 * 8 * (4 + 2 * window) + masks
 
     def _clear_grid(self):
         self.stream = self.screen = self.replay = self.snapshot = None
         self.points = ()
         self.saturations.clear()
         self.decoded = None
+        self.masks.clear()
+        self.evidenced.clear()
+        self.mask_due = False
         self._update(included=0, held=0, excluded=0, waiting=False, end_of_stream=False,
                      replay_target=None, pending_watermark=None, resident_bytes=0, admitted_bytes=0)
 
@@ -283,8 +306,50 @@ class StitchPreviewWork:
             raise ValueError(f"The detector saturation changed in scan {member.key}")
         self.saturations[member_key] = recorded[0]
         frame, saturation = self.kernel.prepare_frame(point, planes, recorded, position)
+        source = MemoryFrameSource([frame])
+        hot = None
+        mask = self._hot_mask(member_key, point, source, position, saturation)
+        if mask is not None:
+            if mask.changed:  # the scan's mask was found: _step replays the points so far with it, this one included
+                mask.apply()
+                self.mask_due = True
+                return
+            if mask.applied is not None and mask.applied.any():
+                hot = {position: np.flatnonzero(mask.applied)}
         screen.extend((position,), (self.kernel.screen_row(member, point),))
-        self.kernel.compute(MemoryFrameSource([frame]), stream, screen, saturation, cancel_token)
+        self.kernel.compute(source, stream, screen, saturation, cancel_token, hot)
+
+    def _hot_mask(self, member_key, point, source, position, saturation):
+        """The scan's hot- and dead-pixel mask; until it is found, a point adds its evidence the first time it is
+        read (a growth replay also reads points not yet integrated)."""
+        policy = self.kernel.plan.bad_pixels
+        if not policy.active:
+            return None
+        mask = self.masks.get(member_key)
+        if mask is None:
+            mask = self.masks[member_key] = _HotMask(policy.evidence())
+        if mask.pending and (member_key, point.identity) not in self.evidenced:
+            self.evidenced.add((member_key, point.identity))
+            mask.add(self.kernel.signal(source, position, saturation))
+        return mask
+
+    def _restage(self, target, progress_callback):
+        """Replay ``target`` with a scan's mask once it is found (as RSM's Live does): the grid in progress, or the
+        replay under way, starts again over the same bounds."""
+        if not self.mask_due:
+            return False
+        self.mask_due = False
+        stage = self.replay
+        bounds = (self.stream if stage is None else stage.stream).bounds
+        spans = tuple(high - low for low, high in bounds.values())
+        receipt = (PreviewReplay(False, True, len(target), spans, spans) if stage is None
+                   else replace(stage.receipt, mask=True))
+        self.replay = _StitchReplay(StitchPreviewStream(bounds), FrameScreen(self.kernel.plan.frame_screen,
+                                                                            incremental=True),
+                                    tuple(target), 0, receipt)
+        self._update(replay_target=len(target))
+        progress_callback("Rebuilding preview", 0, 1)
+        return True
 
     def _grow(self, group, offset, end, cancel_token, progress_callback, yield_priority):
         with preview_compute_slot(yield_priority, uses_xu=self._uses_xu) as admitted:
@@ -318,6 +383,8 @@ class StitchPreviewWork:
                 if not self._feed(member, point, stage.stream, stage.screen, position,
                                   cancelled, cancel_token, yield_priority, replay=True):
                     return
+                if self._restage(stage.target, progress_callback):
+                    continue
                 stage.cursor += 1
                 remaining -= 1
                 if stage.cursor == len(stage.target):
@@ -343,6 +410,8 @@ class StitchPreviewWork:
                     return
                 self.points = (*self.points, (member, point))
                 remaining -= 1
+                if self._restage(self.points, progress_callback):
+                    break
 
     def _set_snapshot(self, group):
         complete = group.ended and self.replay is None and len(self.points) == len(group.points)
@@ -378,10 +447,12 @@ class StitchPreviewWork:
                        for item in self.screen.verdicts if not item.excluded}
         rank = max((ranked.get(key, group.rank) for key in represented), default=group.rank)
         mask = self.kernel.base._mask_receipt
+        hot = {key: item.applied for key, item in self.masks.items() if item.applied is not None}
         self.snapshot = PreviewSnapshot(group.identity, rank, keys, bounds, axes, intensity,
                                         group.covered(len(self.points)), normalization, coverage, sigma, product=product,
                                         display_bytes=3 * self.kernel.grid_bytes
-                                        + (0 if mask is None else len(mask.pixels)), metadata_prefix=group)
+                                        + (0 if mask is None else len(mask.pixels)), metadata_prefix=group,
+                                        member_masks=hot, mask_pending=any(item.pending for item in self.masks.values()))
 
     def _memory(self):
         grid = self.kernel.grid_bytes
@@ -389,9 +460,10 @@ class StitchPreviewWork:
         stages = 1 if self.replay is None else 2
         held += 0 if self.replay is None else self.replay.screen.held
         visible = 0 if self.snapshot is None else grid
-        self._update(resident_bytes=self.kernel.asset_bytes + grid * (stages + held) + visible,
+        masks = sum(mask.nbytes for mask in self.masks.values())
+        self._update(resident_bytes=self.kernel.asset_bytes + grid * (stages + held) + visible + masks,
                      admitted_bytes=self.kernel.asset_bytes + grid * (4 + 2 * self.kernel.plan.frame_screen.window)
-                     + min(MAX_PREVIEW_POINT_BYTES, self.form.max_frame_bytes))
+                     + min(MAX_PREVIEW_POINT_BYTES, self.form.max_frame_bytes) + masks)
 
     def run(self, group, cancelled, yield_priority, progress_callback):
         if self.group != group.identity:

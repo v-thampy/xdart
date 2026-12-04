@@ -4,8 +4,8 @@ restore covering every input, the Advanced options and any calibration panel ...
 
 The inputs are every row of Project, Experiment (the Calibration, the Mask File and the refinement toggle),
 Source (with the Selection and the UB group), Processing (Coordinates, three grid counts and the
-Normalization group) and Advanced (Offset, All-frame hot, the decoder, Angle mapping, frames, column occurrences, Corrections, chunk
-and memory). The Threshold is Int's policy, kept as one state; the calibration window's own ``settings()`` never
+Normalization group) and Advanced (Offset, the decoder, Angle mapping, frames, column occurrences, Corrections with Mask
+hot pixels, chunk and memory). An older document's All-frame hot becomes Mask hot pixels: blank Off, a cutoff On with it. The Threshold is Int's policy, kept as one state; the calibration window's own ``settings()`` never
 hold a per-use confirmation.
 
 File ▸ Save/Load Settings writes and reads it, and the page restores the last session's document at start-up,
@@ -99,6 +99,11 @@ def _apply_settings_fields(page, document):
         root = Path(str(fields.get("project_root", page._value("project_root")) or "")).expanduser()
         if not (root / path).is_dir():
             fields["output_path"] = str(path.parent)
+    hot = document.get("fields", {}).get("static_hot")  # All-frame hot before 1.2.29 (HOT-PIXEL-MASK-1229)
+    if isinstance(hot, str):
+        fields.setdefault("hot_pixels", "On" if hot.strip() else "Off")
+        if hot.strip():
+            fields.setdefault("hot_cutoff", hot.strip())
     legacy = document.get("fields", {}).get("grid")
     if legacy is not None:
         from xdart.gui.tabs.rsm.page import _GRID_FIELDS, _GRIDS

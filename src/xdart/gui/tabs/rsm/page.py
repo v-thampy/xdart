@@ -75,7 +75,7 @@ from xdart.gui.tools.rsm_values import (
     rsm_preflight_summary_lines, rsm_tool_preset,
 )
 from xdart.gui.tools import normalization_values as normalization
-from xdart.gui.tools.correction_values import correction_rows
+from xdart.gui.tools.correction_values import bad_pixel_values, correction_rows
 from xdart.gui.tools.page_settings import PageSettings
 from xdart.gui.widgets.controls_panel import ControlsPanel, FormRow, SubsectionCard
 from xdart.gui.widgets.latest_request import LatestRequestOwner
@@ -157,8 +157,9 @@ _GRID_RANGE_KEYS = tuple((f"{axis}_range_low", f"{axis}_range_high", f"{axis}_ra
 _GRID_RANGE_FIELDS = frozenset(key for keys in _GRID_RANGE_KEYS for key in keys)
 #: The Conditioning rows Int's processing composer lays out (design §2; the maintainer: "Other processing
 #: options like thresholding, monitor etc should also apply"): Int's Threshold (its RangeRow; "High → NaN" is
-#: its Manual maximum now) and the one Normalization group Stitch has. Offset and All-frame hot are Advanced's
-#: (``normalization_values``; decision 4's four choices). (key, path, label, default).
+#: its Manual maximum now) and the one Normalization group Stitch has (``normalization_values``; decision 4's four
+#: choices). Offset is Advanced's, and the hot- and dead-pixel rows are its Corrections' (HOT-PIXEL-MASK-1229).
+#: (key, path, label, default).
 _CONDITIONING = (
     ("threshold_enabled", THRESHOLD_ENABLED, "Threshold", True),
     ("threshold_min", THRESHOLD_MIN, "Threshold Low", 0.0),
@@ -972,9 +973,9 @@ class RSMPage(QtWidgets.QWidget):
 
     def _build_conditioning(self):
         """Int's Conditioning rows, laid out by Int's processing composer: the Threshold (Int's RangeRow, driven by
-        Int's transitions; Auto by default, as Stitch's: the calibrated detector's saturation), RSM's Offset and
-        All-frame hot, and the one Normalization group Stitch has (decision 4's four choices, the rows a choice
-        does not read greyed)."""
+        Int's transitions; Auto by default, as Stitch's: the calibrated detector's saturation), RSM's Offset, and
+        the one Normalization group Stitch has (decision 4's four choices, the rows a choice does not read
+        greyed)."""
         self._threshold_state = ThresholdState()  # Auto: the saturation mask, Stitch's default
         for key, path, label, value in _CONDITIONING:
             self._fields[key] = self._new_field(
@@ -1352,7 +1353,11 @@ class RSMPage(QtWidgets.QWidget):
         self.point_images = PointImagesSettings()
         self.advanced.add_section(self.point_images)
         self.point_images.changed.connect(self._edited)
-        corrections = correction_rows()  # Stitch's Corrections rows (``correction_values``), on by default (decision 5)
+        # Stitch's Corrections rows (``correction_values``), on by default (decision 5), with RSM's own sentences on the
+        # hot-pixel rows (All-frame hot before 1.2.29)
+        corrections = correction_rows({"hot_pixels": "A constant reflection can also be removed.",
+                                       "hot_cutoff": "RSM adds its Offset first.",
+                                       "dead_pixels": "A dead pixel reads RSM's Offset."})
         groups = (
             ("Source and geometry", SectionId.SOURCE, (
                 ("adv_rows", "Rows", str(preset.detector_shape[0]), ()),
@@ -1370,8 +1375,7 @@ class RSMPage(QtWidgets.QWidget):
             ("Corrections", SectionId.PROCESSING, tuple(
                 (spec.key, spec.label, spec.value, spec.choices) for spec in corrections)),
             ("Image conditioning", SectionId.PROCESSING, (
-                ("offset", "Offset", "1e-06", ()),
-                ("static_hot", "All-frame hot", "100", ()))),
+                ("offset", "Offset", "1e-06", ()),)),
             ("Chunk and memory", SectionId.PROCESSING, (
                 ("adv_chunk", "Frames per chunk", str(preset.chunk_size), ()),
                 ("adv_max_frame_mib", "Max frame MiB", str(preset.max_frame_bytes // _MIB), ()),
@@ -1403,10 +1407,6 @@ class RSMPage(QtWidgets.QWidget):
                                        "below a frame's need is named.")
         self._tip("offset", "Adds this constant to each detector pixel before normalization. The notebook's "
                   "1e-6 default is a tiny positive pedestal; 0 disables it. It does not change geometry.")
-        self._tip("static_hot", "Masks a detector pixel whose value is exactly unchanged in every selected "
-                  "frame of a scan and above this cutoff (counts plus Offset, before normalization). Each "
-                  "scan is checked separately. Blank disables it; 0 is invalid. A constant reflection "
-                  "can also be removed.")
         # GI-CORRECTIONS-1222 M1: Int's grazing-incidence corrections group (the shared owner), with no Grazing toggle
         # (RSM has none, the maintainer's 2026-10-01 rule): each frame's incidence comes from its sample circles. Its
         # rows commit as they are edited, as Stitch's; Int's single-frame specular check is not an RSM option.
@@ -2090,7 +2090,7 @@ class RSMPage(QtWidgets.QWidget):
         if len(shapes) != 1:
             return ""
         shape = next(iter(shapes))
-        static_hot = bool(str(self._value("static_hot")).strip())
+        static_hot = "On" in (self._value("hot_pixels"), self._value("dead_pixels"))  # the mask's evidence
         try:
             solid_angle, factor, _cutoff = self._correction_values()
         except ValueError:
@@ -2160,9 +2160,6 @@ class RSMPage(QtWidgets.QWidget):
         except ValueError as error:
             raise ValueError(f"Normalization: {error}") from None
 
-        def optional(key):
-            text = str(self._value(key)).strip()
-            return None if not text else float(text)
         geometry = rsm_calibration_geometry_input(self._calibration_locator(project),
                                                   refinement=bool(self._value("refinement")))
         try:
@@ -2176,7 +2173,9 @@ class RSMPage(QtWidgets.QWidget):
         bins = self._grid_bins()
         return dict(
             project_root=str(self._value("project_root")).strip(), geometry_asset=geometry,
-            conditioning=RSMImageConditioning(float(self._value("offset")), None, optional("static_hot")),
+            conditioning=RSMImageConditioning(float(self._value("offset")), None, *bad_pixel_values(
+                self._value("hot_pixels"), self._value("hot_cutoff"), self._value("dead_pixels"),
+                self._value("unchanged_frames"))),
             normalization=policy, bins=bins, chunk_size=int(self._value("adv_chunk")),
             max_frame_bytes=int(self._value("adv_max_frame_mib")) * _MIB, max_chunk_bytes=self._max_chunk_bytes(),
             overwrite=AnalysisArtifactOverwrite.REPLACE,

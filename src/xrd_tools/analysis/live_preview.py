@@ -204,7 +204,6 @@ class PreviewSnapshot:
     sigma: np.ndarray | None = None
     member_masks: dict = field(default_factory=dict)
     mask_pending: bool = False
-    mask_update_queued: bool = False
     product: object = None
     display_bytes: int = 0
     metadata_prefix: PreviewGroup | None = None
@@ -253,39 +252,42 @@ class PreviewProgress:
 
 @dataclass(slots=True)
 class _HotMask:
-    """A member's hot pixels as frames arrive (HOT-PIXEL-MASK-1229's owner); ``applied`` is what the grid holds."""
+    """A member's hot and dead pixels (HOT-PIXEL-MASK-1229's owner), found once from its first Unchanged frames (the
+    maintainer, 2026-12-04: "Compute once from the first N frames"); ``applied`` is what the grid holds. Later frames
+    change nothing, and the evidence goes once the mask is found; an empty mask needs no replay."""
 
-    evidence: HotPixelEvidence
+    evidence: HotPixelEvidence | None
     candidate: np.ndarray | None = None
     applied: np.ndarray | None = None
-    applied_at: int = 0
 
     def add(self, point):
+        if self.evidence is None:
+            return
         self.evidence.add(point)
-        self.candidate = self.evidence.mask()
+        if self.evidence.complete:
+            mask = self.evidence.mask()
+            mask.setflags(write=False)
+            self.candidate, self.evidence = mask, None
+            if not mask.any():
+                self.applied = mask
 
     @property
-    def count(self):
-        return self.evidence.frames
+    def pending(self):
+        return self.candidate is None
 
     @property
     def nbytes(self):
-        return self.evidence.nbytes + sum(item.nbytes for item in (self.candidate, self.applied) if item is not None)
+        held = 0 if self.evidence is None else self.evidence.nbytes
+        return held + (0 if self.candidate is None else self.candidate.nbytes)  # applied is the candidate
 
     @property
     def changed(self):
-        return self.count >= 2 and (self.applied is None or not np.array_equal(self.applied, self.candidate))
-
-    @property
-    def due(self):
-        return self.changed and (self.applied is None or self.count >= 2 * self.applied_at)
+        """Found and not yet applied: the caller replays the points so far with it."""
+        return self.candidate is not None and self.applied is None
 
     def apply(self):
-        if self.count >= 2:
-            mask = self.candidate.copy()
-            mask.setflags(write=False)
-            self.applied = mask
-            self.applied_at = self.count
+        if self.candidate is not None:
+            self.applied = self.candidate
 
 
 @dataclass(slots=True)
@@ -320,8 +322,8 @@ class RSMPreviewWork:
         grid = math.prod(preview_rsm_bins(options.bins)) * 4 * 8
         planes = min(pixels * 8 * largest_preview_point_planes(group), options.max_frame_bytes,
                      MAX_PREVIEW_POINT_BYTES)
-        # each member's hot-pixel evidence, candidate and applied mask, and one frame's addition at a time
-        masks = (0 if options.conditioning.static_hot_threshold is None
+        # each member's hot- and dead-pixel evidence and mask, and one frame's addition at a time
+        masks = (0 if not options.conditioning.bad_pixels.active
                  else pixels * ((HOT_PIXEL_STATE_BYTES + 2) * len(group.members) + HOT_PIXEL_ADD_BYTES))
         # Four native grid channels, two resident grids, one candidate snapshot,
         # and one point's decoding, correction and coordinate working set.
@@ -371,12 +373,12 @@ class RSMPreviewWork:
         return self.kernel.condition(point, planes), self.kernel.angles(point), coordinates
 
     def _mask(self, member, sample):
-        cutoff = self.kernel.hot_threshold
-        if cutoff is None:
+        policy = self.kernel.bad_pixels
+        if not policy.active:
             return None
         key = member.key
-        if key not in self.masks:
-            self.masks[key] = _HotMask(HotPixelEvidence(cutoff))
+        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first
+            self.masks[key] = _HotMask(policy.evidence(floor=self.options.conditioning.additive_offset))
         self.masks[key].add(sample[0])
         return self.masks[key]
 
@@ -421,8 +423,7 @@ class RSMPreviewWork:
         rank = max(group.member_ranks.get((member.path, member.key), group.rank) for member in covered.members)
         self.snapshot = PreviewSnapshot(
             group.identity, rank, self.keys, tuple(self.bounds.values()), volume.axes, volume.intensity,
-            member_masks=members, mask_pending=any(mask.count == 1 for mask in self.masks.values()),
-            mask_update_queued=any(mask.changed for mask in self.masks.values()), product=volume,
+            member_masks=members, mask_pending=any(mask.pending for mask in self.masks.values()), product=volume,
             # Charge the detached volume, viewer conversion, and projection cache together.
             display_bytes=3 * storage + sum(mask.nbytes for mask in members.values()) + self.kernel.witness_bytes,
             input_prefix=covered,
@@ -443,7 +444,7 @@ class RSMPreviewWork:
         footprint = self.kernel.footprint(angles, coordinates, session)
         bounds = enclosing_preview_bounds(footprint, self.kernel.automatic_axes, self.bounds)
         grown = self.bounds is not None and bounds != self.bounds
-        changed_mask = mask is not None and (mask.due or grown and mask.changed)
+        changed_mask = mask is not None and mask.changed  # found at this point: applied once, with a replay
         self.tokens = (*self.tokens, point.identity)
         self.keys = (*self.keys, (member.key, point.label))
         if self.grid is None:

@@ -941,6 +941,27 @@ def _xu_corrected_weights(lease, normal, correction, weights, valid):
     return corrected, valid, terms
 
 
+def _xu_raw_frame(source, label, conditioning, saturation, point_images):
+    """One frame as the XU kernel reads it: a grouped point's conditioned combination, or the native frame."""
+    if not point_images:
+        return load_stitch_frame(source, label, conditioning)
+    point_loader = getattr(source, "load_point_frame", None)
+    if callable(point_loader):
+        return np.asarray(point_loader(label, conditioning=conditioning, saturation=saturation))
+    statistics = source.frame_for(label).point_statistics_loader
+    if not callable(statistics):
+        raise XuStitchScienceRefused("POINT_IMAGE_LOADER_UNAVAILABLE", "grouped frame has no native point loader")
+    return np.asarray(statistics(conditioning=conditioning, saturation=saturation).signal)
+
+
+def xu_stitch_frame_signal(source, label, conditioning=None, saturation=None):
+    """A frame's values as the XU kernel integrates them, before its dark, flat and normalization (HOT-PIXEL-MASK-1229's
+    evidence): a grouped point's combination, or the frame conditioned."""
+    grouped = isinstance(source.metadata_for(label).get("point_images"), Mapping)
+    raw = _xu_raw_frame(source, label, conditioning, saturation, grouped)
+    return np.asarray(raw, dtype=np.float64) if grouped else condition_stitch_frame(raw, conditioning, saturation)
+
+
 def _xu_frame_arrays(
     source,
     label: int,
@@ -955,6 +976,7 @@ def _xu_frame_arrays(
     wavelength_A: float | None = None,
     conditioning: StitchConditioning | None = None,
     saturation: int | None = None,
+    bad_pixels: np.ndarray | None = None,
     mask: np.ndarray | None = None,
     frame_record_callback: Callable[[int, np.ndarray], None] | None = None,
     polarization: tuple | None = None,
@@ -988,22 +1010,7 @@ def _xu_frame_arrays(
     pending: BaseException | None = None
     arrays = None
     try:
-        if point_images:
-            point_loader = getattr(source, "load_point_frame", None)
-            if callable(point_loader):
-                raw_image = np.asarray(point_loader(label, conditioning=conditioning, saturation=saturation))
-            else:
-                frame = source.frame_for(label)
-                statistics = frame.point_statistics_loader
-                if not callable(statistics):
-                    raise XuStitchScienceRefused(
-                        "POINT_IMAGE_LOADER_UNAVAILABLE", "grouped frame has no native point loader"
-                    )
-                raw_image = np.asarray(statistics(conditioning=conditioning, saturation=saturation).signal)
-                frame = statistics = None
-            point_loader = None
-        else:
-            raw_image = load_stitch_frame(source, label, conditioning)
+        raw_image = _xu_raw_frame(source, label, conditioning, saturation, point_images)
         if raw_image.nbytes > max_frame_bytes:
             raise XuStitchScienceRefused(
                 "XU_FRAME_TOO_LARGE", "source frame exceeds max_frame_bytes"
@@ -1014,6 +1021,8 @@ def _xu_frame_arrays(
         # threshold to the result would discard legitimate signed differences.
         image = (np.array(raw_image, dtype=np.float64, order="C", copy=True) if point_images else
                  condition_stitch_frame(raw_image, conditioning, saturation))
+        if bad_pixels is not None:  # HOT-PIXEL-MASK-1229: the scan's hot and dead pixels, left out as invalid ones are
+            image.flat[bad_pixels] = np.nan
         owned_refs.append(weakref.ref(image))
         raw_image = None
         if (
@@ -1485,6 +1494,7 @@ def run_xu_hist_stitch_1d(
     radial_range: tuple[float, float] | None = None,
     conditioning: StitchConditioning | None = None,
     saturation: Mapping[int, int] | None = None,
+    bad_pixels: Mapping[int, np.ndarray] | None = None,
     mask: np.ndarray | None = None,
     frame_record_callback: Callable[[int, np.ndarray], None] | None = None,
     frame_screen: object = None,
@@ -1522,6 +1532,8 @@ def run_xu_hist_stitch_1d(
     ``image_rotation_quarter_turns``. This kernel does not rotate them;
     ``StitchOperationExecution`` applies the rotation for native plans.
     ``frame_record_callback`` borrows each raw frame before conditioning.
+    ``bad_pixels`` maps a frame label to its scan's hot and dead pixels (flat indices into the oriented frame,
+    ``xu_stitch_frame_signal``'s values): they are left out after conditioning, as invalid pixels are.
     ``polarization_factor``, ``dark`` and ``flat`` (oriented like the frames)
     apply pyFAI's corrections; an unusable dark or flat pixel joins the mask.
     ``gi`` (a ``StitchGI``) also bins its GI cuts beside I(q), with ``npt`` points:
@@ -1931,6 +1943,7 @@ def run_xu_hist_stitch_1d(
                 wavelength_A=wavelength_A,
                 conditioning=conditioning,
                 saturation=None if saturation is None else saturation.get(label),
+                bad_pixels=None if bad_pixels is None else bad_pixels.get(label),
                 mask=mask_without_dark if differences[index] else mask,
                 frame_record_callback=frame_record_callback,
                 polarization=polarization,

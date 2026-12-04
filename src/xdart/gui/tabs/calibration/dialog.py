@@ -4804,9 +4804,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                             f'(strips placed at {result.beam_pixel[0]:.1f}, {result.beam_pixel[1]:.1f}'
                             + (')' if self._text('beam_pixel') else ', found on the frame nearest the zero)')]
                     if result.hot_pixels:  # HOT-PIXEL-MASK-1229's rule, never silent
-                        shown = ', '.join(f'x {x}, y {y}' for x, y in result.hot_pixels[:5])
-                        rows.append(f'Hot pixels masked in every frame ({len(result.hot_pixels)}): {shown}'
-                                    + (' …' if len(result.hot_pixels) > 5 else ''))
+                        from xdart.gui.tools.correction_values import hot_pixel_text
+                        rows.append(f'Hot pixels masked in every frame {hot_pixel_text(result.hot_pixels)}')
                     rows += ['Frame · angle (°) · centre (px) · residual (px) · status']
                     rows += [f'{result.point_ids[i]} · {result.angles_deg[i]:.6g} · {result.centres_px[i]:.5g} · {result.residuals_px[i]:.4g} · {"used" if result.used[i] else result.rejection_reasons[i]}' for i in range(len(result.angles_deg))]
                     self.beam_summary.setPlainText('\n'.join(rows))

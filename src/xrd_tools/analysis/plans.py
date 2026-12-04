@@ -178,6 +178,10 @@ class StitchPlan:
     #: Each frame label's resolved automatic ceiling (decision 39) where it is not the data type's:
     #: Auto also leaves out native values at or above it. Runtime only, never in the provenance.
     saturation: Mapping[int, int] | None = field(default=None, repr=False, compare=False)
+    #: Each frame label's scan hot and dead pixels (HOT-PIXEL-MASK-1229; flat indices into the frame
+    #: ``stitch_frame_signal`` reads), left out after conditioning as invalid pixels are. Runtime only: the plan records
+    #: the rule (``BadPixelPolicy.record``).
+    bad_pixels: Mapping[int, np.ndarray] | None = field(default=None, repr=False, compare=False)
     #: streaming multigeometry only: pyFAI error model ("poisson" gives sigma),
     #: and detector dark / flat images in the frames' orientation. pyFAI
     #: subtracts the dark and applies the flat in the normalization; with a dark,
@@ -503,6 +507,42 @@ def _assert_members_same_wavelength(members: Sequence[Any], *, rtol: float = 1.0
                 f"reduce them separately or recalibrate to a common geometry.")
 
 
+def _stitch_frame(src, label, plan, *, poisson=False, record=None):
+    """One frame as run_stitch reads it: (raw, the frame to integrate, a grouped point's statistics or None). A
+    grouped point's loader conditions its native operands; a frame is conditioned here. ``record`` borrows the raw
+    frame. The scan's hot and dead pixels (``plan.bad_pixels``) are left out of what is integrated."""
+    frame = src.frame_for(label)
+    grouped_point = frame.point_statistics_loader is not None
+    saturation = None if plan.saturation is None else plan.saturation.get(label)
+    statistics = None
+    if plan.backend == 'multigeometry' and plan.streaming_multigeometry and grouped_point:
+        statistics = frame.point_statistics_loader(label, plan.conditioning, saturation, poisson=poisson)
+    raw = (conditioned_stitch_frame(src, label, plan.conditioning, saturation)
+           if grouped_point else load_stitch_frame(src, label, plan.conditioning)) if statistics is None else statistics.signal
+    if record is not None:
+        record(label, raw)
+    image = (np.asarray(raw, dtype=float) if plan.conditioning is None or grouped_point
+             else condition_stitch_frame(raw, plan.conditioning, saturation))
+    hot = None if plan.bad_pixels is None else plan.bad_pixels.get(label)
+    if hot is not None:  # a copy: the frame may be the source's own array
+        if statistics is not None:
+            statistics = replace(statistics, signal=_without_pixels(statistics.signal, hot))
+        image = statistics.signal if statistics is not None else _without_pixels(image, hot)
+    return raw, image, statistics
+
+
+def _without_pixels(image, pixels):
+    image = np.array(image, dtype=float, copy=True)
+    image.flat[pixels] = np.nan
+    return image
+
+
+def stitch_frame_signal(src, label, plan):
+    """A frame's values as run_stitch integrates them, before its dark, flat and normalization: HOT-PIXEL-MASK-1229's
+    evidence (``plan`` without ``bad_pixels``)."""
+    return _stitch_frame(src, label, plan)[1]
+
+
 def run_stitch(
     plan: StitchPlan,
     source: FrameSource | Sequence[FrameSource],
@@ -625,23 +665,10 @@ def run_stitch(
         nonlocal progress_done
         for label in labels:
             _stitch_cancelled(cancel_token)
-            point_loader = getattr(src, 'load_point_frame', None)
-            frame = src.frame_for(label)
-            grouped_point = frame.point_statistics_loader is not None
-            saturation = None if plan.saturation is None else plan.saturation.get(label)
-            statistics = None
-            if plan.backend == 'multigeometry' and plan.streaming_multigeometry:
-                if frame.point_statistics_loader is not None:
-                    statistics = frame.point_statistics_loader(label, plan.conditioning, saturation,
-                        poisson=plan.error_model == 'poisson')
-            raw = (conditioned_stitch_frame(src, label, plan.conditioning, saturation)
-                   if grouped_point else load_stitch_frame(src, label, plan.conditioning)) if statistics is None else statistics.signal
-            if frame_record_callback is not None and label not in recorded_labels:
-                frame_record_callback(label, raw)
-                recorded_labels.add(label)
-            image = (np.asarray(raw, dtype=float) if plan.conditioning is None or grouped_point
-                     else condition_stitch_frame(raw, plan.conditioning,
-                                                 saturation))
+            raw, image, statistics = _stitch_frame(src, label, plan, poisson=plan.error_model == 'poisson',
+                                                   record=frame_record_callback if label not in recorded_labels
+                                                   else None)
+            recorded_labels.add(label)
             raw = None
             _stitch_cancelled(cancel_token)
             yield image if statistics is None else statistics

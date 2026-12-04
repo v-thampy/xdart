@@ -45,6 +45,7 @@ from xrd_tools.analysis.stitch_operation import (
     format_camera_mismatch,
     prepare_stitch_operation,
 )
+from xrd_tools.corrections.hot_pixels import DEFAULT_UNCHANGED_FRAMES, BadPixelPolicy
 from xrd_tools.integrate.frame_screen import EXCLUDE_CHOICES
 from xrd_tools.analysis.xu_stitch_calibration import (
     XuStitchCalibrationInput,
@@ -303,6 +304,12 @@ class StitchToolForm:
     foil_normalization: StitchFoilNormalization | None = None
     #: Explicitly permit XU frames outside the poses validated at calibration export.
     allow_extrapolation: bool = False
+    #: HOT-PIXEL-MASK-1229 (native): mask each scan's hot pixels with this cutoff (counts, before normalization), and
+    #: its dead pixels, both found once from its first ``unchanged_frames`` frames (``bad_pixels``). None and False:
+    #: neither, with the identity a form without the options had. The page's two options are on by default.
+    hot_pixel_cutoff: float | None = None
+    dead_pixels: bool = False
+    unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES
     #: Content pins are independent of Project path so a recipe can relocate its data root.
     expected_calibration_assets: tuple[tuple[str, str | None], ...] = ()
     expected_mask_sha256: str | None = None
@@ -586,6 +593,8 @@ class StitchToolForm:
                                      foil.absorption_lengths))
         if self.allow_extrapolation:
             canonical = (canonical, ("xu-allow-extrapolation", True))
+        if self.bad_pixels.active:  # a hot- or dead-pixel mask's; off keeps the identity it had
+            canonical = (canonical, ("bad-pixels", *self.bad_pixels.identity()))
         if self.expected_calibration_assets or self.expected_mask_sha256 is not None:
             canonical = (canonical, ("asset-bindings-v1", self.expected_calibration_assets, self.expected_mask_sha256))
         object.__setattr__(self, "fingerprint", analysis_canonical_fingerprint(domain, canonical))
@@ -610,6 +619,11 @@ class StitchToolForm:
                 and self.expected_geometry_sha256 != bindings[0][1]):
             raise ValueError("the native geometry digest disagrees with the bound primary")
 
+    @property
+    def bad_pixels(self) -> BadPixelPolicy:
+        """What each scan masks, found once from its first Unchanged frames (HOT-PIXEL-MASK-1229's owner)."""
+        return BadPixelPolicy(self.hot_pixel_cutoff, self.dead_pixels, self.unchanged_frames)
+
     def _native_options(self, native: bool) -> None:
         if self.frame_screen not in EXCLUDE_CHOICES:
             raise ValueError(f"frame check must be one of {EXCLUDE_CHOICES}")
@@ -633,8 +647,10 @@ class StitchToolForm:
                 or not math.isfinite(cutoff) or not 0.0 <= cutoff < 1.0):
             raise ValueError("flat cutoff must be from 0 % to below 100 % of the median")
         object.__setattr__(self, "flat_min_fraction", float(cutoff))
+        policy = BadPixelPolicy(self.hot_pixel_cutoff, self.dead_pixels, self.unchanged_frames)  # the owner's checks
+        object.__setattr__(self, "hot_pixel_cutoff", policy.hot_cutoff)
         corrected = (self.polarization_factor != 0.99 or self.dark_path is not None
-                     or self.flat_path is not None or self.flat_min_fraction != 0.1)
+                     or self.flat_path is not None or self.flat_min_fraction != 0.1 or policy.active)
         pyfai_only = (self.sample_position != "calibrated" or not self.correct_solid_angle
                       or self.error_model is not None)
         if not native and (pyfai_only or corrected or self.frame_screen != "empty"):

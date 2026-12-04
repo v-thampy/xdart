@@ -34,7 +34,7 @@ from xdart.gui.tools.stitch_owner import (
     StitchToolOwner,
 )
 from xdart.gui.tools import normalization_values as normalization
-from xdart.gui.tools.correction_values import correction_rows
+from xdart.gui.tools.correction_values import bad_pixel_values, correction_rows, hot_pixel_text
 from xdart.gui.tools.page_settings import PageSettings
 from xdart.gui.tools.stitch_values import StitchFrameSelector, StitchToolForm
 from xdart.gui.widgets.controls_panel import (
@@ -439,15 +439,16 @@ def saved_frame_screen_note(records):
 
 #: What a Stitch run is doing, by the operation's stage names.
 _STAGE_TEXT = {"calibration": "Checking the calibration", "geometry": "Checking the geometry",
-               "science": "Stitching", "projection": "Building the result", "publish": "Saving",
-               "reload": "Checking the saved result"}
+               "hot-pixels": "Masking hot pixels", "science": "Stitching", "projection": "Building the result",
+               "publish": "Saving", "reload": "Checking the saved result"}
 
 
 def _progress_text(stage, completed, total):
     """A run's progress in words. The operation counts steps, its frames plus four (the geometry,
-    closing the stitch, saving, the check), and its "science" stage reports 1 + the frames done."""
-    if stage == "science" and total > 4:
-        return f"Stitching · frame {max(0, min(completed - 1, total - 4))} of {total - 4}"
+    closing the stitch, saving, the check); its "science" stage, and with Mask hot pixels on its
+    "hot-pixels" pass over the same frames before it, report 1 + the frames done."""
+    if stage in ("hot-pixels", "science") and total > 4:
+        return f"{_STAGE_TEXT[stage]} · frame {max(0, min(completed - 1, total - 4))} of {total - 4}"
     return f"{_STAGE_TEXT.get(stage, stage)}…"
 
 #: The run bar's modes this page runs.
@@ -2694,10 +2695,13 @@ class StitchPage(QtWidgets.QWidget):
             fraction = float(cutoff) / 100.0 if cutoff else 0.1
         except ValueError as error:
             raise ValueError("Flat cutoff must be a percentage from 0 to below 100") from error
+        hot, dead, frames = bad_pixel_values(value("hot_pixels"), value("hot_cutoff"), value("dead_pixels"),
+                                             value("unchanged_frames"))
         native.update(polarization_factor=factor,
                       dark_path=str(value("dark_path")).strip() or None,
                       flat_path=str(value("flat_path")).strip() or None,
-                      flat_min_fraction=fraction)
+                      flat_min_fraction=fraction,
+                      hot_pixel_cutoff=hot, dead_pixels=dead, unchanged_frames=frames)
         if value("backend") != "xrayutilities histogram":
             native.update(
                 sample_position=_SAMPLE_POSITIONS[value("sample_position")],
@@ -2810,7 +2814,13 @@ class StitchPage(QtWidgets.QWidget):
             polarization="" if form.polarization_factor is None else form.polarization_factor,
             error_model="Poisson" if form.error_model == "poisson" else "None",
             dark_path=form.dark_path or "", flat_path=form.flat_path or "",
-            flat_cutoff=f"{100 * form.flat_min_fraction:g}")
+            flat_cutoff=f"{100 * form.flat_min_fraction:g}",
+            hot_pixels="Off" if form.hot_pixel_cutoff is None else "On",
+            dead_pixels="On" if form.dead_pixels else "Off")
+        if form.hot_pixel_cutoff is not None:  # Off keeps the page's cutoff for when it is turned on again
+            fields.update(hot_cutoff=f"{form.hot_pixel_cutoff:g}")
+        if form.bad_pixels.active:  # and its Unchanged frames
+            fields.update(unchanged_frames=str(form.unchanged_frames))
         if form.q_range is not None:
             fields.update(q_min=form.q_range[0], q_max=form.q_range[1])
         fields.update(chi1d_auto=form.chi_range_1d is None)  # Auto is None: an explicit −180 to 180 stays
@@ -3429,7 +3439,9 @@ class StitchPage(QtWidgets.QWidget):
                 retry = update.action in (StitchOwnerAction.RETRY_CLEANUP, StitchOwnerAction.RETRY_VERIFICATION)
                 elapsed = time.monotonic() - ((self._batch_started if not retry else None) or self._started)
                 count = len(result.request.module.source.selected_labels)
-                note = frame_screen_note(result.frame_screen)
+                note = " · ".join(part for part in (
+                    frame_screen_note(result.frame_screen),
+                    result.bad_pixels and f"hot or dead pixels masked {hot_pixel_text(result.bad_pixels)}") if part)
                 complete = f"Complete · {count} frames · {elapsed:.2f} s" + (f" · {note}" if note else "")
                 if retry and inputs_current:
                     warning = outcome.finalization_message

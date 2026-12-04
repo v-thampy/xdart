@@ -120,7 +120,7 @@ class RSMPreviewKernel:
         cropped = header if self.geometry.roi is None else header.with_roi(self.geometry.roi)
         roi_shape = int(cropped.Nch1), int(cropped.Nch2)
         memory = native.rsm_v2_chunk_bytes(
-            shape, roi_shape, 1, static_hot=self.hot_threshold is not None,
+            shape, roi_shape, 1, static_hot=self.bad_pixels.active,
             corrections=options.corrections, dark=options.corrections.dark_path is not None,
             flat=options.corrections.flat_path is not None,
             detector_mask=self.detector_mask is not None, point_images=difference,
@@ -130,8 +130,9 @@ class RSMPreviewKernel:
             raise ValueError("A detector point exceeds the preview science memory limit")
 
     @property
-    def hot_threshold(self):
-        return self.options.conditioning.static_hot_threshold
+    def bad_pixels(self):
+        """What each scan masks, found once from its first Unchanged frames (HOT-PIXEL-MASK-1229)."""
+        return self.options.conditioning.bad_pixels
 
     def verify_assets(self):
         self.asset_witness()()

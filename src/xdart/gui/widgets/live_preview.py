@@ -373,12 +373,10 @@ class LivePreviewOwner(QtCore.QObject):
         text = f"Provisional · scan {snapshot.points[-1][0]} · {point_count} points shown"
         if self.progress.held:
             text += f" · {self.progress.held} held"
-        if snapshot.mask_pending:
-            text += " · Hot-pixel mask pending"
-        elif snapshot.mask_update_queued:
-            text += " · Hot-pixel mask update queued"
-        elif snapshot.member_masks:
-            text += " · Provisional hot-pixel mask"
+        if snapshot.mask_pending:  # HOT-PIXEL-MASK-1229: a scan's mask is found once, from its first frames
+            text += " · Hot/dead-pixel mask pending"
+        elif any(mask.any() for mask in snapshot.member_masks.values()):
+            text += " · Hot/dead pixels masked"
         self._status(text)
 
     def _status(self, text):

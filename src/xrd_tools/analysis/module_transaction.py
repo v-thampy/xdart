@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import InitVar, dataclass, field
 from enum import Enum
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -80,6 +81,17 @@ _XU_INTENT_TOP_KEYS = {
     "output",
     "holds",
 }
+
+
+def _bad_pixels_record(value) -> bool:
+    """A native Stitch plan's HOT-PIXEL-MASK-1229 record, checked without importing the owner (and numpy)."""
+    if type(value) is not dict or set(value) != {"rule", "hot_cutoff", "dead_pixels", "unchanged_frames"}:
+        return False
+    cutoff, dead, frames = value["hot_cutoff"], value["dead_pixels"], value["unchanged_frames"]
+    return (value["rule"] == "first-frames-hot-or-dead-pixels-v2"
+            and (cutoff is None or type(cutoff) is float and math.isfinite(cutoff) and cutoff > 0)
+            and type(dead) is bool and (cutoff is not None or dead)
+            and type(frames) is int and frames >= 2)
 
 
 def _require_sha256(value: object, name: str) -> str:
@@ -733,7 +745,7 @@ def _validate_xu_stitch_v2_intent(
         or not corrections
         or type(plan) is not dict
         or set(plan) - {"frame_screen", "corrections", "gi", "map", "azimuth_range_1d", "foil_normalization",
-                        "energy_selection", "allow_extrapolation"}
+                        "energy_selection", "allow_extrapolation", "bad_pixels"}
         != {
             "backend",
             "mode",
@@ -755,6 +767,8 @@ def _validate_xu_stitch_v2_intent(
         # I(q)'s χ window: native, only when it has one
         or ("azimuth_range_1d" in plan and (not native or type(plan["azimuth_range_1d"]) is not list
                                             or len(plan["azimuth_range_1d"]) != 2))
+        # HOT-PIXEL-MASK-1229's rule (``hot_pixels.BadPixelPolicy.record``): native, only when the plan masks
+        or ("bad_pixels" in plan and (not native or not _bad_pixels_record(plan["bad_pixels"])))
         # decision 4's foil choices, only when the plan has one
         or ("foil_normalization" in plan and (
             type(plan["foil_normalization"]) is not dict

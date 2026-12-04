@@ -19,6 +19,8 @@ _MAX_TEXT = 4096
 _SCREEN_VERDICT_KEYS = frozenset({"screen", "excluded"})
 _SCREEN_KEYS = _SCREEN_VERDICT_KEYS | {"positive_total_screening"}
 _SCREEN_STATUSES = frozenset({"ok", "empty", "partial", "unscreened"})
+#: HOT-PIXEL-MASK-1229: a frame record's scan hot and dead pixels, [row, column] pairs; at most this many
+_MAX_HOT_PIXELS = 1 << 16
 _SNAPSHOT_ATTRS = {
     "adapter_id": "adapter_id", "size": "file_size", "mtime_ns": "file_mtime_ns",
     "frame_count": "frame_count", "dataset_path": "dataset_path",
@@ -149,6 +151,18 @@ def _screen_fields(value):
     return fields
 
 
+def _bad_pixel_fields(value):
+    """A frame's scan hot and dead pixels (HOT-PIXEL-MASK-1229) as [row, column] pairs; empty when its scan had none."""
+    if "bad_pixels" not in value:
+        return {}
+    pixels = value["bad_pixels"]
+    if (type(pixels) is not list or not 1 <= len(pixels) <= _MAX_HOT_PIXELS
+            or any(type(pixel) is not list or len(pixel) != 2
+                   or any(type(index) is not int or index < 0 for index in pixel) for pixel in pixels)):
+        raise ValueError("contributing frame hot or dead pixels are invalid")
+    return {"bad_pixels": pixels}
+
+
 def analysis_contributing_frames_manifest(records, *, source_base):
     """Bind shared encoded thumbnails captured during the qualified science read."""
     from xrd_tools.io.nexus_record import _prepare_thumbnail
@@ -159,7 +173,7 @@ def analysis_contributing_frames_manifest(records, *, source_base):
         prepared = _prepare_thumbnail(record["thumbnail"], dtype=record.get("thumbnail_dtype", "uint8"), thumbnail_mask=record.get("thumbnail_mask"))
         result.append({**member, "mask_baked": bool(record.get("mask_baked", True)),
                        "thumbnail": _thumbnail_manifest(prepared.array, prepared.lut, prepared.mask, record.get("thumbnail_mask_baked", True)),
-                       **_screen_fields(record)})
+                       **_screen_fields(record), **_bad_pixel_fields(record)})
     return {"source_base": str(Path(source_base).expanduser().absolute()), "records": result}
 
 
@@ -240,7 +254,8 @@ def inspect_contributing_frames(entry, provenance):
     base = _text(manifest["source_base"], "Project root")
     if str(Path(base).expanduser().absolute()) != base:
         fail("contributing frame Project root is not absolute")
-    members = [{k: v for k, v in row.items() if k not in {"thumbnail", "mask_baked", *_SCREEN_KEYS}} for row in rows]
+    members = [{k: v for k, v in row.items() if k not in {"thumbnail", "mask_baked", "bad_pixels", *_SCREEN_KEYS}}
+               for row in rows]
     screened = {bool(_SCREEN_KEYS & set(row)) for row in rows}
     if len(screened) != 1:
         fail("contributing frame screen verdicts are partial")
@@ -249,12 +264,16 @@ def inspect_contributing_frames(entry, provenance):
         grouped = "source_constituents" in row or "point_images" in row
         source_keys = {"source_constituents", "point_images"} if grouped else {
             "source_path", "source_frame_index", "source_snapshot"}
-        if set(row) - _SCREEN_KEYS != {"key", "identity", "mask_baked", "thumbnail", *source_keys}:
+        if set(row) - _SCREEN_KEYS - {"bad_pixels"} != {"key", "identity", "mask_baked", "thumbnail", *source_keys}:
             fail("contributing manifest fields differ")
         try:
             _screen_fields(row)
         except ValueError:
             fail("contributing frame screen verdict is invalid")
+        try:
+            _bad_pixel_fields(row)
+        except ValueError:
+            fail("contributing frame hot or dead pixels are invalid")
         parts = row["key"].split("/")
         if len(parts) not in {1, 2} or (len(parts) == 2 and not parts[0].startswith("scan_")):
             fail("contributing record address is invalid")

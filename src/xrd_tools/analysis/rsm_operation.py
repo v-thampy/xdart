@@ -28,10 +28,11 @@ import weakref
 import numpy as np
 
 from xrd_tools.corrections.hot_pixels import (
+    DEFAULT_UNCHANGED_FRAMES,
     HOT_PIXEL_ADD_BYTES,
     HOT_PIXEL_RULE,
     HOT_PIXEL_STATE_BYTES,
-    HotPixelEvidence,
+    BadPixelPolicy,
 )
 from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
 from xrd_tools.analysis.module_transaction import (
@@ -630,6 +631,10 @@ class RSMImageConditioning:
     additive_offset: float
     high_threshold: float | None
     static_hot_threshold: float | None
+    #: HOT-PIXEL-MASK-1229: Mask dead pixels and the Unchanged frames each scan's pixels are found from (with
+    #: ``static_hot_threshold``, the Hot-pixel cutoff, ``bad_pixels``)
+    dead_pixels: bool = False
+    unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES
 
     def __post_init__(self) -> None:
         offset = _finite_float(self.additive_offset, "RSM additive offset")
@@ -656,16 +661,21 @@ class RSMImageConditioning:
         object.__setattr__(self, "additive_offset", offset)
         object.__setattr__(self, "high_threshold", high)
         object.__setattr__(self, "static_hot_threshold", hot)
+        BadPixelPolicy(hot, self.dead_pixels, self.unchanged_frames)  # the shared owner's checks
+
+    @property
+    def bad_pixels(self) -> BadPixelPolicy:
+        """What the Run masks from each scan's first Unchanged frames (HOT-PIXEL-MASK-1229's owner)."""
+        return BadPixelPolicy(self.static_hot_threshold, self.dead_pixels, self.unchanged_frames)
 
     def _canonical_value(self) -> tuple[object, ...]:
-        # HOT-PIXEL-MASK-1229: the rule's name changes the plan only when it masks, so an earlier RSM made with
-        # it on grids again at its next Append Run, and one made with it off stays current
-        return (
-            self.additive_offset,
-            self.high_threshold,
-            self.static_hot_threshold,
-            "exact-all-frames-static-hot-v1" if self.static_hot_threshold is None else HOT_PIXEL_RULE,
-        )
+        # HOT-PIXEL-MASK-1229: the rule changes the plan only when it masks, so an earlier RSM made with it on grids
+        # again at its next Append Run, and one made with masking off stays current (1.2.28's value)
+        policy = self.bad_pixels
+        if not policy.active:
+            return (self.additive_offset, self.high_threshold, None, "exact-all-frames-static-hot-v1")
+        return (self.additive_offset, self.high_threshold, policy.hot_cutoff, HOT_PIXEL_RULE, policy.dead,
+                policy.unchanged_frames)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1847,13 +1857,13 @@ def _capture_preflight_facts(
     root = _project_root(project_root)
     analysis = source.analysis
     if (
-        conditioning.static_hot_threshold is not None
+        conditioning.bad_pixels.active
         and len(source.selected_labels) < 2
         and not allow_single_static_hot
     ):
         raise RSMOperationRefused(
             "STATIC_MASK_REQUIRES_MULTIPLE_FRAMES",
-            "all-frame static-hot masking requires at least two frames",
+            "hot- or dead-pixel masking requires at least two frames",
         )
     source_relative = _relative_locator(analysis.resolved_root, root, "source")
     source_options_json = _project_source_options(analysis, root, selectors)
@@ -2273,13 +2283,22 @@ def _rsm_v2_uncopyable(kind: str):
 def _conditioning_provenance(
     conditioning: RSMImageConditioning,
 ) -> dict[str, object]:
-    return {
+    return _bad_pixel_provenance(conditioning, "exact-all-selected-frames-static-hot-v1")
+
+
+def _bad_pixel_provenance(conditioning: RSMImageConditioning, inactive_rule: str) -> dict[str, object]:
+    """The conditioning as records name it: masking off as 1.2.28 recorded it, on with HOT-PIXEL-MASK-1229's rule,
+    Mask dead pixels and the Unchanged frames."""
+    policy = conditioning.bad_pixels
+    value: dict[str, object] = {
         "additive_offset": conditioning.additive_offset,
         "high_threshold": conditioning.high_threshold,
         "static_hot_threshold": conditioning.static_hot_threshold,
-        "static_rule": ("exact-all-selected-frames-static-hot-v1" if conditioning.static_hot_threshold is None
-                        else HOT_PIXEL_RULE),
+        "static_rule": HOT_PIXEL_RULE if policy.active else inactive_rule,
     }
+    if policy.active:
+        value.update(dead_pixels=policy.dead, unchanged_frames=policy.unchanged_frames)
+    return value
 
 
 def _normalization_provenance(
@@ -2640,9 +2659,10 @@ class RSMPreflightMemberV2:
                 raise ValueError("RSM none-mask intent has unexpected fields")
         elif (
             len(self.mask_policy_intent) != 3
-            or type(self.mask_policy_intent[1]) is not float
-            or not math.isfinite(self.mask_policy_intent[1])
-            or self.mask_policy_intent[1] <= 0.0
+            or (self.mask_policy_intent[1] is not None  # None: dead pixels alone (HOT-PIXEL-MASK-1229)
+                and (type(self.mask_policy_intent[1]) is not float
+                     or not math.isfinite(self.mask_policy_intent[1])
+                     or self.mask_policy_intent[1] <= 0.0))
         ):
             raise ValueError("RSM static-mask intent is invalid")
         else:
@@ -2763,7 +2783,7 @@ def _make_rsm_preflight_member_v2(
     )
     mask_intent = (
         ("none",)
-        if conditioning.static_hot_threshold is None
+        if not conditioning.bad_pixels.active
         else (
             HOT_PIXEL_RULE,
             conditioning.static_hot_threshold,
@@ -3841,7 +3861,7 @@ def rsm_v2_chunk_bytes(detector_shape, cropped_shape, frame_count: int, *, stati
                        point_images: bool = False) -> int:
     """The bytes a run charges one chunk of ``frame_count`` frames of one member against Max chunk MiB, in
     shapes and flags (AUD-9 stage 2b S3a): the larger of the science pass (decoded and conditioned frames, q,
-    the feed and the per-frame corrections) and, with all-frame hot masking, the mask pass. The memory plan
+    the feed and the per-frame corrections) and, with hot- or dead-pixel masking, the mask pass. The memory plan
     (``_require_rsm_v2_memory_plan``) and the Preview's Auto cap both charge through it. ``detector_mask``: the
     plan holds the calibrated detector's own mask (one bool a detector pixel) through both passes (S3c)."""
     full = math.prod(detector_shape)
@@ -4393,7 +4413,8 @@ def _rsm_point_conditioning(member, conditioning):
         return conditioning
     # Every used native image already received offset/high before grouping. Only the logical
     # point result participates in static-hot; unused Select operands never reach that pass.
-    return RSMImageConditioning(0., None, conditioning.static_hot_threshold)
+    return RSMImageConditioning(0., None, conditioning.static_hot_threshold, conditioning.dead_pixels,
+                                conditioning.unchanged_frames)
 
 
 def _apply_rsm_frame_corrections(raw, conditioned, state, divisors, saturation=None, point_images=None):
@@ -4494,8 +4515,8 @@ def _derive_rsm_v2_static_mask(
     cancel_token: threading.Event | None,
     frame_callback: Callable[[int], object] | None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, RSMStaticMaskReceipt]:
-    threshold = plan.conditioning.static_hot_threshold
-    if threshold is None:
+    policy = plan.conditioning.bad_pixels
+    if not policy.active:
         receipt = _make_rsm_static_mask_receipt(
             member,
             plan.conditioning,
@@ -4503,7 +4524,9 @@ def _derive_rsm_v2_static_mask(
             None,
         )
         return None, None, receipt
-    evidence = HotPixelEvidence(threshold)  # HOT-PIXEL-MASK-1229's owner
+    # HOT-PIXEL-MASK-1229's owner, found once from the member's first Unchanged frames; a dead pixel reads the Offset
+    # (a point's images received it before grouping)
+    evidence = policy.evidence(floor=plan.conditioning.additive_offset)
     completed = 0
     full_pixels = math.prod(member.detector_shape)
     cropped_pixels = math.prod(member.cropped_shape)
@@ -4512,7 +4535,7 @@ def _derive_rsm_v2_static_mask(
         full_pixels * np.dtype(bool).itemsize
         + cropped_pixels * np.dtype(bool).itemsize,
     ) + (0 if plan.detector_mask is None else plan.detector_mask.nbytes)
-    contributions = member.contributions
+    contributions = member.contributions[:policy.unchanged_frames]
     for start in range(0, len(contributions), plan.chunk_size):
         if cancel_token is not None and cancel_token.is_set():
             raise RSMOperationRefused("CANCELLED")
@@ -4604,7 +4627,7 @@ def _require_rsm_v2_memory_plan(request: RSMOperationRequestV2) -> None:
             member.detector_shape,
             member.cropped_shape,
             frame_count,
-            static_hot=plan.conditioning.static_hot_threshold is not None,
+            static_hot=plan.conditioning.bad_pixels.active,
             corrections=None if bound is None else bound.corrections,
             dark=bound is not None and bound.dark_receipt is not None,
             flat=bound is not None and bound.flat_receipt is not None,
@@ -4902,7 +4925,7 @@ def prepare_rsm_operation_v2(
             cropped = header if effective.roi is None else header.with_roi(effective.roi)
             chunk_size, max_chunk_bytes = rsm_v2_auto_chunking(
                 (int(header.Nch1), int(header.Nch2)), (int(cropped.Nch1), int(cropped.Nch2)), chunk_size,
-                static_hot=conditioning.static_hot_threshold is not None, corrections=charged,
+                static_hot=conditioning.bad_pixels.active, corrections=charged,
                 detector_mask=detector_mask is not None, point_images=grouped_points)
             if max_chunk_bytes > _MAX_CHUNK_BYTES:
                 raise RSMOperationRefused(
@@ -4914,7 +4937,7 @@ def prepare_rsm_operation_v2(
             cropped = header if effective.roi is None else header.with_roi(effective.roi)
             one = rsm_v2_chunk_bytes(
                 (int(header.Nch1), int(header.Nch2)), (int(cropped.Nch1), int(cropped.Nch2)), 1,
-                static_hot=conditioning.static_hot_threshold is not None, corrections=charged,
+                static_hot=conditioning.bad_pixels.active, corrections=charged,
                 dark=charged is not None and charged.dark_path is not None,
                 flat=charged is not None and charged.flat_path is not None,
                 detector_mask=detector_mask is not None, point_images=grouped_points)
@@ -5150,13 +5173,7 @@ def _provenance(
             "energy_eV": preflight.energy_eV,
             "ub": [list(row) for row in preflight.ub],
         },
-        "conditioning": {
-            "additive_offset": plan.conditioning.additive_offset,
-            "high_threshold": plan.conditioning.high_threshold,
-            "static_hot_threshold": plan.conditioning.static_hot_threshold,
-            "static_rule": ("exact-all-frames-static-hot-v1" if plan.conditioning.static_hot_threshold is None
-                            else HOT_PIXEL_RULE),
-        },
+        "conditioning": _bad_pixel_provenance(plan.conditioning, "exact-all-frames-static-hot-v1"),
         "normalization": {
             "mode": normalization.mode.value,
             "foil_selector": (
@@ -5461,15 +5478,16 @@ def rsm_static_hot_mask(
     *,
     cancel_token: threading.Event | None = None,
 ) -> np.ndarray | None:
-    """The scan's hot pixels (``xrd_tools.corrections.hot_pixels``): above the threshold and ten times every
-    neighbour in 90 % of frames, or unchanged above it in all; none masked with one frame."""
+    """The scan's hot and dead pixels (``xrd_tools.corrections.hot_pixels``), found once from its first Unchanged
+    frames: above the threshold and ten times every neighbour in 90 % of them, or (with all of them) unchanged above it
+    or dead at the Offset; none masked with one frame. Reads no frame past the Unchanged frames."""
 
     if cancel_token is not None and type(cancel_token) is not threading.Event:
         raise TypeError("RSM cancellation token must be exact threading.Event")
-    threshold = conditioning.static_hot_threshold
-    if threshold is None:
+    policy = conditioning.bad_pixels
+    if not policy.active:
         return None
-    evidence = HotPixelEvidence(threshold)
+    evidence = policy.evidence(floor=conditioning.additive_offset)
     shape = None
     for raw_chunk in chunks:
         if cancel_token is not None and cancel_token.is_set():
@@ -5480,6 +5498,10 @@ def rsm_static_hot_mask(
                 raise RSMOperationRefused("CANCELLED")
             evidence.add(frame)
             shape = frame.shape
+            if evidence.complete:
+                break
+        if evidence.complete:
+            break
     if shape is None:
         raise RSMOperationRefused("SOURCE_EMPTY")
     found = evidence.mask()
@@ -6044,9 +6066,10 @@ class RSMOperationExecution:
         self._state = "running"
         self._progress_callback = progress_callback
         labels = self.request.module.source.selected_labels
-        hot_pass = self.request.plan.conditioning.static_hot_threshold is not None
-        science_steps = len(labels) * (2 if hot_pass else 1)
-        total = science_steps + 3
+        policy = self.request.plan.conditioning.bad_pixels
+        hot_pass = policy.active
+        mask_labels = tuple(labels)[:policy.unchanged_frames] if hot_pass else ()  # found once from the first frames
+        total = self._progress_total()
         self._emit("preflight", 0, total)
         if cancel_token is not None and cancel_token.is_set():
             return self._terminal(ModuleDisposition.CANCELLED, "CANCELLED")
@@ -6070,7 +6093,7 @@ class RSMOperationExecution:
                             images
                             for images, _chunk_labels in _raw_chunks(
                                 source,
-                                labels,
+                                mask_labels,
                                 chunk_size=self.request.plan.chunk_size,
                                 expected_shape=self.request.preflight.detector_shape,
                                 max_frame_bytes=self.request.plan.max_frame_bytes,
@@ -6089,7 +6112,7 @@ class RSMOperationExecution:
                     self.request.plan.geometry.roi,
                     self.request.preflight.cropped_shape,
                 )
-                base = len(labels) if hot_pass else 0
+                base = len(mask_labels)
                 view = _RSMSourceView(
                     source,
                     self.request,
@@ -6204,6 +6227,13 @@ class RSMOperationExecution:
         self._emit("publish", total - 1, total)
         return self._strict_result(terminal, total=total)
 
+    def _progress_total(self) -> int:
+        """Preflight, the mask's frames (each scan's pixels are found once from its first Unchanged frames), every
+        frame's science, and publication."""
+        labels = self.request.module.source.selected_labels
+        policy = self.request.plan.conditioning.bad_pixels
+        return len(labels) + (min(len(labels), policy.unchanged_frames) if policy.active else 0) + 3
+
     def retry_cleanup(self) -> RSMOperationResult:
         if self._result is not None:
             return self._result
@@ -6213,10 +6243,7 @@ class RSMOperationExecution:
             terminal = self._output.retry_cleanup()
         except AnalysisArtifactCleanupPending as error:
             raise RSMOperationCleanupPending(self) from error
-        hot_pass = self.request.plan.conditioning.static_hot_threshold is not None
-        total = len(self.request.module.source.selected_labels) * (
-            2 if hot_pass else 1
-        ) + 3
+        total = self._progress_total()
         self._emit("publish", total - 1, total)
         return self._strict_result(terminal, total=total)
 
@@ -6232,10 +6259,7 @@ class RSMOperationExecution:
             is not ModuleDisposition.COMMITTED
         ):
             raise RuntimeError("RSM execution has no retryable verification")
-        hot_pass = self.request.plan.conditioning.static_hot_threshold is not None
-        total = len(self.request.module.source.selected_labels) * (
-            2 if hot_pass else 1
-        ) + 3
+        total = self._progress_total()
         return self._strict_result(self._verification_terminal, total=total)
 
 
@@ -6681,8 +6705,8 @@ class RSMOperationExecutionV2:
         self._state = "running"
         self._progress_callback = progress_callback
         selected_frames = self.request.module.source.selected_frame_count
-        mask_frames = sum(
-            len(member.contributions)
+        mask_frames = sum(  # each member's pixels are found once from its first Unchanged frames
+            min(len(member.contributions), self.request.plan.conditioning.unchanged_frames)
             for member in self.request.preflight.members
             if member.mask_policy_intent[0] != "none"
         )
@@ -6785,7 +6809,8 @@ class RSMOperationExecutionV2:
                             )
                         )
                         if member.mask_policy_intent[0] != "none":
-                            progress_completed += len(member.contributions)
+                            progress_completed += min(len(member.contributions),
+                                                      self.request.plan.conditioning.unchanged_frames)
                         mask_receipts.append(mask_receipt)
                         full_mask = None
                         for start in range(

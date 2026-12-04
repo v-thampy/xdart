@@ -50,6 +50,7 @@ from xrd_tools.analysis.plans import (
     StitchCancelled,
     StitchPlan,
     run_stitch,
+    stitch_frame_signal,
 )
 from xrd_tools.analysis.scan_operations import (
     AnalysisDisposition,
@@ -94,8 +95,9 @@ from xrd_tools.integrate.stitch_gi import StitchGI, native_stitch_holds
 from xrd_tools.analysis.stitch_native import (
     capture_mask, revalidate_mask, native_mask, native_plan_identity,
     native_provenance, capture_callback, geometry_facts, label_saturation,
-    capture_detector_image, native_detector_image, native_detector_mask,
+    capture_detector_image, native_detector_image, native_detector_mask, label_scans,
 )
+from xrd_tools.corrections.hot_pixels import DEFAULT_UNCHANGED_FRAMES, BadPixelPolicy
 from xrd_tools.corrections.detector import DEFAULT_MIN_FLAT_FRACTION
 from xrd_tools.corrections.stack import CorrectionStack
 from xrd_tools.integrate.xu_stitch import (
@@ -105,6 +107,7 @@ from xrd_tools.integrate.xu_stitch import (
     XuStitchScienceRefused,
     resolve_xu_stitch_effective_geometry,
     run_xu_hist_stitch_1d,
+    xu_stitch_frame_signal,
 )
 from xrd_tools.core.geometry.xu_runtime import (
     XuRuntimeRequirements,
@@ -1487,6 +1490,15 @@ class StitchOperationPlan:
     metadata_energy_eV: float | None = None
     #: The effective user mask must match the admitted setup or captured recipe bytes.
     expected_mask_sha256: str | None = None
+    #: HOT-PIXEL-MASK-1229: each scan's hot pixels (this cutoff) and dead pixels are masked, found once from its first
+    #: ``unchanged_frames`` frames (native records; ``bad_pixels``); None and False: neither
+    hot_pixel_cutoff: float | None = None
+    dead_pixels: bool = False
+    unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES
+
+    @property
+    def bad_pixels(self) -> BadPixelPolicy:
+        return BadPixelPolicy(self.hot_pixel_cutoff, self.dead_pixels, self.unchanged_frames)
     _mask_receipt: object = field(init=False, default=None, repr=False)
     _dark_receipt: object = field(init=False, default=None, repr=False)
     _flat_receipt: object = field(init=False, default=None, repr=False)
@@ -1621,6 +1633,15 @@ class XuStitchOperationPlan:
     metadata_energy_eV: float | None = None
     #: The effective user mask must match the admitted setup or captured recipe bytes.
     expected_mask_sha256: str | None = None
+    #: HOT-PIXEL-MASK-1229: each scan's hot pixels (this cutoff) and dead pixels are masked, found once from its first
+    #: ``unchanged_frames`` frames (native records; ``bad_pixels``); None and False: neither
+    hot_pixel_cutoff: float | None = None
+    dead_pixels: bool = False
+    unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES
+
+    @property
+    def bad_pixels(self) -> BadPixelPolicy:
+        return BadPixelPolicy(self.hot_pixel_cutoff, self.dead_pixels, self.unchanged_frames)
     _mask_receipt: object = field(init=False, default=None, repr=False)
     _dark_receipt: object = field(init=False, default=None, repr=False)
     _flat_receipt: object = field(init=False, default=None, repr=False)
@@ -1963,6 +1984,10 @@ def _native_plan_fields(plan):
         raise ValueError("native conditioning and mask require native_records")
     if plan.native_records and plan.conditioning is None:
         object.__setattr__(plan, "conditioning", StitchConditioning("off"))
+    policy = BadPixelPolicy(plan.hot_pixel_cutoff, plan.dead_pixels, plan.unchanged_frames)  # the owner's checks
+    if policy.active and not plan.native_records:
+        raise ValueError("hot- or dead-pixel masking requires native_records")
+    object.__setattr__(plan, "hot_pixel_cutoff", policy.hot_cutoff)
     expected_mask = plan.expected_mask_sha256
     if expected_mask is not None:
         _sha256(expected_mask, "expected mask digest")
@@ -2965,10 +2990,11 @@ def stitch_contributor_raw_preview(payload, raw, frame_index, *, scan=None, sour
 
     if raw is None:
         return None
+    hot = _recorded_bad_pixels(payload, frame_index, scan)
     provenance = json.loads(payload.provenance_json)
     saved = provenance.get("plan", {}).get("conditioning")
     if not saved or saved["mode"] == "off":
-        return raw
+        return _without_recorded_pixels(raw, hot)
     policy = StitchConditioning(**saved)
     row = next(item for item in payload.contributing_frames
                if item["key"] == frame_record_key(scan, frame_index))
@@ -2982,10 +3008,29 @@ def stitch_contributor_raw_preview(payload, raw, frame_index, *, scan=None, sour
     if 'point_images' in row:
         from xrd_tools.io.read import _point_raw_frame
         base = json.loads(payload.inspection.frame_manifest_json)['source_base']
-        return _point_raw_frame(payload.inspection.path, (row['point_images'], row['source_constituents']),
+        return _without_recorded_pixels(_point_raw_frame(
+            payload.inspection.path, (row['point_images'], row['source_constituents']),
             source_base=base, source_root=source_root,
-            native_transform=lambda native: condition_stitch_frame(native, policy, saturation))
-    return condition_stitch_frame(raw, policy, saturation)
+            native_transform=lambda native: condition_stitch_frame(native, policy, saturation)), hot)
+    return _without_recorded_pixels(condition_stitch_frame(raw, policy, saturation), hot)
+
+
+def _recorded_bad_pixels(payload, frame_index, scan=None):
+    """A saved frame's scan hot and dead pixels (HOT-PIXEL-MASK-1229), [row, column] pairs; None when the Run masked
+    none (or saved none, before 1.2.29)."""
+    from xrd_tools.io.nexus_record import frame_record_key
+    key = frame_record_key(scan, frame_index)
+    row = next((item for item in payload.contributing_frames if item["key"] == key), None)
+    return None if row is None else row.get("bad_pixels")
+
+
+def _without_recorded_pixels(image, pixels):
+    if not pixels or image is None:
+        return image
+    image = np.array(image, dtype=float, copy=True)
+    rows, columns = np.asarray(pixels, dtype=np.intp).T
+    image[rows, columns] = np.nan
+    return image
 
 
 def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root=None, cancel_token=None):
@@ -3135,15 +3180,18 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
             return result
         frame.point_statistics_loader = statistics
     source = MemoryFrameSource([frame])
+    pixels = row.get("bad_pixels")  # HOT-PIXEL-MASK-1229: the scan's, as the Run left them out
+    hot = None if not pixels else {0: np.ravel_multi_index(tuple(np.asarray(pixels, dtype=np.intp).T), raw.shape)}
     if backend == "multigeometry":
-        result = run_stitch(_runtime_plan(plan, diffractometer, saturation), source, frame_indices=(0,),
-                            cancel_token=cancel_token, collect_frame_records=False)
+        result = run_stitch(replace(_runtime_plan(plan, diffractometer, saturation), bad_pixels=hot), source,
+                            frame_indices=(0,), cancel_token=cancel_token, collect_frame_records=False)
         one, two = (result.payload, None) if plan.mode == "1d" else (result.profile[0], result.payload)
     else:
         result = run_xu_hist_stitch_1d(receipt, source, frame_indices=(0,), npt=plan.npt_1d,
             monitor_key=None if plan.monitor_selector is None else plan.monitor_selector.name,
             **_foil_backend_kwargs(plan), max_frame_bytes=plan.max_frame_bytes, unit=plan.unit,
-            radial_range=plan.radial_range, conditioning=plan.conditioning, saturation=saturation, mask=native_mask(plan),
+            radial_range=plan.radial_range, conditioning=plan.conditioning, saturation=saturation, bad_pixels=hot,
+            mask=native_mask(plan),
             polarization_factor=plan.polarization_factor, dark=native_detector_image(plan, plan._dark_receipt),
             flat=native_detector_image(plan, plan._flat_receipt), flat_min_fraction=plan.flat_min_fraction,
             cancel_token=cancel_token, gi=plan.gi, map_grid=None if plan.mode == "1d" else _xu_map_grid(plan),
@@ -3169,6 +3217,8 @@ class StitchOperationResult:
     frame_screen: Mapping[str, object] | None = None
     #: the Run's angular support of the native radial profile (union of included contributors), or None
     angular_support: Any = None
+    #: HOT-PIXEL-MASK-1229: the pixels masked as hot or dead in any scan, as (x, y) in the oriented frame (column, row)
+    bad_pixels: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         committed = self.terminal.disposition is ModuleDisposition.COMMITTED
@@ -3270,6 +3320,47 @@ def _record_frame_screen(records, verdicts, summary, source):
             record["positive_total_screening"] = False
 
 
+def _scan_bad_pixels(request, signal, cancelled, progress):
+    """HOT-PIXEL-MASK-1229: each scan's hot and dead pixels (``xrd_tools.corrections.hot_pixels``), found once from
+    its first Unchanged frames as the kernel reads them (``signal``), before any is integrated, and masked in all of
+    its frames (the maintainer, 2026-12-04: "Compute once from the first N frames"). Returns (flat indices by frame
+    label, the frame shape), or (None, None) when the plan masks none or no scan has any."""
+    policy = request.plan.bad_pixels
+    if not policy.active:
+        return None, None
+    found, shape, done = {}, None, 0
+    for labels in label_scans(request):
+        evidence = policy.evidence()
+        for label in labels[:policy.unchanged_frames]:
+            cancelled()
+            frame = signal(label)
+            shape = frame.shape
+            evidence.add(frame)
+            frame = None
+            done += 1
+            progress(done)
+        mask = evidence.mask()
+        evidence = None
+        if mask is not None and mask.any():
+            found.update(dict.fromkeys(labels, np.flatnonzero(mask)))
+    return (found, shape) if found else (None, None)
+
+
+def _record_bad_pixels(records, labels, hot, shape):
+    """Stamp each captured frame record with its scan's hot and dead pixels as [row, column] pairs (the frames' as
+    the kernel read them), so its saved contributor view leaves them out too; return every masked (x, y)."""
+    if hot is None:
+        return ()
+    for record in records:
+        pixels = hot.get(labels[record["identity"]["contribution_index"]])
+        if pixels is not None:
+            rows, columns = np.unravel_index(pixels, shape)
+            record["bad_pixels"] = [[int(row), int(column)] for row, column in zip(rows, columns)]
+    union = np.unique(np.concatenate(tuple(hot.values())))
+    rows, columns = np.unravel_index(union, shape)
+    return tuple(sorted((int(column), int(row)) for row, column in zip(rows, columns)))
+
+
 def _native_artifact_args(request, records):
     if not request.plan.native_records:
         return {}
@@ -3321,6 +3412,7 @@ class StitchOperationExecution:
         self._execution_attestation_digest: str | None = None
         self._revision = 0
         self._frame_screen = None
+        self._bad_pixels = ()
         self._progress_callback: Callable[[ModuleProgress], object] | None = None
         self._support_policy = None
         self._angular_support = None
@@ -3379,7 +3471,7 @@ class StitchOperationExecution:
     ) -> StitchOperationResult:
         if terminal.disposition is not ModuleDisposition.COMMITTED:
             value = StitchOperationResult(self.request, terminal, frame_screen=self._frame_screen,
-                                          angular_support=self._angular_support)
+                                          angular_support=self._angular_support, bad_pixels=self._bad_pixels)
             self._result = value
             self._state = "done"
             return value
@@ -3467,7 +3559,7 @@ class StitchOperationExecution:
             )
         self._emit("reload", total, total)
         value = StitchOperationResult(self.request, terminal, payload, frame_screen=self._frame_screen,
-                                      angular_support=self._angular_support)
+                                      angular_support=self._angular_support, bad_pixels=self._bad_pixels)
         self._result = value
         self._verification_terminal = terminal
         self._state = "done"
@@ -3536,6 +3628,15 @@ class StitchOperationExecution:
                 def science_progress(done: int, _inner_total: int) -> None:
                     self._emit("science", 1 + done, total)
 
+                def cancelled():
+                    if cancel_token is not None and cancel_token.is_set():
+                        raise XuStitchCancelled("CANCELLED")
+
+                saturation = label_saturation(self.request)
+                hot, shape = _scan_bad_pixels(
+                    self.request, lambda label: xu_stitch_frame_signal(
+                        source, label, plan.conditioning, None if saturation is None else saturation.get(label)),
+                    cancelled, lambda done: self._emit("hot-pixels", 1 + done, total))
                 screen = FrameScreen(plan.frame_screen, labels, _frame_screen_rows(self.request))
                 support = _xu_support_accumulator(self._support_policy)
                 self._accept_live(cancel_token)
@@ -3548,7 +3649,8 @@ class StitchOperationExecution:
                     unit=plan.unit,
                     radial_range=plan.radial_range,
                     conditioning=plan.conditioning,
-                    saturation=label_saturation(self.request),
+                    saturation=saturation,
+                    bad_pixels=hot,
                     mask=external_mask,
                     frame_record_callback=frame_callback,
                     polarization_factor=plan.polarization_factor,
@@ -3577,6 +3679,7 @@ class StitchOperationExecution:
                 )
                 self._frame_screen = screen.summary()
                 _record_frame_screen(records, screen.verdicts, self._frame_screen, source)
+                self._bad_pixels = _record_bad_pixels(records, labels, hot, shape)
             self._current_live(cancel_token, readiness=False)
             revalidate_xu_stitch_calibration(plan.calibration)
             revalidate_mask(plan._mask_receipt)
@@ -3852,6 +3955,14 @@ class StitchOperationExecution:
                 def science_progress(done: int, _inner_total: int) -> None:
                     self._emit("science", 1 + done, total)
 
+                def cancelled():
+                    if cancel_token is not None and cancel_token.is_set():
+                        raise StitchCancelled("CANCELLED")
+
+                hot, shape = _scan_bad_pixels(
+                    self.request, lambda label: stitch_frame_signal(oriented, label, runtime_plan),
+                    cancelled, lambda done: self._emit("hot-pixels", 1 + done, total))
+                runtime_plan = replace(runtime_plan, bad_pixels=hot)
                 screen = FrameScreen(self.request.plan.frame_screen, labels,
                                      _frame_screen_rows(self.request))
                 support = _support_accumulator(self._support_policy, self.request.plan)
@@ -3870,6 +3981,7 @@ class StitchOperationExecution:
                 )
                 self._frame_screen = screen.summary()
                 _record_frame_screen(records, screen.verdicts, self._frame_screen, oriented)
+                self._bad_pixels = _record_bad_pixels(records, labels, hot, shape)
             self._current_live(cancel_token, readiness=False)
             _revalidate_geometry(self.request.plan.geometry)
             revalidate_mask(self.request.plan._mask_receipt)

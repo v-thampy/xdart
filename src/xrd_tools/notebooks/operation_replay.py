@@ -28,6 +28,7 @@ from xrd_tools.core.scan import SourceSpec, SourceKind
 from xrd_tools.integrate.stitch_conditioning import StitchConditioning
 from xrd_tools.sources.point_images import PointImagePolicy
 from xrd_tools.corrections.grazing import GICorrections
+from xrd_tools.corrections.hot_pixels import DEFAULT_UNCHANGED_FRAMES
 from xrd_tools.integrate.stitch_gi import StitchGI
 from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
@@ -36,7 +37,9 @@ from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
 _SCHEMA = "operation-replay-v1"
 _ASSET_BINDING_FIELDS = ("expected_calibration_assets", "expected_mask_sha256")
 _OPTIONAL_FORM_FIELDS = {
-    StitchToolForm: ("allow_extrapolation", *_ASSET_BINDING_FIELDS),
+    StitchToolForm: ("allow_extrapolation", *_ASSET_BINDING_FIELDS,  # HOT-PIXEL-MASK-1229's three
+                     "hot_pixel_cutoff", "dead_pixels", "unchanged_frames"),
+    RSMImageConditioning: ("dead_pixels", "unchanged_frames"),  # HOT-PIXEL-MASK-1229: 1.2.28's notebooks restore
     RSMToolFormV2: (*_ASSET_BINDING_FIELDS, "grid_range"),  # RSM-HKL-GRID-RANGE-1228: Auto omits it
 }
 _TYPES = {cls.__name__: cls for cls in (
@@ -107,7 +110,8 @@ def _encode(value, project, *, resolve_aliases=False):
             if not field.init:
                 continue  # fingerprints are recomputed by the exact form constructors
             item = getattr(value, field.name)
-            if field.name in _OPTIONAL_FORM_FIELDS.get(kind, ()) and not item:
+            if field.name in _OPTIONAL_FORM_FIELDS.get(kind, ()) and (
+                    not item or field.name == "unchanged_frames" and item == DEFAULT_UNCHANGED_FRAMES):
                 continue  # Preserve default replay payloads; old notebooks restore the strict default.
             if field.name in {"point_images", "point_image_choices"} and not item:
                 continue  # Additive grouping options leave legacy replay payloads unchanged.

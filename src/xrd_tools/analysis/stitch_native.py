@@ -13,6 +13,7 @@ import stat
 import numpy as np
 
 from xrd_tools.core.geometry import ImageOrientation
+from xrd_tools.corrections.hot_pixels import HOT_PIXEL_RULE
 from xrd_tools.corrections.detector import (
     DEFAULT_MIN_FLAT_FRACTION, check_detector_image, prepare_dark, prepare_flatfield,
 )
@@ -309,7 +310,27 @@ def native_plan_identity(plan):
             None if plan.conditioning is None else plan.conditioning.to_dict(),
             None if plan._mask_receipt is None else plan._mask_receipt.fingerprint)
     energy = getattr(plan, 'metadata_energy_eV', None)
-    return value if energy is None else value + ('metadata-energy-eV', energy)
+    value = value if energy is None else value + ('metadata-energy-eV', energy)
+    # HOT-PIXEL-MASK-1229: only a plan that masks hot or dead pixels changes its identity (an earlier result made
+    # without them stays current; one stitched again with them is not)
+    policy = plan.bad_pixels
+    return value + (("bad-pixels", *policy.identity()),) if policy.active else value
+
+
+def native_bad_pixels_record(plan):
+    """The plan's hot- and dead-pixel rule as its record keeps it, or None when it masks none."""
+    return plan.bad_pixels.record() if plan.bad_pixels.active else None
+
+
+def label_scans(request):
+    """The selected frame labels of each scan (manifest member), in order: a scan's hot and dead pixels are its
+    own, found from its first frames."""
+    labels = iter(request.module.source.selected_labels)
+    scans = tuple(tuple(next(labels) for _contribution in member.contributions)
+                  for member in _manifest_members(request.manifest))
+    if next(labels, None) is not None:
+        raise ValueError("the selected frames differ from the manifest's contributions")
+    return scans
 
 
 def native_energy_selection(plan, metadata_energy_eV=None):
@@ -515,6 +536,8 @@ def native_provenance(value, source, output, plan, manifest, *, preparation=None
     if not math.isfinite(wavelength) or wavelength <= 0:
         _refuse("STITCH_WAVELENGTH_INVALID", "calibration wavelength is unavailable")
     receipt = plan._mask_receipt
+    if plan.bad_pixels.active:  # HOT-PIXEL-MASK-1229, only when the plan masks them
+        value["plan"]["bad_pixels"] = native_bad_pixels_record(plan)
     value["plan"].update(native_records=True, conditioning=None if plan.conditioning is None
         else plan.conditioning.to_dict(), mask=None if receipt is None else {
             "relative_path": _relative_locator(receipt.resolved_path, Path(manifest.project_root), "mask"),

@@ -2314,7 +2314,7 @@ def _prepare_rsm_tool_v2(
         (min(all_divisors), max(all_divisors)),
         (
             "none"
-            if request.plan.conditioning.static_hot_threshold is None
+            if not request.plan.conditioning.bad_pixels.active
             else "derived during Run"
         ),
         tuple(holds_value),

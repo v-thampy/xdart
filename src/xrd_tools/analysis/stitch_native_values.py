@@ -197,6 +197,9 @@ def capture_native_stitch_plan(form, project, gi):
                   azimuth_range_1d=form.chi_range_1d)
     if form.foil_normalization is not None:  # the plan's default (None) otherwise: its identity unchanged
         common.update(foil_normalization=form.foil_normalization)
+    if form.bad_pixels.active:  # HOT-PIXEL-MASK-1229; off keeps the plan's identity
+        common.update(hot_pixel_cutoff=form.hot_pixel_cutoff, dead_pixels=form.dead_pixels,
+                      unchanged_frames=form.unchanged_frames)
     if form.mode == "2d":  # the map on its own axis as Int 2D's, and I(q) beside it on the 1-D one
         common.update(mode="2d", npt_rad_2d=form.npt_rad_2d, npt_azim_2d=form.npt_azim_2d,
                       azimuth_range=form.chi_range, map_unit=form.map_unit,
