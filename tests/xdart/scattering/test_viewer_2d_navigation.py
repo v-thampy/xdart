@@ -464,3 +464,101 @@ def test_scans_row_follows_the_file_intent_while_its_catalog_loads(tmp_path, mon
         app.processEvents()
         page.deleteLater()
         app.processEvents()
+
+
+def _click_auto_scale_button(page, app):
+    """The operator's click on pyqtgraph's auto-scale button ("A", lower left of the raw image), which shows while the
+    pointer is over the plot."""
+    view = page._shell.scientific
+    plot, graphics = view.raw.plot, view.raw.canvas.image_win
+    QtTest.QTest.mouseMove(graphics.viewport(), graphics.mapFromScene(plot.vb.sceneBoundingRect().center()))
+    _wait(page, app, plot.autoBtn.isVisible)
+    button = plot.autoBtn
+    where = graphics.mapFromScene(button.mapToScene(button.boundingRect().center()))
+    QtTest.QTest.mouseMove(graphics.viewport(), where)
+    QtTest.QTest.mouseClick(graphics.viewport(), QtCore.Qt.LeftButton, pos=where)
+
+
+@pytest.mark.parametrize("gesture", ["next file", "next frame"])
+def test_auto_scale_button_then_navigation_keeps_the_image_in_view(viewer, monkeypatch, gesture):
+    """VIEWER2D-AUTOSCALE-NAV-1229 (his report on 1.2.27; pre-existing since bb57a8698, v1.1.5). The auto-scale button
+    turns the raw pane's auto-range on. The next file or frame empties the pane while it is read; a paint then fitted
+    the empty image's null rectangle at the origin, where pyqtgraph keeps the old span centred, and the render kept
+    that range, so the image sat in one corner of a view centred on (0, 0)."""
+    import xdart.gui.tabs.scattering.hydration_transport as hydration
+
+    page, app, paths, values = viewer
+    view, browser = page._shell.scientific, page._shell.browser
+    controller = page._context_controller
+    box = view.raw.canvas.imageViewBox
+    _click_auto_scale_button(page, app)
+    assert all(box.autoRangeEnabled())
+    entered, release = Event(), Event()
+    read = hydration.read_viewer_2d_frame
+
+    def gated_read(catalog, label, **kwargs):
+        entered.set()
+        assert release.wait(6)
+        return read(catalog, label, **kwargs)
+
+    monkeypatch.setattr(hydration, "read_viewer_2d_frame", gated_read)
+    try:
+        if gesture == "next file":
+            blocker = QtCore.QSignalBlocker(browser.scans)
+            browser.scans.setCurrentRow(_row(browser, paths[0]))
+            del blocker
+            browser.scans.setFocus()
+            QtTest.QTest.keyClick(browser.scans, QtCore.Qt.Key_Down)
+        else:
+            QtTest.QTest.mouseClick(view.next_frame, QtCore.Qt.LeftButton)
+        _wait(page, app, entered.is_set)
+        assert view.raw.image.image is None  # emptied while the next image is read
+        view.raw.canvas.grab()  # a paint in that interval
+        release.set()
+        path, label = (paths[1], 0) if gesture == "next file" else (paths[0], 1)
+        _wait(page, app, lambda: controller.viewer_2d_frame is not None
+              and controller.viewer_2d_frame.label == label
+              and controller.viewer_2d_context.original_path == str(path)
+              and view._viewer_2d_payload is controller.viewer_2d_frame.array)
+    finally:
+        release.set()
+    for _ in range(5):  # any range change a paint still owes
+        view.raw.canvas.grab()
+        app.processEvents()
+    rows, columns = values.shape[1:]
+    (x0, x1), (y0, y1) = box.viewRange()
+    assert x0 <= 0 and x1 >= columns - 1 and y0 <= 0 and y1 >= rows - 1, box.viewRange()
+    assert ((x0 + x1) / 2, (y0 + y1) / 2) == pytest.approx(((columns - 1) / 2, (rows - 1) / 2), abs=0.5)
+
+
+def test_rect_view_box_auto_range_leaves_out_an_image_without_pixels():
+    """The shared view box under every Int plot and image pane fits what its items show. An image item holding no
+    pixels has no extent; pyqtgraph counted its null rectangle at the item's corner, so an emptied pane auto-ranged onto
+    that point (VIEWER2D-AUTOSCALE-NAV-1229). Items a caller names are counted as given."""
+    import pyqtgraph as pg
+
+    from xdart.gui.gui_utils import RectViewBox
+
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    widget = pg.PlotWidget(viewBox=RectViewBox())
+    widget.resize(400, 300)
+    widget.show()
+    box = widget.getViewBox()
+    image = pg.ImageItem(np.ones((16, 16)))
+    image.setRect(QtCore.QRectF(40, 30, 16, 12))
+    box.addItem(image)
+    try:
+        box.enableAutoRange()
+        widget.grab()
+        fitted = box.viewRect().center().toTuple()
+        assert fitted == pytest.approx((48, 36))
+        image.clear()
+        widget.grab()
+        assert box.viewRect().center().toTuple() == pytest.approx(fitted)  # kept, not moved onto (40, 30)
+        box.addItem(pg.PlotDataItem([100., 200.], [5., 9.]))
+        widget.grab()
+        (x0, x1), _y = box.viewRange()
+        assert 90 < x0 < 100 and 200 < x1 < 210, box.viewRange()  # the curve alone, not stretched to the image corner
+        assert box.childrenBounds(items=[image]) == [[40.0, 40.0], [30.0, 30.0]]
+    finally:
+        widget.deleteLater()  # the Qt test boundary closes it, then delivers the deletion

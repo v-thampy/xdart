@@ -73,6 +73,15 @@ class RectViewBox(pg.ViewBox):
             attach(self.scene())
         return result
 
+    def childrenBounds(self, frac=None, orthoRange=(None, None), items=None):
+        # An image item holding no pixels has no extent (VIEWER2D-AUTOSCALE-NAV-1229). pyqtgraph counts its null
+        # rectangle at the item's corner, so auto-range (the plot's "A" button) fitted a pane emptied while its next
+        # image was read onto that point, keeping the old span centred there. Items a caller names count as given.
+        if items is None:
+            items = [item for item in self.addedItems
+                     if not (isinstance(item, pg.ImageItem) and (item.image is None or item.image.size == 0))]
+        return pg.ViewBox.childrenBounds(self, frac=frac, orthoRange=orthoRange, items=items)
+
     def mouseClickEvent(self, ev):
         # Middle-click → auto-range.  Right-click falls through to
         # pyqtgraph's ViewBox.mouseClickEvent, which calls
