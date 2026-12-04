@@ -184,6 +184,20 @@ def _outputs(*scans):
     return [os.path.normcase(f"source-RSM_synth-{scan}_rsm.nexus") for scan in scans]
 
 
+def _searched(root, form, selection, entries):
+    """The check's listing and each member's image names as the Run's search finds them (page
+    ``_resolve_rsm_groups_once``): keyed by the member's image folder, and found in the SPEC file's own spelling. The
+    form's spelling is normcased, lower case on Windows, where SPEC discovery (case-sensitive) would find no image."""
+    from types import SimpleNamespace
+
+    from xrd_tools.analysis.rsm_append import rsm_append_found_names
+    from xrd_tools.io.image import shared_image_listings
+    folders = {os.fspath(Path(form.members[0].image_dir)): entries}
+    spelled = SimpleNamespace(members=tuple(SimpleNamespace(path=root / "source" / "RSM_synth") for _ in form.members))
+    with shared_image_listings(folder_entries=folders):
+        return folders, rsm_append_found_names(form.members, selection, planned=spelled)
+
+
 def _slot(root, scan):
     return root / "xdart_processed_data" / f"source-RSM_synth-{scan}_rsm.nexus"
 
@@ -368,8 +382,10 @@ def test_b_a_grouped_scan_with_its_stored_choice_is_decided_from_the_listing(qap
             entries = {entry.name: entry for entry in listing}
 
         def check(form):
-            return rsm_append_listed_current(form, selection=page._resolution_request()[0], reference=reference,
-                                             folders={os.fspath(Path(form.members[0].image_dir)): entries})
+            selection = page._resolution_request()[0]
+            folders, names = _searched(tmp_path, form, selection, entries)
+            return rsm_append_listed_current(form, selection=selection, reference=reference, folders=folders,
+                                             names=names)
         grouped = forms[2]
         assert check(grouped) is None
         member = grouped.members[0]
@@ -656,9 +672,9 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
         def check(form=second, settings=reference, names=None):
             with os.scandir(images) as listing:
                 entries = {entry.name: entry for entry in listing}
-            return rsm_append_listed_current(form, selection=selection, reference=settings,
-                                             folders={os.fspath(Path(form.members[0].image_dir)): entries},
-                                             names=names)
+            folders, searched = _searched(tmp_path, form, selection, entries)
+            return rsm_append_listed_current(form, selection=selection, reference=settings, folders=folders,
+                                             names=searched if names is None else names)
         assert check() is None
         # the search's names must be the stored images exactly: none found (a stem spelled otherwise) is a miss
         assert check(names=((),)) == "removed"
