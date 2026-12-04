@@ -179,6 +179,11 @@ def _all_scans(page):
     page.resolve_source()
 
 
+def _outputs(*scans):
+    """The output names the preflight is given, as the form spells them: normcased (lower case on Windows)."""
+    return [os.path.normcase(f"source-RSM_synth-{scan}_rsm.nexus") for scan in scans]
+
+
 def _slot(root, scan):
     return root / "xdart_processed_data" / f"source-RSM_synth-{scan}_rsm.nexus"
 
@@ -204,8 +209,7 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
         reads = _Reads(monkeypatch, images)
         caplog.set_level(logging.INFO, logger="xdart.gui.tabs.rsm.page")
         assert _run(page, qapp) == "Saved 2 of 6 RSMs · 4 already gridded with these settings, skipped"
-        assert prepared == ["source-RSM_synth-1_rsm.nexus", "source-RSM_synth-5_rsm.nexus",
-                            "source-RSM_synth-6_rsm.nexus"]
+        assert prepared == _outputs(1, 5, 6)
         assert not [name for name in reads.headers if name.startswith(("RSM_synth_scan2_", "RSM_synth_scan3_",
                                                                        "RSM_synth_scan4_"))]
         # the first gridded RSM, with no reference yet, is found again in full and prepared: its headers twice
@@ -219,7 +223,7 @@ def test_b_append_decides_gridded_rsms_from_the_listing_and_their_records(qapp, 
         reads.reset()
         caplog.clear()
         assert _run(page, qapp) == "Saved 0 of 6 RSMs · 6 already gridded with these settings, skipped"
-        assert prepared == ["source-RSM_synth-1_rsm.nexus"]
+        assert prepared == _outputs(1)
         assert reads.listings == 3  # the Run's search, then the first RSM's own search and preflight
         assert sorted(reads.headers) == [f"RSM_synth_scan1_{label:04d}.raw" for label in range(_FRAMES)]
         assert any(record.getMessage() == "[RSM-APPEND] 5 checked from the listing, 1 checked in full "
@@ -259,7 +263,7 @@ def test_b_a_scan_gridded_while_it_ran_is_gridded_again_once_it_grew(qapp, tmp_p
         page.resolve_source()
         prepared.clear()
         assert _run(page, qapp) == "Saved 1 of 4 RSMs · 3 already gridded with these settings, skipped"
-        assert prepared == ["source-RSM_synth-1_rsm.nexus", "source-RSM_synth-4_rsm.nexus"]
+        assert prepared == _outputs(1, 4)
         assert _revision(_slot(tmp_path, 4)) != before
     finally:
         _close(page, qapp)
@@ -350,7 +354,7 @@ def test_b_a_grouped_scan_with_its_stored_choice_is_decided_from_the_listing(qap
         assert any(record.getMessage() == "[RSM-APPEND] 2 checked from the listing, 1 checked in full "
                    "(no reference yet 1) · 3 of 4 RSMs had an output, 3 found from their image names"
                    for record in caplog.records), [record.getMessage() for record in caplog.records]
-        assert prepared == ["source-RSM_synth-1_rsm.nexus", "source-RSM_synth-4_rsm.nexus"]
+        assert prepared == _outputs(1, 4)
         assert _revision(_slot(tmp_path, 3)) == kept
         # a different grouping choice for that scan is not its record: the member differs
         from dataclasses import replace
@@ -365,7 +369,7 @@ def test_b_a_grouped_scan_with_its_stored_choice_is_decided_from_the_listing(qap
 
         def check(form):
             return rsm_append_listed_current(form, selection=page._resolution_request()[0], reference=reference,
-                                             folders={os.fspath(images): entries})
+                                             folders={os.fspath(Path(form.members[0].image_dir)): entries})
         grouped = forms[2]
         assert check(grouped) is None
         member = grouped.members[0]
@@ -405,7 +409,7 @@ def test_b_a_single_rsm_is_found_in_full(qapp, tmp_path, monkeypatch):
         prepared.clear()
         reads = _Reads(monkeypatch, images)
         assert _run(page, qapp).startswith("Up to date")
-        assert prepared == ["source-RSM_synth-1_rsm.nexus"]
+        assert prepared == _outputs(1)
         assert {count for count in reads.headers.values()} == {2}  # the full search's read, then the preflight's
         assert _revision(_slot(tmp_path, 1)) == kept
     finally:
@@ -543,7 +547,8 @@ def test_b_checks_a_separate_spec_selected_as_the_shared_ub(qapp, tmp_path):
         if type(arguments) is not rsm_page._AppendCheck:
             return rsm_page._resolve_rsm_groups(arguments, cancel, progress)
         if not checks:
-            spec.write_text(spec.read_text().replace("#G3 1 0 0 0 1 0 0 0 1\n", ""))
+            spec.write_text(spec.read_text(encoding="utf-8").replace("#G3 1 0 0 0 1 0 0 0 1\n", ""), encoding="utf-8",
+                            newline="\n")  # SPEC's own line ends, on Windows too
         result = rsm_page._resolve_rsm_groups(arguments, cancel, progress)
         checks.append(result[0])
         return result
@@ -652,7 +657,8 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
             with os.scandir(images) as listing:
                 entries = {entry.name: entry for entry in listing}
             return rsm_append_listed_current(form, selection=selection, reference=settings,
-                                             folders={os.fspath(images): entries}, names=names)
+                                             folders={os.fspath(Path(form.members[0].image_dir)): entries},
+                                             names=names)
         assert check() is None
         # the search's names must be the stored images exactly: none found (a stem spelled otherwise) is a miss
         assert check(names=((),)) == "removed"
@@ -694,12 +700,16 @@ def test_b_the_listing_check_names_what_changed(qapp, tmp_path):
         output = Path(second.output_path)
         moved = output.with_name("moved.nexus")
         output.rename(moved)
-        output.symlink_to(moved)
         try:
-            assert check() == "record"
-        finally:
-            output.unlink()
+            output.symlink_to(moved)
+        except (OSError, NotImplementedError):  # a host that refuses symbolic links can hold no such slot
             moved.rename(output)
+        else:
+            try:
+                assert check() == "record"
+            finally:
+                output.unlink()
+                moved.rename(output)
         assert check() is None
         # an envelope whose plan fingerprint is not its record's own
         import xrd_tools.io.analysis_artifact as artifact
