@@ -292,7 +292,12 @@ class LivePreviewOwner(QtCore.QObject):
                 request.target.points):
             self._done_target = request.target, len(request.target.points), request.target.ended, None
         if snapshot is None:
-            if progress.invalidated:
+            visible = self._snapshot
+            # The work screened all the input the view covers and keeps none of it (HOT-PIXEL-MASK-1229: a found mask)
+            obsolete = (visible is not None and visible.group_identity == request.target.identity
+                        and progress.replay_target is None and not progress.included
+                        and progress.held + progress.excluded >= len(visible.input_prefix.points))
+            if progress.invalidated or obsolete:
                 self._clear_snapshot(request.target.identity)
             self._status("Preview waiting for complete points" if progress.waiting else "Preview screening points")
             return False
@@ -342,9 +347,9 @@ class LivePreviewOwner(QtCore.QObject):
             return False
         visible = self._snapshot
         if (visible is not None and visible.group_identity == snapshot.group_identity
-                and len(snapshot.points) < len(visible.points)
-                and snapshot.points == visible.points[:len(snapshot.points)]):
-            # Reconstructing retired staging must catch up to the reserved view.
+                and len(snapshot.input_prefix.points) < len(visible.input_prefix.points)):
+            # Reconstructing retired staging must catch up to the input the reserved view covers. A view of as much
+            # input or more is newer science, even with fewer points shown (HOT-PIXEL-MASK-1229: a found mask).
             return False
         self._publish(verification)
         return True

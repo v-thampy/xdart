@@ -422,11 +422,17 @@ class StitchPreviewWork:
         self._update(included=len(keys), held=self.screen.held,
                      excluded=len(self.screen.verdicts) - len(keys), end_of_stream=complete,
                      waiting=False, pending_watermark=len(group.points) if len(self.points) < len(group.points) else None)
-        if self.replay is not None or not keys:
+        if self.replay is not None:
+            return
+        if not keys:  # a scan's mask can leave the screen none of the points shown so far: show none
+            self.snapshot = None
             return
         bounds = tuple(self.stream.bounds.values())
-        if self.snapshot is not None and (self.snapshot.points, self.snapshot.bounds) == (keys, bounds):
-            return
+        hot = {key: item.applied for key, item in self.masks.items() if item.applied is not None}
+        pending = any(item.pending for item in self.masks.values())
+        if self.snapshot is not None and (self.snapshot.points, self.snapshot.bounds, self.snapshot.member_masks.keys(),
+                                          self.snapshot.mask_pending) == (keys, bounds, hot.keys(), pending):
+            return  # a found mask changes the values of the same points
         product = self.stream.snapshot()
         gi = self.image_axis == "qip_qoop" and product.gi_map is not None
         if gi:
@@ -447,12 +453,11 @@ class StitchPreviewWork:
                        for item in self.screen.verdicts if not item.excluded}
         rank = max((ranked.get(key, group.rank) for key in represented), default=group.rank)
         mask = self.kernel.base._mask_receipt
-        hot = {key: item.applied for key, item in self.masks.items() if item.applied is not None}
         self.snapshot = PreviewSnapshot(group.identity, rank, keys, bounds, axes, intensity,
                                         group.covered(len(self.points)), normalization, coverage, sigma, product=product,
                                         display_bytes=3 * self.kernel.grid_bytes
                                         + (0 if mask is None else len(mask.pixels)), metadata_prefix=group,
-                                        member_masks=hot, mask_pending=any(item.pending for item in self.masks.values()))
+                                        member_masks=hot, mask_pending=pending)
 
     def _memory(self):
         grid = self.kernel.grid_bytes
