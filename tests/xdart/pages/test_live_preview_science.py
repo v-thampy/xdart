@@ -435,6 +435,26 @@ def _rsm_reference(page, snapshot, mask):
         return gridder.to_volume().intensity
 
 
+def test_p4_a_difference_points_dead_pixel_reads_zero_and_is_found(qapp, make_page, tmp_path):
+    """HOT-PIXEL-MASK-1229: a Difference point's two Offsets cancel, so a dead pixel reads 0 there, not RSM's Offset;
+    Live finds it from the member's first Unchanged frames (two points here), as the Run does."""
+    page = make_page("rsm")
+    spec, images = _rsm_acquisition(page, tmp_path, values=(0, 0.001))
+    # the page's default Offset (the shared helper sets 0, which would hide the cancelled Offsets)
+    for field, value in (("offset", "1e-06"), ("hot_pixels", "Off"), ("dead_pixels", "On"), ("unchanged_frames", "2")):
+        page.set_field(field, value)
+    page.point_images.restore({"choices": [{
+        "uri": str(spec), "scan": "1.1", "policy": PointImagePolicy(2, "difference").to_dict(),
+    }]})
+    for index, value in enumerate((40, 65, 41, 66)):  # each point reads 25, (0, 3) reads 0 - 0
+        _raw(images / f"{spec.stem}_scan1_{index:04d}.raw", value, hot=(value, value, value, 0))
+    owner = start_preview(page, qapp)
+    _next(page, owner, qapp, lambda: owner.snapshot is not None and not owner.snapshot.mask_pending)
+    mask = np.zeros((195, 487), dtype=bool)
+    mask[0, 3] = True
+    np.testing.assert_array_equal(owner.snapshot.member_masks["1.1"], mask)
+
+
 def test_p4_a_scans_mask_is_found_once_at_its_unchanged_frames_and_kept(qapp, make_page, tmp_path):
     """HOT-PIXEL-MASK-1229 (compute once): Live finds a scan's hot and dead pixels once, from its first Unchanged frames
     (3 here), replays the points so far with them, and keeps them, as the finite Run masks them. In those frames

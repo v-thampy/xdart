@@ -158,3 +158,27 @@ def test_a_notebook_restores_rsm_conditioning_from_before_and_after_1229(tmp_pat
         encoded = json.loads(json.dumps(_encode(value, tmp_path)))
         assert set(encoded["fields"]) == {"additive_offset", "high_threshold", "static_hot_threshold", *written}
         assert _decode(encoded, tmp_path, tmp_path) == value
+
+
+@pytest.mark.parametrize("operation", ("average", "difference", "select"))
+def test_a_grouped_members_dead_pixel_is_found_whichever_its_operation(tmp_path, monkeypatch, operation):
+    """A pixel reading 0 in every image of a grouped member (two images a point), beside lit pixels, at RSM's default
+    Offset: an Average or Select point reads the Offset there, a Difference point 0 (its two Offsets cancel); the
+    member masks it either way."""
+    from tests.core.test_rsm_point_images import SHAPE, _form, _member
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    monkeypatch.setattr(rsm_operation, "_resolve_exact_rsm_q_bounds_active",
+                        lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
+    images = []
+    for index in range(4):
+        image = np.full(SHAPE, 20 if index % 2 == 0 else 40, np.uint16)  # a Difference point is Image 2 - Image 1
+        image[100, 200] = 0
+        images.append(image)
+    member = _member(tmp_path, "grouped", images, PointImagePolicy(2, operation, image_index=2).to_dict())
+    form = replace(_form(tmp_path, member, "grouped-result", offset=1e-6),
+                   conditioning=RSMImageConditioning(1e-6, None, None, True, 2))
+    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
+    assert [item["full_masked_pixel_count"] for item in masks] == [1]

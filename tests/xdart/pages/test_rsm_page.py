@@ -2870,7 +2870,8 @@ def test_stitch_and_rsm_lay_out_one_corrections_group(qapp):
         theirs["solid_angle"] = (*theirs["solid_angle"][:4], theirs["solid_angle"][4][:-len(stacked)])
         for key, sentence in (("hot_pixels", " A constant reflection can also be removed."),  # RSM's own sentences
                               ("hot_cutoff", " RSM adds its Offset first."),  # (HOT-PIXEL-MASK-1229)
-                              ("dead_pixels", " A dead pixel reads RSM's Offset.")):
+                              ("dead_pixels", " A dead pixel reads RSM's Offset (0 in a Difference point, whose two "
+                                              "Offsets cancel).")):
             assert mine[key][4].endswith(sentence)
             mine[key] = (*mine[key][:4], mine[key][4][:-len(sentence)])
         assert list(mine) == list(theirs) and mine == theirs
