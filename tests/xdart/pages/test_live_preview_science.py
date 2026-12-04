@@ -609,8 +609,11 @@ def test_p4_stitch_finds_a_scans_mask_once_and_keeps_it(qapp, make_page, tmp_pat
     _append_spec(spec, "\n" + _stitch_scan(spec, 2, (14.,), planned=2))
     advance_preview(page, owner, qapp)
     wait_until(qapp, lambda: owner.progress.end_of_stream and not owner.working)
-    # the view shows a newer snapshot at most every 2 s: the settled one may still be staged
-    _next(page, owner, qapp, lambda: owner.snapshot is not None and len(owner.snapshot.points) == 5)
+    # Live holds a scan's last points until it ends; the view shows a newer snapshot at most every 2 s, and Live drops a
+    # staged one when its next discovery step consumes the ended scan: let 2 s pass with no discovery step.
+    page._live_watcher.clock.advance(2.0)
+    owner.poll_due()
+    wait_until(qapp, lambda: owner.snapshot is not None and len(owner.snapshot.points) == 5)
     snapshot = owner.snapshot
     [mask] = snapshot.member_masks.values()
     assert np.argwhere(mask).tolist() == [[60, 100]] and not snapshot.mask_pending
