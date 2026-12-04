@@ -160,11 +160,13 @@ def test_a_notebook_restores_rsm_conditioning_from_before_and_after_1229(tmp_pat
         assert _decode(encoded, tmp_path, tmp_path) == value
 
 
+@pytest.mark.parametrize("brighter", (2, 1))
 @pytest.mark.parametrize("operation", ("average", "difference", "select"))
-def test_a_grouped_members_dead_pixel_is_found_whichever_its_operation(tmp_path, monkeypatch, operation):
+def test_a_grouped_members_dead_pixel_is_found_whichever_its_operation(tmp_path, monkeypatch, operation, brighter):
     """A pixel reading 0 in every image of a grouped member (two images a point), beside lit pixels, at RSM's default
     Offset: an Average or Select point reads the Offset there, a Difference point 0 (its two Offsets cancel); the
-    member masks it either way."""
+    member masks it either way, and whichever image is brighter (a Difference point is Image 2 - Image 1, so its
+    neighbours read +20 or -20)."""
     from tests.core.test_rsm_point_images import SHAPE, _form, _member
     from xrd_tools.sources.point_images import PointImagePolicy
 
@@ -172,7 +174,7 @@ def test_a_grouped_members_dead_pixel_is_found_whichever_its_operation(tmp_path,
                         lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
     images = []
     for index in range(4):
-        image = np.full(SHAPE, 20 if index % 2 == 0 else 40, np.uint16)  # a Difference point is Image 2 - Image 1
+        image = np.full(SHAPE, 40 if (index % 2 == 0) == (brighter == 1) else 20, np.uint16)
         image[100, 200] = 0
         images.append(image)
     member = _member(tmp_path, "grouped", images, PointImagePolicy(2, operation, image_index=2).to_dict())

@@ -111,6 +111,13 @@ def test_a_dead_pixel_is_masked_once_its_neighbours_total_twenty_counts_in_the_u
     assert not hot_pixel_mask(_dead_scan(10, 2.), 100.).any()  # dead pixels only when asked for
 
 
+def test_a_dead_pixel_beside_negative_neighbours_is_masked():
+    """A grouped Difference point's values are signed (Image 1 brighter gives negative ones), and its dead pixel reads 0:
+    a neighbour's values count by their size, so -3 in each of 10 frames totals 30 and -1.9 totals 19."""
+    assert np.argwhere(hot_pixel_mask(_dead_scan(10, -3.), None, dead=True)).tolist() == [[3, 4]]
+    assert not hot_pixel_mask(_dead_scan(10, -1.9), None, dead=True).any()
+
+
 def test_a_dead_pixel_reads_the_offset_and_an_invalid_neighbour_keeps_it():
     """RSM adds its Offset first, and a point's averaged images carry it with rounding: a dead pixel reads the Offset
     within rounding. A neighbour invalid in every frame (a module gap) counts nothing, so the pixel beside it is kept."""
