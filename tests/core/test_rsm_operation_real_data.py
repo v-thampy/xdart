@@ -58,11 +58,11 @@ _Q_BOUNDS = (
 _ORACLES = {
     (40, 40, 40): (
         5531,
-        "1f5c827c333a9b919db9491c5155353e0b4a0adf13ccb619652c36443febf9e6",
+        "b0e649490cca1666cd2d9a3c922c866dbc90a525b85877dc4fbfd50d9d49af4a",
     ),
     (200, 200, 200): (
-        502759,
-        "33dec932699ebe41e92deec57c658259b9f369778730a18374859afa221749ad",
+        502758,  # HOT-PIXEL-MASK-1229: raw [23, 442] masked
+        "75895eb8d11dd0f072105cd470d68be390632d2e01e90ac557e794e9fb1f58e8",
     ),
 }
 

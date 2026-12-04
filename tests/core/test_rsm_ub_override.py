@@ -28,7 +28,7 @@ from tests.core.test_rsm_operation_r2 import _form, _write_member
 from tests.core.test_rsm_operation_r2_real_data import _form as _real_form, rsm_r2_project  # noqa: F401
 
 _IDENTITY = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-REFERENCE = "8a88826f85eda95bf9fb4eb9cd043b7b822e0827e4ec3d285203f9256f43b324"
+REFERENCE = "cf6a65132669a6947d1da1770a47c9d086b5de7af9413c9334e06ecff6ed1854"
 
 
 def _without_ub(member) -> None:
@@ -131,7 +131,7 @@ def test_a_given_ub_equal_to_the_sources_reproduces_its_volume(tmp_path, monkeyp
 @pytest.mark.slow
 def test_scan_43_with_its_own_ub_given_is_the_reference(rsm_r2_project):
     """Scan 43 at 40³, every correction off, with its own #G3 given typed and then from the SPEC scan: the
-    reference result ``8a88826f…b324`` both times."""
+    reference result ``cf6a6513…1854`` both times."""
     form = replace(_real_form(rsm_r2_project, (43,), 40), corrections=RSMFrameCorrections())
     member = form.members[0]
     _energy, ub = get_energy_and_UB(str(member.spec_path), member.scan)

@@ -9,6 +9,7 @@ import math
 import numpy as np
 
 from xrd_tools.analysis.live_preview_grid import enclosing_preview_bounds, preview_rsm_bins
+from xrd_tools.corrections.hot_pixels import HOT_PIXEL_ADD_BYTES, HOT_PIXEL_STATE_BYTES, HotPixelEvidence
 from xrd_tools.core.scan import SourceKind
 
 
@@ -252,15 +253,24 @@ class PreviewProgress:
 
 @dataclass(slots=True)
 class _HotMask:
-    first: np.ndarray
-    candidate: np.ndarray
+    """A member's hot pixels as frames arrive (HOT-PIXEL-MASK-1229's owner); ``applied`` is what the grid holds."""
+
+    evidence: HotPixelEvidence
+    candidate: np.ndarray | None = None
     applied: np.ndarray | None = None
-    count: int = 1
     applied_at: int = 0
 
     def add(self, point):
-        self.count += 1
-        self.candidate &= point == self.first
+        self.evidence.add(point)
+        self.candidate = self.evidence.mask()
+
+    @property
+    def count(self):
+        return self.evidence.frames
+
+    @property
+    def nbytes(self):
+        return self.evidence.nbytes + sum(item.nbytes for item in (self.candidate, self.applied) if item is not None)
 
     @property
     def changed(self):
@@ -310,7 +320,9 @@ class RSMPreviewWork:
         grid = math.prod(preview_rsm_bins(options.bins)) * 4 * 8
         planes = min(pixels * 8 * largest_preview_point_planes(group), options.max_frame_bytes,
                      MAX_PREVIEW_POINT_BYTES)
-        masks = 0 if options.conditioning.static_hot_threshold is None else pixels * 10 * len(group.members)
+        # each member's hot-pixel evidence, candidate and applied mask, and one frame's addition at a time
+        masks = (0 if options.conditioning.static_hot_threshold is None
+                 else pixels * ((HOT_PIXEL_STATE_BYTES + 2) * len(group.members) + HOT_PIXEL_ADD_BYTES))
         # Four native grid channels, two resident grids, one candidate snapshot,
         # and one point's decoding, correction and coordinate working set.
         return 3 * grid + planes + masks + pixels * 128
@@ -363,12 +375,9 @@ class RSMPreviewWork:
         if cutoff is None:
             return None
         key = member.key
-        signal = sample[0]
         if key not in self.masks:
-            first = signal.copy()
-            self.masks[key] = _HotMask(first, first > cutoff)
-        else:
-            self.masks[key].add(signal)
+            self.masks[key] = _HotMask(HotPixelEvidence(cutoff))
+        self.masks[key].add(sample[0])
         return self.masks[key]
 
     def _add(self, grid, member, point, sample, angles, coordinates, session):
@@ -479,9 +488,7 @@ class RSMPreviewWork:
                 return None
             grid_bytes = math.prod(self.kernel.bins) * 4 * 8
             live_bytes = grid_bytes * (2 if self.replay is not None else 1)
-            live_bytes += sum(mask.first.nbytes + mask.candidate.nbytes
-                              + (mask.applied.nbytes if mask.applied is not None else 0)
-                              for mask in self.masks.values())
+            live_bytes += sum(mask.nbytes for mask in self.masks.values())
             live_bytes += 0 if snapshot is None else snapshot.intensity.nbytes
             self._update(resident_bytes=live_bytes, admitted_bytes=self.kernel.max_chunk_bytes + 3 * grid_bytes)
             return snapshot

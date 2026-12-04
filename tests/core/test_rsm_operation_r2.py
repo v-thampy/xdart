@@ -1257,9 +1257,9 @@ def test_member_static_masks_are_independent_and_attested(tmp_path, monkeypatch)
     assert result.terminal.disposition is ModuleDisposition.COMMITTED
     attestation = json.loads(result.payload.execution_attestation_json)
     masks = attestation["member_masks"]
-    assert [item["mask_policy"] for item in masks] == [
-        "exact-all-selected-frames-static-hot-v1",
-        "exact-all-selected-frames-static-hot-v1",
+    assert [item["mask_policy"] for item in masks] == [  # HOT-PIXEL-MASK-1229's rule (the exact rule extended)
+        "isolated-90-percent-or-exact-all-frames-hot-v2",
+        "isolated-90-percent-or-exact-all-frames-hot-v2",
     ]
     assert [item["full_masked_pixel_count"] for item in masks] == [1, 1]
     assert [item["cropped_masked_pixel_count"] for item in masks] == [1, 1]
@@ -1274,6 +1274,33 @@ def test_member_static_masks_are_independent_and_attested(tmp_path, monkeypatch)
         for pair in mask_roots.values()
         for reference in pair
     )
+
+
+def test_a_one_frame_member_masks_no_hot_pixel(tmp_path, monkeypatch):
+    """HOT-PIXEL-MASK-1229: one frame cannot tell a stuck pixel from a sharp feature, so a one-frame member masks
+    nothing (the exact rule alone masked every pixel above the cutoff); its two-frame partner masks its stuck pixel."""
+    import xrd_tools.analysis.rsm_operation as rsm_operation
+
+    monkeypatch.setattr(rsm_operation, "_resolve_exact_rsm_q_bounds_active",
+                        lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
+    single = replace(_write_member(tmp_path, 0), frame_selector=RSMFrameSelector(0, 0, 1))
+    form = replace(_form(tmp_path, (single, _write_member(tmp_path, 1))),
+                   conditioning=RSMImageConditioning(0.0, None, 100.0))
+    prepared = prepare_rsm_tool_v2(form).request
+    r0, _r1, c0, _c1 = prepared.plan.effective_geometry.roi
+
+    def stuck_pixel(_self, index):
+        frame = np.full((195, 487), 10 + int(index), dtype=np.float64)
+        frame[r0 + 1, c0 + 1] = 500
+        frame[r0 + 4:r0 + 7, c0 + 4:c0 + 7] = 1000 + int(index)  # a bright feature, never masked
+        return frame
+
+    monkeypatch.setattr(SpecSource, "load_frame", stuck_pixel)
+    result = run_rsm_operation_v2(prepared)
+
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED
+    masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
+    assert [item["full_masked_pixel_count"] for item in masks] == [0, 1]
 
 
 def test_science_release_failure_never_admits_or_writes(tmp_path, monkeypatch):

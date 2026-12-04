@@ -206,7 +206,7 @@ def test_row_b_a_calibration_encoding_the_canonical_geometry_agrees_with_the_ref
             if Path(form.output_path).exists():
                 Path(form.output_path).unlink()
     canonical, calibrated = payloads
-    assert canonical.result_fingerprint == "8a88826f85eda95bf9fb4eb9cd043b7b822e0827e4ec3d285203f9256f43b324"
+    assert canonical.result_fingerprint == "cf6a65132669a6947d1da1770a47c9d086b5de7af9413c9334e06ecff6ed1854"
     finite = np.isfinite(canonical.intensity), np.isfinite(calibrated.intensity)
     assert int(finite[0].sum()) == int(finite[1].sum()) == 5531
     for (_name, axis), (_other, other) in zip(canonical.axes, calibrated.axes, strict=True):
@@ -865,7 +865,7 @@ def test_scan_43_with_17_2s_whole_record_maps_through_the_mirror_as_spec_does(rs
     assert any(line.startswith("  UB: #G3; recomputed from (1 1 4) and (-1 0 4) in the instrument's directions "
                                "through the mirror it agrees to") for line in lines)
     canonical, mirrored = payloads
-    assert canonical.result_fingerprint == "8a88826f85eda95bf9fb4eb9cd043b7b822e0827e4ec3d285203f9256f43b324"
+    assert canonical.result_fingerprint == "cf6a65132669a6947d1da1770a47c9d086b5de7af9413c9334e06ecff6ed1854"
     finite = np.isfinite(canonical.intensity), np.isfinite(mirrored.intensity)
     assert int(finite[0].sum()) == int(finite[1].sum()) == 5531 and np.array_equal(finite[0], finite[1])
     for (_name, axis), (_other, other) in zip(canonical.axes, mirrored.axes, strict=True):

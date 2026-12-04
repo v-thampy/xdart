@@ -496,6 +496,8 @@ def _validated_execution_attestation(
                 not in (
                     "none",
                     "exact-all-selected-frames-static-hot-v1",
+                    # HOT-PIXEL-MASK-1229 (``xrd_tools.corrections.hot_pixels.HOT_PIXEL_RULE``); the earlier rule loads
+                    "isolated-90-percent-or-exact-all-frames-hot-v2",
                 )
                 or not valid_shape(full_shape)
                 or not valid_shape(cropped_shape)

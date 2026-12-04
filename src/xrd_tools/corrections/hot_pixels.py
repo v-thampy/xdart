@@ -15,33 +15,31 @@ import numpy as np
 HOT_PIXEL_RULE = "isolated-90-percent-or-exact-all-frames-hot-v2"
 #: The cutoff a page starts with (RSM's All-frame hot default since 1.2.0).
 DEFAULT_HOT_PIXEL_CUTOFF = 100.0
+#: Bytes a pixel the evidence holds with the exact rule (first frame, flag, frame count), and at most while it adds a
+#: frame (the neighbour test and a comparison; ``probe/hot_cost.py`` measured 10.0): memory plans charge both.
+HOT_PIXEL_STATE_BYTES = 13
+HOT_PIXEL_ADD_BYTES = 11
 
 _NEIGHBOURS = tuple((dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc)
 
 
 def isolated_hot_pixels(frame, cutoff: float) -> np.ndarray:
-    """One frame's pixels above ``cutoff`` and more than ten times each finite 8-neighbour (neighbours read only
-    around the pixels above the cutoff)."""
+    """One frame's pixels above ``cutoff`` and more than ten times each finite 8-neighbour, each neighbour read as one
+    shifted view of the frame: about 12 ms and 10 bytes a pixel on an Eiger 4M frame (``probe/hot_cost.py``)."""
     values = np.asarray(frame, dtype=float)
-    hot = values > cutoff
-    rows, cols = np.nonzero(hot)
-    if rows.size:
-        height, width = values.shape
-        brightest = np.full(rows.size, -np.inf)
-        for dr, dc in _NEIGHBOURS:
-            r, c = rows + dr, cols + dc
-            inside = (r >= 0) & (r < height) & (c >= 0) & (c < width)
-            neighbour = np.full(rows.size, -np.inf)
-            neighbour[inside] = values[r[inside], c[inside]]
-            np.fmax(brightest, neighbour, out=brightest)  # a NaN neighbour is skipped
-        hot[rows, cols] = values[rows, cols] > 10 * brightest
-    return hot
+    height, width = values.shape
+    brightest = np.full(values.shape, -np.inf)
+    for dr, dc in _NEIGHBOURS:
+        target = brightest[max(-dr, 0):height - max(dr, 0), max(-dc, 0):width - max(dc, 0)]
+        np.fmax(target, values[max(dr, 0):height - max(-dr, 0), max(dc, 0):width - max(-dc, 0)], out=target)
+    brightest *= 10  # a NaN neighbour was skipped (fmax); with none valid, -inf
+    return (values > cutoff) & (values > brightest)
 
 
 class HotPixelEvidence:
     """One scan's evidence, a frame at a time; ``mask()`` is the rule's mask so far (Live builds it up as frames
     arrive). Holds a frame count per pixel and, for the exact rule, the first frame (float64) and a flag: 13 bytes a
-    pixel (4 with ``exact=False``)."""
+    pixel (4 with ``exact=False``), plus about 10 a pixel while a frame is added."""
 
     __slots__ = ("cutoff", "exact", "frames", "_first", "_exact", "_isolated")
 
@@ -70,6 +68,10 @@ class HotPixelEvidence:
         self._isolated += isolated_hot_pixels(values, self.cutoff)
         self.frames += 1
 
+    @property
+    def nbytes(self) -> int:
+        return sum(item.nbytes for item in (self._first, self._exact, self._isolated) if item is not None)
+
     def mask(self) -> np.ndarray | None:
         """The pixels masked so far (a new array), or None before two frames."""
         if self.frames < 2:
@@ -87,5 +89,6 @@ def hot_pixel_mask(frames, cutoff: float = DEFAULT_HOT_PIXEL_CUTOFF, *, exact: b
 
 
 __all__ = [
-    "DEFAULT_HOT_PIXEL_CUTOFF", "HOT_PIXEL_RULE", "HotPixelEvidence", "hot_pixel_mask", "isolated_hot_pixels",
+    "DEFAULT_HOT_PIXEL_CUTOFF", "HOT_PIXEL_ADD_BYTES", "HOT_PIXEL_RULE", "HOT_PIXEL_STATE_BYTES", "HotPixelEvidence",
+    "hot_pixel_mask", "isolated_hot_pixels",
 ]

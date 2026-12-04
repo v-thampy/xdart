@@ -3,7 +3,7 @@
 The maintainer, 2026-10-01: "masks should be applied when specified. Other processing options like thresholding,
 monitor etc should also apply"; decision 5, solid angle and polarization (on by default in the form). A plan
 without corrections keeps its identity and its science: row A is scan 43 with every correction explicitly off,
-reproducing the reference ``8a88826f…b324``.
+reproducing the reference ``cf6a6513…1854``.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from xrd_tools.corrections.frame_preparation import flat_detector_solid_angle
 from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2
 from tests.core.test_rsm_operation_r2_real_data import _form, rsm_r2_project  # noqa: F401 (the fixture)
 
-REFERENCE = "8a88826f85eda95bf9fb4eb9cd043b7b822e0827e4ec3d285203f9256f43b324"
+REFERENCE = "cf6a65132669a6947d1da1770a47c9d086b5de7af9413c9334e06ecff6ed1854"
 
 
 def test_the_solid_angle_is_pyfais_cos_cubed_for_an_untilted_detector():
@@ -116,7 +116,7 @@ def test_a_mask_or_correction_image_of_another_shape_or_an_unusable_dark_is_refu
 @pytest.mark.slow
 def test_row_a_scan_43_with_every_correction_off_is_the_reference_and_the_corrections_change_it(
         rsm_r2_project, tmp_path):
-    """Row A: scan 43 at 40³ with every correction explicitly off reproduces 8a88826f…b324 bit for bit. With the
+    """Row A: scan 43 at 40³ with every correction explicitly off reproduces cf6a6513…1854 bit for bit. With the
     solid angle and polarization the result differs everywhere it is defined and covers the same voxels; a Mask
     File removes the masked pixels' voxels."""
     results = {}

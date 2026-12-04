@@ -14,6 +14,7 @@ from xrd_tools.analysis.rsm_values import (
     RSMFrameSelector,
     RSMScanMemberForm,
     RSMToolFormV2,
+    bind_rsm_form_assets,
     prepare_rsm_tool_v2,
     rsm_tool_preset,
 )
@@ -28,8 +29,8 @@ from xrd_tools.analysis.rsm_operation import run_rsm_operation_v2
 
 _SPEC_SHA256 = "12e0d05219cb0309f7fb5f170c8fb12c507e7603dcd71b3954721d1b6e0c90b1"
 _ASSET_SHA256 = "0f22b00363ff93fec7b97c7b5c31f8b8e389aac3aae334cbadbc213b629d9f84"
-_FULL_MASK_SHA256 = "049be822051c9a992313cf7aa467161527cf72febfd83bf6934db5b3aacab718"
-_CROPPED_MASK_SHA256 = "e8b86a058cd9d5137dda258e7e187dd402d6b1d4d1ff4f002678198f649260b9"
+_FULL_MASK_SHA256 = "e68b20c4608f4bffd32162c1028eb859b27b2b871c7f793a80d0707a3fc481fc"
+_CROPPED_MASK_SHA256 = "89278a1c10b2ce3c8789813e8e477a5d924e0e7cb1dfbe2879950e8e450caa93"
 _UB = (
     (0.01216395927, -0.006505909096, -1.608423764),
     (1.60834664, 0.01390876234, 0.01210757889),
@@ -70,8 +71,8 @@ _SCIENCE = {
             "cd7a6d27a5525c9ca87644cb4137095ab5a2df9d216a49ef5d251491aecdabc8",
         ),
         "finite": 5_531,
-        "intensity": "1f5c827c333a9b919db9491c5155353e0b4a0adf13ccb619652c36443febf9e6",
-        "result": "8a88826f85eda95bf9fb4eb9cd043b7b822e0827e4ec3d285203f9256f43b324",
+        "intensity": "b0e649490cca1666cd2d9a3c922c866dbc90a525b85877dc4fbfd50d9d49af4a",
+        "result": "cf6a65132669a6947d1da1770a47c9d086b5de7af9413c9334e06ecff6ed1854",
     },
     ((43,), 200): {
         "axes": (
@@ -79,9 +80,9 @@ _SCIENCE = {
             "5585548dfa6fed3b5d0e12cd9d7f4f692ccc6c8c3a69c7566772f6be79333557",
             "9600883671d49f607bcd9595660d34d35497d8d0c1fc35f7d5ce32aa1da4a607",
         ),
-        "finite": 502_759,
-        "intensity": "33dec932699ebe41e92deec57c658259b9f369778730a18374859afa221749ad",
-        "result": "a958981652ad4806354cef0fd9c08a72915cafb039392e828be6793557624653",
+        "finite": 502_758,  # HOT-PIXEL-MASK-1229: raw [23, 442] masked
+        "intensity": "75895eb8d11dd0f072105cd470d68be390632d2e01e90ac557e794e9fb1f58e8",
+        "result": "133cdf64e2a8fe6a05f232bd0ef3ff1073ce08aeb24766f7c563d47b02bf4509",
     },
     ((42, 43), 40): {
         "axes": (
@@ -90,8 +91,8 @@ _SCIENCE = {
             "6690352299ea70b49b757e4a5df510fdeb949548d3521b97b0e71160b0d7badb",
         ),
         "finite": 12_777,
-        "intensity": "82769a2e5976d6f7201a3f277a6aa0004d2138e92278563f015ccf7140014f39",
-        "result": "b80913bcfecac367f90a5319bfa2c6e525110694f67822651c5e9c9830cc5e9c",
+        "intensity": "56b7715a7828b6fcd97c8d15ccca7c3be7f63c140b52ff90202045a406a669e2",
+        "result": "401099b9e6b09b0b70ef3916c0f413ce9c2e58ebb772010526ed7fae807f734d",
     },
     ((42, 43), 200): {
         "axes": (
@@ -100,8 +101,8 @@ _SCIENCE = {
             "13d4d397f39a6cdf67d419a5fb60fed4cc873876131704c951c06f69603d47b0",
         ),
         "finite": 1_420_551,
-        "intensity": "f4c98405bc33769eab5d22261b0356385d948ba546d7280956dbf0a372e3bac7",
-        "result": "b14a87579a838f3716b4c5428001de929ac0b216b943fe17690ddbf094ea2a77",
+        "intensity": "0eaaa2a91ee055ae72f4fb8a6365a2dd410f6a5269e849e9a15e2a3a99dcbf7b",
+        "result": "48df593cbee3081418c3bb7257f919e06851db21684feb1632141c88ae1baeb8",
     },
 }
 
@@ -323,14 +324,16 @@ def test_rsm_v2_matches_independent_authenticated_oracle(
             range(len(scans))
         )
         for item in attestation["member_masks"]:
+            # HOT-PIXEL-MASK-1229: the stuck pixel raw [23, 442], hot in every frame of scans 42 and 43, which the
+            # exact rule missed (test_the_new_rule_masks_scan_43s_stuck_pixel_alone)
             assert item["mask_policy"] == (
-                "exact-all-selected-frames-static-hot-v1"
+                "isolated-90-percent-or-exact-all-frames-hot-v2"
             )
             assert item["full_shape"] == [195, 487]
-            assert item["full_masked_pixel_count"] == 0
+            assert item["full_masked_pixel_count"] == 1
             assert item["full_raw_digest"] == _FULL_MASK_SHA256
             assert item["cropped_shape"] == [194, 486]
-            assert item["cropped_masked_pixel_count"] == 0
+            assert item["cropped_masked_pixel_count"] == 1
             assert item["cropped_raw_digest"] == _CROPPED_MASK_SHA256
     finally:
         if output.exists():
@@ -342,7 +345,7 @@ def test_the_default_on_scan_43_reference(rsm_r2_project):
     """Decision 5's corrections (solid angle on, polarization 0.99: the form's default) on scan 43 at 40³, pinned
     under the canonical asset's psic standard directions: on scan 43 they index the substrate (113) nearest
     (0.049 from (1 1 3), against 0.171 under the 17-2 record's reversals of mu and chi;
-    test_rsm_calibration_geometry's physical row). The all-off reference (8a88826f…) is kept beside it."""
+    test_rsm_calibration_geometry's physical row). The all-off reference (cf6a6513…) is kept beside it."""
     from dataclasses import replace
 
     default = RSMToolFormV2.__dataclass_fields__["corrections"].default
@@ -354,6 +357,32 @@ def test_the_default_on_scan_43_reference(rsm_r2_project):
         assert result.terminal.disposition is ModuleDisposition.COMMITTED
         assert int(np.isfinite(result.payload.intensity).sum()) == 5531
         assert result.payload.result_fingerprint == (
-            "5d72bcaaeb3e923a32037a7117271b866c4f93635c93aeee2071b2b6791b46cc")
+            "b8fc3a8f88dab3ecb77bfc58977b32da5c63e11215fbefc53ee6a1788fa2da5b")
     finally:
         Path(form.output_path).unlink(missing_ok=True)
+
+
+@pytest.mark.slow
+def test_the_new_rule_masks_scan_43s_stuck_pixel_alone(rsm_r2_project):
+    """HOT-PIXEL-MASK-1229: on scan 43 the maintainer's rule masks raw [23, 442] (above 100 and ten times every
+    neighbour in all 61 frames, never twice the same value, so the exact rule missed it) and nothing else: the map
+    equals the masking-off map with that pixel masked by hand. The re-pinned references differ by it alone."""
+    from dataclasses import replace
+
+    on = _form(rsm_r2_project, (43,), 40)
+    mask = np.zeros((195, 487), bool)
+    mask[23, 442] = True
+    np.save(rsm_r2_project / "stuck-pixel.npy", mask)
+    by_hand = bind_rsm_form_assets(replace(
+        on, conditioning=replace(on.conditioning, static_hot_threshold=None),
+        corrections=replace(on.corrections, mask_path=str(rsm_r2_project / "stuck-pixel.npy")),
+        output_path=rsm_r2_project / "rsm-r2-43-40-by-hand.nexus"))
+    try:
+        found = run_rsm_operation_v2(prepare_rsm_tool_v2(on).request).payload
+        given = run_rsm_operation_v2(prepare_rsm_tool_v2(by_hand).request).payload
+        masks = json.loads(found.execution_attestation_json)["member_masks"]
+        assert [item["full_masked_pixel_count"] for item in masks] == [1]
+        assert np.array_equal(found.intensity, given.intensity, equal_nan=True)
+    finally:
+        for path in (on.output_path, by_hand.output_path):
+            Path(path).unlink(missing_ok=True)

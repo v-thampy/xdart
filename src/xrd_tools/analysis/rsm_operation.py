@@ -27,6 +27,12 @@ import weakref
 
 import numpy as np
 
+from xrd_tools.corrections.hot_pixels import (
+    HOT_PIXEL_ADD_BYTES,
+    HOT_PIXEL_RULE,
+    HOT_PIXEL_STATE_BYTES,
+    HotPixelEvidence,
+)
 from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
 from xrd_tools.analysis.module_transaction import (
     MetadataColumnSelector,
@@ -652,11 +658,13 @@ class RSMImageConditioning:
         object.__setattr__(self, "static_hot_threshold", hot)
 
     def _canonical_value(self) -> tuple[object, ...]:
+        # HOT-PIXEL-MASK-1229: the rule's name changes the plan only when it masks, so an earlier RSM made with
+        # it on grids again at its next Append Run, and one made with it off stays current
         return (
             self.additive_offset,
             self.high_threshold,
             self.static_hot_threshold,
-            "exact-all-frames-static-hot-v1",
+            "exact-all-frames-static-hot-v1" if self.static_hot_threshold is None else HOT_PIXEL_RULE,
         )
 
 
@@ -1845,7 +1853,7 @@ def _capture_preflight_facts(
     ):
         raise RSMOperationRefused(
             "STATIC_MASK_REQUIRES_MULTIPLE_FRAMES",
-            "exact all-frame static-hot masking requires at least two frames",
+            "all-frame static-hot masking requires at least two frames",
         )
     source_relative = _relative_locator(analysis.resolved_root, root, "source")
     source_options_json = _project_source_options(analysis, root, selectors)
@@ -2269,7 +2277,8 @@ def _conditioning_provenance(
         "additive_offset": conditioning.additive_offset,
         "high_threshold": conditioning.high_threshold,
         "static_hot_threshold": conditioning.static_hot_threshold,
-        "static_rule": "exact-all-selected-frames-static-hot-v1",
+        "static_rule": ("exact-all-selected-frames-static-hot-v1" if conditioning.static_hot_threshold is None
+                        else HOT_PIXEL_RULE),
     }
 
 
@@ -2617,7 +2626,7 @@ class RSMPreflightMemberV2:
             or type(self.mask_policy_intent) is not tuple
             or not self.mask_policy_intent
             or self.mask_policy_intent[0]
-            not in {"none", "exact-all-selected-frames-static-hot-v1"}
+            not in {"none", "exact-all-selected-frames-static-hot-v1", HOT_PIXEL_RULE}
         ):
             raise TypeError("RSM v2 preflight member is not factory-owned")
         object.__setattr__(
@@ -2756,7 +2765,7 @@ def _make_rsm_preflight_member_v2(
         ("none",)
         if conditioning.static_hot_threshold is None
         else (
-            "exact-all-selected-frames-static-hot-v1",
+            HOT_PIXEL_RULE,
             conditioning.static_hot_threshold,
             conditioning_fingerprint,
         )
@@ -3475,7 +3484,7 @@ class RSMStaticMaskReceipt:
         if (
             _claim is not _RSM_V2_FACTORY
             or self.mask_policy
-            not in {"none", "exact-all-selected-frames-static-hot-v1"}
+            not in {"none", "exact-all-selected-frames-static-hot-v1", HOT_PIXEL_RULE}
             or type(self.full_shape) is not tuple
             or type(self.cropped_shape) is not tuple
             or len(self.full_shape) != 2
@@ -3709,7 +3718,7 @@ def _make_rsm_static_mask_receipt(
         if (
             member.mask_policy_intent
             != (
-                "exact-all-selected-frames-static-hot-v1",
+                HOT_PIXEL_RULE,
                 conditioning.static_hot_threshold,
                 conditioning_fingerprint,
             )
@@ -3855,7 +3864,7 @@ def rsm_v2_chunk_bytes(detector_shape, cropped_shape, frame_count: int, *, stati
     if not static_hot:
         return science
     mask_state_bytes = max(
-        full * (np.dtype(np.float64).itemsize + 3 * np.dtype(bool).itemsize),
+        full * (HOT_PIXEL_STATE_BYTES + HOT_PIXEL_ADD_BYTES),  # HOT-PIXEL-MASK-1229's evidence, adding a frame
         full * np.dtype(bool).itemsize + cropped * np.dtype(bool).itemsize,
     ) + held
     return max(science, point_bytes + _rsm_v2_chunk_owned_bytes(
@@ -4494,18 +4503,12 @@ def _derive_rsm_v2_static_mask(
             None,
         )
         return None, None, receipt
-    first: np.ndarray | None = None
-    same: np.ndarray | None = None
-    above: np.ndarray | None = None
+    evidence = HotPixelEvidence(threshold)  # HOT-PIXEL-MASK-1229's owner
     completed = 0
     full_pixels = math.prod(member.detector_shape)
     cropped_pixels = math.prod(member.cropped_shape)
     mask_state_bytes = max(
-        full_pixels
-        * (
-            np.dtype(np.float64).itemsize
-            + 3 * np.dtype(bool).itemsize
-        ),
+        full_pixels * (HOT_PIXEL_STATE_BYTES + HOT_PIXEL_ADD_BYTES),
         full_pixels * np.dtype(bool).itemsize
         + cropped_pixels * np.dtype(bool).itemsize,
     ) + (0 if plan.detector_mask is None else plan.detector_mask.nbytes)
@@ -4528,14 +4531,7 @@ def _derive_rsm_v2_static_mask(
         for frame in conditioned:
             if cancel_token is not None and cancel_token.is_set():
                 raise RSMOperationRefused("CANCELLED")
-            if first is None:
-                first = np.array(frame, dtype=np.float64, copy=True, order="C")
-                same = np.ones(member.detector_shape, dtype=bool)
-                above = first > threshold
-            else:
-                assert same is not None and above is not None
-                same &= frame == first
-                above &= frame > threshold
+            evidence.add(frame)
             completed += 1
             if frame_callback is not None:
                 try:
@@ -4543,16 +4539,13 @@ def _derive_rsm_v2_static_mask(
                 except Exception:
                     pass
         conditioned = None
-    if (
-        completed != len(contributions)
-        or first is None
-        or same is None
-        or above is None
-    ):
+    if completed != len(contributions) or evidence.frames != completed or not completed:
         raise RSMOperationRefused("RSM_STATIC_MASK_INVALID")
-    full_mask = np.ascontiguousarray(same & above, dtype=bool)
+    found = evidence.mask()  # None for a one-frame member: nothing is masked before two frames
+    full_mask = np.ascontiguousarray(np.zeros(member.detector_shape, dtype=bool) if found is None else found,
+                                     dtype=bool)
     full_mask.setflags(write=False)
-    first = same = above = None
+    evidence = found = None
     cropped_mask = _rsm_v2_cropped_static_mask(
         full_mask,
         plan.effective_geometry.roi,
@@ -5161,7 +5154,8 @@ def _provenance(
             "additive_offset": plan.conditioning.additive_offset,
             "high_threshold": plan.conditioning.high_threshold,
             "static_hot_threshold": plan.conditioning.static_hot_threshold,
-            "static_rule": "exact-all-frames-static-hot-v1",
+            "static_rule": ("exact-all-frames-static-hot-v1" if plan.conditioning.static_hot_threshold is None
+                            else HOT_PIXEL_RULE),
         },
         "normalization": {
             "mode": normalization.mode.value,
@@ -5467,17 +5461,16 @@ def rsm_static_hot_mask(
     *,
     cancel_token: threading.Event | None = None,
 ) -> np.ndarray | None:
-    """Compute the notebook's exact all-frames, same-value hot-pixel mask."""
+    """The scan's hot pixels (``xrd_tools.corrections.hot_pixels``): above the threshold and ten times every
+    neighbour in 90 % of frames, or unchanged above it in all; none masked with one frame."""
 
     if cancel_token is not None and type(cancel_token) is not threading.Event:
         raise TypeError("RSM cancellation token must be exact threading.Event")
     threshold = conditioning.static_hot_threshold
     if threshold is None:
         return None
-    first: np.ndarray | None = None
-    same: np.ndarray | None = None
-    above: np.ndarray | None = None
-    frame_count = 0
+    evidence = HotPixelEvidence(threshold)
+    shape = None
     for raw_chunk in chunks:
         if cancel_token is not None and cancel_token.is_set():
             raise RSMOperationRefused("CANCELLED")
@@ -5485,18 +5478,12 @@ def rsm_static_hot_mask(
         for frame in chunk:
             if cancel_token is not None and cancel_token.is_set():
                 raise RSMOperationRefused("CANCELLED")
-            if first is None:
-                first = np.array(frame, copy=True, order="C")
-                same = np.ones(first.shape, dtype=bool)
-                above = first > threshold
-            else:
-                assert same is not None and above is not None
-                same &= frame == first
-                above &= frame > threshold
-            frame_count += 1
-    if frame_count == 0 or first is None or same is None or above is None:
+            evidence.add(frame)
+            shape = frame.shape
+    if shape is None:
         raise RSMOperationRefused("SOURCE_EMPTY")
-    result = np.ascontiguousarray(same & above)
+    found = evidence.mask()
+    result = np.ascontiguousarray(np.zeros(shape, dtype=bool) if found is None else found)
     result.setflags(write=False)
     return result
 
@@ -6697,8 +6684,7 @@ class RSMOperationExecutionV2:
         mask_frames = sum(
             len(member.contributions)
             for member in self.request.preflight.members
-            if member.mask_policy_intent[0]
-            == "exact-all-selected-frames-static-hot-v1"
+            if member.mask_policy_intent[0] != "none"
         )
         self._progress_total = selected_frames + mask_frames + 4
         self._emit("revalidate", 0)
