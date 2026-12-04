@@ -2870,7 +2870,19 @@ class _OrientedSource(BaseFrameSource):
         return self._orientation.apply(image)
 
     def frame_for(self, index: int):
-        return self._source.frame_for(index)
+        """The frame, a grouped point's statistics oriented as its frames are (they are the image run_stitch takes)."""
+        frame = self._source.frame_for(index)
+        loader = frame.point_statistics_loader
+        if loader is None or self._orientation.is_identity:
+            return frame
+        from xrd_tools.integrate.stitch_conditioning import condition_stitch_frame
+        orientation = self._orientation
+
+        def statistics(label=index, conditioning=None, saturation=None, *, poisson=False):
+            return loader(label, conditioning, saturation, poisson=poisson, native_transform=lambda native:
+                          orientation.apply(condition_stitch_frame(native, conditioning, saturation)))
+
+        return replace(frame, point_statistics_loader=statistics)
 
 
 def _runtime_geometry(receipt: StitchGeometryReceipt, raw: bytes, *, metadata_energy_eV=None):
@@ -3170,7 +3182,7 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
         from xrd_tools.sources.point_images import PointImageResult
         from xrd_tools.integrate.stitch_conditioning import condition_stitch_frame
         frame.metadata = {**metadata, 'point_images': row['point_images']}
-        def statistics(index, conditioning=None, saturation=None, *, poisson=False):
+        def statistics(index=0, conditioning=None, saturation=None, *, poisson=False):  # xu_hist passes no index
             cancelled()
             result = _point_raw_frame(payload.inspection.path, (row['point_images'], row['source_constituents']),
                 source_base=base, source_root=source_root, poisson=poisson,
