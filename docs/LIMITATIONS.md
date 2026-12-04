@@ -57,6 +57,15 @@ If memory is tight, reduce **Cores** and monitor the process during a
 representative scan. The application's memory target is advisory, so a warning
 is not a promise that the run will stay under that target.
 
+## Hot and dead pixels in Live need a scan's Unchanged frames
+
+RSM and Stitch find each scan's hot and dead pixels once, from its first
+Unchanged frames (Advanced ▸ Corrections, 10 by default), and Live masks a
+scan when it has that many frames. A scan that ends with fewer shows no hot-
+or dead-pixel mask in Live, while its Run masks its hot pixels from all of its
+frames (the unchanged and dead tests need the Unchanged frames), so the
+preview and the Run differ at those pixels.
+
 ## Supported GUI installation routes
 
 Use **Pixi**, the Pixi-based installer, or **conda/mamba** with the compiled

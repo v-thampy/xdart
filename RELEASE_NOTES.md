@@ -1,5 +1,45 @@
 # Release notes
 
+## 1.2.29 (unreleased)
+
+### Changes
+
+- **Hot and dead pixels in RSM and Stitch:** Advanced ▸ Corrections in RSM
+  and Stitch has Mask hot pixels with its Hot-pixel cutoff (100), Mask dead
+  pixels, and Unchanged frames (10), both masks on by default. Each scan's
+  hot and dead pixels are found once, from its first Unchanged frames, and
+  left out of all its frames as invalid pixels are. A hot pixel is above the
+  cutoff and more than ten times brighter than every neighbour in at least
+  90 % of those frames, or exactly unchanged and above the cutoff in all of
+  them. RSM's All-frame hot, which these rows replace, found only the
+  second kind, over every frame, so it missed a stuck pixel whose counts
+  vary. A dead pixel reads 0 in all of those frames while each neighbour
+  totals at least 20 counts. A scan shorter than Unchanged frames is
+  checked on all of its frames for the first kind of hot pixel only (no
+  unchanged or dead pixels); one frame masks nothing. Live masks a scan
+  once it has the Unchanged frames. Stitch's Complete line names the pixels
+  it masked, and its saved result records them on each frame.
+- **Direct-beam fit ignores a stuck pixel:** the Direct-beam fit finds the
+  scan's hot pixels the same way (above 100 counts and more than ten times
+  every neighbour in at least 90 % of the frames) and masks them in every
+  frame: in the spot search, the centroid and the strips. Its summary names
+  them. Narrow beams, detector offsets and grouped Difference points fit as
+  before.
+- **The 2D Viewer keeps the image in view:** after the auto-scale button
+  ("A", lower left of a plot), stepping to the next file or frame no longer
+  leaves the image in one corner of a view centred on the origin.
+
+### Notes
+
+- **Results made before 1.2.29:** they load as before. With either mask on,
+  their settings no longer match: an RSM made before 1.2.29 grids again once
+  at its next Append Run, and Append stitches a Stitch output again. With
+  both masks off, a Stitch output and an RSM made without All-frame hot stay
+  current.
+- **Live and short scans:** Live shows no hot- or dead-pixel mask for a scan
+  that has fewer frames than Unchanged frames; its Run masks that scan's
+  hot pixels from all of its frames.
+
 ## 1.2.28 (2026-12-03)
 
 ### Changes

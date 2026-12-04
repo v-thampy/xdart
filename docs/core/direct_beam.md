@@ -47,8 +47,9 @@ decides (`xrd_tools.corrections.hot_pixels`, the owner RSM and Stitch share): a 
 above `hot_pixel_cutoff` (default 100, in the prepared frame's units) and more than ten
 times each valid neighbour in at least 90 % of the readable frames is masked in every
 frame: in the spot search, the 11×11 centroid and the strips alike. The result's
-`hot_pixels` lists them as oriented `(x, y)`. RSM's exact rule (unchanged in every frame)
-is not used here: a stationary beam is unchanged too. Finding them reads each frame once
+`hot_pixels` lists them as oriented `(x, y)`. The unchanged and dead tests RSM and Stitch
+add, from each scan's first Unchanged frames, are not used here: a stationary beam is
+unchanged too, and every readable frame counts. Finding them reads each frame once
 more and gathers the rows' items first; with lazy references (paths, `ScanFrame`s)
 nothing is decoded early, while in-memory arrays are held until their row is read.
 `hot_pixel_cutoff=None` masks none and streams the rows, as before 1.2.29. The
