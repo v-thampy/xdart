@@ -9,8 +9,9 @@ is masked before two frames: one frame cannot tell a stuck pixel from a sharp fe
 pixels once, from its first Unchanged frames (all of a shorter scan's), and mask them in every frame (``BadPixelPolicy``).
 
 Frames are the caller's values (counts plus any Offset, before normalization); NaN marks an invalid pixel, which is never
-hot or dead and is no one's neighbour (a neighbour invalid in every frame counts nothing). The direct-beam check uses the
-isolated part alone over every frame (``exact=False``): there a stationary beam is unchanged too.
+hot or dead and is no one's neighbour (a neighbour invalid in every frame counts nothing). A neighbour's values count by
+their size: a grouped Difference point's are signed, and its dead pixel reads 0 there too. The direct-beam check uses
+the isolated part alone over every frame (``exact=False``): there a stationary beam is unchanged too.
 """
 from __future__ import annotations
 
@@ -27,8 +28,8 @@ DEFAULT_HOT_PIXEL_CUTOFF = 100.0
 #: repeat 2,500-6,600 pixels' values in two frames, 40-200 in three, 0 or 1 in five and none in ten
 #: (``1229/logs/short-scan-exact.txt``).
 DEFAULT_UNCHANGED_FRAMES = 10
-#: The counts each neighbour of a dead pixel totals over those frames: a working pixel then reads 0 throughout with odds
-#: of about e**-20. Real STO frames hold 1,352 zeros beside merely non-zero neighbours and none from 5 counts
+#: The counts each neighbour of a dead pixel totals over those frames, by size (a Difference point's may be negative): a
+#: working pixel then reads 0 throughout with odds of about e**-20. Real STO frames hold 1,352 zeros beside merely non-zero neighbours and none from 5 counts
 #: (``1229/logs/dead-pixels-real.txt``).
 DEAD_PIXEL_NEIGHBOUR_COUNTS = 20.0
 #: Bytes a pixel the evidence holds (frame count, first frame, unchanged and zero flags, the counts total), and at most
@@ -130,7 +131,8 @@ class HotPixelEvidence:
             counted = values - self.floor  # one float buffer: the add stays within HOT_PIXEL_ADD_BYTES
             tolerance = 1e-9 * max(1.0, abs(self.floor))  # a point's averaged images carry the Offset with rounding
             self._zero &= (counted >= -tolerance) & (counted <= tolerance)  # NaN is never 0
-            np.fmax(counted, 0., out=counted)  # NaN and anything under the floor count nothing
+            np.fabs(counted, out=counted)  # by size: a Difference point's neighbours may be negative
+            np.fmax(counted, 0., out=counted)  # NaN counts nothing
             self._total += counted
         self.frames += 1
 
