@@ -2081,6 +2081,8 @@ class RSMPage(QtWidgets.QWidget):
         The saved decoder shape may belong to a previous detector. Let the search read the current
         shape before gating Run. Preflight checks the actual frame and crop for each RSM.
         """
+        if str(self._value("mask_path")).strip():
+            return ""
         from xrd_tools.analysis.rsm_operation import rsm_v2_chunk_bytes
         if any(self._rows[key].refusal() for key in ("adv_max_chunk_mib", "adv_rows", "adv_columns")):
             return ""  # the row's own refusal names it

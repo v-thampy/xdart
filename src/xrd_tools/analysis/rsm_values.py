@@ -40,6 +40,8 @@ from xrd_tools.analysis.rsm_geometry_asset import (
 )
 from xrd_tools.analysis.stitch_native import capture_mask, detector_image_warnings
 from xrd_tools.analysis.rsm_operation import (
+    _RSM_LEGACY_MASK_RULE,
+    _RSM_UNMASKED_MASK_RULE,
     _rsm_union_bounds,
     RSMDetectorGeometry,
     RSMFrameCorrections,
@@ -71,6 +73,7 @@ from xrd_tools.io.analysis_artifact import (
     AnalysisArtifactKind,
     AnalysisArtifactOverwrite,
     analysis_output_refusal,
+    rsm_record_identity,
 )
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
 
@@ -1781,6 +1784,7 @@ class RSMToolPreflightSummaryV2:
     #: Auto). ``union_q_bounds`` stays the data's union; the grid's own identity is ``common_grid_fingerprint``.
     grid_bounds: tuple[tuple[float, float], ...] | None = None
     grid_range: tuple[tuple[float, float] | None, ...] | None = None
+    detector_crop: tuple[int, int, int, int] | None = None
     fingerprint: str = field(init=False)
     _claim: InitVar[object] = None
 
@@ -2197,17 +2201,16 @@ def _prepare_rsm_tool_v2(
                 diagnostics=table.diagnostics,
             )
         _append_rsm_member_source(sources, table, member, selectors)
-    try:
-        require_native_members(live_handoff, sources)
-        require_live()
-        group = ModuleSourceGroupReceipt.from_members(tuple(sources))
-        output = ModuleOutputRequest(
-            project / output_relative,
-            AnalysisArtifactKind.RSM,
-            form.overwrite,
-            form.output_family,
-        )
-        request = prepare_rsm_operation_v2(
+    def prepare_native(**overrides):
+        options = {
+            **({} if form.corrections is None else {"corrections": form.corrections}),
+            **({} if form.expected_mask_sha256 is None else {"expected_mask_sha256": form.expected_mask_sha256}),
+            **({} if form.ub is None or form.coordinate_frame is not RSMCoordinateFrame.HKL
+               else {"ub_override": form.ub}),
+            **({} if form.grid_range is None else {"grid_range": form.grid_range}),
+            **overrides,
+        }
+        prepared = prepare_rsm_operation_v2(
             group,
             output,
             asset,
@@ -2222,13 +2225,22 @@ def _prepare_rsm_tool_v2(
             project_root=project,
             coordinate_frame=form.coordinate_frame,
             cancel_token=cancel_token,
-            **({} if form.corrections is None else {"corrections": form.corrections}),
-            **({} if form.expected_mask_sha256 is None else {"expected_mask_sha256": form.expected_mask_sha256}),
-            **({} if form.ub is None or form.coordinate_frame is not RSMCoordinateFrame.HKL
-               else {"ub_override": form.ub}),
-            **({} if form.grid_range is None else {"grid_range": form.grid_range}),
+            **options,
         )
-        object.__setattr__(request, "live_handoff", live_handoff)
+        object.__setattr__(prepared, "live_handoff", live_handoff)
+        return prepared
+
+    try:
+        require_native_members(live_handoff, sources)
+        require_live()
+        group = ModuleSourceGroupReceipt.from_members(tuple(sources))
+        output = ModuleOutputRequest(
+            project / output_relative,
+            AnalysisArtifactKind.RSM,
+            form.overwrite,
+            form.output_family,
+        )
+        request = prepare_native()
     except (
         LiveHandoffChanged,
         RSMOperationRefused,
@@ -2338,10 +2350,44 @@ def _prepare_rsm_tool_v2(
         calibration_kind=rsm_calibration_kind(request.preflight.geometry_asset_receipt),
         grid_bounds=request.preflight.common_grid.bounds,
         grid_range=request.preflight.common_grid.grid_range,
+        detector_crop=(None if request.plan.effective_geometry.roi == (0, -1, 0, -1)
+                       else request.plan.effective_geometry.roi),
         _claim=_PREFLIGHT_V2_FACTORY,
     )
-    current, revision = live_output_current(
-        live_handoff, request.module.output.target, lambda: rsm_output_current(request))
+    target = request.module.output.target
+
+    def current_output():
+        require_live()
+        if rsm_output_current(request):
+            return True
+        if request.plan.q_bounds_policy != _RSM_UNMASKED_MASK_RULE:
+            return False
+        recorded = rsm_record_identity(target)
+        if recorded is None:
+            return False
+        try:
+            previous_rule = json.loads(recorded[1])["plan"]["q_bounds_policy"]
+        except (ValueError, KeyError, TypeError):
+            return False
+        if previous_rule != _RSM_LEGACY_MASK_RULE:
+            return False
+        bound = request.plan.corrections
+        try:
+            legacy = prepare_native(mask_rule=_RSM_LEGACY_MASK_RULE, expected_mask_sha256=bound.mask_receipt.sha256)
+        except RSMOperationRefused as error:
+            if error.code in {"Q_MEMORY_LIMIT_EXCEEDED", "RSM_MEMBER_Q_BOUNDS_INVALID", "Q_BOUNDS_INVALID",
+                              "Q_COORDINATES_INVALID"}:
+                require_live()
+                return False
+            raise RSMToolPreflightRefused(error.code, str(error)) from error
+        except (RSMGeometryAssetRefused, XuRuntimeUnsupported) as error:
+            raise RSMToolPreflightRefused(error.code, str(error)) from error
+        if legacy.plan.corrections.identity() != bound.identity():
+            raise RSMToolPreflightRefused("RSM_CORRECTION_ASSET_CHANGED", "a correction changed during Append Preview")
+        require_live()
+        return rsm_output_current(legacy)
+
+    current, revision = live_output_current(live_handoff, target, current_output)
     if live_handoff is not None:
         object.__setattr__(request, "live_target_revision", revision)
     return RSMToolPreflightV2(form, request, summary, current, _PREFLIGHT_V2_FACTORY)
@@ -2410,6 +2456,13 @@ def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]
             strict=True,
         )
     )
+    crop_lines = ()
+    if summary.detector_crop is not None:
+        row0, row1, col0, col1 = summary.detector_crop
+        rows, cols = summary.detector_shape
+        crop_lines = (f"Detector crop: rows {row0}–{row1 - 1}, columns {col0}–{col1 - 1} of the stored image "
+                      f"({(row1 - row0) * (col1 - col0):,} of {(rows - 1) * (cols - 1):,} mapped pixels), "
+                      "from the Mask File",)
     lines = [
         *(() if not summary.detector_image_warnings else ("Warnings", *summary.detector_image_warnings, "")),
         f"Project: {summary.project_root}",
@@ -2448,6 +2501,7 @@ def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]
         + union,
         _grid_range_line(summary, axis_symbols),
         f"Grid bins: {summary.bins} · detector {summary.detector_shape}",
+        *crop_lines,
         (
             f"Normalization: {summary.normalization_mode.value} · divisor "
             f"{summary.normalization_divisor_range[0]:.12g}.."

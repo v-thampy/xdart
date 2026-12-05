@@ -106,6 +106,7 @@ _CALIBRATION_FACTORY = object()
 _PSIC_ROLES = ("mu", "eta", "chi", "phi", "nu", "del")
 _FOURC_ROLES = ("th", "chi", "phi", "tth")
 _HORIZONTAL_FOURC_TURN = {"x+": "z-", "z-": "x-", "x-": "z+", "z+": "x+"}
+_DEFAULT_RSM_ROI = (0, -1, 0, -1)
 _MAX_RSM_MEMBERS = 16
 
 
@@ -842,6 +843,16 @@ def _uncopyable_geometry_value(kind: str):
     )
 
 
+def _valid_effective_roi(roi, header) -> bool:
+    if type(roi) is not tuple or len(roi) != 4 or any(type(bound) is not int for bound in roi):
+        return False
+    if roi == _DEFAULT_RSM_ROI:
+        return True
+    row0, row1, column0, column1 = roi
+    return (0 <= row0 and row0 + 2 <= row1 < header.Nch1
+            and 0 <= column0 and column0 + 2 <= column1 < header.Nch2)
+
+
 @dataclass(eq=False, frozen=True, slots=True)
 class RSMEffectiveGeometry:
     """One immutable lowering of the authenticated RSM geometry asset."""
@@ -892,8 +903,7 @@ class RSMEffectiveGeometry:
                 and self.asset_semantic_fingerprint != _RESOURCE_SEMANTIC_FINGERPRINT)
             or type(self.asset_semantic_fingerprint) is not str
             or len(self.asset_semantic_fingerprint) != 64
-            or type(self.roi) is not tuple
-            or self.roi != (0, -1, 0, -1)
+            or not _valid_effective_roi(self.roi, self.detector_header)
             or type(self.fingerprint) is not str
             or len(self.fingerprint) != 64
         ):
@@ -906,6 +916,30 @@ class RSMEffectiveGeometry:
         __reduce_ex__,
         __replace__,
     ) = _uncopyable_geometry_value("RSM effective geometry")
+
+
+def crop_rsm_effective_geometry(
+    geometry: RSMEffectiveGeometry, roi: tuple[int, int, int, int],
+) -> RSMEffectiveGeometry:
+    """Bind a smaller read box while keeping the original raw detector header."""
+    from dataclasses import replace
+
+    if type(geometry) is not RSMEffectiveGeometry:
+        raise TypeError("RSM crop requires exact effective geometry")
+    header = geometry.detector_header
+    if not _valid_effective_roi(roi, header):
+        raise ValueError("RSM crop needs at least 2 rows and 2 columns inside the detector")
+    if roi == geometry.roi:
+        return geometry
+    region = ((0, header.Nch1 - 1, 0, header.Nch2 - 1)
+              if geometry.roi == _DEFAULT_RSM_ROI else geometry.roi)
+    if roi == region:
+        return geometry
+    row0, row1, column0, column1 = roi
+    if not (region[0] <= row0 < row1 <= region[1] and region[2] <= column0 < column1 <= region[3]):
+        raise ValueError("RSM crop must be inside the original read region")
+    fingerprint = analysis_canonical_fingerprint("rsm-effective-geometry-crop-v1", (geometry.fingerprint, roi))
+    return replace(geometry, roi=roi, fingerprint=fingerprint, _claim=_EFFECTIVE_FACTORY)
 
 
 @dataclass(eq=False, frozen=True, slots=True)
@@ -2013,6 +2047,7 @@ __all__ = [
     "bind_rsm_member_geometry",
     "canonical_rsm_geometry_resource_bytes",
     "capture_rsm_geometry_asset",
+    "crop_rsm_effective_geometry",
     "install_canonical_rsm_geometry_asset",
     "lower_rsm_effective_geometry",
     "parse_rsm_geometry_asset_bytes",

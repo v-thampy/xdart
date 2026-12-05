@@ -98,12 +98,15 @@ class RSMPreviewKernel:
             expected_content_identity=options.expected_calibration_assets,
         )
         self.geometry = lower_rsm_effective_geometry(self.receipt)
-        self.mapper = rsm_effective_pixel_q_map(self.geometry)
         header = self.geometry.detector_header
         shape = int(header.Nch1), int(header.Nch2)
         if shape != options.detector_shape:
             raise ValueError("Live preview calibration and detector shapes differ")
         self.detector_mask = rsm_calibration_detector_mask(self.receipt)
+        self.geometry, mask_receipt, self.kept_pixels = native._prepare_rsm_mask_crop(
+            self.geometry, options.corrections, options.expected_mask_sha256,
+        )
+        self.mapper = rsm_effective_pixel_q_map(self.geometry)
         self.bound_ub = native._bind_rsm_ub(options.ub, options.coordinate_frame)
         binding = bind_rsm_member_geometry(self.geometry, member_ordinal=0, motor_selectors=options.motor_selectors)
         self.selectors = binding.motor_selectors
@@ -111,7 +114,7 @@ class RSMPreviewKernel:
         self.corrections = native._bind_rsm_corrections(
             options.corrections, (detector,), options.max_frame_bytes,
             detector=rsm_calibration_detector(self.receipt), detector_mask=self.detector_mask,
-            expected_mask_sha256=options.expected_mask_sha256,
+            expected_mask_sha256=options.expected_mask_sha256, mask_receipt=mask_receipt,
         )
         self.correction_state = native._rsm_correction_state(
             _CorrectionInputs(self.corrections, options.max_frame_bytes), header,
@@ -188,7 +191,7 @@ class RSMPreviewKernel:
         ranges = native._resolve_exact_rsm_q_bounds_active(
             self.mapper, angles, coordinates.energy, coordinates.ub, roi=self.geometry.roi, chunk_size=1,
             max_frame_bytes=self.options.max_frame_bytes, max_chunk_bytes=self.max_chunk_bytes,
-            runtime_session=session,
+            runtime_session=session, kept_pixels=self.kept_pixels,
         )
         given = self.options.grid_range or (None,) * 3  # a manual axis is its range, never the frame's
         return dict(zip(self.options.coordinate_frame.axis_names,

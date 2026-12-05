@@ -35,6 +35,7 @@ from xrd_tools.corrections.hot_pixels import (
     BadPixelPolicy,
 )
 from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+from xrd_tools.corrections.unmasked import unmasked_extent
 from xrd_tools.analysis.module_transaction import (
     MetadataColumnSelector,
     ModuleArtifactOutput,
@@ -62,6 +63,7 @@ from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetReceipt,
     RSMMemberGeometryBinding,
     bind_rsm_member_geometry,
+    crop_rsm_effective_geometry,
     lower_rsm_effective_geometry,
     revalidate_rsm_geometry_asset,
     revalidate_rsm_geometry_source,
@@ -74,6 +76,8 @@ from xrd_tools.analysis.rsm_geometry_asset import (
 #: RSM v2's geometry sources: the canonical asset, or a calibration window's xrayutilities partner
 #: (AUD-9 stage 2b C7b). Both name the same custody facts (project root, paths, digests, receipt fingerprint).
 _RSM_GEOMETRY_RECEIPTS = (RSMGeometryAssetReceipt, RSMCalibrationGeometryReceipt)
+_RSM_LEGACY_MASK_RULE = "exact-all-selected-pixel-q-bounds-v2"
+_RSM_UNMASKED_MASK_RULE = "exact-unmasked-pixel-q-bounds-v3"
 from xrd_tools.analysis.plans import RSMPlan, run_rsm
 from xrd_tools.analysis.scan_operations import (
     AnalysisDisposition,
@@ -1878,6 +1882,7 @@ def _capture_preflight_facts(
     cancel_token: threading.Event | None = None,
     coordinate_frame: RSMCoordinateFrame = RSMCoordinateFrame.HKL,
     ub_override: RSMBoundUB | None = None,
+    kept_pixels: np.ndarray | None = None,
 ) -> _RSMCapturedMemberFacts:
     if type(coordinate_frame) is not RSMCoordinateFrame:
         raise TypeError("RSM coordinate frame must be exact")
@@ -2187,6 +2192,7 @@ def _capture_preflight_facts(
                     max_frame_bytes=max_frame_bytes,
                     max_chunk_bytes=max_chunk_bytes,
                     cancel_token=cancel_token,
+                    kept_pixels=kept_pixels,
                 )
                 if active_runtime_session is None
                 else _resolve_exact_rsm_q_bounds_active(
@@ -2200,6 +2206,7 @@ def _capture_preflight_facts(
                     max_chunk_bytes=max_chunk_bytes,
                     runtime_session=active_runtime_session,
                     cancel_token=cancel_token,
+                    kept_pixels=kept_pixels,
                 )
             )
     except AnalysisSourceLeaseRefused as error:
@@ -2914,11 +2921,13 @@ class RSMOperationPlanV2:
     #: masked in every frame whatever the corrections (S3c unit 4b); None: the canonical asset, or no gaps. Not
     #: identity: the geometry receipt carries its digest.
     detector_mask: object = None
+    q_bounds_policy: str = _RSM_LEGACY_MASK_RULE
 
     def __post_init__(self, _claim: object) -> None:
         header = getattr(self.effective_geometry, "detector_header", None)
         if (
             _claim is not _RSM_V2_FACTORY
+            or self.q_bounds_policy not in (_RSM_LEGACY_MASK_RULE, _RSM_UNMASKED_MASK_RULE)
             or (self.corrections is not None and type(self.corrections) is not RSMBoundCorrections)
             or (self.ub_override is not None and type(self.ub_override) is not RSMBoundUB)
             or (self.detector_mask is not None and (
@@ -3012,7 +3021,7 @@ class RSMOperationPlanV2:
             "chunk_size": self.chunk_size,
             "max_frame_bytes": self.max_frame_bytes,
             "max_chunk_bytes": self.max_chunk_bytes,
-            "q_bounds_policy": "exact-all-selected-pixel-q-bounds-v2",
+            "q_bounds_policy": self.q_bounds_policy,
             "grid_policy": "ordered-one-common-grid-v1",
             "normalization_placement": "numerator-first-normalization-v1",
             "working_set_policy": "bounded-chunk-working-set-v1",
@@ -3048,6 +3057,7 @@ def _make_rsm_operation_plan_v2(
     corrections: RSMBoundCorrections | None = None,
     ub_override: RSMBoundUB | None = None,
     detector_mask: np.ndarray | None = None,
+    q_bounds_policy: str = _RSM_LEGACY_MASK_RULE,
 ) -> RSMOperationPlanV2:
     canonical = (
         "rsm-operation-plan-v2",
@@ -3088,6 +3098,7 @@ def _make_rsm_operation_plan_v2(
         corrections,
         ub_override,
         detector_mask,
+        q_bounds_policy,
     )
 
 
@@ -4119,8 +4130,39 @@ def _rsm_member_saturation(threshold, members, detector):
     return member_saturation(ceilings)
 
 
+def _capture_rsm_mask(path, shape, expected_sha256):
+    from xrd_tools.analysis.stitch_native import capture_mask
+
+    try:
+        receipt = capture_mask(path, expected_sha256=expected_sha256)
+    except ValueError as error:
+        code = "RSM_CORRECTION_ASSET_CHANGED" if expected_sha256 is not None else "RSM_MASK_INVALID"
+        raise RSMOperationRefused(code, str(error)) from None
+    if receipt.shape != shape:
+        raise RSMOperationRefused("RSM_MASK_INVALID", f"the mask is {receipt.shape}, the detector {shape}")
+    return receipt
+
+
+def _prepare_rsm_mask_crop(geometry, corrections, expected_sha256):
+    """Bind the authored mask and derive the same crop for finite and provisional Live."""
+    if corrections is None or corrections.mask_path is None:
+        return geometry, None, None
+    from xrd_tools.corrections.unmasked import unmasked_box, unmasked_pixels
+
+    header = geometry.detector_header
+    shape = int(header.Nch1), int(header.Nch2)
+    receipt = _capture_rsm_mask(corrections.mask_path, shape, expected_sha256)
+    mask = np.frombuffer(receipt.pixels, dtype=bool).reshape(shape)
+    try:
+        roi = unmasked_box(mask, geometry.roi)
+        cropped = crop_rsm_effective_geometry(geometry, roi)
+    except ValueError as error:
+        raise RSMOperationRefused("RSM_MASK_INVALID", str(error)) from None
+    return cropped, receipt, unmasked_pixels(mask, roi)
+
+
 def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=None, detector_mask=None,
-                         expected_mask_sha256=None):
+                         expected_mask_sha256=None, mask_receipt=None):
     """Bind a plan's corrections at Preview: Stitch's mask capture and Int-admitted dark and flat
     (``capture_detector_image``), each the members' full detector shape, and an Auto threshold's ceilings
     from ``detector``, the calibrated detector's name (``_rsm_member_saturation``). ``detector_mask``, its own
@@ -4139,7 +4181,7 @@ def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=Non
             "RSM_GI_REFRACTION_GATED",
             "RSM applies the GI intensity corrections but not refraction, which would move q in 3-D: turn "
             "refraction off in the GI corrections")
-    from xrd_tools.analysis.stitch_native import capture_detector_image, capture_mask
+    from xrd_tools.analysis.stitch_native import capture_detector_image
     shapes = {tuple(member.detector_shape) for member in members}
     if len(shapes) != 1:
         raise RSMOperationRefused("RSM_CORRECTION_IMAGE_INVALID", "the members' detectors differ")
@@ -4147,15 +4189,10 @@ def _bind_rsm_corrections(corrections, members, max_frame_bytes, *, detector=Non
     if detector_mask is not None and tuple(detector_mask.shape) != shape:
         raise RSMOperationRefused("RSM_CORRECTION_IMAGE_INVALID",
                                   f"the calibration's detector is {detector_mask.shape}, the members' {shape}")
-    mask = dark = flat = None
-    if corrections.mask_path is not None:
-        try:
-            mask = capture_mask(corrections.mask_path, expected_sha256=expected_mask_sha256)
-        except ValueError as error:
-            code = "RSM_CORRECTION_ASSET_CHANGED" if expected_mask_sha256 is not None else "RSM_MASK_INVALID"
-            raise RSMOperationRefused(code, str(error)) from None
-        if tuple(mask.shape) != shape:
-            raise RSMOperationRefused("RSM_MASK_INVALID", f"the mask is {mask.shape}, the detector {shape}")
+    mask = mask_receipt
+    dark = flat = None
+    if corrections.mask_path is not None and mask is None:
+        mask = _capture_rsm_mask(corrections.mask_path, shape, expected_mask_sha256)
     for role in ("dark", "flat"):
         path = getattr(corrections, f"{role}_path")
         if path is None:
@@ -4727,6 +4764,7 @@ def _resolve_exact_rsm_q_bounds_active(
     max_chunk_bytes: int,
     runtime_session: object,
     cancel_token: threading.Event | None = None,
+    kept_pixels: np.ndarray | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
     """Resolve q bounds under one already-active group runtime owner."""
 
@@ -4842,8 +4880,9 @@ def _resolve_exact_rsm_q_bounds_active(
         except Exception:
             raise RSMOperationRefused("RSM_MEMBER_Q_BOUNDS_INVALID") from None
         for axis, item in enumerate(admitted):
-            lows[axis] = min(lows[axis], float(np.min(item)))
-            highs[axis] = max(highs[axis], float(np.max(item)))
+            lo, hi = unmasked_extent(item, kept_pixels)
+            lows[axis] = min(lows[axis], float(lo))
+            highs[axis] = max(highs[axis], float(hi))
     if any(
         not math.isfinite(float(lo))
         or not math.isfinite(float(hi))
@@ -4878,11 +4917,15 @@ def prepare_rsm_operation_v2(
     ub_override: RSMUBOverride | None = None,
     expected_mask_sha256: str | None = None,
     grid_range: tuple[tuple[float, float] | None, ...] | None = None,
+    mask_rule: str = _RSM_UNMASKED_MASK_RULE,
 ) -> RSMOperationRequestV2:
     """Build one ordered, image-free RSM v2 Preview transaction. ``corrections`` (``RSMFrameCorrections``)
     binds the Mask File, dark and flat here, as Stitch's Preview does. ``ub_override`` (``RSMUBOverride``, HKL
     only) replaces every member's source UB, typed or from a named SPEC scan. ``grid_range`` (the form's) fixes
     the common grid's manual axes."""
+
+    if mask_rule not in (_RSM_LEGACY_MASK_RULE, _RSM_UNMASKED_MASK_RULE):
+        raise ValueError("unknown RSM mask rule")
 
     if (
         type(source_group) is not ModuleSourceGroupReceipt
@@ -4968,6 +5011,9 @@ def prepare_rsm_operation_v2(
         # the calibrated detector's own mask (module gaps), built once (S3c unit 4b): every frame's mask whatever
         # the corrections, the dark and flat checks' exclusion, and memory the plan holds and charges
         detector_mask = rsm_calibration_detector_mask(geometry_asset_receipt)
+        mask_receipt = kept_pixels = None
+        if mask_rule == _RSM_UNMASKED_MASK_RULE:
+            effective, mask_receipt, kept_pixels = _prepare_rsm_mask_crop(effective, corrections, expected_mask_sha256)
         if max_chunk_bytes is None:  # Auto: sized from the detector before any member is charged (S3a)
             header = effective.detector_header
             cropped = header if effective.roi is None else header.with_roi(effective.roi)
@@ -5054,6 +5100,7 @@ def prepare_rsm_operation_v2(
                 cancel_token=cancel_token,
                 coordinate_frame=coordinate_frame,
                 ub_override=bound_ub,
+                kept_pixels=kept_pixels,
             )
             try:
                 projected = json.loads(facts.source_options_json)
@@ -5104,9 +5151,10 @@ def prepare_rsm_operation_v2(
             corrections=_bind_rsm_corrections(
                 corrections, captured, max_frame_bytes,
                 detector=_rsm_calibration_detector(geometry_asset_receipt), detector_mask=detector_mask,
-                expected_mask_sha256=expected_mask_sha256),
+                expected_mask_sha256=expected_mask_sha256, mask_receipt=mask_receipt),
             ub_override=bound_ub,
             detector_mask=detector_mask,
+            q_bounds_policy=mask_rule if mask_receipt is not None else _RSM_LEGACY_MASK_RULE,
         )
         preflight = _make_rsm_group_preflight_v2(
             project_root=root,
@@ -5569,6 +5617,7 @@ def resolve_exact_rsm_q_bounds(
     max_frame_bytes: int,
     max_chunk_bytes: int,
     cancel_token: threading.Event | None = None,
+    kept_pixels: np.ndarray | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
     """Resolve exact q extrema over every selected detector pixel, image-free."""
 
@@ -5664,8 +5713,9 @@ def resolve_exact_rsm_q_bounds(
                 "RSM q-coordinate preflight returned an invalid detector grid",
             )
         for axis, item in enumerate(q_values):
-            lows[axis] = min(lows[axis], float(np.min(item)))
-            highs[axis] = max(highs[axis], float(np.max(item)))
+            lo, hi = unmasked_extent(item, kept_pixels)
+            lows[axis] = min(lows[axis], float(lo))
+            highs[axis] = max(highs[axis], float(hi))
     if any(
         not math.isfinite(float(lo))
         or not math.isfinite(float(hi))
@@ -6338,6 +6388,7 @@ def _revalidate_rsm_v2_geometry(request: RSMOperationRequestV2) -> None:
         current_effective = lower_rsm_effective_geometry(
             request.preflight.geometry_asset_receipt
         )
+        current_effective = crop_rsm_effective_geometry(current_effective, request.plan.effective_geometry.roi)
     except RSMGeometryAssetRefused as error:
         raise RSMOperationRefused(error.code, str(error)) from error
     if (
