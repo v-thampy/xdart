@@ -54,6 +54,8 @@ class _Request:
     #: a Fit all run's channel (``_BatchRun``): its fitted rows and latest frame, taken at each progress poll, and its
     #: Pause and Stop
     stream: object = field(default=None, compare=False)
+    #: the kind's adapter (``FitKind``): its worker methods are plain Python, never a Qt object
+    adapter: object = field(default=None, compare=False)
 
 
 class _BatchRun:
@@ -145,7 +147,7 @@ def _job(request, cancel, progress):
         snapshot = _snapshot(request.inputs[0], request.settings)
         if cancel.is_set():
             return None
-        return (phase_fit_snapshot(snapshot) if request.kind == 'phase' else snapshot).trace_input()
+        return request.adapter.prepare(snapshot).trace_input()
     if request.action in {'reload', 'export'}:
         snapshot = _snapshot(request.inputs[0], request.settings)
         if cancel.is_set():
@@ -161,8 +163,7 @@ def _job(request, cancel, progress):
                                       batch_inputs=batch_inputs(), data_root=request.data_root, trend_column=request.column,
                                       reference=_reference(request.inputs[0]))
         return snapshot
-    analyzer = (DisplayedPeakFitAnalyzer(settings=settings, cancel_token=cancel) if request.kind == 'peak' else
-                DisplayedPhaseFitAnalyzer(settings=settings, cancel_token=cancel, sequential=request.sequential))
+    analyzer = request.adapter.analyzer(settings, cancel, request.sequential)
     last, keys, xs = [None], {}, {}
     stream, position, total = request.stream, [0], len(request.inputs)
 
@@ -179,7 +180,7 @@ def _job(request, cancel, progress):
                 xs[label] = value.value if value.available else None
             except (OSError, ValueError, KeyError):
                 pass  # the fit remains independent of an unavailable trend coordinate
-        return phase_fit_snapshot(snapshot) if request.kind == 'phase' else snapshot
+        return request.adapter.prepare(snapshot)
 
     def frame_fitted(outcome):
         # its trend row as the host draws it when the batch ends: a trend column's value, else its frame, else its
@@ -187,7 +188,7 @@ def _job(request, cancel, progress):
         x = xs.get(outcome.label)
         row = None if not outcome.params else (
             outcome.label, x if request.column or x is not None else float(position[0]), dict(outcome.params))
-        stream.put(row, None if outcome.overlay is None or last[0] is None else (outcome, last[0]))
+        stream.put(row, (outcome, last[0]) if request.adapter.drawable(outcome) and last[0] is not None else None)
         position[0] += 1
 
     # a run's Pause and Stop are read before each frame; the owner's cancel stops any request
@@ -198,6 +199,155 @@ def _job(request, cancel, progress):
                          on_progress=lambda done, total: progress('Fitting', done, total),
                          on_frame=None if stream is None else frame_fitted, compact=True)
     return tuple(outcomes), last[0], keys, xs
+
+
+class FitKind:
+    """What a fit kind supplies the host (NEXT-1212-RSM-FITTING item 10): its analyzer and input preparation on the
+    worker (plain Python), whether an outcome can be drawn, and its display hooks on the GUI thread. The host's shared
+    run surface on its window is ``FitRunSurface``; everything else a kind shows goes through these hooks."""
+
+    def analyzer(self, settings, cancel, sequential):
+        raise NotImplementedError
+
+    def prepare(self, snapshot):
+        """The analyzer's input from a loaded snapshot (worker)."""
+        return snapshot
+
+    def drawable(self, outcome):
+        """Whether ``outcome`` can be shown (worker and GUI): the stream keeps the last such outcome."""
+        return outcome.overlay is not None
+
+    def mount(self, host):
+        """Connect the window's kind-owned controls to the host."""
+
+    def settings(self, host, action):
+        raise NotImplementedError
+
+    def sequential(self, host):
+        return False
+
+    def show_trace(self, host):
+        raise NotImplementedError
+
+    def show_fitted_input(self, host, snapshot):
+        """A running Fit all's latest fitted input, before its fit is drawn over it."""
+        raise NotImplementedError
+
+    def draw(self, host, outcome):
+        raise NotImplementedError
+
+    def show_rows(self, host, result):
+        """A running Fit all's latest fitted parameters."""
+        raise NotImplementedError
+
+    def show_details(self, host, result):
+        """The adopted fit's parameters (and details)."""
+        raise NotImplementedError
+
+    def says_outcome(self, outcome):
+        """Whether a single fit's status is its outcome's message (else the details already show it)."""
+        return True
+
+    def adopt(self, host, outcomes):
+        """A fit's echo on the window's own rows (a template's identity)."""
+
+
+class FitRunSurface:
+    """The run surface every fit window gives the host, as Peak Fit and Phase Analysis already do: ``status`` (a
+    label), ``trend`` (TrendView), ``batch_btn`` and ``pause_btn`` (Peak Fit's run-control helpers),
+    ``set_batch_running``, ``set_batch_progress``, ``set_batch_paused``, ``set_batch_stopping``, ``fit_refusal()``,
+    ``clear_input()``, ``source_row`` (a Source card, or None) and ``export_actions`` (FitExportActions). Documented
+    here, not enforced: the host touches nothing else on a window except through its kind's ``FitKind``."""
+
+
+class _PeakKind(FitKind):
+    """Peak Fit (Int, Stitch, RSM lineouts): today's code, moved."""
+
+    def analyzer(self, settings, cancel, sequential):
+        return DisplayedPeakFitAnalyzer(settings=settings, cancel_token=cancel)
+
+    def mount(self, host):
+        # a peak fit's own peaks are evaluated only while Components is on
+        host.dialog.fit_view.components_toggle.toggled.connect(lambda _on: host._draw_outcome(host._shown_outcome))
+
+    def settings(self, host, action):
+        # Frozen phase entries feed the analyzer unchanged; only FitInputKey
+        # uses their detached plain identity. Notebook requests use CIF paths.
+        values = (host.dialog.export_actions.settings() if action == 'export'
+                  else host.dialog.vnext_fit_values())
+        return tuple(sorted(values.items()))
+
+    def show_trace(self, host):
+        options = {'wavelength': host.snapshot.wavelength_angstrom} if host.kind == 'phase' else {}
+        host.dialog.set_vnext_trace(host.snapshot.trace_input(), **options)
+
+    def show_fitted_input(self, host, snapshot):
+        from .peak_fit_dialog import show_fitted_trace
+        show_fitted_trace(host.dialog, snapshot.trace_input())
+
+    def draw(self, host, outcome):
+        """The shown fit over the pattern (a phase fit's x back in a 2θ result's own axis); a peak fit's own peaks
+        only while Components is on."""
+        if outcome is None or outcome.overlay is None or host.snapshot is None:
+            return
+        overlay = outcome.overlay
+        if host.kind == 'phase' and host.snapshot.axes[0].unit in {'2th_deg', '2th_rad'}:
+            from xrd_tools.core.containers import convert_radial_axis
+            convert = lambda values: convert_radial_axis(np.asarray(values), 'q_A^-1',
+                host.snapshot.axes[0].unit, host.snapshot.wavelength_angstrom)
+            x, markers = convert(overlay.x), convert(overlay.markers)
+        else:
+            x, markers = overlay.x, overlay.markers
+        upper = tuple(FitSeries(x, values, name, name) for name, values in overlay.traces.items()
+                      if name != 'residual')
+        result = outcome.result
+        if (host.kind != 'phase' and getattr(result, 'model', '')
+                and host.dialog.fit_view.components_toggle.isChecked()):
+            from xrd_tools.analysis.fitting.fit import peak_component_curves
+            upper += tuple(FitSeries(x, values, 'component', name) for name, values in peak_component_curves(
+                result.model, result.parameter_names, result.parameter_values, overlay.x))
+        lower = (FitSeries(x, overlay.traces['residual'], 'residual', 'residual'),)
+        host.dialog.fit_view.reconcile(FitProjection(host.dialog._pattern_panel(*upper, markers=tuple(markers)),
+                                                    FitPanel(lower, zero_line=True)))
+
+    def show_rows(self, host, result):
+        host.dialog.table.show_rows(*peak_parameter_rows(result))
+
+    def show_details(self, host, result):
+        host.dialog.table.show_rows(*peak_parameter_rows(result))
+
+    def adopt(self, host, outcomes):
+        """A fit's template echo on the shared row (NEXT-128-PEAK-FIT): the first completed fit of the row's file
+        records its identity; else a template refusal says why."""
+        row = host.dialog.background_template_row
+        results = [outcome.result for outcome in outcomes if getattr(outcome, 'result', None) is not None]
+        if not any(row.adopt(result) for result in results) and results:
+            row.refuse(results[-1])
+
+
+class _PhaseKind(_PeakKind):
+    """Phase Analysis: today's code, moved (its input in Å⁻¹; its Batch may run sequentially)."""
+
+    def analyzer(self, settings, cancel, sequential):
+        return DisplayedPhaseFitAnalyzer(settings=settings, cancel_token=cancel, sequential=sequential)
+
+    def prepare(self, snapshot):
+        return phase_fit_snapshot(snapshot)
+
+    def sequential(self, host):
+        return host.dialog.sequential_batch()
+
+    def show_rows(self, host, result):
+        host.dialog.show_phase_rows(result)
+
+    def show_details(self, host, result):
+        host.dialog.show_phase_result_details(result)
+
+    def says_outcome(self, outcome):
+        return outcome.overlay is None
+
+
+_KINDS = {'peak': _PeakKind(), 'phase': _PhaseKind()}
 
 
 _UNNAMED_CAPTURE = ("a result page's trace is not named by a NeXus file and frame; choose its file to save or export "
@@ -222,11 +372,13 @@ BATCH_OTHER = "Int now shows another result: the trend keeps this Fit all's rows
 class SnapshotFitHost(QtCore.QObject):
     """Mount Int's fit dialogs with explicit Batch capability, never unholding Int's own profile."""
     def __init__(self, kind, parent=None, *, current, scope, batch=None, source_root=None, dialog=None,
-                 owns_phase_source=True, pin=None):
+                 owns_phase_source=True, pin=None, adapter=None):
         super().__init__(parent)
         from .peak_fit_dialog import PeakFitDialog
         from .phase_fit_dialog import PhaseFitDialog
         self.kind, self.current, self.scope, self.batch, self.source_root = kind, current, scope, batch, source_root
+        #: the kind's adapter (``FitKind``): Peak Fit's and Phase Analysis's own, or a window's (``adapter``)
+        self._kind = adapter if adapter is not None else _KINDS[kind]
         self.outcomes, self.snapshot, self._keys = (), None, {}
         self._last_settings = ()
         self._batching = False
@@ -257,7 +409,7 @@ class SnapshotFitHost(QtCore.QObject):
             # the window's file-source fits, its batches and its exports, with none of the result pages' rows. Its
             # Fit all (and Stop) reaches ``_batch`` through the page; its Pause needs no page gate.
             self.dialog, self.column_row = dialog, None
-            dialog.fit_view.components_toggle.toggled.connect(lambda _on: self._draw_outcome(self._shown_outcome))
+            self._kind.mount(self)
             dialog.pause_btn.clicked.connect(self._pause)
             return
         self.dialog = (PeakFitDialog if kind == 'peak' else PhaseFitDialog)(parent=parent,
@@ -279,8 +431,7 @@ class SnapshotFitHost(QtCore.QObject):
         else:
             self.dialog.layout().insertWidget(0, self.column_row)
         self.column_row.setVisible(batch is not None)
-        # a peak fit's own peaks are evaluated only while Components is on
-        self.dialog.fit_view.components_toggle.toggled.connect(lambda _on: self._draw_outcome(self._shown_outcome))
+        self._kind.mount(self)
 
     @property
     def computing(self):
@@ -325,11 +476,12 @@ class SnapshotFitHost(QtCore.QObject):
             source.set_busy('A fit is running; step frames when it is done.')
         elif action == 'reload':
             self.dialog.fit_btn.setEnabled(False)
-        sequential = action == 'batch' and self.kind == 'phase' and self.dialog.sequential_batch()
+        sequential = action == 'batch' and self._kind.sequential(self)
         self.owner.ask(_Request(action, self.kind, self.scope(), settings, tuple(inputs),
                                 self.trend_column, destination,
                                 self.source_root() if callable(self.source_root) else self.source_root,
-                                sequential=sequential, stream=_BatchRun() if action == 'batch' else None))
+                                sequential=sequential, stream=_BatchRun() if action == 'batch' else None,
+                                adapter=self._kind))
 
     def _progress(self, request, progress):
         """A running Fit all's count in the status (or its Pause or Stop), its fitted frames into the trend and its
@@ -381,15 +533,11 @@ class SnapshotFitHost(QtCore.QObject):
         table, drawn without the trace read's option writes (``set_vnext_trace`` writes typed range bounds and the
         uncertainty switch, and a run adopts its results only with the options it started with); the run's end
         shows its last frame through the full read."""
-        from .peak_fit_dialog import show_fitted_trace
         self.snapshot = snapshot
-        show_fitted_trace(self.dialog, snapshot.trace_input())
+        self._kind.show_fitted_input(self, snapshot)
         self._shown_outcome = outcome
         self._draw_outcome(outcome)
-        if self.kind == 'phase':
-            self.dialog.show_phase_rows(outcome.result)
-        else:
-            self.dialog.table.show_rows(*peak_parameter_rows(outcome.result))
+        self._kind.show_rows(self, outcome.result)
 
     def _end_stream(self):
         """No Batch streams now: its held rows and frame go undrawn."""
@@ -404,11 +552,7 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog.trend.set_rows(self._trend_rows, phase_names=self._trend_phases)
 
     def _request_settings(self, action):
-        # Frozen phase entries feed the analyzer unchanged; only FitInputKey
-        # uses their detached plain identity. Notebook requests use CIF paths.
-        values = (self.dialog.export_actions.settings() if action == 'export'
-                  else self.dialog.vnext_fit_values())
-        return tuple(sorted(values.items()))
+        return self._kind.settings(self, action)
 
     def reload(self):
         try:
@@ -556,19 +700,16 @@ class SnapshotFitHost(QtCore.QObject):
         outcome = outcomes[-1]
         displayed = outcome if latest is None else latest[0]
         self._shown_outcome = None
-        if displayed.overlay is not None and self.snapshot is not None:
+        if self._kind.drawable(displayed) and self.snapshot is not None:
             self._show_trace()
             self._shown_outcome = displayed
             self._draw_outcome(displayed)
-            if self.kind == 'phase':
-                self.dialog.show_phase_result_details(displayed.result)
-            else:
-                self.dialog.table.show_rows(*peak_parameter_rows(displayed.result))
+            self._kind.show_details(self, displayed.result)
         if request.action == 'batch':  # where the run stands at its end (item 14), a stopped one's frames kept
             fitted = sum(1 for each in self.outcomes if each.ok)
             self.dialog.status.setText((_STOPPED if stopped else _DONE).format(fitted=fitted,
                                                                                 total=len(request.inputs)))
-        elif self.kind != 'phase' or outcome.overlay is None:
+        elif self._kind.says_outcome(outcome):
             self.dialog.status.setText(outcome.message or ('Fit complete' if outcome.ok else 'Fit refused'))
         if kept:
             self.note_batch_kept()
@@ -616,41 +757,13 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog.status.setText(f"{text}. {BATCH_KEPT}" if text else BATCH_KEPT)
 
     def _draw_outcome(self, outcome):
-        """The shown fit over the pattern (a phase fit's x back in a 2θ result's own axis); a peak fit's own peaks
-        only while Components is on."""
-        if outcome is None or outcome.overlay is None or self.snapshot is None:
-            return
-        overlay = outcome.overlay
-        if self.kind == 'phase' and self.snapshot.axes[0].unit in {'2th_deg', '2th_rad'}:
-            from xrd_tools.core.containers import convert_radial_axis
-            convert = lambda values: convert_radial_axis(np.asarray(values), 'q_A^-1',
-                self.snapshot.axes[0].unit, self.snapshot.wavelength_angstrom)
-            x, markers = convert(overlay.x), convert(overlay.markers)
-        else:
-            x, markers = overlay.x, overlay.markers
-        upper = tuple(FitSeries(x, values, name, name) for name, values in overlay.traces.items()
-                      if name != 'residual')
-        result = outcome.result
-        if (self.kind != 'phase' and getattr(result, 'model', '')
-                and self.dialog.fit_view.components_toggle.isChecked()):
-            from xrd_tools.analysis.fitting.fit import peak_component_curves
-            upper += tuple(FitSeries(x, values, 'component', name) for name, values in peak_component_curves(
-                result.model, result.parameter_names, result.parameter_values, overlay.x))
-        lower = (FitSeries(x, overlay.traces['residual'], 'residual', 'residual'),)
-        self.dialog.fit_view.reconcile(FitProjection(self.dialog._pattern_panel(*upper, markers=tuple(markers)),
-                                                    FitPanel(lower, zero_line=True)))
+        self._kind.draw(self, outcome)
 
     def _adopt_template(self, outcomes):
-        """A fit's template echo on the shared row (NEXT-128-PEAK-FIT): the first completed fit of the row's file
-        records its identity; else a template refusal says why."""
-        row = self.dialog.background_template_row
-        results = [outcome.result for outcome in outcomes if getattr(outcome, 'result', None) is not None]
-        if not any(row.adopt(result) for result in results) and results:
-            row.refuse(results[-1])
+        self._kind.adopt(self, outcomes)
 
     def _show_trace(self):
-        options = {'wavelength': self.snapshot.wavelength_angstrom} if self.kind == 'phase' else {}
-        self.dialog.set_vnext_trace(self.snapshot.trace_input(), **options)
+        self._kind.show_trace(self)
 
     def invalidate(self):
         running = self._batching
