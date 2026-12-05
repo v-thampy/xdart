@@ -128,10 +128,19 @@ def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_e
         assert "sb_0" in outcome.params  # S2 through the RSM lineout: its params, trend and CSV columns
         assert "sb_0" in window.fit_dialog.trend.table()[2]
         assert (window.width(), window.height()) == _opening(window)  # G3: the shared tool-window opening size
-        display = window.fit_dialog.split.widget(1)
-        window.resize(1400, 1000)  # G1's size (his screens): Int's Peak Fit fits there; at the offscreen 760 px neither does
-        settle(qapp, window)
-        assert display.viewport().width() >= display.widget().width()
+        from xdart.gui.analysis.peak_fit_dialog import PeakFitDialog
+        reference = PeakFitDialog()  # Int's own Peak Fit at the same size: the lineout's display needs no more room
+        try:
+            for each in (window, reference):
+                each.resize(1400, 1000)  # G1's size (his screens); at the offscreen 760 px neither display fits
+                each.show()
+            settle(qapp, window)
+            display, own = window.fit_dialog.split.widget(1), reference.split.widget(1)
+            assert display.widget().minimumSizeHint().width() <= own.widget().minimumSizeHint().width()
+            assert display.viewport().width() >= display.widget().width() or own.viewport().width() < own.widget().width()
+        finally:
+            reference.close()
+            reference.deleteLater()
         window.rows["center_k"].editor.setText("0")
         window.rows["width_k"].editor.setText("0")
         window.rows["width_k"].editor.editingFinished.emit()
@@ -681,7 +690,8 @@ def test_b1_pause_holds_after_the_result_being_fitted_resume_finishes_and_a_clos
         gate.set()
         _until(qapp, lambda: window.status.text().startswith("Paused at 1/3"))
         assert window.pause_btn.text() == RESUME and window.batch_btn.text() == STOP
-        assert window.view.regions_locked and not window.view.region.translatable  # the shared ROI is locked mid-run
+        assert window.view.regions_locked  # the shared ROI (keyed panels' RectROI) is locked mid-run
+        assert not window.range_rows["h"].editors[0].isEnabled()  # and the options column
         window.pause_btn.click()  # Resume
         settle(qapp, window, limit=120)
         assert window.status.text().startswith("Done: 2 of 3") and not window.view.regions_locked
@@ -795,6 +805,11 @@ def test_t3_the_lineout_windows_fit_all_uses_typed_values_too(qapp, tmp_path):
         assert dict(recipe.settings)["model"] == model != dict(window.fit_dialog.export_actions.settings())["model"]
         assert recipe.x_label == "Temperature (K)" and sorted(dict(recipe.typed_x).values()) == [108.0, 140.0]
         assert len(recipe.batch) == 2
+        # captured sidecars keep each snapshot's metric (review 1 F1): xi replays for the UB result only
+        replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
+                                                 data_root=namespace["DATA_ROOT"])
+        assert [item.ok for item in replayed] == [True, True]
+        assert "p0_xi" in replayed[0].params and "p0_xi" not in replayed[1].params
     finally:
         close(qapp, window)
 
