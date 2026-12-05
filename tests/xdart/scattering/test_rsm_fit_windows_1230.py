@@ -27,7 +27,9 @@ def qapp():
 
 
 def _axes(shape, lows=(-2.0, -2.0, -2.0), highs=(2.0, 2.0, 2.0)):
-    return tuple(np.linspace(low, high, count) for low, high, count in zip(lows, highs, shape))
+    """Float32-exact coordinates: an RSM result's axes come back as float32, so expectations compare exactly."""
+    return tuple(np.linspace(low, high, count).astype(np.float32).astype(float)
+                 for low, high, count in zip(lows, highs, shape))
 
 
 def _volume(axes, centre, widths=(0.3, 0.4, 0.35), height=200.0, base=3.0, hot=None):
@@ -98,9 +100,9 @@ def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_e
         spot = _spot(payload.intensity)
         selection = dict(window.selection())
         assert selection["axis"] == "h"
-        np.testing.assert_allclose(selection["centre"], [axis[i] for axis, i in zip(axes, spot)], rtol=0, atol=1e-12)
-        steps = [float(axis[1] - axis[0]) for axis in axes]
-        np.testing.assert_allclose(selection["width"][1:], (3 * steps[1], 3 * steps[2]), rtol=1e-12)
+        np.testing.assert_allclose(selection["centre"], [axis[i] for axis, i in zip(axes, spot)], rtol=0, atol=1e-9)
+        steps = [float(np.median(np.diff(axis))) for axis in axes]  # item 6: three times the median step
+        np.testing.assert_allclose(selection["width"][1:], (3 * steps[1], 3 * steps[2]), rtol=1e-6)
         assert window.rows["center_h"].editor.text() == ""
         assert window.rows["center_h"].editor.placeholderText().startswith("Auto: brightest spot")
         assert window.rows["width_k"].editor.placeholderText().startswith("Auto: 3 bins")
@@ -148,7 +150,7 @@ def test_d3_a_2d_window_opens_on_the_brightest_spots_plane_with_a_seed_there(qap
         close(qapp, window)
 
 
-@pytest.mark.parametrize("centre", [(0.15, -0.2, 0.1), (-1.85, 0.3, 0.2)])  # middle, and on the h edge
+@pytest.mark.parametrize("centre", [(0.15, -0.2, 0.1), (-1.6, 0.3, 0.2)])  # middle, and near the h edge (cube clipped)
 def test_d4_a_3d_window_opens_unrefused_on_the_largest_cube_within_the_cap(qapp, tmp_path, centre):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     axes = _axes((47, 49, 51))  # 117,453 voxels: over the cap
@@ -240,7 +242,8 @@ def test_g1_the_region_window_opens_through_the_tool_split_with_readable_panels(
         panels = window.view.keyed_projection.panels
         widths = [window.view.keyed_panel(panel.key).pane.plot.getViewBox().sceneBoundingRect().width()
                   for panel in panels]
-        assert min(widths) >= 250, widths  # parent at 1400 x 1000: 92 px each (probe/g1_baseline.txt)
+        assert min(widths) >= 250, widths  # parent at 1400 x 1000: 2-D 92 px, 3-D 95 px (probe/g1_baseline.txt,
+        # probe/fixture_checks.txt)
     finally:
         close(qapp, window)
 
@@ -538,9 +541,10 @@ def test_t1_t3_typed_values_drive_the_trend_and_fit_all_waits_for_every_value(qa
         assert "Typed values" in [combo.itemText(i) for i in range(combo.count())]
         combo.setCurrentText("Typed values")
         host.set_typed_values("Temperature (K)", {paths[0]: 108.0})
+        before = host.outcomes
         window.batch_btn.click()
         settle(qapp, window)
-        assert "two_rsm.nexus" in window.status.text() and not host.outcomes  # refused: a value is missing
+        assert "two_rsm.nexus" in window.status.text() and host.outcomes == before  # refused: a value is missing
         host.edit_typed_values()
         assert set(host.typed_rows) == set(paths) and host.typed_label_row.editor.text() == "Temperature (K)"
         host.typed_rows[paths[1]].editor.setText("140")

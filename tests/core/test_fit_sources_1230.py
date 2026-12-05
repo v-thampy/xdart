@@ -80,6 +80,7 @@ def test_d1_a_neighbourhood_needs_half_its_voxels_finite():
     data = _volume()
     data[1:4, 1:4, 1:4] = np.nan
     data[2, 2, 2] = 10000.0  # one finite voxel in an empty neighbourhood: 1 of 27, not admitted
+    # (its NaN neighbours have 16 of 27 finite, but a candidate must itself be finite: HANDOFF item 5)
     assert brightest_spot(data) == (12, 7, 15)
     edge = _volume()
     edge[0, 0, 0] = edge[0, 0, 1] = edge[0, 1, 0] = edge[1, 0, 0] = 10000.0
@@ -104,6 +105,18 @@ def test_d1_ties_go_to_the_lowest_flat_index_and_the_payload_owner_matches(tmp_p
     axes = (np.linspace(-1, 1, 16), np.linspace(-0.5, 0.7, 18), np.linspace(0.8, 1.2, 20))
     payload = rsm_payload(tmp_path, axes, data)
     assert rsm_brightest_spot(payload) == brightest_spot(payload.intensity) == (12, 7, 15)
+
+
+def test_x4_guard_the_fixture_persists_the_metric_the_fit_sources_read(tmp_path):
+    """The UB fixture's metric is what ``rsm_reciprocal_transform`` reads (guard: true on da0efc715)."""
+    from xrd_tools.analysis.fit_sources import rsm_reciprocal_transform
+    axes = (np.linspace(-1, 1, 16), np.linspace(-1, 1, 18), np.linspace(-1, 1, 20))
+    data = _volume((16, 18, 20))
+    np.testing.assert_allclose(rsm_reciprocal_transform(rsm_payload(tmp_path, axes, data, name="ub.nexus", ub=UB)),
+                               UB, rtol=1e-12)
+    np.testing.assert_array_equal(rsm_reciprocal_transform(rsm_payload(tmp_path, axes, data, name="q.nexus",
+                                                                        frame="q")), np.eye(3))
+    assert rsm_reciprocal_transform(rsm_payload(tmp_path, axes, data, name="bare.nexus")) is None
 
 
 # ---- X4 source side: every RSM fit snapshot carries its axes' metric columns ----------------------------------------
@@ -152,6 +165,6 @@ def test_x4_a_q_frame_carries_identity_columns_and_an_hkl_rsm_without_a_ub_carri
 
 def test_d1_a_plane_uses_its_3x3_neighbourhoods():
     from xrd_tools.analysis.fit_sources import brightest_spot
-    plane = _volume((20, 22, 3))[:, :, 1]
-    plane[17, 2] = 5000.0
+    plane = _volume()[:, :, 15]  # through the peak
+    plane[17, 2] = 1500.0  # brighter than the peak alone, dimmer as a 3x3 mean (about 167 against 255)
     assert brightest_spot(plane) == (12, 7)
