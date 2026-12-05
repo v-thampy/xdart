@@ -35,8 +35,10 @@ def cross_version_project():
     folder = os.environ.get("XDART_RSM_CROSS_VERSION_MAPS")
     if not folder:
         pytest.skip("XDART_RSM_CROSS_VERSION_MAPS is unset (select a persistent cross-version test project)")
+    scratch = os.environ.get("XDART_RSM_CROSS_VERSION_SCRATCH")
+    assert scratch, "set XDART_RSM_CROSS_VERSION_SCRATCH to the scratch root that contains the test project"
     project = Path(folder).expanduser().resolve()
-    assert (Path.home() / "repos" / "tmp").resolve() in project.parents, project
+    assert Path(scratch).expanduser().resolve() in project.parents, project
     if os.environ.get("XDART_RSM_CROSS_VERSION_HOT_PIXELS") == "1":
         slots = tuple((f"{kind}-{masking.lower()}", kind, masking)
                       for masking in ("Off", "On") for kind in _SLOTS)
