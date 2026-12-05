@@ -1,0 +1,355 @@
+"""RSM-FOURC-1230 rows D0-D7 on his own data (Sr2IrO4_S6), frozen before the writer.
+
+His picks (2026-12-04): fourc as RSM's own preset; one calibration per setup typed in Calibrate's 2 · Rough geometry
+and saved there; the ROI is a Mask File written with the mask window's Keep only; parity on scans 67 and 4, exact,
+through a real Run; science by Monitor with i0. His folder is read in place and never written (D7); outputs go under
+pytest's tmp. His notebook's pickles (RSM-3D_FourC_Eiger1M_April.ipynb) are the parity reference, loaded only from
+his folder.
+
+Parity setup (HANDOFF-RSM-FOURC-1230.md, "Frozen acceptance oracle"): Normalize None, Threshold Low 0 / High 1e6,
+every other correction off, bins (200, 200, 200), L typed to the pickle's bin centres z[k0]..z[k0+199] around its
+peak (the voxel cap is 8,000,000), compared on the interior L planes 1-198 (a typed range's end planes are half
+fed). His notebook also blanks every pixel that is constant over the scan (his zero-spread rule; xdart keeps them):
+scan 4 has none, so its Mask File is the rectangle alone and H and K are Auto; on 67 the rule is passed as a Mask
+File (the rectangle plus his constant pixels) with H and K typed to his axes, measured bit for bit on da0efc715
+(probe/area_parity.txt: 0 voxels differ on 67, 0 on 4 at the exact extent).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("pyqtgraph")
+from pyqtgraph.Qt import QtWidgets
+
+from tests.core.test_rsm_fourc_1230 import C3_HOLDS
+from tests.xdart.pages.test_rsm_page import _close, _page, _wait
+from tests.xdart.scattering.test_lt_data_format import _choose
+from xdart.gui.tabs.scattering.controls_inventory import THRESHOLD_MAX, THRESHOLD_MIN
+from xdart.gui.tools import normalization_values as normalization
+from xrd_tools.analysis.module_transaction import ModuleDisposition
+from xrd_tools.analysis.rsm_geometry_asset import (
+    capture_rsm_calibration_geometry, lower_rsm_effective_geometry, rsm_effective_pixel_q_map,
+)
+from xrd_tools.analysis.rsm_operation import RSMNormalizationPolicy, run_rsm_operation_v2
+from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+from xrd_tools.core.geometry.camera import DetectorCamera
+from xrd_tools.io.image import load_mask
+from xrd_tools.io.spec import get_energy_and_UB, read_spec_scan_columns
+
+_DATA = os.environ.get("XDART_TEST_DATA")
+_SPEC_PATTERN = "*/Sr2IrO4_S6/Sr2IrO4_S6"
+_SPEC_FILES = tuple(candidate for candidate in Path(_DATA).glob(_SPEC_PATTERN) if candidate.is_file()) if _DATA else ()
+SPEC = _SPEC_FILES[0] if len(_SPEC_FILES) == 1 else None
+IMAGES = SPEC.parent if SPEC is not None else None
+DATA_ROOT = IMAGES.parent if IMAGES is not None else None
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(SPEC is None, reason=f"XDART_TEST_DATA must contain exactly one SPEC file matching {_SPEC_PATTERN}"),
+]
+SHAPE = (1065, 1030)  # his Eiger 1M, stored
+# per setup: Calibrate's camera, distance (mm) and displayed beam pixel for his raw (row 530, column 515)
+# (probe/beam_pixel_map.txt), Keep only as he types his notebook's roi, and that roi's stored rows and columns
+SETUPS = {
+    67: {"name": "sr2iro4_analyzer", "camera": ("z-", "x+"), "distance": "1000", "beam": "530, 515",
+         "keep": "570, 750, 50, -50", "rect": (570, 750, 50, 980)},
+    4: {"name": "sr2iro4_no_analyzer", "camera": ("z+", "x-"), "distance": "402.9", "beam": "534, 514",
+        "keep": "300, 500, 50, -50", "rect": (300, 500, 50, 980)},
+}
+ENERGY_KEV = "11.21501"  # 12.398419843320026 / #G1's 1.105520564 Å
+FOURC_HOLDS = ['non-psic-custom-two-circle-and-sixc-geometry-assets'
+               if hold == 'non-psic-custom-fourc-two-circle-and-sixc-geometry-assets' else hold for hold in C3_HOLDS]
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+def _snapshot(root: Path):
+    return sorted((str(path.relative_to(root)), path.stat().st_size, path.stat().st_mtime_ns)
+                  for path in root.rglob("*") if path.is_file())
+
+
+def _outside(rect):
+    mask = np.ones(SHAPE, dtype=bool)
+    mask[rect[0]:rect[1], rect[2]:rect[3]] = False
+    return mask
+
+
+def _on_scan(page, qapp, project: Path, scan: int):
+    _choose(qapp, page._rows["data_format"], "spec_container")
+    page.set_field("project_root", str(project))
+    page.set_sources([str(SPEC)])
+    page.set_field("scan", str(scan))
+    page.set_field("image_dir", str(IMAGES))
+    page.set_field("normalization", normalization.NONE)
+    page.set_field("offset", "0")
+    for key, off in (("static_hot", ""), ("hot_pixels", "Off"), ("dead_pixels", "Off")):  # the parent's / 1.2.29's
+        if key in page._rows:
+            page.set_field(key, off)
+    page._threshold_edited(THRESHOLD_MIN, 0.0)
+    page._threshold_edited(THRESHOLD_MAX, 1e6)
+    page.resolve_source()
+    _wait(page, qapp, lambda: not page.active(), seconds=120)
+
+
+def _rough_calibration(page, qapp, project: Path, setup) -> Path:
+    """2 · Rough geometry in the calibration window opened from the page: fourc, his camera, Eiger1M, distance,
+    beam pixel and energy, then Save as calibration… (row C's pattern), adopted on the Calibration row."""
+    page._calibrate()
+    dialog = page._calibration_dialog
+    _wait(page, qapp, lambda: not dialog.active(), seconds=120)
+    editor = dialog.geometry_editor
+    editor.geometry.setCurrentIndex(editor.geometry.findData("fourc"))
+    qapp.processEvents()
+    dialog.camera.set_value(DetectorCamera(*setup["camera"]))
+    dialog.rough_mode.setCurrentIndex(dialog.rough_mode.findData("manual"))
+    for key, value in (("beam_detector", "Eiger1M"), ("rough_distance", setup["distance"]),
+                       ("beam_pixel", setup["beam"]), ("rough_energy", ENERGY_KEV)):
+        dialog._set_field_text(key, value)
+    target = (project / "calibration" / f"{setup['name']}.json").resolve()
+    target.parent.mkdir(exist_ok=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(QtWidgets.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(target), "")))
+        dialog.save_rough_button.click()
+        deadline = time.monotonic() + 120
+        while (dialog.active() or page._value("geometry_path") != str(target)) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+    assert page._value("geometry_path") == str(target), dialog.status.text()
+    dialog.close()
+    return target
+
+
+def _keep_only_mask(page, qapp, project: Path, setup):
+    """The page's Make Mask window: Keep only as he types his roi, then Save mask; it fills Mask File. The parent's
+    window has no Keep only (row D0 fails on that); there the rectangle is written with numpy so that the other rows
+    reach their own checks."""
+    page._make_mask()
+    dialog = page._authoring_dialogs[-1]
+    keep_only = getattr(dialog, "keep_only", None)
+    if keep_only is None:
+        path = project / f"{setup['name']}-rect-mask.npy"
+        np.save(path, _outside(setup["rect"]).astype(np.uint8))
+        page.set_field("mask_path", str(path))
+        dialog.close()
+        return path, False
+    keep_only.setText(setup["keep"])
+    dialog.save_mask.click()
+    deadline = time.monotonic() + 120
+    while not str(page._value("mask_path")).endswith("-mask.edf") and time.monotonic() < deadline:
+        qapp.processEvents()
+        page._poll()
+        time.sleep(0.01)
+    assert str(page._value("mask_path")).endswith("-mask.edf"), dialog.status.text()
+    dialog.close()
+    return Path(page._value("mask_path")), True
+
+
+@pytest.fixture(scope="module")
+def real_data(qapp, tmp_path_factory):
+    before = _snapshot(DATA_ROOT)
+    project = tmp_path_factory.mktemp("real-data-project")
+    page = _page(qapp)
+    built = {"project": project, "before": before, "page": page, "setups": {}}
+    try:
+        for scan, setup in SETUPS.items():
+            _on_scan(page, qapp, project, scan)
+            calibration = _rough_calibration(page, qapp, project, setup)
+            mask, from_window = _keep_only_mask(page, qapp, project, setup)
+            built["setups"][scan] = {"calibration": calibration, "mask": mask, "from_window": from_window,
+                                     "form": page.build_form()}
+        yield built
+    finally:
+        _close(page, qapp)
+
+
+def _pickle(scan: int):
+    import pickle
+    # His own notebook's pickle, the kickoff's named parity reference: loaded only from his folder, read-only.
+    with open(DATA_ROOT / "processed_data" / f"Sr2IrO4_S6_{scan}.pkl", "rb") as handle:
+        x, y, z, ref = pickle.load(handle)
+    k0 = int(np.unravel_index(np.argmax(ref), ref.shape)[2]) - 100
+    assert 0 < k0 and k0 + 200 < ref.shape[2]
+    return np.asarray(x), np.asarray(y), np.asarray(z), np.asarray(ref), k0
+
+
+def _parity_form(form, output: Path, grid_range, mask_path=None):
+    """The page's form with every correction off but the Mask File and Int's Threshold, at 200³."""
+    corrections = replace(form.corrections, solid_angle=False, polarization_factor=None,
+                          **({} if mask_path is None else {"mask_path": str(mask_path)}))
+    changes = {} if mask_path is None else {"expected_mask_sha256": None}
+    return replace(form, output_path=output, output_family=None, corrections=corrections, bins=(200, 200, 200),
+                   grid_range=grid_range, **changes)
+
+
+def _assert_voxel_parity(result, x, y, z, ref, k0):
+    axes = dict(result.payload.axes)
+    np.testing.assert_allclose(axes["H"], x, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(axes["K"], y, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(axes["L"], z[k0:k0 + 200], rtol=0, atol=1e-12)
+    mine = np.asarray(result.payload.intensity)[:, :, 1:199]
+    theirs = ref[:, :, k0 + 1:k0 + 199]
+    empty = np.isnan(mine)
+    assert np.array_equal(theirs[empty], np.zeros(int(empty.sum()))), "an empty voxel must be his 0"
+    np.testing.assert_allclose(mine[~empty], theirs[~empty], rtol=1e-9, atol=0)
+    assert np.unravel_index(np.nanargmax(mine), mine.shape) == np.unravel_index(np.argmax(theirs), theirs.shape)
+
+
+def _constant_pixels(scan: int, rect) -> np.ndarray:
+    """His zero-spread rule's pixels, as his notebook finds them: over the scan's frames, above 1e6 blanked first."""
+    import h5py
+    import hdf5plugin  # noqa: F401 (the Eiger's bitshuffle filter)
+    with h5py.File(IMAGES / f"Sr2IrO4_S6_scan{scan:03d}_master.h5", "r") as handle:
+        frames = handle["entry/data/data_000001"][:, rect[0]:rect[1], rect[2]:rect[3]].astype(float)
+    frames[frames > 1e6] = np.nan
+    constant = np.zeros(SHAPE, dtype=bool)
+    constant[rect[0]:rect[1], rect[2]:rect[3]] = np.std(frames, axis=0) == 0
+    return constant
+
+
+def test_d0_the_masks_come_from_the_mask_windows_keep_only(real_data):
+    for scan, setup in SETUPS.items():
+        assert real_data["setups"][scan]["from_window"], scan  # parent: the window has no Keep only
+        np.testing.assert_array_equal(load_mask(str(real_data["setups"][scan]["mask"])), _outside(setup["rect"]))
+
+
+def test_d1_scan_67_matches_his_pickle_voxel_for_voxel(real_data):
+    scan = 67
+    x, y, z, ref, k0 = _pickle(scan)
+    rule = real_data["project"] / "d1-his-rule-mask.npy"
+    np.save(rule, (_outside(SETUPS[scan]["rect"]) | _constant_pixels(scan, SETUPS[scan]["rect"])).astype(np.uint8))
+    form = _parity_form(real_data["setups"][scan]["form"], real_data["project"] / "d1.nexus",
+                        ((float(x[0]), float(x[-1])), (float(y[0]), float(y[-1])), (float(z[k0]), float(z[k0 + 199]))),
+                        mask_path=rule)
+    request = prepare_rsm_tool_v2(form).request  # parent: refuses fourc
+    assert request.plan.effective_geometry.roi == SETUPS[scan]["rect"]
+    assert request.provenance["holds"] == FOURC_HOLDS
+    result = run_rsm_operation_v2(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    _assert_voxel_parity(result, x, y, z, ref, k0)
+
+
+def test_d1_scan_67_as_he_runs_it_keeps_his_peak_and_lineout(real_data):
+    """His science setup (the Keep only rectangle alone, H and K Auto): xdart keeps the constant pixels his rule
+    blanks, so the peak voxel is his and the 7 × 7 L lineout through it is within 1e-4 (3.5e-5 measured)."""
+    scan = 67
+    x, y, z, ref, k0 = _pickle(scan)
+    form = _parity_form(real_data["setups"][scan]["form"], real_data["project"] / "d1-science.nexus",
+                        (None, None, (float(z[k0]), float(z[k0 + 199]))))
+    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)  # parent: refuses fourc
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    mine = np.asarray(result.payload.intensity)
+    i, j, k = np.unravel_index(np.argmax(ref[:, :, k0:k0 + 200]), (200, 200, 200))
+    assert np.unravel_index(np.nanargmax(mine[:, :, 1:199]), (200, 200, 198)) == (i, j, k - 1)
+    line = np.nansum(mine[i - 3:i + 4, j - 3:j + 4, 1:199], axis=(0, 1))
+    theirs = ref[i - 3:i + 4, j - 3:j + 4, k0 + 1:k0 + 199].sum(axis=(0, 1))
+    assert float(np.max(np.abs(line - theirs)) / np.max(np.abs(theirs))) <= 1e-4
+
+
+def test_d2_scan_4_matches_his_pickle_voxel_for_voxel(real_data):
+    scan = 4
+    x, y, z, ref, k0 = _pickle(scan)
+    form = _parity_form(real_data["setups"][scan]["form"], real_data["project"] / "d2.nexus", (None, None, (float(z[k0]), float(z[k0 + 199]))))
+    request = prepare_rsm_tool_v2(form).request  # parent: refuses fourc
+    assert request.plan.effective_geometry.roi == SETUPS[scan]["rect"]
+    result = run_rsm_operation_v2(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    _assert_voxel_parity(result, x, y, z, ref, k0)
+
+
+@pytest.mark.parametrize("scan", [67, 4])
+def test_d3_each_calibration_maps_the_beam_pixel_to_specs_own_hkl(real_data, scan):
+    receipt = capture_rsm_calibration_geometry(str(real_data["setups"][scan]["calibration"]), project_root=real_data["project"])
+    effective = lower_rsm_effective_geometry(receipt)  # parent: the capture refuses fourc
+    projection = effective.diffractometer_projection
+    assert projection.sample_circles == ("z-", "y+", "z-") and projection.detector_circles == ("z-",)
+    assert tuple(projection.camera) == SETUPS[scan]["camera"]
+    mapper = rsm_effective_pixel_q_map(effective)
+    energy, ub = get_energy_and_UB(str(SPEC), f"{scan}.1")
+    columns, motors, _ = read_spec_scan_columns(str(SPEC), f"{scan}.1")
+    columns, motors = dict(columns), dict(motors)
+    points = len(columns["phi"])
+    angles = [np.asarray(columns[name], dtype=float) if name in columns else np.full(points, float(motors[name]))
+              for name in ("th", "chi", "phi", "tth")]
+    q = mapper.pixel_q(angles, float(mapper.mapped_energy(energy)), UB=np.asarray(ub, dtype=float),
+                       roi=(530, 532, 515, 517), image_shape=(points, 2, 2))
+    for axis, name in enumerate(("H", "K", "L")):
+        np.testing.assert_allclose(np.asarray(q[axis])[:, 0, 0], np.asarray(columns[name], dtype=float),
+                                   rtol=0, atol=1e-5)
+
+
+def test_d4_preview_names_fourc_its_ub_check_and_the_crop(real_data, qapp):
+    page = real_data["page"]
+    scan = 67
+    page.set_field("scan", str(scan))
+    page.set_field("geometry_path", str(real_data["setups"][scan]["calibration"]))
+    page.set_field("mask_path", str(real_data["setups"][scan]["mask"]))
+    page.resolve_source()
+    _wait(page, qapp, lambda: not page.active(), seconds=120)
+    page.begin_preview()
+    _wait(page, qapp, lambda: not page.active(), seconds=300)
+    text = page.preview_text.toPlainText()
+    assert ("Diffractometer: fourc (th, chi, phi, tth) from the calibration's instrument record; mu and gam are not "
+            "read") in text, (text, page.run_bar.readinessLabel.full_text())  # parent: Preview refuses fourc
+    ub = re.search(r"#G3; recomputed from \(0 0 1\) and \(-1 -1 22\) in fourc's directions it agrees to "
+                   r"([0-9.eE+-]+)", text)
+    assert ub is not None and float(ub.group(1)) <= 1e-6, text
+    assert ("Detector crop: rows 570–750, columns 50–980 of the stored image (167,400 of 1,094,856 pixels), from "
+            "the Mask File") in text, text
+    assert page._value("adv_angle_mapping") == "th=th, chi=chi, phi=phi, tth=tth"
+    tips = [widget.toolTip() for widget in (page._rows["adv_angle_mapping"],
+                                            *page._rows["adv_angle_mapping"].findChildren(QtWidgets.QWidget))]
+    assert any("From calibration: th, chi, phi, tth" in tip for tip in tips), tips
+
+
+def test_d5_the_notebook_export_replays_the_same_map(real_data):
+    from xrd_tools.notebooks.operation_replay import _restore_forms, capture_rsm_forms, run_operation_replay
+    scan = 4
+    x, y, z, ref, k0 = _pickle(scan)
+    project = real_data["project"]
+    form = _parity_form(real_data["setups"][scan]["form"], project / "d5.nexus", (None, None, (float(z[k0]), float(z[k0 + 199]))))
+    configuration = json.loads(json.dumps(capture_rsm_forms((form,))))
+    restored, = _restore_forms("rsm", configuration, data_root=project, output_root=project)
+    assert restored.fingerprint == form.fingerprint
+    original = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)  # parent: refuses fourc
+    assert original.terminal.disposition is ModuleDisposition.COMMITTED, original.terminal
+    replayed, = run_operation_replay("rsm", configuration, data_root=project, output_root=project / "replayed")
+    assert replayed.terminal.disposition is ModuleDisposition.COMMITTED, replayed.terminal
+    assert replayed.payload.result_fingerprint == original.payload.result_fingerprint
+
+
+def test_d6_scan_29_normalized_by_i0_is_admitted(real_data, qapp):
+    """Science by Monitor with i0 (4 s counts), on the analyzer calibration and mask: admitted, named in the plan,
+    and finite exactly where the same map without normalization is."""
+    page = real_data["page"]
+    page.set_field("scan", "29")
+    page.set_field("geometry_path", str(real_data["setups"][67]["calibration"]))
+    page.set_field("mask_path", str(real_data["setups"][67]["mask"]))
+    page.set_field("normalization", normalization.MONITOR)
+    page.set_field("monitor", "i0")
+    page.resolve_source()
+    _wait(page, qapp, lambda: not page.active(), seconds=120)
+    scaled_form = replace(page.build_form(), output_path=real_data["project"] / "d6-i0.nexus", output_family=None,
+                          bins=(40, 40, 40))
+    page.set_field("normalization", normalization.NONE)
+    raw_form = replace(scaled_form, output_path=real_data["project"] / "d6-raw.nexus",
+                       normalization=RSMNormalizationPolicy.identity())
+    scaled_request = prepare_rsm_tool_v2(scaled_form).request  # parent: refuses fourc
+    assert scaled_request.plan.normalization.monitor_selector.name == "i0"
+    scaled = run_rsm_operation_v2(scaled_request)
+    raw = run_rsm_operation_v2(prepare_rsm_tool_v2(raw_form).request)
+    assert scaled.terminal.disposition is raw.terminal.disposition is ModuleDisposition.COMMITTED
+    assert np.array_equal(np.isfinite(scaled.payload.intensity), np.isfinite(raw.payload.intensity))
+
+
+def test_d7_his_folder_is_untouched(real_data):
+    assert _snapshot(DATA_ROOT) == real_data["before"]
