@@ -281,6 +281,7 @@ def test_x2_2d_xi_uses_the_planes_two_transform_columns(kind, frame):
     hwhm, xi = _expected(kind, columns @ sigma @ columns.T, 2)
     flat = outcome.flat_params()
     np.testing.assert_allclose([flat["p1.q_hwhm_1"], flat["p1.q_hwhm_2"]], hwhm, rtol=1e-5)
+    np.testing.assert_allclose([flat["p1.q_fwhm_1"], flat["p1.q_fwhm_2"]], 2 * hwhm, rtol=1e-5)
     np.testing.assert_allclose([flat["p1.xi_1"], flat["p1.xi_2"]], xi, rtol=1e-5)
     assert "p1.xi_3" not in flat and "p1.q_hwhm_3" not in flat
 

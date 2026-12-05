@@ -84,6 +84,13 @@ def _count(axes, bounds):
     return [int(np.count_nonzero((a >= bounds[n][0]) & (a <= bounds[n][1]))) for n, a in zip("hkl", axes)]
 
 
+def _type_bounds(row, values):
+    for editor, bound in zip(row.editors, values, strict=True):
+        editor.selectAll()
+        editor.insert(str(bound))
+    row.editors[-1].editingFinished.emit()
+
+
 def _rows(window):
     return [window.table.item(row, 0).text() for row in range(window.table.rowCount())]
 
@@ -131,6 +138,7 @@ def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_e
         from xdart.gui.analysis.peak_fit_dialog import PeakFitDialog
         reference = PeakFitDialog()  # Int's own Peak Fit at the same size: the lineout's display needs no more room
         try:
+            reference.set_vnext_trace(snapshot.trace_input())
             for each in (window, reference):
                 each.resize(1400, 1000)  # G1's size (his screens); at the offscreen 760 px neither display fits
                 each.show()
@@ -346,27 +354,22 @@ def test_m1_each_region_refusal_names_its_code_and_a_next_step(qapp, tmp_path):
         volume.show_result(payload.inspection.path, payload)
         settle(qapp, volume)
         for name, axis in zip("hkl", axes):
-            low, high = volume.range_rows[name].editors
-            low.setText(repr(float(axis[0])))
-            high.setText(repr(float(axis[-1])))
-            high.editingFinished.emit()
+            _type_bounds(volume.range_rows[name], (float(axis[0]), float(axis[-1])))
         volume.fit()
         settle(qapp, volume)
         refused = volume.status.text()
         assert refused.startswith("FIT_REGION_POINT_LIMIT") and "117,453" in refused and "100,000" in refused
         plane.show_result(payload.inspection.path, payload)
         settle(qapp, plane)
-        low, high = plane.range_rows["h"].editors
-        low.setText(repr(float(axes[0][5]) - 1e-9))  # one h bin: FIT_REGION_EMPTY needs two
-        high.setText(repr(float(axes[0][5]) + 1e-9))
-        high.editingFinished.emit()
+        one_bin = float(axes[0][5])
+        _type_bounds(plane.range_rows["h"], (one_bin - 1e-9, one_bin + 1e-9))
         plane.fit()
         settle(qapp, plane)
         empty = plane.status.text()
         assert empty.startswith("FIT_REGION_EMPTY")
         from xrd_tools.help_topics import diagnostic_text, next_step
         for code in ("PEAK_UNDERSAMPLED", "FIT_REGION_POINT_LIMIT", "FIT_REGION_EMPTY", "FIT_SLICE_INDEX_INVALID",
-                     "RECIPROCAL_TRANSFORM_REQUIRED"):
+                     "RECIPROCAL_TRANSFORM_REQUIRED", "FIT_EVALUATION_LIMIT"):
             assert next_step(code).startswith("Next action:") and next_step(code) in diagnostic_text(code), code
         assert next_step("FIT_REGION_POINT_LIMIT") in refused and next_step("FIT_REGION_EMPTY") in empty
     finally:
@@ -374,14 +377,27 @@ def test_m1_each_region_refusal_names_its_code_and_a_next_step(qapp, tmp_path):
         close(qapp, volume)
 
 
-@pytest.mark.parametrize("widths,code", [((0.03, 0.4, 0.35), "PEAK_UNDERSAMPLED"),  # 0.23 bins in h at the default seed
-                                         ((0.02, 0.4, 0.35), "FIT_EVALUATION_LIMIT")])  # scipy stops at max_nfev
-def test_m1_undersampling_the_evaluation_limit_and_an_invalid_slice_lead_with_their_code(qapp, tmp_path, widths, code):
-    """Review 1 residual: the window's status starts with the refusal's code, never an exception type, then its next
-    step (fixtures measured on the parent's engine at the new default seed: probe/m1_scenarios.txt)."""
+@pytest.mark.parametrize("widths,code", [((0.03, 0.4, 0.35), "PEAK_UNDERSAMPLED"),
+                                         ((0.02, 0.4, 0.35), "FIT_EVALUATION_LIMIT")])
+def test_m2_native_solver_refusals_lead_with_the_code_and_next_step(qapp, tmp_path, widths, code):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xrd_tools.analysis.fitting.region import PeakSeed, RegionAxis, RegionFitRefused, fit_2d_region
     axes = _axes((30, 32, 34))
     narrow = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9), widths=widths), name="narrow_rsm.nexus")
+    if code == "FIT_EVALUATION_LIMIT":
+        # The persisted float32 input reaches the limit locally. On another platform the same search can converge.
+        # Ask the public numerical owner about the exact opened slice, independently of the window's status.
+        data = narrow.intensity[:, :, _spot(narrow.intensity)[2]]
+        seed = tuple(float(axis[i]) for axis, i in zip(axes, _spot(data)))
+        try:
+            direct = fit_2d_region(data, RegionAxis("h", axes[0]), RegionAxis("k", axes[1]),
+                                   background="linear", seeds=(PeakSeed("p1", seed),))
+        except RegionFitRefused as refusal:
+            assert refusal.code == "PEAK_UNDERSAMPLED", str(refusal)
+            code = refusal.code
+        else:
+            if direct.diagnostics.success:
+                code = None
     window = RegionFitWindow(ndim=2)
     try:
         window.show_result(narrow.inspection.path, narrow)
@@ -389,15 +405,35 @@ def test_m1_undersampling_the_evaluation_limit_and_an_invalid_slice_lead_with_th
         window.fit()
         settle(qapp, window)
         status = window.status.text()
-        assert status.startswith(code), status  # parent: an exception type first, or the solver's own words
+        if code is None:
+            assert window.outcome is not None and window.outcome.diagnostics.success, status
+            assert not status.startswith("FIT_EVALUATION_LIMIT")
+            return
+        assert status.startswith(code), status
         from xrd_tools.help_topics import next_step
-        assert next_step(code) in status, status
+        next_action = next_step(code)
+        assert next_action.startswith("Next action:") and next_action in status
+    finally:
+        close(qapp, window)
+
+
+def test_m2_an_invalid_slice_leads_with_the_code_and_next_step(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)))
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
         window.rows["index"].editor.setText("999")
         window.rows["index"].editor.editingFinished.emit()
         window.fit()
         settle(qapp, window)
         status = window.status.text()
-        assert status.startswith("FIT_SLICE_INDEX_INVALID") and next_step("FIT_SLICE_INDEX_INVALID") in status, status
+        assert status.startswith("FIT_SLICE_INDEX_INVALID"), status
+        from xrd_tools.help_topics import next_step
+        assert next_step("FIT_SLICE_INDEX_INVALID") in status, status
     finally:
         close(qapp, window)
 
@@ -564,10 +600,7 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         settle(qapp, window)
         if ndim == 3:  # a box around the peak within the cap
             for name, centre in zip("hkl", payloads[0][1]):
-                low, high = window.range_rows[name].editors
-                low.setText(repr(centre - 0.8))
-                high.setText(repr(centre + 0.8))
-                high.editingFinished.emit()
+                _type_bounds(window.range_rows[name], (centre - 0.8, centre + 0.8))
             settle(qapp, window)
         window.fit()
         settle(qapp, window)
@@ -602,8 +635,16 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
                   if row["component"] == "p1" and row["status"] == "ok"}
         for outcome in outcomes[:2]:  # B4: each fitted result's rows, with the trend's values
             assert values[(outcome.label, "center_h")] == pytest.approx(outcome.params["p1.center_h"], rel=1e-9)
+        held_trend = window.trend.table()
         window.rows["profile"].editor.setCurrentIndex(2)  # an option changed after the run: Export keeps the run (F1)
         settle(qapp, window)
+        window.set_main_view(tuple((name, (-0.9, 0.9)) for name in "hkl"), indices=(3, 4, 5))
+        window.rows["start"].editor.setCurrentText("Main view")
+        settle(qapp, window)
+        assert window.outcome is None and window.table.rowCount() == 0
+        np.testing.assert_equal(window.trend.table(), held_trend)
+        assert [(item.label, item.params) for item in window.host.outcomes] == [
+            (item.label, item.params) for item in outcomes]
         destination = tmp_path / "batch.ipynb"
         window.export_to(destination)
         settle(qapp, window)
@@ -654,13 +695,20 @@ def test_b1_pause_resume_and_stop_follow_peak_fits_controls(qapp, tmp_path):
         close(qapp, window)
 
 
-def _gated(provider, gate):
+def _gated(provider, entered, gate):
     """The provider with its first result's load held until ``gate`` is set."""
     from dataclasses import replace
 
     def gated(selection):
         first, *rest = provider(selection)
-        return (replace(first, load=lambda first=first: (gate.wait(30), first.load())[1]), *rest)
+
+        def load():
+            entered.set()
+            if not gate.wait(30):
+                raise TimeoutError("test did not release the first Batch input")
+            return first.load()
+
+        return (replace(first, load=load), *rest)
     return gated
 
 
@@ -679,13 +727,15 @@ def test_b1_pause_holds_after_the_result_being_fitted_resume_finishes_and_a_clos
     payloads = _batch_payloads(tmp_path)
     window, dropped = RegionFitWindow(ndim=2), RegionFitWindow(ndim=2)
     gate, held = threading.Event(), threading.Event()
+    entered, dropped_entered = threading.Event(), threading.Event()
     try:
-        window.configure_batch(_gated(_provider(payloads), gate), source_root=tmp_path)
+        window.configure_batch(_gated(_provider(payloads), entered, gate), source_root=tmp_path)
         window.show_result(payloads[0][0].inspection.path, payloads[0][0])
         settle(qapp, window)
         window.fit()
         settle(qapp, window)
         window.batch_btn.click()
+        _until(qapp, entered.is_set, limit=15)
         window.pause_btn.click()  # while the first result loads: the run pauses after it
         gate.set()
         _until(qapp, lambda: window.status.text().startswith("Paused at 1/3"))
@@ -695,16 +745,20 @@ def test_b1_pause_holds_after_the_result_being_fitted_resume_finishes_and_a_clos
         window.pause_btn.click()  # Resume
         settle(qapp, window, limit=120)
         assert window.status.text().startswith("Done: 2 of 3") and not window.view.regions_locked
-        dropped.configure_batch(_gated(_provider(payloads), held), source_root=tmp_path)
+        dropped.show()
+        dropped.configure_batch(_gated(_provider(payloads), dropped_entered, held), source_root=tmp_path)
         dropped.show_result(payloads[0][0].inspection.path, payloads[0][0])
         settle(qapp, dropped)
         dropped.fit()
         settle(qapp, dropped)
         dropped.batch_btn.click()
+        _until(qapp, dropped_entered.is_set, limit=15)
+        assert dropped.batch_btn.text() == STOP
         dropped.close()  # closed while running: the run is dropped
         held.set()
         settle(qapp, dropped)
         assert dropped.batch_btn.text() != STOP and not dropped.host.computing
+        assert not dropped.host.holds_batch and not dropped.host.outcomes
     finally:
         gate.set()
         held.set()

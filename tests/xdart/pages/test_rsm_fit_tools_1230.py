@@ -146,6 +146,7 @@ def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolu
     page, axes, results = _page(project)
     outside = rsm_payload(other, axes, _volume(axes, (0.6, -0.7, 0.9)), name="one_rsm.nexus")  # same name, other folder
     inside, elsewhere = results[0].inspection.path, outside.inspection.path
+    restored = None
     try:
         page._add_result(elsewhere, outside, show=False)
         page.tools.page_tool('fit2d').click()
@@ -157,6 +158,7 @@ def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolu
         settle(page, qapp)
         assert host.typed_values() == ('Temperature (K)', {inside: 108.0, elsewhere: 300.0})
         before = page.settings()
+        assert before['fit_typed_values']['values'] == {inside: 108.0, "one_rsm.nexus": 300.0}
         fields = {**before['fields'], 'project_root': str(project)}
         for bad in ({"label": "T", "values": {"one_rsm.nexus": float("nan")}},
                     {"label": "T", "values": {"../one_rsm.nexus": 1.0}},
@@ -170,5 +172,14 @@ def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolu
         with pytest.raises(ValueError, match="Project"):  # a relative key needs the document's Project
             page.apply_settings(blank)
         assert page.settings() == before
+        page._rows['project_root'].editor.setText("")
+        settle(page, qapp)
+        saved = page.settings()
+        assert saved['fit_typed_values']['values'] == {inside: 108.0, elsewhere: 300.0}
+        restored = RSMPage(empty_host_services(_Status()))
+        restored.apply_settings(saved)
+        assert restored.settings()['fit_typed_values'] == saved['fit_typed_values']
     finally:
         dispose(page, qapp)
+        if restored is not None:
+            dispose(restored, qapp)

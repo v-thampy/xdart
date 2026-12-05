@@ -1,4 +1,5 @@
-"""R8 contract boundaries on the real Browse, fit-worker and Int analysis routes."""
+"""R8 and RSM fitting contract boundaries on the real Browse, fit-worker and Int analysis routes."""
+import json
 from pathlib import Path
 
 import pytest
@@ -137,5 +138,45 @@ def test_file_single_fit_with_changed_settings_keeps_the_whole_batch_and_csv(qap
         dialog.fit_btn.click()
         _drain(qapp, host)
         assert not host.holds_batch and len(host.outcomes) == 1
+    finally:
+        _close_page(page, qapp)
+
+
+def test_displayed_int_exports_the_held_batch_after_browsing_to_another_result(qapp, tmp_path, monkeypatch):
+    from xdart.gui.widgets import file_dialogs
+    from xrd_tools.notebooks import load_snapshot
+
+    first = _result(tmp_path / "first_int1d.nexus")
+    second = _result(tmp_path / "second_int1d.nexus", labels=(0, 1))
+    page, _store = _real_page(tmp_path, monkeypatch)
+    try:
+        page.show()
+        _browse(page, first)
+        dialog, host = _window(page, "peak")
+        run_model = dialog.vnext_fit_values()["model"]
+        dialog.batch_btn.click()
+        _drain(qapp, host)
+        assert host.holds_batch and len(host.outcomes) == 5
+        run_labels = [outcome.label for outcome in host.outcomes]
+        _browse(page, second)
+        replacement = "gaussian" if run_model != "gaussian" else "lorentzian"
+        dialog.model_combo.setCurrentIndex(dialog.model_combo.findData(replacement))
+        assert dialog.vnext_fit_values()["model"] == replacement
+
+        destination = tmp_path / "held.ipynb"
+        monkeypatch.setattr(file_dialogs, "browse", lambda *args, **kwargs: (str(destination),))
+        dialog.export_actions.buttons["jupyter"].click()
+        _drain(qapp, host)
+        assert destination.is_file(), dialog.status.text()
+        config = next(cell["source"] for cell in json.loads(destination.read_text("utf-8"))["cells"]
+                      if cell["cell_type"] == "code" and "recipe = recipe_from_json" in cell["source"])
+        namespace = {}
+        exec(config, namespace)
+        recipe = namespace["recipe"]
+        assert dict(recipe.settings)["model"] == run_model
+        assert [reference.label for reference in recipe.batch] == run_labels
+        for reference in (recipe.input, *recipe.batch):
+            snapshot = load_snapshot(reference, bundle_root=namespace["BUNDLE_ROOT"], data_root=namespace["DATA_ROOT"])
+            assert Path(snapshot.key.path).resolve() == first.resolve()
     finally:
         _close_page(page, qapp)
