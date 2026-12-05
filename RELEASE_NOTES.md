@@ -24,7 +24,7 @@
   frames. Stitch's Complete line names the pixels it masked, and its saved
   result records them on each frame. Stitch refuses a Run before integrating
   when its saved result could not hold them: more than 65,536 in one scan,
-  or more than 1,000,000 listed across the frames (each scan's on each of
+  or more than 4,000,000 listed across the frames (each scan's on each of
   its frames).
 - **Direct-beam fit ignores a stuck pixel:** the Direct-beam fit finds the
   scan's hot pixels the same way (above 100 counts and more than ten times

@@ -21,11 +21,12 @@ _SCREEN_KEYS = _SCREEN_VERDICT_KEYS | {"positive_total_screening"}
 _SCREEN_STATUSES = frozenset({"ok", "empty", "partial", "unscreened"})
 #: HOT-PIXEL-MASK-1229: a frame record's scan hot and dead pixels, [row, column] pairs; at most this many
 _MAX_HOT_PIXELS = 1 << 16
-#: and at most this many on all of a manifest's records together (a scan's, on each of its frames): reading them back
-#: makes each record's list again, about 160 bytes an entry, so a million peak near 153 MiB where 64 MiB of them would
-#: peak near 842 MiB (probe/manifest_cost.py). A native Stitch refuses past it before its science read
-#: (frame_records_bound)
-_MAX_BAD_PIXEL_ENTRIES = 1_000_000
+#: and at most this many on all of a manifest's records together (a scan's, on each of its frames; four million, the
+#: maintainer's pick of 2026-12-04): reading them back makes each record's list again, about 160 bytes an entry, so four
+#: million peak near 602 MiB where 64 MiB of them would peak near 842 MiB, and checking every record's pairs takes about
+#: a second at save and again on reading (probe/manifest_cost.py, probe/bound_cost.py). A native Stitch refuses past it
+#: before its science read (frame_records_bound)
+_MAX_BAD_PIXEL_ENTRIES = 4_000_000
 _SNAPSHOT_ATTRS = {
     "adapter_id": "adapter_id", "size": "file_size", "mtime_ns": "file_mtime_ns",
     "frame_count": "frame_count", "dataset_path": "dataset_path",
