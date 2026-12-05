@@ -183,8 +183,7 @@ class CalibrationFitWindow(FitWindow):
     _TRACE = PanelKey(PanelRole.PROJ_1D, 'calibrant')
     _LAYOUT = ((_IMAGE,), (_TRACE,))
     _PREVIEW_TIP = ('Stitch the complete calibrant scan with the fitted geometry (no files are written). Its hot and '
-                    'dead pixels, found in its first 10 frames as Stitch finds them, are left out and named in the '
-                    'status line.')
+                    'dead pixels, found in its first 10 frames, are left out and named in the status line.')
     _UPPER = FitPanel(title='Ring residuals versus motor angle',
                       y_label='Δ|q| (10⁻³ Å⁻¹)', zero_line=True)
     _LOWER = FitPanel(title='Ring residuals versus expected ring Q',

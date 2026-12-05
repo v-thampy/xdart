@@ -1758,8 +1758,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.refine_button = QtWidgets.QPushButton('Refine automatically')
         self.refine_button.setToolTip('Finds ring points on frames across the whole calibrant scan, starting '
                                       'from the geometry above, and keeps the detector mount and sample offset '
-                                      'only when they predict held-out nu rows better. The scan\'s hot and dead '
-                                      'pixels, found in its first 10 frames as Stitch finds them, are left out.')
+                                      'only when they predict held-out nu rows better. The scan\'s hot and dead pixels, '
+                                      'found in its first 10 frames, are left out of the ring search.')
         self.refine_button.clicked.connect(self._refine)
         auto.addRow(self.refine_button)
         self.fit_summary = ReadOnlyTextPane()  # the shared read-only text (Codex's stage-2b review F2)
