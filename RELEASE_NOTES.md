@@ -22,7 +22,10 @@
   frames for the first kind of hot pixel only (no unchanged or dead pixels);
   one frame masks nothing. Live masks a scan once it has the Unchanged
   frames. Stitch's Complete line names the pixels it masked, and its saved
-  result records them on each frame.
+  result records them on each frame. Stitch refuses a Run before integrating
+  when its saved result could not hold them: more than 65,536 in one scan,
+  or more than 1,000,000 listed across the frames (each scan's on each of
+  its frames).
 - **Direct-beam fit ignores a stuck pixel:** the Direct-beam fit finds the
   scan's hot pixels the same way (above 100 counts and more than ten times
   every neighbour in at least 90 % of the frames) and masks them in every

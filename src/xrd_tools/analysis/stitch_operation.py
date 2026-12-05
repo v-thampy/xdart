@@ -96,6 +96,7 @@ from xrd_tools.analysis.stitch_native import (
     capture_mask, revalidate_mask, native_mask, native_plan_identity,
     native_provenance, capture_callback, geometry_facts, label_saturation,
     capture_detector_image, native_detector_image, native_detector_mask, native_gap_mask, label_scans,
+    native_frame_members,
 )
 from xrd_tools.corrections.hot_pixels import DEFAULT_UNCHANGED_FRAMES, BadPixelPolicy
 from xrd_tools.corrections.detector import DEFAULT_MIN_FLAT_FRACTION
@@ -3336,12 +3337,13 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
     """HOT-PIXEL-MASK-1229: each scan's hot and dead pixels (``xrd_tools.corrections.hot_pixels``), found once from
     its first Unchanged frames as the kernel reads them (``signal``), before any is integrated, and masked in all of
     its frames (the maintainer, 2026-12-04: "Compute once from the first N frames"). Returns (flat indices by frame
-    label, the frame shape), or (None, None) when the plan masks none or no scan has any."""
+    label, one array a scan, the frame shape), or (None, None) when the plan masks none or no scan has any; refuses
+    when the saved frame records could not hold them (``_refuse_unsaveable_bad_pixels``)."""
     policy = request.plan.bad_pixels
     if not policy.active:
         return None, None
     gaps = native_gap_mask(request.plan)  # the calibrated detector's, which the Run leaves out: no one's neighbour
-    found, shape, done = {}, None, 0
+    found, scans, shape, done = {}, [], None, 0
     for labels, points in label_scans(request):
         scan_policy = policy.for_points(points)  # a scan of Difference points: its hot pixels only
         if not scan_policy.active:
@@ -3358,21 +3360,45 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
         mask = evidence.mask()
         evidence = None
         if mask is not None and mask.any():
-            found.update(dict.fromkeys(labels, np.flatnonzero(mask)))
-    return (found, shape) if found else (None, None)
+            pixels = np.flatnonzero(mask)
+            scans.append((pixels, len(labels)))
+            found.update(dict.fromkeys(labels, pixels))
+    if not found:
+        return None, None
+    _refuse_unsaveable_bad_pixels(request, scans, shape)
+    return found, shape
+
+
+def _refuse_unsaveable_bad_pixels(request, scans, shape):
+    """Codex review 1, finding 3: refuse, before any frame is integrated, scans' hot and dead pixels that the result's
+    saved frame records could not hold (``analysis_stitch_auxiliary.frame_records_bound``), rather than integrate every
+    frame and then fail to save. ``scans``: each scan's flat indices and its number of frames."""
+    from xrd_tools.io.analysis_stitch_auxiliary import frame_records_bound
+
+    def pairs():  # one scan's list at a time
+        for pixels, count in scans:
+            yield np.column_stack(np.unravel_index(pixels, shape)).tolist(), count
+    try:
+        frame_records_bound(native_frame_members(request), pairs(), source_base=request.manifest.project_root)
+    except ValueError as error:
+        raise StitchOperationRefused("BAD_PIXELS_TOO_MANY", f"{error}; raise the Hot-pixel cutoff or Unchanged "
+                                     "frames, or turn off Mask hot pixels and Mask dead pixels") from None
 
 
 def _record_bad_pixels(records, labels, hot, shape):
     """Stamp each captured frame record with its scan's hot and dead pixels as [row, column] pairs (the frames' as
-    the kernel read them), so its saved contributor view leaves them out too; return every masked (x, y)."""
+    the kernel read them), so its saved contributor view leaves them out too; return every masked (x, y). A scan's
+    records share one list and the summary unites each scan's pixels once (``_scan_bad_pixels`` finds one array a
+    scan), so neither grows with its frames (Codex review 1, finding 3)."""
     if hot is None:
         return ()
+    scans = {id(pixels): pixels for pixels in hot.values()}
+    pairs = {key: np.column_stack(np.unravel_index(pixels, shape)).tolist() for key, pixels in scans.items()}
     for record in records:
         pixels = hot.get(labels[record["identity"]["contribution_index"]])
         if pixels is not None:
-            rows, columns = np.unravel_index(pixels, shape)
-            record["bad_pixels"] = [[int(row), int(column)] for row, column in zip(rows, columns)]
-    union = np.unique(np.concatenate(tuple(hot.values())))
+            record["bad_pixels"] = pairs[id(pixels)]
+    union = np.unique(np.concatenate(tuple(scans.values())))
     rows, columns = np.unravel_index(union, shape)
     return tuple(sorted((int(column), int(row)) for row, column in zip(rows, columns)))
 

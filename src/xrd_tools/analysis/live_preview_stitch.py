@@ -457,8 +457,10 @@ class StitchPreviewWork:
         mask = self.kernel.base._mask_receipt
         self.snapshot = PreviewSnapshot(group.identity, rank, keys, bounds, axes, intensity,
                                         group.covered(len(self.points)), normalization, coverage, sigma, product=product,
+                                        # the view keeps its scans' masks past staging: charge them, as RSM's
                                         display_bytes=3 * self.kernel.grid_bytes
-                                        + (0 if mask is None else len(mask.pixels)), metadata_prefix=group,
+                                        + (0 if mask is None else len(mask.pixels))
+                                        + sum(applied.nbytes for applied in hot.values()), metadata_prefix=group,
                                         member_masks=hot, mask_pending=pending)
 
     def _memory(self):

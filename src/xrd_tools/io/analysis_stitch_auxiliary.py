@@ -21,6 +21,11 @@ _SCREEN_KEYS = _SCREEN_VERDICT_KEYS | {"positive_total_screening"}
 _SCREEN_STATUSES = frozenset({"ok", "empty", "partial", "unscreened"})
 #: HOT-PIXEL-MASK-1229: a frame record's scan hot and dead pixels, [row, column] pairs; at most this many
 _MAX_HOT_PIXELS = 1 << 16
+#: and at most this many on all of a manifest's records together (a scan's, on each of its frames): reading them back
+#: makes each record's list again, about 160 bytes an entry, so a million peak near 153 MiB where 64 MiB of them would
+#: peak near 842 MiB (probe/manifest_cost.py). A native Stitch refuses past it before its science read
+#: (frame_records_bound)
+_MAX_BAD_PIXEL_ENTRIES = 1_000_000
 _SNAPSHOT_ATTRS = {
     "adapter_id": "adapter_id", "size": "file_size", "mtime_ns": "file_mtime_ns",
     "frame_count": "frame_count", "dataset_path": "dataset_path",
@@ -168,20 +173,64 @@ def analysis_contributing_frames_manifest(records, *, source_base):
     from xrd_tools.io.nexus_record import _prepare_thumbnail
     records = tuple(records)
     members = analysis_contributing_frame_members(records, source_base=source_base)
-    result = []
+    result, entries = [], 0
     for record, member in zip(records, members, strict=True):
         prepared = _prepare_thumbnail(record["thumbnail"], dtype=record.get("thumbnail_dtype", "uint8"), thumbnail_mask=record.get("thumbnail_mask"))
+        hot = _bad_pixel_fields(record)
+        entries += len(hot.get("bad_pixels", ()))
         result.append({**member, "mask_baked": bool(record.get("mask_baked", True)),
                        "thumbnail": _thumbnail_manifest(prepared.array, prepared.lut, prepared.mask, record.get("thumbnail_mask_baked", True)),
-                       **_screen_fields(record), **_bad_pixel_fields(record)})
+                       **_screen_fields(record), **hot})
+    if entries > _MAX_BAD_PIXEL_ENTRIES:
+        raise ValueError("contributing frame hot or dead pixels exceed their bound")
     return {"source_base": str(Path(source_base).expanduser().absolute()), "records": result}
 
 
+def _canonical_text(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
 def canonical_frame_manifest(value):
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    text = _canonical_text(value)
     if len(text.encode()) > _MAX_MANIFEST_BYTES:
         raise ValueError("contributing frame manifest exceeds its bound")
     return text
+
+
+_LONGEST_FLOAT = -1.7976931348623157e308  # a finite float's longest JSON spelling: 24 characters
+#: the most bytes a frame record adds to its member for what the science read decides, each at its longest: its mask
+#: flag, thumbnail and screen verdict, after a comma (an object's braces become one comma)
+_RECORD_READ_BYTES = len(_canonical_text({
+    "mask_baked": False, "screen": "unscreened", "excluded": False, "positive_total_screening": False,
+    "thumbnail": {"shape": [256, 256], "dtype": "uint16", "vmin": _LONGEST_FLOAT, "vmax": _LONGEST_FLOAT,
+                  "mask_baked": False, "sha256": "0" * 64, "mask_sha256": "0" * 64}}).encode()) - 1
+
+
+def frame_records_bound(members, scans, *, source_base):
+    """HOT-PIXEL-MASK-1229 (Codex review 1, finding 3): before a native Stitch reads any frame, whether frame
+    records carrying each scan's hot and dead pixels can be saved. ``members`` are its frames'
+    (analysis_contributing_frame_members); ``scans`` yields, one scan at a time, its [row, column] pairs and how many of
+    the members carry them. Returns the most bytes their manifest can take: the members and the pairs exactly, each
+    record's mask flag, thumbnail and screen verdict, which the science read decides, at their longest. ValueError, in
+    words a refusal can show: a scan has more pairs than a record holds, the records list more than
+    ``_MAX_BAD_PIXEL_ENTRIES`` in all, or the manifest could pass its bound."""
+    members = list(members)
+    base = str(Path(source_base).expanduser().absolute())
+    size = len(_canonical_text({"source_base": base, "records": members}).encode()) + len(members) * _RECORD_READ_BYTES
+    entries = 0
+    for pairs, count in scans:
+        if len(pairs) > _MAX_HOT_PIXELS:
+            raise ValueError(f"a scan has {len(pairs):,} hot or dead pixels, more than the {_MAX_HOT_PIXELS:,} a saved "
+                             "frame record holds")
+        entries += len(pairs) * count
+        size += count * (len(',"bad_pixels":') + len(_canonical_text(pairs)))
+    if entries > _MAX_BAD_PIXEL_ENTRIES:
+        raise ValueError(f"the frame records would list {entries:,} hot or dead pixels in all (each scan's on each of "
+                         f"its frames), more than the {_MAX_BAD_PIXEL_ENTRIES:,} a saved result holds")
+    if size > _MAX_MANIFEST_BYTES:
+        raise ValueError(f"the frame records could take {size / 2**20:.2f} MiB with them, more than the "
+                         f"{_MAX_MANIFEST_BYTES / 2**20:g} MiB a saved result holds")
+    return size
 
 
 def analysis_contributing_frame_binding(members):
