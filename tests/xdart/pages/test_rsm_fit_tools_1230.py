@@ -5,13 +5,17 @@ The RSM page hands its main view to the region windows (D5 page half), lists its
 A new file, so the rows stay clear of the 1.2.29 page tests.
 """
 
+from pathlib import Path
+
+import numpy as np
+
 from xdart.gui.pages.services import empty_host_services
 from xdart.gui.tabs.rsm.page import RSMPage
 from tests.core.test_fit_sources_1230 import rsm_payload
 from tests.xdart.pages.test_rsm_fit_host import catalog, dispose, settle
 from tests.xdart.pages.test_rsm_page import _Status
 from tests.xdart.scattering.test_rsm_fit_windows import qapp  # noqa: F401
-from tests.xdart.scattering.test_rsm_fit_windows_1230 import _axes, _bounds, _count, _volume
+from tests.xdart.scattering.test_rsm_fit_windows_1230 import _axes, _bounds, _volume
 
 
 def _page(tmp_path, names=("one_rsm.nexus", "two_rsm.nexus"), centres=((0.6, -0.7, 0.9), (0.66, -0.64, 0.86))):
@@ -45,15 +49,19 @@ def test_d5_the_page_hands_its_displayed_box_and_slices_to_the_region_windows_an
         page._step_slice(l_slice, 21)
         settle(page, qapp)
         state = model.current_snapshot.state
-        expected = [stop - first for first, stop in state.ranges]
         for name in ('fit2d', 'fit3d'):
             page.tools.page_tool(name).click()
             settle(page, qapp)
             window = page._tool_windows[name]
             window.rows['start'].editor.setCurrentText('Main view')
             _wait(qapp, page, window)
-            counted = _count(axes, _bounds(window))
-            assert counted[:2] == expected[:2] and (name == 'fit2d' or counted == expected), (name, counted)
+            bounds = _bounds(window)
+            dimensions = 2 if name == 'fit2d' else 3
+            for axis_name, axis, (first, stop) in zip("hkl"[:dimensions], axes[:dimensions],
+                                                      state.ranges[:dimensions]):
+                low, high = bounds[axis_name]
+                np.testing.assert_array_equal(np.flatnonzero((axis >= low) & (axis <= high)),
+                                              np.arange(first, stop))
             if name == 'fit2d':
                 assert int(window.rows['index'].editor.text()) == state.axis_indices[2] == 21
         page._step_slice(l_slice, 9)  # the page's view moves: a window on Main view follows
@@ -73,10 +81,11 @@ def test_b1_the_region_fit_all_lists_the_pages_results_from_the_shown_fit(qapp, 
         settle(page, qapp)
         window = page._tool_windows['fit2d']
         assert window.source_root == str(tmp_path)
-        assert window.batch_btn.isEnabled() and window.batch_btn.toolTip()
+        assert window.batch_btn.toolTip()
         window.fit_button.click()
         _wait(qapp, page, window)
         assert window.outcome is not None, window.status.text()
+        assert window.batch_btn.isEnabled()
         page.browser.clear_result_selection()
         window.batch_btn.click()
         _wait(qapp, page, window, limit=120)
@@ -101,6 +110,10 @@ def test_t2_t3_typed_values_are_saved_with_the_rsm_settings_and_shared_by_the_li
             'Temperature (K)', {paths[0]: 108.0, paths[1]: 140.0})  # one store for the page's fit windows
         document = page.settings()
         assert document['fit_typed_values']['label'] == 'Temperature (K)'
+        assert document['fit_typed_values']['values'] == {
+            Path(paths[0]).relative_to(tmp_path).as_posix(): 108.0,
+            Path(paths[1]).relative_to(tmp_path).as_posix(): 140.0,
+        }
         restored = RSMPage(empty_host_services(_Status()))
         restored.apply_settings(document)
         restored._rows['project_root'].editor.setText(str(tmp_path))
@@ -111,8 +124,11 @@ def test_t2_t3_typed_values_are_saved_with_the_rsm_settings_and_shared_by_the_li
         assert restored._tool_windows['fit3d'].host.typed_values() == (
             'Temperature (K)', {paths[0]: 108.0, paths[1]: 140.0})
         older = RSMPage(empty_host_services(_Status()))
-        older.apply_settings({key: value for key, value in document.items() if key != 'fit_typed_values'})
+        old_document = {key: value for key, value in document.items() if key != 'fit_typed_values'}
+        older.apply_settings(old_document)
         assert 'fit_typed_values' not in older.settings() or older.settings()['fit_typed_values']['values'] == {}
+        restored.apply_settings(old_document)
+        assert restored.settings()['fit_typed_values'] == document['fit_typed_values']
     finally:
         dispose(page, qapp)
         for other in (restored, older):

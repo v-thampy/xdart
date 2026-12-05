@@ -128,6 +128,14 @@ def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_e
         assert "sb_0" in outcome.params  # S2 through the RSM lineout: its params, trend and CSV columns
         assert "sb_0" in window.fit_dialog.trend.table()[2]
         assert (window.width(), window.height()) == _opening(window)  # G3: the shared tool-window opening size
+        display = window.fit_dialog.split.widget(1)
+        assert display.viewport().width() >= display.widget().width()
+        window.rows["center_k"].editor.setText("0")
+        window.rows["width_k"].editor.setText("0")
+        window.rows["width_k"].editor.editingFinished.emit()
+        settle(qapp, window)
+        assert dict(window.selection())["width"][1] == 0
+        assert not np.any(window.current().load().mask)
     finally:
         close(qapp, window)
 
@@ -147,8 +155,10 @@ def test_d3_a_2d_window_opens_on_the_brightest_spots_plane_with_a_seed_there(qap
         bounds = _bounds(window)
         assert bounds["h"] == (float(axes[0][0]), float(axes[0][-1]))
         assert bounds["k"] == (float(axes[1][0]), float(axes[1][-1]))
+        slice_spot = _spot(payload.intensity[:, :, spot[2]])
         seed = window.export_settings()["seeds"][0]
-        assert seed[1] == pytest.approx((axes[0][spot[0]], axes[1][spot[1]])) and seed[2] is None
+        assert seed[1] == pytest.approx(tuple(axis[i] for axis, i in zip(axes, slice_spot)))
+        assert seed[2] is None
         assert window.rows["start"].current_value() == "Brightest spot"
         window.fit()
         settle(qapp, window)
@@ -173,7 +183,10 @@ def test_d4_a_3d_window_opens_unrefused_on_the_largest_cube_within_the_cap(qapp,
         assert _count(axes, bounds) == [46, 46, 46] and 46 ** 3 <= MAX_POINTS
         spot = _spot(payload.intensity)
         for name, axis, index in zip("hkl", axes, spot):
-            assert bounds[name][0] <= axis[index] <= bounds[name][1]
+            low, high = bounds[name]
+            kept = np.flatnonzero((axis >= low) & (axis <= high))
+            centre_bin = np.clip(index, 22.5, axis.size - 1 - 22.5)
+            assert (kept[0] + kept[-1]) / 2 == pytest.approx(centre_bin, abs=0.5)
         window.fit()
         settle(qapp, window)
         assert window.outcome is not None, window.status.text()
@@ -283,6 +296,23 @@ def test_g2_range_rows_show_six_significant_digits_and_still_hold_every_voxel(qa
         close(qapp, window)
 
 
+def test_g2_rounded_range_text_does_not_enlarge_a_fine_native_grid_crop(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    centre = (1.001234, 1.101234, 1.201234)
+    axes = _axes((54, 54, 54), tuple(x - 5.3e-6 for x in centre), tuple(x + 5.3e-6 for x in centre))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, centre, widths=(1e-6,) * 3))
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        assert "POINT_LIMIT" not in window.status.text()
+        assert _count(axes, _bounds(window)) == [46, 46, 46]
+        for row in window.range_rows.values():
+            assert all(_significant(editor.text()) <= 6 for editor in row.editors)
+    finally:
+        close(qapp, window)
+
+
 # ---- M1 and X3: refusals that say what to do ----------------------------------------------------------------------
 
 def test_m1_each_region_refusal_names_its_code_and_a_next_step(qapp, tmp_path):
@@ -368,7 +398,7 @@ def test_h1_h3_every_option_has_region_fit_help_and_every_addition_a_tooltip(qap
             assert hasattr(row, "help_button"), name
         assert "profile" in window.rows and window.rows["profile"].current_value() == "gaussian"
         for widget in (window.rows["start"], window.rows["profile"], window.fit_button, window.batch_btn,
-                       window.pause_btn, window.host.column_row, window.host.typed_values_button):
+                       window.pause_btn, window.host.column_row, window.host.typed_values_button, window.status):
             editor = getattr(widget, "editor", None)
             assert widget.toolTip() or (editor is not None and editor.toolTip()), widget
     finally:
@@ -445,7 +475,8 @@ def _batch_payloads(tmp_path):
     for name, shape, centre, highs in specs:
         lows = (-2.0, -2.0, 2.5) if name.startswith("three") else (-2.0, -2.0, -2.0)
         axes = _axes(shape, lows, highs)
-        payloads.append((rsm_payload(tmp_path, axes, _volume(axes, centre), name=name), centre))
+        payloads.append((rsm_payload(tmp_path, axes, _volume(axes, centre), name=name,
+                                     ub=UB if not payloads else None), centre))
     return payloads
 
 
@@ -453,6 +484,7 @@ def _provider(payloads):
     from xdart.gui.analysis.snapshot_fit_host import FitTarget
     from xrd_tools.analysis.fit_snapshot import FitInputKey
     from xrd_tools.analysis.fit_sources import rsm_region_snapshot
+    from xrd_tools.notebooks.inputs import SourceReference
 
     def provider(selection):
         chosen = dict(selection)
@@ -460,8 +492,12 @@ def _provider(payloads):
         for payload, _centre in payloads:
             path = payload.inspection.path
             key = FitInputKey(path, path, payload.result_fingerprint, 1, selection=selection)
+            reference = SourceReference(path, "rsm_region", path, payload.result_fingerprint,
+                                        payload.inspection.request_fingerprint, selection=selection,
+                                        original_path=path)
             targets.append(FitTarget(path, lambda payload=payload, key=key: rsm_region_snapshot(
-                payload, key, bounds=chosen["bounds"], plane=chosen.get("plane"), coordinate=chosen.get("coordinate"))))
+                payload, key, bounds=chosen["bounds"], plane=chosen.get("plane"), coordinate=chosen.get("coordinate")),
+                reference=reference))
         return tuple(targets)
     return provider
 
@@ -487,7 +523,8 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         settle(qapp, window)
         shown = window.outcome
         assert shown is not None, window.status.text()
-        assert dict(window.selection()).get("coordinate") is not None or ndim == 3
+        coordinate = dict(window.selection()).get("coordinate")
+        assert coordinate is not None or ndim == 3
         window.batch_btn.click()
         settle(qapp, window, limit=120)
         outcomes = window.host.outcomes
@@ -497,7 +534,12 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         for outcome, (_payload, centre) in zip(outcomes[:2], payloads):
             fitted = [outcome.params[f"p1.center_{name}"] for name in ("hk" if ndim == 2 else "hkl")]
             np.testing.assert_allclose(fitted, centre[:len(fitted)], atol=0.04)
-        assert len(window.trend.rows()) == 2
+            if ndim == 2:
+                normal_axis = dict(_payload.axes)["l"]
+                nearest = normal_axis[np.argmin(np.abs(normal_axis - coordinate))]
+                height = 200.0 * np.exp(-0.5 * ((nearest - centre[2]) / 0.35)**2)
+                assert outcome.params["p1.height"] == pytest.approx(height, rel=2e-3)
+        assert len(window.trend.rows) == 2
         csv = tmp_path / "batch.csv"
         window.export_csv(csv)
         import csv as csv_module
@@ -509,8 +551,22 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         destination = tmp_path / "batch.ipynb"
         window.export_to(destination)
         settle(qapp, window)
-        document = destination.read_text("utf-8")
-        assert all(name in document for name in ("one_rsm.nexus", "two_rsm.nexus", "three_rsm.nexus"))
+        import nbformat
+        notebook = nbformat.reads(destination.read_text("utf-8"), as_version=4)
+        namespace = {}
+        exec(notebook.cells[1].source, namespace)
+        recipe = namespace["recipe"]
+        assert [Path(reference.path).name for reference in recipe.batch] == [
+            Path(payload.inspection.path).name for payload, _centre in payloads]
+        replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
+                                                 data_root=namespace["DATA_ROOT"])
+        assert [item.ok for item in replayed] == [True, True, False]
+        assert replayed[0].params["p1.xi_1"] == pytest.approx(outcomes[0].params["p1.xi_1"])
+        assert "p1.xi_1" not in replayed[1].params
+        assert "p1.xi_1" not in outcomes[1].params
+        for actual, original in zip(replayed[:2], outcomes):
+            assert actual.params["p1.center_h"] == pytest.approx(original.params["p1.center_h"])
+            assert actual.params["p1.height"] == pytest.approx(original.params["p1.height"])
     finally:
         close(qapp, window)
 
@@ -566,7 +622,7 @@ def test_t1_t3_typed_values_drive_the_trend_and_fit_all_waits_for_every_value(qa
         host.typed_editor.close()
         window.batch_btn.click()
         settle(qapp, window, limit=120)
-        assert [row.x for row in window.trend.rows()] == [108.0, 140.0]
+        assert list(window.trend.table()[1]) == [108.0, 140.0]
         assert window.trend.plot.getAxis("bottom").labelText == "Temperature (K)"
         csv = tmp_path / "typed.csv"
         window.export_csv(csv)
@@ -605,7 +661,7 @@ def test_t3_the_lineout_windows_fit_all_uses_typed_values_too(qapp, tmp_path):
         window.fit_dialog.model_combo.setCurrentIndex(0)
         window.fit_dialog.batch_btn.click()
         settle(qapp, window, limit=120)
-        assert [row.x for row in window.fit_dialog.trend.rows()] == [108.0, 140.0]
+        assert list(window.fit_dialog.trend.table()[1]) == [108.0, 140.0]
     finally:
         close(qapp, window)
 

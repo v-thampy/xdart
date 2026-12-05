@@ -62,6 +62,21 @@ def test_s2_a_template_background_counts_in_the_denominator():
     assert values["p0_sb"] == pytest.approx(400.0 / (2.0 * np.interp(2.2, X, template)), rel=5e-3)
 
 
+def test_s2_split_pseudo_voigt_uses_peak_height_instead_of_area():
+    # This peak has one height and different left and right half-widths.
+    centre, height, background, fraction = 2.2, 400.0, 35.0, 0.3
+    z = (X - centre) / np.where(X < centre, 0.03, 0.07)
+    y = background + height * ((1 - fraction) * np.exp(-np.log(2) * z**2) + fraction / (1 + z**2))
+    outcome = DisplayedPeakFitAnalyzer({"model": "split_pseudovoigt", "background": "constant"}).analyze(
+        _snapshot(y))
+    assert outcome.ok, outcome.message
+    values = _values(outcome.result)
+    assert values["p0_center"] == pytest.approx(centre)
+    assert values["p0_fwhm"] == pytest.approx(0.10)
+    assert values["p0_sb"] == pytest.approx(height / background)
+    assert outcome.params["sb_0"] == values["p0_sb"]
+
+
 @pytest.mark.parametrize("background,offset", [("none", 0.0), ("constant", -15.0)])
 def test_s2_sb_is_absent_without_a_positive_background_at_the_centre(background, offset):
     y = offset + _gauss(X, 2.2, 500.0)
@@ -80,7 +95,7 @@ def test_s3_guard_every_other_row_keeps_its_name_order_and_value():
     assert values["p0_height"] == pytest.approx(500.0, rel=1e-6)
 
 
-@pytest.mark.parametrize("model", ["gaussian", "lorentzian", "pseudovoigt"])
+@pytest.mark.parametrize("model", ["gaussian", "lorentzian", "pseudovoigt", "split_pseudovoigt"])
 def test_x4_a_lineout_with_a_scale_gets_xi_as_one_over_the_hwhm_in_angstrom(model):
     scale = 0.2435  # A^-1 per r.l.u. along this axis
     y = 40.0 + _gauss(X, 2.2, 500.0, sigma=0.02)

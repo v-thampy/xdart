@@ -106,7 +106,7 @@ def test_f4_admission_and_the_measured_scale_do_not_depend_on_axis_order(case, n
     data = _gaussian([values for _n, values in axes], centre, sigmas)
     results = []
     # every axis takes the last place once (the defect followed the last axis's spacing)
-    for order in (((0, 1), (1, 0)) if ndim == 2 else ((0, 1, 2), (2, 1, 0), (1, 2, 0))):
+    for order in (((0, 1), (1, 0)) if ndim == 2 else ((0, 1, 2), (2, 1, 0), (2, 0, 1))):
         permuted = tuple(axes[i] for i in order)
         results.append(_decision(data.transpose(order), permuted,
                                  _seeds(seed, [centre[i] for i in order], [sigmas[i] for i in order])))
@@ -205,10 +205,29 @@ def test_s1_region_sb_is_height_over_the_background_at_the_peak_centre_with_an_e
     outcome = fit_2d_region(data, *axes, background="linear", seeds=(PeakSeed("p1", centre),))
     flat = outcome.flat_params()
     assert flat["p1.signal_to_background"] == pytest.approx(expected, rel=2e-3)
-    assert flat["p1.signal_to_background_err"] > 0
     component = outcome.components[0]
     assert component.signal_to_background.value == flat["p1.signal_to_background"]
     assert outcome.flat_units()["p1.signal_to_background"] == ""
+
+    # Model Jacobian in native coordinates using the three independent shape-matrix entries.
+    x, y = np.meshgrid(*(axis.values for axis in axes), indexing="ij")
+    centre = np.array([estimate.value for estimate in component.center])
+    height = component.height.value
+    slope = np.array([estimate.value for estimate in outcome.background.slopes])
+    centred = np.column_stack((x.ravel(), y.ravel())) - outcome.background.reference
+    displacement = centred - (centre - outcome.background.reference)
+    scaled = displacement @ np.linalg.inv(component.covariance)
+    ux, uy = scaled.T
+    shape = np.exp(-0.5 * np.sum(displacement * scaled, axis=1))
+    peak = height * shape
+    jacobian = np.column_stack((np.ones_like(peak), centred, shape, peak * ux, peak * uy,
+                                peak * ux**2 / 2, peak * ux * uy, peak * uy**2 / 2))
+    background = outcome.background.offset.value + slope @ (centre - outcome.background.reference)
+    gradient = np.r_[-height / background**2 * np.r_[1, centre - outcome.background.reference],
+                     1 / background, -height / background**2 * slope, 0, 0, 0]
+    influence = np.linalg.lstsq(jacobian.T, gradient, rcond=None)[0]
+    expected_err = math.sqrt(outcome.diagnostics.redchi * (influence @ influence))
+    assert flat["p1.signal_to_background_err"] == pytest.approx(expected_err, rel=1e-4)
 
 
 @pytest.mark.parametrize("background,offset", [("none", (0.0, 0.0, 0.0)), ("constant", (-5.0, 0.0, 0.0))])
@@ -263,7 +282,7 @@ def test_x2_2d_xi_uses_the_planes_two_transform_columns(kind, frame):
     flat = outcome.flat_params()
     np.testing.assert_allclose([flat["p1.q_hwhm_1"], flat["p1.q_hwhm_2"]], hwhm, rtol=1e-5)
     np.testing.assert_allclose([flat["p1.xi_1"], flat["p1.xi_2"]], xi, rtol=1e-5)
-    assert "p1.xi_3" not in flat
+    assert "p1.xi_3" not in flat and "p1.q_hwhm_3" not in flat
 
 
 @pytest.mark.parametrize("ndim", [2, 3])
