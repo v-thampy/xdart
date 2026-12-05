@@ -1,7 +1,7 @@
 """NEXT-1212-RSM-FITTING frozen headless rows (HANDOFF.md, frozen on da0efc715 before any src edit).
 
-F: REGION-FLOOR-LAST-AXIS-1230, the P3-4 floor in each axis's own bins whatever the seed (coordinator's reproduction,
-   ~/repos/tmp/claude-coordinator-20261204/verify-rsm-floor/). P: 3-D profiles and the 2-D window's Lorentzian².
+F: REGION-FLOOR-LAST-AXIS-1230, the P3-4 floor in each axis's own bins whatever the seed (coordinator's reproduction).
+   P: 3-D profiles and the 2-D window's Lorentzian².
 S: region S/B = fitted height / fitted background at the peak centre. X: correlation lengths in angstrom (his "xi = 1/kappa,
 plus HWHM"; Gaussian and pseudo-Voigt 1/HWHM, his round-2 rule; Lorentzian squared 1/kappa).
 """
