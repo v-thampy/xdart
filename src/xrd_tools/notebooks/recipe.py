@@ -204,7 +204,7 @@ def _region_input(recipe, snapshot):
 def region_fit_input(tool: str, snapshot, *, bounds=None, fallback_transform=None, fallback_orthonormal=False):
     """A region fit's analyzer input from its snapshot (a fit window's and a notebook's, one conversion), optionally
     cropped to native ``bounds``; its metric is the snapshot's own statement, the fallback only for a snapshot that
-    states nothing (a sidecar captured before 1.2.30)."""
+    states nothing (a sidecar captured before region fits recorded their metric)."""
     from xrd_tools.analysis.fitting.region import RegionAxis
     from xrd_tools.analysis.fitting.region_analyzers import REGION_2D_KEY, REGION_3D_KEY, Region2DInput, Region3DInput
     from xrd_tools.analysis.runner import AnalysisInput
@@ -245,7 +245,7 @@ def region_fit_input(tool: str, snapshot, *, bounds=None, fallback_transform=Non
 def _replay_metric(fallback_transform, fallback_orthonormal, snapshot, ndim):
     """Each input replays with its own snapshot's metric statement (review 1 F1): its columns, or none when it states
     why it has none. The recipe's explicit transform (a volume's) is only the fallback for a snapshot that states
-    nothing, a sidecar captured before 1.2.30."""
+    nothing, a sidecar captured before region fits recorded their metric."""
     import numpy as np
     own = getattr(snapshot, "reciprocal_transform", None)
     if own is not None:

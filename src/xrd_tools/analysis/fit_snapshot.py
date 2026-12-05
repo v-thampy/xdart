@@ -98,7 +98,8 @@ class FitInputSnapshot:
     #: in inverse angstrom; identity columns for a Q-frame RSM), or None
     reciprocal_transform: np.ndarray | None = None
     #: why there is no metric ("RECIPROCAL_TRANSFORM_REQUIRED: ..." or "RECIPROCAL_TRANSFORM_INVALID: ..."); "" with
-    #: one, and "" without one only for an input that states nothing (a sidecar captured before 1.2.30)
+    #: one, and "" without one only for an input that states nothing (a sidecar captured before region fits recorded
+    #: their metric)
     reciprocal_reason: str = ""
 
     def __post_init__(self) -> None:

@@ -101,7 +101,8 @@ def capture_snapshot(snapshot: FitInputSnapshot, path: str) -> CapturedInput:
                 "settings": key.settings}, "axes": [(axis.name, axis.unit) for axis in snapshot.axes],
                 "wavelength_angstrom": snapshot.wavelength_angstrom, "xrd_tools_version": __version__}
     # NEXT-1212-RSM-FITTING (review 1 F1): an RSM input's metric statement, written only when it states one, so a
-    # sidecar without it (Int, Stitch, before 1.2.30) reads back as stating nothing
+    # sidecar without it (Int, Stitch, or captured before region fits recorded their metric) reads back as stating
+    # nothing
     if snapshot.reciprocal_transform is not None:
         metadata["reciprocal_transform"] = snapshot.reciprocal_transform.tolist()
     if snapshot.reciprocal_reason:

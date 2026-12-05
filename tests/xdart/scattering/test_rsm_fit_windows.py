@@ -157,7 +157,7 @@ def test_oversized_box_refuses_and_release_drops_running_fit(qapp, tmp_path):
     try:
         window.show_result('large', payload(tmp_path, (47, 49, 51)))
         settle(qapp, window)
-        # 1.2.30 (NEXT-1212-RSM-FITTING item 5, D4, superseding the refusal at open): the box opens on the largest
+        # NEXT-1212-RSM-FITTING item 5 (D4, superseding the refusal at open): the box opens on the largest
         # cube within the cap; a typed box over it is refused with its counts and next step (M1)
         assert 'POINT_LIMIT' not in window.status.text()
         type_box('-2', '2')
@@ -191,7 +191,7 @@ def test_lineout_mounts_peak_dialog_and_same_native_snapshot_for_fit(qapp, tmp_p
         actual = target.load()
         assert actual.key.path == actual.key.result_identity == identity
         assert target.reference.path == identity
-        # the 1.2.30 defaults (NEXT-1212-RSM-FITTING item 6, superseding centre (0, 0, 0) and width 0): through the
+        # the region-fit defaults (NEXT-1212-RSM-FITTING item 6, superseding centre (0, 0, 0) and width 0): through the
         # brightest spot, three median steps wide
         from xrd_tools.analysis.fit_sources import rsm_brightest_spot
         spot = rsm_brightest_spot(admitted)
