@@ -276,7 +276,7 @@ def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrati
 
 def test_records_listing_more_pixels_than_a_result_holds_are_refused_before_integrating(tmp_path, monkeypatch):
     """Codex review 1, finding 3: each frame record lists its scan's hot and dead pixels, and reading a saved result
-    back makes each record's list again (153 MiB for a million, probe/manifest_cost.py), so a result holds at most
+    back makes each record's list again (602 MiB for four million, probe/manifest_cost.py), so a result holds at most
     ``_MAX_BAD_PIXEL_ENTRIES`` across its records and a Run that would pass it is refused before integrating. Three
     stuck pixels on each of five frames are 15: with the limit at 14 the Run is refused, at 15 it saves them, and the
     writer refuses those same records at 14."""
@@ -298,6 +298,17 @@ def test_records_listing_more_pixels_than_a_result_holds_are_refused_before_inte
     monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 14)
     with pytest.raises(ValueError, match="hot or dead pixels"):
         writer(records, **options)
+
+
+def test_a_result_lists_at_most_four_million_hot_or_dead_pixels(tmp_path):
+    """The maintainer's pick (2026-12-04): a saved result lists at most 4,000,000 hot or dead pixels across its frame
+    records. A scan of 1,000 pixels on 4,000 frames fits; on 4,001 frames its Run is refused, the limit in words."""
+    from xrd_tools.io.analysis_stitch_auxiliary import frame_records_bound
+
+    pairs = [[row, column] for row in range(10) for column in range(100)]
+    assert frame_records_bound([], iter([(pairs, 4000)]), source_base=tmp_path) > 0
+    with pytest.raises(ValueError, match="4,001,000 hot or dead pixels in all .* more than the 4,000,000 "):
+        frame_records_bound([], iter([(pairs, 4001)]), source_base=tmp_path)
 
 
 def test_records_past_the_saved_manifests_bound_are_refused_before_integrating(tmp_path, monkeypatch):
