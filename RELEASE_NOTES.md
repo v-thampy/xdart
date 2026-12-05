@@ -59,6 +59,14 @@
   use the held run. CSV saves the fitted rows. Notebook export checks the
   primary input and any data it captures. Replay checks the other
   referenced results. Each notebook check names a changed input.
+- **Four-circle RSM:** RSM maps fourc calibrations in the vertical and
+  horizontal scattering planes, with polarization correction in both.
+- **Mask File crop and Auto range in RSM:** each frame is mapped within
+  the smallest rectangle around the kept pixels. Auto takes its range from
+  the kept pixels. Append still skips maps made before this change when
+  their inputs and settings match.
+- **Keep only in the mask window:** enter the row and column limits of a
+  rectangle to save a mask directly or combine it with the mask you draw.
 
 ### Fixes
 
