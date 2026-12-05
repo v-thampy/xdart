@@ -129,6 +129,8 @@ def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_e
         assert "sb_0" in window.fit_dialog.trend.table()[2]
         assert (window.width(), window.height()) == _opening(window)  # G3: the shared tool-window opening size
         display = window.fit_dialog.split.widget(1)
+        window.resize(1400, 1000)  # G1's size (his screens): Int's Peak Fit fits there; at the offscreen 760 px neither does
+        settle(qapp, window)
         assert display.viewport().width() >= display.widget().width()
         window.rows["center_k"].editor.setText("0")
         window.rows["width_k"].editor.setText("0")
@@ -217,6 +219,17 @@ def test_d5_main_view_takes_the_pages_box_and_slice_and_a_switch_clears_the_fit(
         window.rows["start"].editor.setCurrentText("Brightest spot")
         settle(qapp, window)
         assert int(window.rows["index"].editor.text()) == _spot(payload.intensity)[2]
+        # review 1 (D3 residual): a Main view box that excludes the brightest spot seeds at the box's own brightest spot
+        window.rows["start"].editor.setCurrentText("Main view")
+        window.set_main_view((("h", (-2.0, 0.2)), ("k", (-1.5, 0.5)), ("l", (-2.0, 2.0))), indices=(3, 4, 24))
+        settle(qapp, window)
+        bounds = _bounds(window)
+        inside = [np.flatnonzero((axis >= bounds[name][0]) & (axis <= bounds[name][1])) for name, axis in zip("hk", axes)]
+        crop = payload.intensity[inside[0][0]:inside[0][-1] + 1, inside[1][0]:inside[1][-1] + 1, 24]
+        local = _spot(crop)
+        seed = window.export_settings()["seeds"][0]
+        assert seed[1] == pytest.approx((axes[0][inside[0][0] + local[0]], axes[1][inside[1][0] + local[1]]))
+        assert axes[0][inside[0][0] + local[0]] <= 0.2  # not the global spot (h 0.6)
     finally:
         close(qapp, window)
 
@@ -350,6 +363,34 @@ def test_m1_each_region_refusal_names_its_code_and_a_next_step(qapp, tmp_path):
     finally:
         close(qapp, plane)
         close(qapp, volume)
+
+
+@pytest.mark.parametrize("widths,code", [((0.03, 0.4, 0.35), "PEAK_UNDERSAMPLED"),  # 0.23 bins in h at the default seed
+                                         ((0.02, 0.4, 0.35), "FIT_EVALUATION_LIMIT")])  # scipy stops at max_nfev
+def test_m1_undersampling_the_evaluation_limit_and_an_invalid_slice_lead_with_their_code(qapp, tmp_path, widths, code):
+    """Review 1 residual: the window's status starts with the refusal's code, never an exception type, then its next
+    step (fixtures measured on the parent's engine at the new default seed: probe/m1_scenarios.txt)."""
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    narrow = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9), widths=widths), name="narrow_rsm.nexus")
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(narrow.inspection.path, narrow)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        status = window.status.text()
+        assert status.startswith(code), status  # parent: an exception type first, or the solver's own words
+        from xrd_tools.help_topics import next_step
+        assert next_step(code) in status, status
+        window.rows["index"].editor.setText("999")
+        window.rows["index"].editor.editingFinished.emit()
+        window.fit()
+        settle(qapp, window)
+        status = window.status.text()
+        assert status.startswith("FIT_SLICE_INDEX_INVALID") and next_step("FIT_SLICE_INDEX_INVALID") in status, status
+    finally:
+        close(qapp, window)
 
 
 def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and_sb_are_rows(qapp, tmp_path):
@@ -531,6 +572,10 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         assert [outcome.label for outcome in outcomes] == [payload.inspection.path for payload, _c in payloads]
         assert [outcome.ok for outcome in outcomes] == [True, True, False]  # B3: the third misses the box
         assert "2 of 3" in window.status.text()
+        # review 1 F2: after the trailing refusal the window shows the last fitted result's comparison, with its input
+        assert window.host.snapshot.key.result_identity == payloads[1][0].inspection.path
+        np.testing.assert_allclose([item.value for item in window.outcome.components[0].center],
+                                   payloads[1][1][:ndim], atol=0.04)
         for outcome, (_payload, centre) in zip(outcomes[:2], payloads):
             fitted = [outcome.params[f"p1.center_{name}"] for name in ("hk" if ndim == 2 else "hkl")]
             np.testing.assert_allclose(fitted, centre[:len(fitted)], atol=0.04)
@@ -548,6 +593,8 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
                   if row["component"] == "p1" and row["status"] == "ok"}
         for outcome in outcomes[:2]:  # B4: each fitted result's rows, with the trend's values
             assert values[(outcome.label, "center_h")] == pytest.approx(outcome.params["p1.center_h"], rel=1e-9)
+        window.rows["profile"].editor.setCurrentIndex(2)  # an option changed after the run: Export keeps the run (F1)
+        settle(qapp, window)
         destination = tmp_path / "batch.ipynb"
         window.export_to(destination)
         settle(qapp, window)
@@ -558,6 +605,12 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         recipe = namespace["recipe"]
         assert [Path(reference.path).name for reference in recipe.batch] == [
             Path(payload.inspection.path).name for payload, _centre in payloads]
+        settings = dict(recipe.settings)
+        assert settings["profile"] == "gaussian"
+        shown_component = shown.components[0]  # F1/F2: the run started from the displayed solve's native seeds
+        assert tuple(settings["seeds"][0][1]) == pytest.approx(tuple(item.value for item in shown_component.center))
+        assert tuple(settings["seeds"][0][2]) == pytest.approx(
+            tuple(item.value for item in shown_component.central_fwhm))
         replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
                                                  data_root=namespace["DATA_ROOT"])
         assert [item.ok for item in replayed] == [True, True, False]
@@ -592,6 +645,63 @@ def test_b1_pause_resume_and_stop_follow_peak_fits_controls(qapp, tmp_path):
         close(qapp, window)
 
 
+def _gated(provider, gate):
+    """The provider with its first result's load held until ``gate`` is set."""
+    from dataclasses import replace
+
+    def gated(selection):
+        first, *rest = provider(selection)
+        return (replace(first, load=lambda first=first: (gate.wait(30), first.load())[1]), *rest)
+    return gated
+
+
+def _until(qapp, condition, limit=60):
+    end = time.monotonic() + limit
+    while not condition() and time.monotonic() < end:
+        qapp.processEvents()
+        time.sleep(.01)
+    assert condition()
+
+
+def test_b1_pause_holds_after_the_result_being_fitted_resume_finishes_and_a_close_drops_the_run(qapp, tmp_path):
+    import threading
+    from xdart.gui.analysis.peak_fit_dialog import RESUME, STOP
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    payloads = _batch_payloads(tmp_path)
+    window, dropped = RegionFitWindow(ndim=2), RegionFitWindow(ndim=2)
+    gate, held = threading.Event(), threading.Event()
+    try:
+        window.configure_batch(_gated(_provider(payloads), gate), source_root=tmp_path)
+        window.show_result(payloads[0][0].inspection.path, payloads[0][0])
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        window.batch_btn.click()
+        window.pause_btn.click()  # while the first result loads: the run pauses after it
+        gate.set()
+        _until(qapp, lambda: window.status.text().startswith("Paused at 1/3"))
+        assert window.pause_btn.text() == RESUME and window.batch_btn.text() == STOP
+        assert window.view.regions_locked and not window.view.region.translatable  # the shared ROI is locked mid-run
+        window.pause_btn.click()  # Resume
+        settle(qapp, window, limit=120)
+        assert window.status.text().startswith("Done: 2 of 3") and not window.view.regions_locked
+        dropped.configure_batch(_gated(_provider(payloads), held), source_root=tmp_path)
+        dropped.show_result(payloads[0][0].inspection.path, payloads[0][0])
+        settle(qapp, dropped)
+        dropped.fit()
+        settle(qapp, dropped)
+        dropped.batch_btn.click()
+        dropped.close()  # closed while running: the run is dropped
+        held.set()
+        settle(qapp, dropped)
+        assert dropped.batch_btn.text() != STOP and not dropped.host.computing
+    finally:
+        gate.set()
+        held.set()
+        close(qapp, window)
+        close(qapp, dropped)
+
+
 def test_t1_t3_typed_values_drive_the_trend_and_fit_all_waits_for_every_value(qapp, tmp_path):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     payloads = _batch_payloads(tmp_path)[:2]
@@ -624,13 +734,25 @@ def test_t1_t3_typed_values_drive_the_trend_and_fit_all_waits_for_every_value(qa
         settle(qapp, window, limit=120)
         assert list(window.trend.table()[1]) == [108.0, 140.0]
         assert window.trend.plot.getAxis("bottom").labelText == "Temperature (K)"
+        host.set_typed_values("Elapsed (s)", {paths[0]: 1.0, paths[1]: 2.0})  # an edit after the run (review 1 F3)
+        assert list(window.trend.table()[1]) == [108.0, 140.0]
+        assert window.trend.plot.getAxis("bottom").labelText == "Temperature (K)"
         csv = tmp_path / "typed.csv"
         window.export_csv(csv)
-        assert "Temperature (K)" in csv.read_text("utf-8") and "140" in csv.read_text("utf-8")
+        import csv as csv_module
+        rows = list(csv_module.DictReader(csv.read_text("utf-8").splitlines()))
+        assert {(row["input"], float(row["x"]), row["x_label"]) for row in rows} == {
+            (paths[0], 108.0, "Temperature (K)"), (paths[1], 140.0, "Temperature (K)")}
         destination = tmp_path / "typed.ipynb"
         window.export_to(destination)
         settle(qapp, window)
-        assert "Temperature (K)" in destination.read_text("utf-8")
+        import nbformat
+        namespace = {}
+        exec(nbformat.reads(destination.read_text("utf-8"), as_version=4).cells[1].source, namespace)
+        recipe = namespace["recipe"]
+        assert recipe.x_label == "Temperature (K)"
+        assert dict(recipe.typed_x) == {reference.label: x for reference, x in zip(recipe.batch, (108.0, 140.0))}
+        assert [reference.label for reference in recipe.batch] == paths
     finally:
         close(qapp, window)
 
@@ -659,9 +781,20 @@ def test_t3_the_lineout_windows_fit_all_uses_typed_values_too(qapp, tmp_path):
         window.host.set_typed_values("Temperature (K)", {paths[0]: 108.0, paths[1]: 140.0})
         window.fit_dialog.auto_check.setChecked(False)
         window.fit_dialog.model_combo.setCurrentIndex(0)
+        model = dict(window.fit_dialog.export_actions.settings())["model"]
         window.fit_dialog.batch_btn.click()
         settle(qapp, window, limit=120)
         assert list(window.fit_dialog.trend.table()[1]) == [108.0, 140.0]
+        window.fit_dialog.model_combo.setCurrentIndex(1)  # changed after the run: Export keeps the run (review 1 F1)
+        destination = tmp_path / "lineout.ipynb"
+        window.host.export_to(destination)  # the host's direct export (scripts, tests)
+        import nbformat
+        namespace = {}
+        exec(nbformat.reads(destination.read_text("utf-8"), as_version=4).cells[1].source, namespace)
+        recipe = namespace["recipe"]
+        assert dict(recipe.settings)["model"] == model != dict(window.fit_dialog.export_actions.settings())["model"]
+        assert recipe.x_label == "Temperature (K)" and sorted(dict(recipe.typed_x).values()) == [108.0, 140.0]
+        assert len(recipe.batch) == 2
     finally:
         close(qapp, window)
 

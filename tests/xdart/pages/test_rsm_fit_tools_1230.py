@@ -134,3 +134,41 @@ def test_t2_t3_typed_values_are_saved_with_the_rsm_settings_and_shared_by_the_li
         for other in (restored, older):
             if other is not None:
                 dispose(other, qapp)
+
+
+def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolute_path(qapp, tmp_path):
+    """Review 1 F3: a malformed section is refused before any field applies; a result outside Project is saved by its
+    absolute path; a Project edit never hands one project's value to another project's same-named result."""
+    import pytest
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    page, axes, results = _page(project)
+    outside = rsm_payload(other, axes, _volume(axes, (0.6, -0.7, 0.9)), name="one_rsm.nexus")  # same name, other folder
+    inside, elsewhere = results[0].inspection.path, outside.inspection.path
+    try:
+        page._add_result(elsewhere, outside, show=False)
+        page.tools.page_tool('fit2d').click()
+        settle(page, qapp)
+        host = page._tool_windows['fit2d'].host
+        host.set_typed_values('Temperature (K)', {inside: 108.0, elsewhere: 300.0})
+        assert page.settings()['fit_typed_values']['values'] == {"one_rsm.nexus": 108.0, elsewhere: 300.0}
+        page._rows['project_root'].editor.setText(str(other))  # a Project edit re-keys nothing
+        settle(page, qapp)
+        assert host.typed_values() == ('Temperature (K)', {inside: 108.0, elsewhere: 300.0})
+        before = page.settings()
+        fields = {**before['fields'], 'project_root': str(project)}
+        for bad in ({"label": "T", "values": {"one_rsm.nexus": float("nan")}},
+                    {"label": "T", "values": {"../one_rsm.nexus": 1.0}},
+                    {"label": 5, "values": {}},
+                    {"label": "T", "values": {"one_rsm.nexus": "warm"}}):
+            with pytest.raises(ValueError, match="Typed values"):
+                page.apply_settings({**before, 'fields': fields, 'fit_typed_values': bad})
+            assert page.settings() == before  # refused before any field applied
+        blank = {**before, 'fields': {**before['fields'], 'project_root': ''},
+                 'fit_typed_values': {"label": "T", "values": {"one_rsm.nexus": 1.0}}}
+        with pytest.raises(ValueError, match="Project"):  # a relative key needs the document's Project
+            page.apply_settings(blank)
+        assert page.settings() == before
+    finally:
+        dispose(page, qapp)

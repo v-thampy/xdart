@@ -168,3 +168,45 @@ def test_d1_a_plane_uses_its_3x3_neighbourhoods():
     plane = _volume()[:, :, 15]  # through the peak
     plane[17, 2] = 1500.0  # brighter than the peak alone, dimmer as a 3x3 mean (about 167 against 255)
     assert brightest_spot(plane) == (12, 7)
+
+
+# ---- Codex review 1 residual rows (F1, F6): each snapshot states its own metric, and why it has none -----------------
+
+@pytest.mark.parametrize("ub,reason", [(UB, ""), (None, "RECIPROCAL_TRANSFORM_REQUIRED"),
+                                       (np.zeros((3, 3)), "RECIPROCAL_TRANSFORM_INVALID")])
+def test_x4_a_missing_or_malformed_ub_keeps_the_native_snapshot_and_names_the_reason(tmp_path, ub, reason):
+    """A malformed recorded UB never refuses a native lineout or slice (review 1 F6): the snapshot carries no metric and
+    names why, so xi is unavailable while the native fit still runs."""
+    from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot, rsm_region_snapshot
+    payload, key = _sources(tmp_path, ub=ub)
+    bounds = (("h", (-0.5, 0.5)), ("k", (-0.5, 0.6)), ("l", (-0.4, 0.4)))
+    snapshots = (rsm_lineout_snapshot(payload, key, axis="h", centre=(0.2, -0.3, 0.4), width=(0.5, 0.5, 0.5)),
+                 rsm_region_snapshot(payload, key, bounds=bounds, plane="k", index=11),
+                 rsm_region_snapshot(payload, key, bounds=bounds))
+    for snapshot in snapshots:
+        assert snapshot.values.size
+        assert (snapshot.reciprocal_transform is None) == bool(reason)
+        assert snapshot.reciprocal_reason.startswith(reason) if reason else snapshot.reciprocal_reason == ""
+
+
+def test_x4_replay_uses_each_snapshots_own_metric_and_the_recipes_only_for_a_snapshot_that_states_none(tmp_path):
+    """Review 1 F1: a recipe's explicit transform is the fallback for a legacy sidecar whose snapshot states nothing; a
+    snapshot that states its metric, or why it has none, is replayed with that."""
+    from dataclasses import replace
+    from xrd_tools.analysis.fit_sources import rsm_region_snapshot
+    from xrd_tools.notebooks.inputs import SourceReference
+    from xrd_tools.notebooks.recipe import FitNotebookRecipe, analyze_recipe_snapshot
+    with_ub, key = _sources(tmp_path, name="ub.nexus", ub=UB)
+    bare, bare_key = _sources(tmp_path, name="bare.nexus")
+    bounds = (("h", (-1.0, 1.0)), ("k", (-1.0, 1.0)), ("l", (-1.0, 1.0)))
+    reference = SourceReference(with_ub.inspection.path, "rsm_region", "fit", with_ub.result_fingerprint,
+                                with_ub.inspection.request_fingerprint, selection=(("bounds", bounds),))
+    recipe = FitNotebookRecipe("region3d", reference, settings=(("background", "constant"),),
+                               reciprocal_transform=tuple(map(tuple, UB.tolist())))
+    stated = rsm_region_snapshot(with_ub, key, bounds=bounds)
+    absent = rsm_region_snapshot(bare, bare_key, bounds=bounds)
+    legacy = replace(absent, reciprocal_reason="")  # a sidecar written before the metric was recorded states nothing
+    assert "p0.xi_1" in analyze_recipe_snapshot(recipe, stated, data_root=tmp_path).params
+    assert not any(name.startswith("p0.xi_") for name in analyze_recipe_snapshot(recipe, absent,
+                                                                                 data_root=tmp_path).params)
+    assert "p0.xi_1" in analyze_recipe_snapshot(recipe, legacy, data_root=tmp_path).params

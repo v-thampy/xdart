@@ -296,3 +296,35 @@ def test_x3_without_a_metric_there_is_no_xi_and_the_reason_is_named(ndim):
         outcome = fit_2d_region(data, *axes, background="linear", seeds=(PeakSeed("p1", centre),))
     assert outcome.physical_reason == "RECIPROCAL_TRANSFORM_REQUIRED"
     assert not any(key.startswith(("p1.xi_", "p1.q_hwhm_")) for key in outcome.flat_params())
+
+
+# ---- Codex review 1 residual rows (F6, F7) --------------------------------------------------------------------------
+
+def test_x2_a_plane_reports_two_widths_and_no_volumetric_centre_or_integral():
+    """Review 1 F6: a slice's 3x2 columns are a rank-two width path; a Q centre would need the normal's contribution,
+    so a plane reports widths and xi only."""
+    axes, data, centre, _sigma, _sb = _plane(noise=0.0)
+    outcome = fit_2d_region(data, *axes, background="linear", seeds=(PeakSeed("p1", centre),),
+                            reciprocal_transform=_T3[:, [0, 2]])
+    flat = outcome.flat_params()
+    assert {"p1.xi_1", "p1.xi_2", "p1.q_hwhm_1", "p1.q_hwhm_2"} <= set(flat)
+    assert not any(key.startswith(("p1.q_center_", "p1.q_integral", "p1.q_fwhm_3")) for key in flat)
+
+
+def test_s1_an_undefined_sb_stays_with_its_own_component():
+    """Review 1 F7: under a linear background that crosses zero, the peak over a positive background has S/B and its
+    error; the other has none; every other estimate keeps its error."""
+    x, y = np.linspace(-1.0, 1.0, 41), np.linspace(-1.0, 1.0, 41)
+    X, Y = np.meshgrid(x, y, indexing="ij")
+    centres = ((-0.5, 0.0), (0.5, 0.0))
+    data = 5.0 - 20.0 * X  # +15 under the first peak, -5 under the second
+    for cx, cy in centres:
+        data = data + 300.0 * np.exp(-0.5 * (((X - cx) / 0.1) ** 2 + ((Y - cy) / 0.12) ** 2))
+    data = data + 0.2 * np.random.default_rng(11).standard_normal(data.shape)
+    outcome = fit_2d_region(data, RegionAxis("h", x), RegionAxis("k", y), background="linear",
+                            seeds=(PeakSeed("p1", centres[0]), PeakSeed("p2", centres[1])))
+    flat = outcome.flat_params()
+    assert outcome.components[1].signal_to_background is None and "p2.signal_to_background" not in flat
+    assert flat["p1.signal_to_background"] == pytest.approx(300.0 / 15.0, rel=5e-3)
+    assert flat["p1.signal_to_background_err"] > 0
+    assert flat["p1.height_err"] > 0 and flat["p2.height_err"] > 0 and flat["bg.offset_err"] > 0
