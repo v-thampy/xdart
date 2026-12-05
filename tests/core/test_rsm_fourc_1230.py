@@ -23,7 +23,9 @@ from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused, bind_rsm_member_geometry, capture_rsm_calibration_geometry, lower_rsm_effective_geometry,
     rsm_calibration_geometry_input, rsm_effective_pixel_q_map,
 )
-from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, RSMOperationRefused, run_rsm_operation_v2
+from xrd_tools.analysis.rsm_operation import (
+    RSMFrameCorrections, RSMImageConditioning, RSMOperationRefused, run_rsm_operation_v2,
+)
 from xrd_tools.analysis.rsm_values import (
     RSMFrameSelector, RSMScanMemberForm, RSMToolFormV2, RSMToolPreflightRefused, prepare_rsm_tool_v2,
     rsm_preflight_summary_lines,
@@ -262,11 +264,15 @@ def test_c3_an_interior_mask_keeps_the_parents_plan_map_and_holds(rsm_r2_project
     interior = np.zeros(SHAPE, dtype=bool)
     interior[100:105, 200:205] = True
     form = _scan43(project, "c3", _mask(project, "c3", interior))
+    # Compare against the pre-hot-pixel map, whose classifier found no pixels in this scan.
+    conditioning = RSMImageConditioning(form.conditioning.additive_offset, form.conditioning.high_threshold, None)
+    form = replace(form, conditioning=conditioning)
     current = prepare_rsm_tool_v2(form).request
     assert current.plan.effective_geometry.roi == (0, -1, 0, -1)
     assert current.preflight.common_grid.bounds == WHOLE
     assert current.provenance["holds"] == C3_HOLDS
     assert run_rsm_operation_v2(current).payload.result_fingerprint == C3_RESULT
+    assert current.plan.to_provenance()["q_bounds_policy"] == CURRENT_RULE
     prepare = rsm_values.prepare_rsm_operation_v2
     rules = []
 
