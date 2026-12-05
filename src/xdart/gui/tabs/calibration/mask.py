@@ -25,6 +25,7 @@ class MaskDialog(QtWidgets.QDialog):
         self._project_root = str(project_root)
         self._source = source
         self._reader_options = dict(reader_options or ({} if source is None else source.options.get("read_image_kwargs", {})))
+        self._rotation = int(rotation)
         self._closing = False
         self._worker = SingleWorkerOwner(self._run)
         self._identity = None
@@ -107,7 +108,8 @@ class MaskDialog(QtWidgets.QDialog):
             prepare_mask_request, run_mask, mask_leftover_warning, mask_terminal_result_valid,
         )
         from xdart.gui.tabs.scattering.operation_values import OperationIdentity
-        source, frame, folder, keep_only, draw = request
+        source, frame, folder, _rotation, *mask_options = request
+        keep_only, draw = mask_options if mask_options else (None, True)
         publish("Preparing mask image", 0, 1)
         rows = capture_calibration_frames(source, (frame,), folder, rotation=0, motor_names=())
         if cancelled.is_set():
@@ -185,7 +187,8 @@ class MaskDialog(QtWidgets.QDialog):
             return
         folder = str(Path(self._project_root) / "xdart_calibration" / "masks")
         frame = int(str(self._frame_row.current_value()).strip() or 0)
-        self._identity = self._worker.begin((self._source, frame, folder, keep_only, draw))
+        request = (self._source, frame, folder, self._rotation, keep_only, draw)
+        self._identity = self._worker.begin(request)
         if self._identity is not None:
             self._keep_only_changed()
             self.choose.setEnabled(False)
