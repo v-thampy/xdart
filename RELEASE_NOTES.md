@@ -33,6 +33,30 @@
 - **The 2D Viewer keeps the image in view:** after the auto-scale button
   ("A", lower left of a plot), stepping to the next file or frame no longer
   leaves the image in one corner of a view centred on the origin.
+- **RSM region fits reworked:** the RSM page's 2-D and 3-D region fit
+  windows open on the result's brightest spot, or on the box and slices
+  the page shows (Start at: Brightest spot or Main view), within 100,000
+  points, instead of refusing a large volume. Each component is a
+  Gaussian, Lorentzian² or pseudo-Voigt (3-D too) over a linear or
+  constant background, or none; the table gives its centre, widths, S/B
+  and, when the result records its UB matrix (or is in Q), its widths in
+  Å⁻¹ and its correlation lengths ξ in Å. Data, model and residual panels
+  sit beside the options, which hold the results table and the trend.
+  Fit all fits every result the page lists at the same box, starting
+  from the shown fit, with Pause and Stop; the trend plots each result
+  against its place or a value typed for it, which the page's settings
+  save. The CSV records the run and the notebook replays it. A refusal,
+  an unconverged fit or a fitted centre on the box's edge leads with its
+  code and the next step; each option has "?" help, and Help has an
+  illustrated region-fit guide.
+- **S/B and ξ in Peak Fit:** Peak Fit in Int, Stitch and the RSM lineout
+  reports each peak's S/B (its height over the background at its centre),
+  and an RSM lineout with its UB also its HWHM in Å⁻¹ and ξ.
+- **RSM lineout defaults:** a new lineout runs through the brightest spot,
+  three grid steps wide.
+- **Export after Fit all:** every fit window's CSV and notebook exports
+  write the finished run as it was fitted, whatever was edited since; the
+  notebook refuses, by name, a result file replaced after the run.
 
 ### Fixes
 
@@ -41,6 +65,12 @@
   orientation. A Stitch combining multiple scans also preserves the Poisson
   errors calculated from each grouped point's images. With either mask on,
   Append stitches such an output again. With both off, use Replace.
+- **2-D region fit Profile:** the Lorentzian choice no longer refuses
+  every fit (it had since 1.2.0); the choices are Gaussian, Lorentzian²
+  and pseudo-Voigt.
+- **Region fits on a coarse last axis:** the resolution floor measures
+  each axis in its own bins, so a resolved peak on a coarse l grid is no
+  longer refused as undersampled.
 
 ### Notes
 
