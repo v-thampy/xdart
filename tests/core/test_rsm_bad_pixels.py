@@ -191,3 +191,34 @@ def test_a_grouped_members_dead_pixel_is_found_unless_its_points_are_differences
     assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
     masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
     assert [item["full_masked_pixel_count"] for item in masks] == [masked]
+
+
+def test_a_difference_member_with_hot_pixels_off_reads_no_frames_and_masks_none(tmp_path, monkeypatch):
+    """Mask hot pixels off and Mask dead pixels on: a member of Difference points looks for nothing
+    (``BadPixelPolicy.for_points``), so its mask pass reads none of its frames, and the Run commits with its zero at
+    (100, 200) kept."""
+    from tests.core.test_rsm_point_images import SHAPE, _form, _member
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    monkeypatch.setattr(rsm_operation, "_resolve_exact_rsm_q_bounds_active",
+                        lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
+    images = []
+    for index in range(10):
+        image = np.full(SHAPE, 40 if index % 2 else 20, np.uint16)
+        image[100, 200] = 0
+        images.append(image)
+    member = _member(tmp_path, "grouped", images, PointImagePolicy(2, "difference").to_dict(), points=5)
+    form = replace(_form(tmp_path, member, "grouped-result", offset=1e-6),
+                   conditioning=RSMImageConditioning(1e-6, None, None, True, 5))
+    reads, load = [], rsm_operation._load_rsm_v2_raw_chunk
+
+    def counted(*args, science, **kwargs):
+        reads.append(science)
+        return load(*args, science=science, **kwargs)
+
+    monkeypatch.setattr(rsm_operation, "_load_rsm_v2_raw_chunk", counted)
+    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
+    assert [item["full_masked_pixel_count"] for item in masks] == [0]
+    assert reads and all(reads), reads  # the science's reads only

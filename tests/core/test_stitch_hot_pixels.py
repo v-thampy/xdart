@@ -169,16 +169,17 @@ def test_a_grouped_scan_is_masked_named_and_viewed_as_its_frames_are(tmp_path, b
         np.testing.assert_array_equal(mine.raw, theirs.raw)
 
 
+@pytest.mark.parametrize(("cutoff", "masked"), ((100., ((_STUCK[1], _STUCK[0]),)), (None, ())))
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
-def test_a_difference_scans_hot_pixels_are_masked_and_its_zeros_kept(tmp_path, backend):
+def test_a_difference_scans_hot_pixels_are_masked_and_its_zeros_kept(tmp_path, backend, cutoff, masked):
     """A Difference point is Image 2 - Image 1, so a working pixel reading the same in both images reads 0 there as a
     dead one does: Stitch masks a Difference scan's hot pixels, not its zeros (the maintainer, 2026-12-04: "Skip for
-    Difference"). Five points, each Image 2 its Image 1 plus a lit frame in which (60, 100) is stuck high and (70, 300)
-    reads 0."""
+    Difference"), and with Mask hot pixels off it looks for nothing. Five points, each Image 2 its Image 1 plus a lit
+    frame in which (60, 100) is stuck high and (70, 300) reads 0."""
     from xrd_tools.sources.point_images import PointImagePolicy
 
     form = _edited_form(tmp_path / "difference", backend, lambda _frame, _index: None, extra=3,
-                        hot_pixel_cutoff=100., dead_pixels=True, unchanged_frames=5)
+                        hot_pixel_cutoff=cutoff, dead_pixels=True, unchanged_frames=5)
     images = Path(form.image_dir)
     frames = [np.fromfile(path, dtype=np.int32).reshape(form.detector_shape)
               for path in sorted(images.glob("sample_scan1_*.raw"))]
@@ -189,7 +190,7 @@ def test_a_difference_scans_hot_pixels_are_masked_and_its_zeros_kept(tmp_path, b
         (first + lit).tofile(images / f"sample_scan1_{2 * index + 1:04d}.raw")
     result = _stitched(replace(form, source_selection=replace(form.source_selection, point_image_choices=(
         (form.spec_path, "1.1", PointImagePolicy(2, "difference")),))))
-    assert result.bad_pixels == ((_STUCK[1], _STUCK[0]),)
+    assert result.bad_pixels == masked
 
 
 def test_a_saved_plan_names_a_masking_rule_the_owner_takes():
