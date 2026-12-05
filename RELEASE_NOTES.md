@@ -36,6 +36,14 @@
   ("A", lower left of a plot), stepping to the next file or frame no longer
   leaves the image in one corner of a view centred on the origin.
 
+### Fixes
+
+- **Grouped points in a turned Stitch:** with a turned or mirrored camera,
+  a MultiGeometry Stitch now turns each grouped point (two or more images a
+  point) and its Poisson error as it turns single frames. Before, it
+  integrated them unturned. With either mask on, Append stitches such an
+  output again; with both off, run it again with Replace.
+
 ### Notes
 
 - **Results made before 1.2.29:** they load as before. With either mask on,
