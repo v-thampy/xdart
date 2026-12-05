@@ -1248,15 +1248,45 @@ def run_calibration(
     return OperationTerminal(identity, status, diagnostic, result)
 _TIFF_LIMIT, _MASK_LIMIT, _PIXEL_LIMIT, _DECODED_LIMIT = 512 << 20, 64 << 20, 1 << 25, 256 << 20
 _MASK_COERCION_POLICY = "zero-false-real-nonzero-true-nan-true-v1"
+
+
+def _validate_keep_only(keep_only: tuple[int, int, int, int] | None, draw: bool) -> None:
+    if type(draw) is not bool:
+        raise TypeError("Mask draw must be a boolean")
+    if keep_only is None and draw:
+        return
+    if (type(keep_only) is not tuple or len(keep_only) != 4
+            or any(type(index) is not int for index in keep_only)):
+        raise ValueError("Keep only needs four integers in the order row start, row stop, column start, column stop")
+
+
+def _keep_only_slices(
+    keep_only: tuple[int, int, int, int], shape: tuple[int, int],
+) -> tuple[slice, slice]:
+    rows, columns = shape
+    row_start, row_stop, column_start, column_stop = keep_only
+    row_start = row_start + rows if row_start < 0 else row_start
+    row_stop = row_stop + rows if row_stop < 0 else row_stop
+    column_start = column_start + columns if column_start < 0 else column_start
+    column_stop = column_stop + columns if column_stop < 0 else column_stop
+    if not (0 <= row_start < row_stop <= rows and 0 <= column_start < column_stop <= columns):
+        raise ValueError(f"Keep only must select a nonempty rectangle inside the {rows} × {columns} frame")
+    return slice(row_start, row_stop), slice(column_start, column_stop)
+
+
 @dataclass(frozen=True, slots=True)
 class MaskRequest:
-    source_path: str; final_path: str; executable: str
-    executable_state: SourceFileState; source_state: SourceFileState
+    source_path: str; final_path: str; executable: str | None
+    executable_state: SourceFileState | None; source_state: SourceFileState
     source_directory: str; directory_identity: tuple[int, int]
     exact_hdf_url: str | None = None
     hdf_target_path: str = ""
     hdf_target_state: SourceFileState | None = None
+    keep_only: tuple[int, int, int, int] | None = None
+    draw: bool = True
+
     def __post_init__(self) -> None:
+        _validate_keep_only(self.keep_only, self.draw)
         expected = os.path.splitext(self.source_path)[0] + "-mask.edf"
         suffix = Path(self.source_path).suffix.casefold()
         source_kind_valid = (
@@ -1278,12 +1308,15 @@ class MaskRequest:
                  and Path(self.hdf_target_path).parent
                  == Path(self.source_path).parent)
         )
-        if (not all(_absolute_path(value) for value in (
-                    self.source_path, self.final_path, self.executable))
+        executable_valid = (
+            _absolute_path(self.executable)
+            and _state_valid(self.executable_state, path=self.executable, nonempty=True)
+            if self.draw else self.executable is None and self.executable_state is None
+        )
+        if (not all(_absolute_path(value) for value in (self.source_path, self.final_path))
                 or not source_kind_valid
                 or self.final_path != expected
-                or not _state_valid(self.executable_state,
-                                    path=self.executable, nonempty=True)
+                or not executable_valid
                 or not _state_valid(self.source_state,
                                     path=self.source_path, nonempty=True)
                 or self.source_directory != str(Path(self.source_path).parent)
@@ -1345,6 +1378,7 @@ class MaskResult:
                 or bool(self.recovery_path) != bool(self.recovery_class)
                 or self.recovery_reason and not self.recovery_path
                 or not self.argv and self.exit_code is not None
+                or self.argv and not self.request.draw
                 or self.argv and (
                     self.argv != (self.request.executable,
                                   str(Path(self.cwd)
@@ -1395,10 +1429,11 @@ def mask_terminal_result_valid(
         result.__post_init__()
         if result.diagnostic != terminal.diagnostic:
             return False
+        completed = result.exit_code == 0 if request.draw else not result.argv
         if terminal.status is OperationTerminalStatus.RETURNED:
             # A verified publication stays adoptable when only its private stage
             # could not be removed; mask_leftover_warning names that stage.
-            return (result.published and result.exit_code == 0
+            return (result.published and completed
                     and result.proof is not None and result.final_state is not None
                     and not result.diagnostic)
         if terminal.status is OperationTerminalStatus.CANCELLED:
@@ -1408,7 +1443,7 @@ def mask_terminal_result_valid(
             if not result.diagnostic:
                 return False
             if result.published:
-                return (result.exit_code == 0 and result.proof is not None
+                return (completed and result.proof is not None
                         and result.final_state is not None
                         and bool(result.recovery_path))
             return result.final_state is None
@@ -1479,7 +1514,11 @@ def _mask_source(selected: str) -> tuple[Path, str | None]:
     return source, input_argument
 
 
-def prepare_mask_request(selected: str, *, current_poni: str = "", current_mask: str = "") -> MaskRequest:
+def prepare_mask_request(
+    selected: str, *, current_poni: str = "", current_mask: str = "",
+    keep_only: tuple[int, int, int, int] | None = None, draw: bool = True,
+) -> MaskRequest:
+    _validate_keep_only(keep_only, draw)
     source, exact_hdf_url = _mask_source(selected)
     target_path = ""
     target_state = None
@@ -1494,13 +1533,16 @@ def prepare_mask_request(selected: str, *, current_poni: str = "", current_mask:
     key = os.path.normcase(os.path.normpath(str(final)))
     if current_poni and key == os.path.normcase(os.path.normpath(str(Path(current_poni).expanduser().resolve(strict=False)))):
         raise ValueError("Mask output must differ from the current calibration.")
-    executable = resolve_mask_executable()
-    if executable is None: raise ValueError("pyFAI-drawmask is unavailable on PATH.")
+    executable = executable_state = None
+    if draw:
+        executable = resolve_mask_executable()
+        if executable is None:
+            raise ValueError("pyFAI-drawmask is unavailable on PATH.")
+        executable_state = SourceFileState.capture(Path(executable))
     return MaskRequest(
-        str(source), str(final), executable,
-        SourceFileState.capture(Path(executable)), source_state,
+        str(source), str(final), executable, executable_state, source_state,
         str(source.parent), _directory_identity(source.parent), exact_hdf_url,
-        target_path, target_state,
+        target_path, target_state, keep_only, draw,
     )
 
 
@@ -1759,7 +1801,9 @@ def _unchanged(path: Path, state: SourceFileState, digest: str, limit: int) -> b
         return (not stat.S_ISLNK(raw.st_mode) and not stat.S_ISLNK(latest.st_mode) and stat.S_ISREG(raw.st_mode)
                 and stat.S_ISREG(latest.st_mode) and current == after == state and count == state.size and repeated == digest)
     except (OSError, ValueError): return False
-def _qualify_mask(path: Path, shape: tuple[int, int], source_dtype: str, source_sha: str, staged_sha: str) -> MaskProof:
+def _qualify_mask(
+    path: Path, shape: tuple[int, int], source_dtype: str, source_sha: str, staged_sha: str,
+) -> tuple[MaskProof, np.ndarray]:
     raw = path.lstat(); before = SourceFileState.capture(path)
     if stat.S_ISLNK(raw.st_mode) or not stat.S_ISREG(raw.st_mode): raise ValueError("authored mask is not a regular file")
     if before.size < 1 or before.size > _MASK_LIMIT: raise ValueError("authored mask exceeds 64 MiB")
@@ -1772,7 +1816,22 @@ def _qualify_mask(path: Path, shape: tuple[int, int], source_dtype: str, source_
     if nan_pixels: expected |= np.isnan(array)
     if coerced.dtype != np.bool_ or not np.array_equal(coerced, expected): raise ValueError("authored mask coercion is not public truth")
     if not _unchanged(path, before, digest, _MASK_LIMIT): raise ValueError("authored mask changed during qualification")
-    return MaskProof(before, shape, source_dtype, array.dtype.str, source_sha, staged_sha, digest, _MASK_COERCION_POLICY)
+    proof = MaskProof(before, shape, source_dtype, array.dtype.str, source_sha, staged_sha, digest, _MASK_COERCION_POLICY)
+    return proof, coerced
+
+
+def _write_keep_only_mask(
+    path: Path, shape: tuple[int, int], keep: tuple[slice, slice], drawn: np.ndarray | None,
+) -> None:
+    from fabio.edfimage import EdfImage
+
+    pixels = np.ones(shape, dtype=np.uint8)
+    pixels[keep] = 0 if drawn is None else drawn[keep]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        EdfImage(data=pixels).write(stream)
+
+
 def _mask_matches(proof: MaskProof, path: Path) -> SourceFileState | None:
     try:
         proof.__post_init__()
@@ -2037,14 +2096,16 @@ def validate_authored_asset(
     return result
 def run_mask(request: MaskRequest, identity: OperationIdentity, cancelled: object, publish: Callable[[str, int, int], None], seal: Callable[[OperationIdentity], bool]) -> OperationTerminal:
     stage = private_source = private_mask = publication_alias = None; stage_identity = None
+    composed_mask = None
     proof = final_state = None; code = None; argv: tuple[str, ...] = (); published = False; status, diagnostic = OperationTerminalStatus.RETURNED, ""
     publication_fd = None; publication_linked = False
     try:
         request.__post_init__(); source, final = Path(request.source_path), Path(request.final_path)
         context_current = authoring_source_context_current(request)
-        if (resolve_mask_executable(request.executable) != request.executable
-                or SourceFileState.capture(Path(request.executable))
-                != request.executable_state
+        executable = request.executable
+        if (executable is not None and (
+                resolve_mask_executable(executable) != executable
+                or SourceFileState.capture(Path(executable)) != request.executable_state)
                 or not context_current):
             raise ValueError("mask source context changed before launch"
                              + ("" if context_current else f": {_source_drift(request)}"))
@@ -2073,6 +2134,7 @@ def run_mask(request: MaskRequest, identity: OperationIdentity, cancelled: objec
              staged_file_sha, shape, source_dtype) = _stage_hdf_tiff(
                 request, private_source,
             )
+        keep = None if request.keep_only is None else _keep_only_slices(request.keep_only, shape)
         if (source_state != request.source_state
                 or not authoring_source_context_current(request)):
             raise ValueError(f"mask source context changed during copy: {_source_drift(request, source_state)}")
@@ -2082,36 +2144,40 @@ def run_mask(request: MaskRequest, identity: OperationIdentity, cancelled: objec
         if not _unchanged(private_source, staged_state, staged_file_sha, _TIFF_LIMIT):
             raise ValueError("mask source changed before child launch: the private copy changed")
         if cancelled.is_set(): raise _Cancelled("mask cancelled")
-        publish("launch", 2, 4); argv = (request.executable, str(private_source))
-        if (resolve_mask_executable(request.executable) != request.executable
-                or SourceFileState.capture(Path(request.executable))
-                != request.executable_state):
-            raise ValueError("mask executable changed immediately before launch")
-        with _private_child_stderr(stage) as child_stderr:
-            options = dict(
-                cwd=str(stage), shell=False, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=child_stderr,
-                close_fds=True,
-            )
-            options["creationflags" if _WINDOWS else "start_new_session"] = (
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                if _WINDOWS else True)
-            process = _popen(argv, **options)
-            code, process_diagnostic, stderr_truncated = _wait_child(
-                process, cancelled, child_stderr,
-            )
-            child_diagnostic = _bounded_child_stderr(
-                child_stderr, truncated=stderr_truncated,
-            )
-            if process_diagnostic:
-                raise RuntimeError(
-                    f"child process control failed: {process_diagnostic}"
-                    + (f": {child_diagnostic}" if child_diagnostic else ""))
-            if cancelled.is_set():
-                raise _Cancelled("mask cancelled")
-            if code != 0:
-                raise _nonzero_child_error(
-                    "pyFAI-drawmask", code, child_diagnostic)
+        if executable is not None:
+            publish("launch", 2, 4); argv = (executable, str(private_source))
+            if (resolve_mask_executable(executable) != executable
+                    or SourceFileState.capture(Path(executable)) != request.executable_state):
+                raise ValueError("mask executable changed immediately before launch")
+            with _private_child_stderr(stage) as child_stderr:
+                options = dict(
+                    cwd=str(stage), shell=False, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=child_stderr,
+                    close_fds=True,
+                )
+                options["creationflags" if _WINDOWS else "start_new_session"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    if _WINDOWS else True)
+                process = _popen(argv, **options)
+                code, process_diagnostic, stderr_truncated = _wait_child(
+                    process, cancelled, child_stderr,
+                )
+                child_diagnostic = _bounded_child_stderr(
+                    child_stderr, truncated=stderr_truncated,
+                )
+                if process_diagnostic:
+                    raise RuntimeError(
+                        f"child process control failed: {process_diagnostic}"
+                        + (f": {child_diagnostic}" if child_diagnostic else ""))
+                if cancelled.is_set():
+                    raise _Cancelled("mask cancelled")
+                if code != 0:
+                    raise _nonzero_child_error(
+                        "pyFAI-drawmask", code, child_diagnostic)
+        else:
+            publish("make mask", 2, 4)
+            assert keep is not None  # MaskRequest requires a rectangle without the editor.
+            _write_keep_only_mask(private_mask, shape, keep, None)
         if not _mask_source_frame_current(
                 request, source_state, source_sha, shape, source_dtype):
             raise ValueError(f"mask source changed during child execution: {_source_drift(request, source_state)}")
@@ -2121,7 +2187,14 @@ def run_mask(request: MaskRequest, identity: OperationIdentity, cancelled: objec
             private_mask.lstat()
         except FileNotFoundError:
             raise _Cancelled("mask editor closed without saving")
-        publish("qualify", 3, 4); proof = _qualify_mask(private_mask, shape, source_dtype, source_sha, staged_sha)
+        publish("qualify", 3, 4)
+        candidate_proof, drawn = _qualify_mask(private_mask, shape, source_dtype, source_sha, staged_sha)
+        if request.draw and keep is not None:
+            composed_mask = stage / ".keep-only.edf"
+            _write_keep_only_mask(composed_mask, shape, keep, drawn)
+            os.replace(composed_mask, private_mask)
+            candidate_proof, _coerced = _qualify_mask(private_mask, shape, source_dtype, source_sha, staged_sha)
+        proof = candidate_proof
         if (not authoring_source_context_current(request)
                 or not _unchanged(private_mask, proof.state, proof.mask_sha256, _MASK_LIMIT)): raise ValueError("qualified mask changed before publication")
         if not seal(identity): raise _Cancelled("mask cancelled before publication")
@@ -2164,7 +2237,7 @@ def run_mask(request: MaskRequest, identity: OperationIdentity, cancelled: objec
             publication_linked = False
         final_state = None
     names = (() if stage is None else tuple(stage / name for name in (".link-probe-source", ".link-probe-linked", ".link-probe-occupied")))
-    owned = tuple(path for path in (private_source, private_mask, publication_alias) if path is not None)
+    owned = tuple(path for path in (private_source, private_mask, publication_alias, composed_mask) if path is not None)
     recovery, cleanup_reason = _cleanup(stage, stage_identity, names + owned)
     if recovery and not authoring_source_context_current(request):
         recovery = _cleanup_at_admitted_parent(
