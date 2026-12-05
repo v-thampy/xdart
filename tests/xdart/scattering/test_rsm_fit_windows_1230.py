@@ -1,0 +1,623 @@
+"""NEXT-1212-RSM-FITTING frozen GUI rows, window level (HANDOFF.md; frozen on da0efc715 before any src edit, each run
+on the parent at freeze). Page-level rows (Main view from the page, the region Batch list, typed values saved with the
+RSM settings) are in tests/xdart/pages/test_rsm_fit_tools_1230.py.
+
+His picks (PICKS.md): "Brightest spot, 3-bin box"; "can i switch between the two if needed?" (Start at: Brightest spot |
+Main view); "From the current fit" (region Batch); "typed per result"; "Crowded panels", "Refusal messages", "'?' option
+help", "3-D profiles"; S/B in fits; xi = 1/kappa, plus HWHM.
+"""
+import os
+from pathlib import Path
+import time
+
+import numpy as np
+import pytest
+from pyqtgraph.Qt import QtWidgets
+
+from tests.core.test_fit_sources_1230 import UB, rsm_payload
+from xrd_tools.analysis.fitting.region import MAX_POINTS
+
+TIO2 = Path(os.environ.get("XDART_TEST_DATA", "/nonexistent")) / "xdart_processed_data" / \
+    "2026_11_Wanhala-sfsu_TiO2-13_rsm.nexus"
+
+
+@pytest.fixture
+def qapp():
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+def _axes(shape, lows=(-2.0, -2.0, -2.0), highs=(2.0, 2.0, 2.0)):
+    return tuple(np.linspace(low, high, count) for low, high, count in zip(lows, highs, shape))
+
+
+def _volume(axes, centre, widths=(0.3, 0.4, 0.35), height=200.0, base=3.0, hot=None):
+    grid = np.meshgrid(*axes, indexing="ij")
+    data = base + 0.1 * grid[0] + height * np.exp(-0.5 * sum(((g - c) / w) ** 2
+                                                              for g, c, w in zip(grid, centre, widths)))
+    if hot is not None:
+        data[hot] = 8.0 * height  # one hot voxel: the brightest value (plain argmax), not the brightest 3^n mean
+    return data
+
+
+def _spot(data):
+    """The test's own brightest-spot rule (D1 pins the shared owner): the brightest clipped 3^n neighbourhood mean."""
+    from scipy.ndimage import uniform_filter
+    data = np.asarray(data, dtype=float)
+    mean = uniform_filter(data, 3, mode="constant") / uniform_filter(np.ones_like(data), 3, mode="constant")
+    return tuple(int(i) for i in np.unravel_index(int(np.argmax(mean)), data.shape))
+
+
+def settle(qapp, window, limit=60):
+    end = time.monotonic() + limit
+    while window.active() and time.monotonic() < end:
+        qapp.processEvents()
+        time.sleep(.01)
+    for _ in range(5):
+        qapp.processEvents()
+    assert not window.active()
+
+
+def close(qapp, window):
+    from xdart.gui.pages.values import PageCleanup
+    window.release()
+    settle(qapp, window)
+    assert window.shutdown().status is PageCleanup.CLEAN
+    window.deleteLater()
+    qapp.processEvents()
+
+
+def _bounds(window):
+    return dict(dict(window.selection())["bounds"])
+
+
+def _count(axes, bounds):
+    return [int(np.count_nonzero((a >= bounds[n][0]) & (a <= bounds[n][1]))) for n, a in zip("hkl", axes)]
+
+
+def _rows(window):
+    return [window.table.item(row, 0).text() for row in range(window.table.rowCount())]
+
+
+def _opening(window):
+    from xdart.gui.tabs.scattering.tool_window import OPENING_SIZE
+    available = window.screen().availableGeometry()
+    return min(OPENING_SIZE[0], int(.95 * available.width())), min(OPENING_SIZE[1], int(.95 * available.height()))
+
+
+# ---- D2 and G3: the lineout window ---------------------------------------------------------------------------------
+
+def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_even_grid(qapp, tmp_path):
+    from xdart.gui.tabs.rsm.fit_windows import RSMLineoutWindow
+    axes = _axes((14, 16, 18))  # even counts: no axis midpoint is a bin centre
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.45, -0.6, 0.3), hot=(1, 2, 3)), name="even_rsm.nexus")
+    window = RSMLineoutWindow()
+    try:
+        window.show()
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        spot = _spot(payload.intensity)
+        selection = dict(window.selection())
+        assert selection["axis"] == "h"
+        np.testing.assert_allclose(selection["centre"], [axis[i] for axis, i in zip(axes, spot)], rtol=0, atol=1e-12)
+        steps = [float(axis[1] - axis[0]) for axis in axes]
+        np.testing.assert_allclose(selection["width"][1:], (3 * steps[1], 3 * steps[2]), rtol=1e-12)
+        assert window.rows["center_h"].editor.text() == ""
+        assert window.rows["center_h"].editor.placeholderText().startswith("Auto: brightest spot")
+        assert window.rows["width_k"].editor.placeholderText().startswith("Auto: 3 bins")
+        for name in ("center_h", "width_k"):
+            assert window.rows[name].toolTip() or window.rows[name].editor.toolTip()  # H3
+        snapshot = window.current().load()
+        assert int(np.count_nonzero(snapshot.mask)) == axes[0].size  # parent: 0 available bins
+        window.fit_dialog.auto_check.setChecked(False)
+        window.fit_dialog.model_combo.setCurrentIndex(0)
+        window.fit_dialog.fit_btn.click()
+        settle(qapp, window)
+        outcome = window.host.outcomes[0]
+        assert outcome.ok, window.fit_dialog.status.text()
+        assert outcome.params["center_0"] == pytest.approx(0.45, abs=steps[0])
+        assert "sb_0" in outcome.params  # S2 through the RSM lineout
+        assert (window.width(), window.height()) == _opening(window)  # G3: the shared tool-window opening size
+    finally:
+        close(qapp, window)
+
+
+# ---- D3, D4, D5: region defaults ------------------------------------------------------------------------------------
+
+def test_d3_a_2d_window_opens_on_the_brightest_spots_plane_with_a_seed_there(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9), hot=(2, 3, 4)))
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        spot = _spot(payload.intensity)
+        assert window.rows["plane"].current_value() == "l" and int(window.rows["index"].editor.text()) == spot[2]
+        bounds = _bounds(window)
+        assert bounds["h"] == (float(axes[0][0]), float(axes[0][-1]))
+        assert bounds["k"] == (float(axes[1][0]), float(axes[1][-1]))
+        seed = window.export_settings()["seeds"][0]
+        assert seed[1] == pytest.approx((axes[0][spot[0]], axes[1][spot[1]])) and seed[2] is None
+        assert window.rows["start"].current_value() == "Brightest spot"
+        window.fit()
+        settle(qapp, window)
+        assert window.outcome is not None, window.status.text()
+        np.testing.assert_allclose([item.value for item in window.outcome.components[0].center], (0.6, -0.7),
+                                   atol=0.02)
+    finally:
+        close(qapp, window)
+
+
+@pytest.mark.parametrize("centre", [(0.15, -0.2, 0.1), (-1.85, 0.3, 0.2)])  # middle, and on the h edge
+def test_d4_a_3d_window_opens_unrefused_on_the_largest_cube_within_the_cap(qapp, tmp_path, centre):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((47, 49, 51))  # 117,453 voxels: over the cap
+    payload = rsm_payload(tmp_path, axes, _volume(axes, centre, hot=(40, 2, 3)))
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        assert "POINT_LIMIT" not in window.status.text()
+        bounds = _bounds(window)
+        assert _count(axes, bounds) == [46, 46, 46] and 46 ** 3 <= MAX_POINTS
+        spot = _spot(payload.intensity)
+        for name, axis, index in zip("hkl", axes, spot):
+            assert bounds[name][0] <= axis[index] <= bounds[name][1]
+        window.fit()
+        settle(qapp, window)
+        assert window.outcome is not None, window.status.text()
+        np.testing.assert_allclose([item.value for item in window.outcome.components[0].center], centre, atol=0.03)
+    finally:
+        close(qapp, window)
+
+
+def test_d5_main_view_takes_the_pages_box_and_slice_and_a_switch_clears_the_fit(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)))
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        assert window.outcome is not None and window.table.rowCount()
+        view = (("h", (-1.0, 1.2)), ("k", (-1.5, 0.5)), ("l", (-2.0, 2.0)))
+        window.set_main_view(view, indices=(3, 4, 25))  # the page's three slice indices; the 2-D plane takes its own
+        window.rows["start"].editor.setCurrentText("Main view")
+        settle(qapp, window)
+        assert window.outcome is None and window.table.rowCount() == 0
+        bounds = _bounds(window)
+        assert bounds["h"] == (-1.0, 1.2) and bounds["k"] == (-1.5, 0.5)
+        assert int(window.rows["index"].editor.text()) == 25
+        window.rows["start"].editor.setCurrentText("Brightest spot")
+        settle(qapp, window)
+        assert int(window.rows["index"].editor.text()) == _spot(payload.intensity)[2]
+    finally:
+        close(qapp, window)
+
+
+def test_d5_a_3d_main_view_over_the_cap_shrinks_about_its_centre_and_says_so(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((47, 49, 51))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)))
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        view = tuple((name, (float(axis[0]), float(axis[-1]))) for name, axis in zip("hkl", axes))
+        window.set_main_view(view)
+        window.rows["start"].editor.setCurrentText("Main view")
+        settle(qapp, window)
+        bounds = _bounds(window)
+        assert np.prod(_count(axes, bounds)) <= MAX_POINTS
+        for name, axis in zip("hkl", axes):
+            step = float(axis[1] - axis[0])
+            assert (bounds[name][0] + bounds[name][1]) / 2 == pytest.approx((axis[0] + axis[-1]) / 2, abs=step)
+        assert "Main view" in window.status.text() and "100,000" in window.status.text()
+    finally:
+        close(qapp, window)
+
+
+# ---- G1, G2: layout -----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_g1_the_region_window_opens_through_the_tool_split_with_readable_panels(qapp, tmp_path, ndim):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xdart.gui.tabs.scattering.tool_window import ToolWindowSplit
+    axes = _axes((40, 42, 44))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)))
+    window = RegionFitWindow(ndim=ndim)
+    try:
+        window.show()
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        assert (window.width(), window.height()) == _opening(window)
+        assert window.findChildren(ToolWindowSplit)
+        window.resize(1400, 1000)  # his screens; the offscreen screen is 800 x 800
+        for _ in range(30):
+            qapp.processEvents()
+        panels = window.view.keyed_projection.panels
+        widths = [window.view.keyed_panel(panel.key).pane.plot.getViewBox().sceneBoundingRect().width()
+                  for panel in panels]
+        assert min(widths) >= 250, widths  # parent at 1400 x 1000: 92 px each (probe/g1_baseline.txt)
+    finally:
+        close(qapp, window)
+
+
+def _significant(text):
+    digits = text.lower().split("e")[0].lstrip("+-").replace(".", "").lstrip("0")
+    return len(digits)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_g2_range_rows_show_six_significant_digits_and_still_hold_every_voxel(qapp, tmp_path, ndim):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((20, 22, 24), lows=(-1.98712345678, -0.912345678912, 0.887654321098),
+                 highs=(2.12345678912, 1.03456789123, 1.21098765432))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.1, 0.05, 1.05), widths=(0.4, 0.3, 0.05)))
+    window = RegionFitWindow(ndim=ndim)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        for name, row in window.range_rows.items():
+            for editor in row.editors:
+                assert _significant(editor.text()) <= 6, (name, editor.text())  # parent: 12 digits
+        bounds = _bounds(window)
+        counted = _count(axes, bounds)
+        shown = [axis.size for axis in axes] if ndim == 3 else [axes[0].size, axes[1].size]
+        assert counted[:len(shown)] == shown  # rounded outward: no edge voxel is lost to the display
+    finally:
+        close(qapp, window)
+
+
+# ---- M1 and X3: refusals that say what to do ----------------------------------------------------------------------
+
+def test_m1_each_region_refusal_names_its_code_and_a_next_step(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((47, 49, 51))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)))
+    plane, volume = RegionFitWindow(ndim=2), RegionFitWindow(ndim=3)
+    try:
+        volume.show_result(payload.inspection.path, payload)
+        settle(qapp, volume)
+        for name, axis in zip("hkl", axes):
+            low, high = volume.range_rows[name].editors
+            low.setText(repr(float(axis[0])))
+            high.setText(repr(float(axis[-1])))
+            high.editingFinished.emit()
+        volume.fit()
+        settle(qapp, volume)
+        refused = volume.status.text()
+        assert refused.startswith("FIT_REGION_POINT_LIMIT") and "117,453" in refused and "100,000" in refused
+        plane.show_result(payload.inspection.path, payload)
+        settle(qapp, plane)
+        low, high = plane.range_rows["h"].editors
+        low.setText(repr(float(axes[0][5]) - 1e-9))  # one h bin: FIT_REGION_EMPTY needs two
+        high.setText(repr(float(axes[0][5]) + 1e-9))
+        high.editingFinished.emit()
+        plane.fit()
+        settle(qapp, plane)
+        empty = plane.status.text()
+        assert empty.startswith("FIT_REGION_EMPTY")
+        from xrd_tools.help_topics import diagnostic_text, next_step
+        for code in ("PEAK_UNDERSAMPLED", "FIT_REGION_POINT_LIMIT", "FIT_REGION_EMPTY", "FIT_SLICE_INDEX_INVALID",
+                     "RECIPROCAL_TRANSFORM_REQUIRED"):
+            assert next_step(code).startswith("Next action:") and next_step(code) in diagnostic_text(code), code
+        assert next_step("FIT_REGION_POINT_LIMIT") in refused and next_step("FIT_REGION_EMPTY") in empty
+    finally:
+        close(qapp, plane)
+        close(qapp, volume)
+
+
+def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and_sb_are_rows(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    bare = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), name="bare_rsm.nexus")
+    metric = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), name="ub_rsm.nexus", ub=UB)
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(bare.inspection.path, bare)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        assert window.outcome is not None
+        assert "RECIPROCAL_TRANSFORM_REQUIRED" in window.status.text()
+        from xrd_tools.help_topics import next_step
+        assert next_step("RECIPROCAL_TRANSFORM_REQUIRED") in window.status.text()
+        assert not any(name.startswith("p1.xi_") for name in _rows(window))
+        window.show_result(metric.inspection.path, metric)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        names = _rows(window)
+        assert {"p1.xi_1", "p1.xi_2", "p1.q_hwhm_1", "p1.signal_to_background"} <= set(names), names
+    finally:
+        close(qapp, window)
+
+
+# ---- H1, H3: "?" help and tooltips --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_h1_h3_every_option_has_region_fit_help_and_every_addition_a_tooltip(qapp, tmp_path, ndim):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xrd_tools.help_topics import get_topic, guide_path
+    axes = _axes((20, 22, 24))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)))
+    window = RegionFitWindow(ndim=ndim)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        for name, row in (*window.rows.items(), *window.range_rows.items()):
+            topic = row.property("helpTopic")
+            assert topic and str(topic).startswith("region-fit.") and get_topic(str(topic)), name
+            assert guide_path(str(topic)).name == "region-fit.html" and guide_path(str(topic)).is_file()
+        for name, row in window.rows.items():
+            assert hasattr(row, "help_button"), name
+        assert "profile" in window.rows and window.rows["profile"].current_value() == "gaussian"
+        for widget in (window.rows["start"], window.rows["profile"], window.fit_button, window.batch_btn,
+                       window.pause_btn, window.host.column_row, window.host.typed_values_button):
+            editor = getattr(widget, "editor", None)
+            assert widget.toolTip() or (editor is not None and editor.toolTip()), widget
+    finally:
+        close(qapp, window)
+
+
+# ---- P3, P4, N1: profiles in the windows and their notebooks ------------------------------------------------------
+
+def test_p4_the_2d_lorentzian_squared_choice_fits(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)))
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        combo = window.rows["profile"].editor
+        labels = [combo.itemText(i) for i in range(combo.count())]
+        assert labels == ["Gaussian", "Lorentzian²", "pseudo-Voigt"]
+        combo.setCurrentText("Lorentzian²")
+        settle(qapp, window)
+        assert window.fit_settings()["profile"] == "lorentzian2"
+        window.fit()
+        settle(qapp, window)
+        assert window.outcome is not None and window.outcome.profile == "lorentzian2", window.status.text()
+    finally:
+        close(qapp, window)
+
+
+def test_p3_n1_a_3d_lorentzian_squared_fit_exports_a_notebook_that_replays_it(qapp, tmp_path):
+    import nbformat
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((20, 22, 24))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)), ub=UB)
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        window.rows["profile"].editor.setCurrentText("Lorentzian²")
+        window.rows["background"].editor.setCurrentText("constant")
+        window.seed_rows[0][0].editor.setText("0.1 -0.15 0.05")  # an Advanced seed
+        window.seed_rows[0][0].editor.editingFinished.emit()
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        outcome = window.outcome
+        assert outcome is not None and outcome.profile == "lorentzian2", window.status.text()
+        destination = tmp_path / "region3d.ipynb"
+        window.export_to(destination)
+        settle(qapp, window)
+        notebook = nbformat.reads(destination.read_text("utf-8"), as_version=4)
+        namespace = {"NOTEBOOK_HEADLESS": True}
+        for cell in notebook.cells:
+            if cell.cell_type == "code":
+                exec(cell.source, namespace)
+        replay = namespace["outcome"].result.payload
+        assert replay.profile == "lorentzian2"
+        for key, value in outcome.flat_params().items():
+            if key.startswith("p1.") and not key.endswith("_err"):
+                assert replay.flat_params()[key] == pytest.approx(value, rel=1e-6, abs=1e-12), key
+        assert "p1.xi_1" in replay.flat_params()  # the replay re-reads the RSM's metric
+    finally:
+        close(qapp, window)
+
+
+# ---- B1-B4, T1, T3: region Batch and typed x ----------------------------------------------------------------------
+
+def _batch_payloads(tmp_path):
+    """Three results: different grids, the peak moved; the third's l range misses the shown box."""
+    specs = (("one_rsm.nexus", (30, 32, 34), (0.60, -0.70, 0.90), (2.0, 2.0, 2.0)),
+             ("two_rsm.nexus", (28, 33, 35), (0.66, -0.64, 0.86), (2.0, 2.0, 2.0)),
+             ("three_rsm.nexus", (30, 32, 34), (0.60, -0.70, 3.40), (2.0, 2.0, 4.0)))
+    payloads = []
+    for name, shape, centre, highs in specs:
+        lows = (-2.0, -2.0, 2.5) if name.startswith("three") else (-2.0, -2.0, -2.0)
+        axes = _axes(shape, lows, highs)
+        payloads.append((rsm_payload(tmp_path, axes, _volume(axes, centre), name=name), centre))
+    return payloads
+
+
+def _provider(payloads):
+    from xdart.gui.analysis.snapshot_fit_host import FitTarget
+    from xrd_tools.analysis.fit_snapshot import FitInputKey
+    from xrd_tools.analysis.fit_sources import rsm_region_snapshot
+
+    def provider(selection):
+        chosen = dict(selection)
+        targets = []
+        for payload, _centre in payloads:
+            path = payload.inspection.path
+            key = FitInputKey(path, path, payload.result_fingerprint, 1, selection=selection)
+            targets.append(FitTarget(path, lambda payload=payload, key=key: rsm_region_snapshot(
+                payload, key, bounds=chosen["bounds"], plane=chosen.get("plane"), coordinate=chosen.get("coordinate"))))
+        return tuple(targets)
+    return provider
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp, tmp_path, ndim):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    payloads = _batch_payloads(tmp_path)
+    window = RegionFitWindow(ndim=ndim)
+    try:
+        first = payloads[0][0]
+        window.configure_batch(_provider(payloads), source_root=tmp_path)
+        window.show_result(first.inspection.path, first)
+        settle(qapp, window)
+        if ndim == 3:  # a box around the peak within the cap
+            for name, centre in zip("hkl", payloads[0][1]):
+                low, high = window.range_rows[name].editors
+                low.setText(repr(centre - 0.8))
+                high.setText(repr(centre + 0.8))
+                high.editingFinished.emit()
+            settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        shown = window.outcome
+        assert shown is not None, window.status.text()
+        assert dict(window.selection()).get("coordinate") is not None or ndim == 3
+        window.batch_btn.click()
+        settle(qapp, window, limit=120)
+        outcomes = window.host.outcomes
+        assert [outcome.label for outcome in outcomes] == [payload.inspection.path for payload, _c in payloads]
+        assert [outcome.ok for outcome in outcomes] == [True, True, False]  # B3: the third misses the box
+        assert "2 of 3" in window.status.text()
+        for outcome, (_payload, centre) in zip(outcomes[:2], payloads):
+            fitted = [outcome.params[f"p1.center_{name}"] for name in ("hk" if ndim == 2 else "hkl")]
+            np.testing.assert_allclose(fitted, centre[:len(fitted)], atol=0.04)
+        assert len(window.trend.rows()) == 2
+        csv = tmp_path / "batch.csv"
+        window.export_csv(csv)
+        text = csv.read_text("utf-8")
+        assert "one_rsm.nexus" in text and "two_rsm.nexus" in text and "p1.center_h" in text  # B4
+        destination = tmp_path / "batch.ipynb"
+        window.export_to(destination)
+        settle(qapp, window)
+        document = destination.read_text("utf-8")
+        assert all(name in document for name in ("one_rsm.nexus", "two_rsm.nexus", "three_rsm.nexus"))
+    finally:
+        close(qapp, window)
+
+
+def test_b1_pause_resume_and_stop_follow_peak_fits_controls(qapp, tmp_path):
+    from xdart.gui.analysis.peak_fit_dialog import STOP
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    payloads = _batch_payloads(tmp_path)
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.configure_batch(_provider(payloads), source_root=tmp_path)
+        window.show_result(payloads[0][0].inspection.path, payloads[0][0])
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        window.batch_btn.click()
+        assert window.batch_btn.text() == STOP and window.pause_btn.isEnabled()
+        window.batch_btn.click()  # Stop: ends after the result being fitted
+        settle(qapp, window, limit=120)
+        assert window.batch_btn.text() != STOP
+        assert "Stopped" in window.status.text() or "Done" in window.status.text()
+    finally:
+        close(qapp, window)
+
+
+def test_t1_t3_typed_values_drive_the_trend_and_fit_all_waits_for_every_value(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    payloads = _batch_payloads(tmp_path)[:2]
+    paths = [payload.inspection.path for payload, _c in payloads]
+    window = RegionFitWindow(ndim=2)
+    seen = []
+    try:
+        window.configure_batch(_provider(payloads), source_root=tmp_path)
+        window.show_result(paths[0], payloads[0][0])
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        host = window.host
+        host.typedValuesChanged.connect(lambda label, values: seen.append((label, dict(values))))
+        combo = host.column_row.editor
+        assert "Typed values" in [combo.itemText(i) for i in range(combo.count())]
+        combo.setCurrentText("Typed values")
+        host.set_typed_values("Temperature (K)", {paths[0]: 108.0})
+        window.batch_btn.click()
+        settle(qapp, window)
+        assert "two_rsm.nexus" in window.status.text() and not host.outcomes  # refused: a value is missing
+        host.edit_typed_values()
+        assert set(host.typed_rows) == set(paths) and host.typed_label_row.editor.text() == "Temperature (K)"
+        host.typed_rows[paths[1]].editor.setText("140")
+        host.typed_rows[paths[1]].editor.editingFinished.emit()
+        assert seen[-1] == ("Temperature (K)", {paths[0]: 108.0, paths[1]: 140.0})
+        host.typed_editor.close()
+        window.batch_btn.click()
+        settle(qapp, window, limit=120)
+        assert [row.x for row in window.trend.rows()] == [108.0, 140.0]
+        assert window.trend.plot.getAxis("bottom").labelText == "Temperature (K)"
+        csv = tmp_path / "typed.csv"
+        window.export_csv(csv)
+        assert "Temperature (K)" in csv.read_text("utf-8") and "140" in csv.read_text("utf-8")
+        destination = tmp_path / "typed.ipynb"
+        window.export_to(destination)
+        settle(qapp, window)
+        assert "Temperature (K)" in destination.read_text("utf-8")
+    finally:
+        close(qapp, window)
+
+
+def test_t3_the_lineout_windows_fit_all_uses_typed_values_too(qapp, tmp_path):
+    from xdart.gui.analysis.snapshot_fit_host import FitTarget
+    from xdart.gui.tabs.rsm.fit_windows import RSMLineoutWindow
+    from xrd_tools.analysis.fit_snapshot import FitInputKey
+    from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot
+    payloads = _batch_payloads(tmp_path)[:2]
+    paths = [payload.inspection.path for payload, _c in payloads]
+
+    def provider(selection):
+        chosen = dict(selection)
+        return tuple(FitTarget(payload.inspection.path, lambda payload=payload: rsm_lineout_snapshot(
+            payload, FitInputKey(payload.inspection.path, payload.inspection.path, payload.result_fingerprint, 1,
+                                 selection=selection), axis=chosen["axis"], centre=chosen["centre"],
+            width=chosen["width"])) for payload, _c in payloads)
+
+    window = RSMLineoutWindow()
+    try:
+        window.configure_batch(provider, tmp_path)
+        window.show_result(paths[0], payloads[0][0])
+        settle(qapp, window)
+        window.host.column_row.editor.setCurrentText("Typed values")
+        window.host.set_typed_values("Temperature (K)", {paths[0]: 108.0, paths[1]: 140.0})
+        window.fit_dialog.auto_check.setChecked(False)
+        window.fit_dialog.model_combo.setCurrentIndex(0)
+        window.fit_dialog.batch_btn.click()
+        settle(qapp, window, limit=120)
+        assert [row.x for row in window.fit_dialog.trend.rows()] == [108.0, 140.0]
+    finally:
+        close(qapp, window)
+
+
+# ---- R1: his TiO2-13 (skips when the data are absent) -------------------------------------------------------------
+
+@pytest.mark.skipif(not TIO2.is_file(), reason="needs XDART_TEST_DATA with TiO2-13")
+def test_r1_tio2_13_opens_unrefused_in_3d_at_the_bright_reflection_and_fits_slice_50(qapp):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, read_analysis_artifact
+    payload = read_analysis_artifact(TIO2, expected_kind=AnalysisArtifactKind.RSM)  # read in place, read-only
+    volume, plane = RegionFitWindow(ndim=3), RegionFitWindow(ndim=2)
+    try:
+        volume.show_result(str(TIO2), payload)
+        settle(qapp, volume)
+        assert "POINT_LIMIT" not in volume.status.text()
+        volume.fit()
+        settle(qapp, volume, limit=120)
+        assert volume.outcome is not None, volume.status.text()
+        np.testing.assert_allclose([item.value for item in volume.outcome.components[0].center],
+                                   (1.00143, -0.00084, 0.989), atol=0.002)
+        plane.show_result(str(TIO2), payload)
+        settle(qapp, plane)
+        plane.rows["index"].editor.setText("50")
+        plane.rows["index"].editor.editingFinished.emit()
+        settle(qapp, plane)
+        plane.fit()
+        settle(qapp, plane, limit=120)
+        assert plane.outcome is not None and plane.outcome.diagnostics.success, plane.status.text()
+    finally:
+        close(qapp, volume)
+        close(qapp, plane)

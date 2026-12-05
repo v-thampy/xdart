@@ -21,13 +21,20 @@ GUIDES = {"peak-fit.html": ("peak-fit.model", "peak-fit.background", "peak-fit.p
           # NEXT-128-HELP-FOLLOWUPS (the maintainer's "Strain guide"): the Strain window (stage 2) mounts it too
           "strain.html": ("strain.sin2psi",),
           # GI-CORRECTIONS-1222 G1 (stage 1: optics, depth, the film field and the tilted pose)
-          "gi_corrections.html": ("gi_corrections.factors", "gi_corrections.optics", "gi_corrections.depth")}
-FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles", "template", "weights"),
+          "gi_corrections.html": ("gi_corrections.factors", "gi_corrections.optics", "gi_corrections.depth"),
+          # NEXT-1212-RSM-FITTING H1/H2 (his pick "'?' option help"): the 2-D/3-D region fit windows' guide
+          "region-fit.html": ("region-fit.start", "region-fit.box", "region-fit.components", "region-fit.profile",
+                              "region-fit.background", "region-fit.weighting", "region-fit.batch",
+                              "region-fit.results")}
+# NEXT-1212-RSM-FITTING H2: Peak Fit's guide gains S/B and xi (his picks "In Peak Fit everywhere", "xi = 1/kappa")
+FIGURES = {"peak-fit.html": ("measures", "williamson-hall", "anatomy", "profiles", "template", "weights",
+                             "signal-background", "correlation-length"),
            "phase-analysis.html": ("pattern", "widths", "texture", "mixture"),
            "strain.html": ("sin2psi", "scatter"),
            # GI-CORRECTIONS-1222: his "detailed visual guide ... the formulae, the physics, and how they are applied"
            "gi_corrections.html": ("gi-depth", "gi-fresnel", "gi-absorption", "gi-field", "gi-film-g", "gi-footprint",
-                                   "gi-pose", "gi-refraction", "gi-specular", "gi-cut", "gi-fringe")}
+                                   "gi-pose", "gi-refraction", "gi-specular", "gi-cut", "gi-fringe"),
+           "region-fit.html": ("region-profiles", "region-widths", "region-xi")}
 
 
 def _figures():
