@@ -17,10 +17,6 @@ from pyqtgraph.Qt import QtWidgets
 from tests.core.test_fit_sources_1230 import UB, rsm_payload
 from xrd_tools.analysis.fitting.region import MAX_POINTS
 
-TIO2 = Path(os.environ.get("XDART_TEST_DATA", "/nonexistent")) / "xdart_processed_data" / \
-    "2026_11_Wanhala-sfsu_TiO2-13_rsm.nexus"
-
-
 @pytest.fixture
 def qapp():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -294,8 +290,7 @@ def test_g1_the_region_window_opens_through_the_tool_split_with_readable_panels(
         panels = window.view.keyed_projection.panels
         widths = [window.view.keyed_panel(panel.key).pane.plot.getViewBox().sceneBoundingRect().width()
                   for panel in panels]
-        assert min(widths) >= 250, widths  # parent at 1400 x 1000: 2-D 92 px, 3-D 95 px (probe/g1_baseline.txt,
-        # probe/fixture_checks.txt)
+        assert min(widths) >= 250, widths  # parent at 1400 x 1000: 2-D 92 px, 3-D 95 px
     finally:
         close(qapp, window)
 
@@ -991,26 +986,30 @@ def test_t3_the_lineout_windows_fit_all_uses_typed_values_too(qapp, tmp_path):
         close(qapp, window)
 
 
-# ---- R1: his TiO2-13 (skips when the data are absent) -------------------------------------------------------------
+# ---- R1: optional real-data oracle -------------------------------------------------------------------------------
 
-@pytest.mark.skipif(not TIO2.is_file(), reason="needs XDART_TEST_DATA with TiO2-13")
-def test_r1_tio2_13_opens_unrefused_in_3d_at_the_bright_reflection_and_fits_slice_50(qapp):
+def test_r1_real_result_opens_in_3d_at_the_bright_reflection_and_fits_a_slice(qapp):
+    """The fixture path, expected centre (three space-separated values) and slice index are supplied together."""
+    path = os.environ.get("XDART_RSM_FIT_REAL_RESULT")
+    if not path:
+        pytest.skip("set XDART_RSM_FIT_REAL_RESULT with XDART_RSM_FIT_REAL_CENTRE and XDART_RSM_FIT_REAL_SLICE")
+    centre = tuple(float(value) for value in os.environ["XDART_RSM_FIT_REAL_CENTRE"].split())
+    index = int(os.environ["XDART_RSM_FIT_REAL_SLICE"])
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, read_analysis_artifact
-    payload = read_analysis_artifact(TIO2, expected_kind=AnalysisArtifactKind.RSM)  # read in place, read-only
+    payload = read_analysis_artifact(path, expected_kind=AnalysisArtifactKind.RSM)
     volume, plane = RegionFitWindow(ndim=3), RegionFitWindow(ndim=2)
     try:
-        volume.show_result(str(TIO2), payload)
+        volume.show_result(path, payload)
         settle(qapp, volume)
         assert "POINT_LIMIT" not in volume.status.text()
         volume.fit()
         settle(qapp, volume, limit=120)
         assert volume.outcome is not None, volume.status.text()
-        np.testing.assert_allclose([item.value for item in volume.outcome.components[0].center],
-                                   (1.00143, -0.00084, 0.989), atol=0.002)
-        plane.show_result(str(TIO2), payload)
+        np.testing.assert_allclose([item.value for item in volume.outcome.components[0].center], centre, atol=0.002)
+        plane.show_result(path, payload)
         settle(qapp, plane)
-        plane.rows["index"].editor.setText("50")
+        plane.rows["index"].editor.setText(str(index))
         plane.rows["index"].editor.editingFinished.emit()
         settle(qapp, plane)
         plane.fit()
