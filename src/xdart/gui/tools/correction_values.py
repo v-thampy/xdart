@@ -15,6 +15,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 
+from xrd_tools.corrections.hot_pixels import MIN_UNCHANGED_FRAMES
+
 #: The group's keys, in their rows' order (each page prefixes its own path).
 CORRECTION_KEYS = ("solid_angle", "polarization", "dark_path", "flat_path", "flat_cutoff", "hot_pixels", "hot_cutoff",
                    "dead_pixels", "unchanged_frames")
@@ -51,7 +53,7 @@ TIPS = {
         "while each of its eight neighbours totals at least 20 counts over them. A shorter scan masks none. On by "
         "default."),
     "unchanged_frames": (
-        "How many of each scan's first frames its hot and dead pixels are found from: at least 2, 10 by default. "
+        "How many of each scan's first frames its hot and dead pixels are found from: at least 5, 10 by default. "
         "Fewer frames repeat a value by chance, so the unchanged and dead tests need this many."),
 }
 #: The Unchanged frames when neither mask is on (then never read).
@@ -107,8 +109,8 @@ def bad_pixel_values(hot, cutoff, dead, frames) -> tuple[float | None, bool, int
         count = int(str(frames).strip())
     except ValueError:
         count = 0
-    if count < 2:
-        raise ValueError("Unchanged frames must be a whole number, at least 2")
+    if count < MIN_UNCHANGED_FRAMES:
+        raise ValueError(f"Unchanged frames must be a whole number, at least {MIN_UNCHANGED_FRAMES}")
     return hot_cutoff, masked, count
 
 

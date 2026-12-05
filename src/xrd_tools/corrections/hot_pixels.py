@@ -28,6 +28,8 @@ DEFAULT_HOT_PIXEL_CUTOFF = 100.0
 #: repeat 2,500-6,600 pixels' values in two frames, 40-200 in three, 0 or 1 in five and none in ten
 #: (``1229/logs/short-scan-exact.txt``).
 DEFAULT_UNCHANGED_FRAMES = 10
+#: The fewest Unchanged frames a Run takes (the maintainer, 2026-12-04): at five, those scans repeat 0 or 1 pixels.
+MIN_UNCHANGED_FRAMES = 5
 #: The counts each neighbour of a dead pixel totals over those frames, by size (a Difference point's may be negative): a
 #: working pixel then reads 0 throughout with odds of about e**-20. Real STO frames hold 1,352 zeros beside merely non-zero neighbours and none from 5 counts
 #: (``1229/logs/dead-pixels-real.txt``).
@@ -72,8 +74,8 @@ def _weakest_neighbour(total: np.ndarray) -> np.ndarray:
 def _unchanged_frames(value) -> int:
     if type(value) is not int:
         raise ValueError("the Unchanged frames must be a whole number")
-    if value < 2:
-        raise ValueError("the Unchanged frames must be at least 2")
+    if value < MIN_UNCHANGED_FRAMES:
+        raise ValueError(f"the Unchanged frames must be at least {MIN_UNCHANGED_FRAMES}")
     return value
 
 
@@ -203,6 +205,7 @@ class BadPixelPolicy:
 
 __all__ = [
     "BadPixelPolicy", "DEAD_PIXEL_NEIGHBOUR_COUNTS", "DEFAULT_HOT_PIXEL_CUTOFF", "DEFAULT_UNCHANGED_FRAMES",
-    "HOT_PIXEL_ADD_BYTES", "HOT_PIXEL_RULE", "HOT_PIXEL_STATE_BYTES", "HotPixelEvidence", "hot_pixel_mask",
+    "HOT_PIXEL_ADD_BYTES", "HOT_PIXEL_RULE", "HOT_PIXEL_STATE_BYTES", "HotPixelEvidence", "MIN_UNCHANGED_FRAMES",
+    "hot_pixel_mask",
     "isolated_hot_pixels",
 ]

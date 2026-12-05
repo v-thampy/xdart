@@ -91,7 +91,7 @@ def _bad_pixels_record(value) -> bool:
     return (value["rule"] == "first-frames-hot-or-dead-pixels-v2"
             and (cutoff is None or type(cutoff) is float and math.isfinite(cutoff) and cutoff > 0)
             and type(dead) is bool and (cutoff is not None or dead)
-            and type(frames) is int and frames >= 2)
+            and type(frames) is int and frames >= 5)  # the owner's MIN_UNCHANGED_FRAMES
 
 
 def _require_sha256(value: object, name: str) -> str:

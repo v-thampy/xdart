@@ -6,19 +6,19 @@
 
 - **Hot and dead pixels in RSM and Stitch:** Advanced ▸ Corrections in RSM
   and Stitch has Mask hot pixels with its Hot-pixel cutoff (100), Mask dead
-  pixels, and Unchanged frames (10), both masks on by default. Each scan's
-  hot and dead pixels are found once, from its first Unchanged frames, and
-  left out of all its frames as invalid pixels are. A hot pixel is above the
-  cutoff and more than ten times brighter than every neighbour in at least
-  90 % of those frames, or exactly unchanged and above the cutoff in all of
-  them. RSM's All-frame hot, which these rows replace, found only the
-  second kind, over every frame, so it missed a stuck pixel whose counts
-  vary. A dead pixel reads 0 in all of those frames while each neighbour
-  totals at least 20 counts. A scan shorter than Unchanged frames is
-  checked on all of its frames for the first kind of hot pixel only (no
-  unchanged or dead pixels); one frame masks nothing. Live masks a scan
-  once it has the Unchanged frames. Stitch's Complete line names the pixels
-  it masked, and its saved result records them on each frame.
+  pixels, and Unchanged frames (10, at least 5), both masks on by default.
+  Each scan's hot and dead pixels are found once, from its first Unchanged
+  frames, and left out of all its frames as invalid pixels are. A hot pixel
+  is above the cutoff and more than ten times brighter than every neighbour
+  in at least 90 % of those frames, or exactly unchanged and above the
+  cutoff in all of them. RSM's All-frame hot, which these rows replace,
+  found only the second kind, over every frame, so it missed a stuck pixel
+  whose counts vary. A dead pixel reads 0 in all of those frames while each
+  neighbour totals at least 20 counts. A scan shorter than Unchanged frames
+  is checked on all of its frames for the first kind of hot pixel only (no
+  unchanged or dead pixels); one frame masks nothing. Live masks a scan once
+  it has the Unchanged frames. Stitch's Complete line names the pixels it
+  masked, and its saved result records them on each frame.
 - **Direct-beam fit ignores a stuck pixel:** the Direct-beam fit finds the
   scan's hot pixels the same way (above 100 counts and more than ten times
   every neighbour in at least 90 % of the frames) and masks them in every
