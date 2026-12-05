@@ -193,6 +193,28 @@ def test_a_difference_scans_hot_pixels_are_masked_and_its_zeros_kept(tmp_path, b
     assert result.bad_pixels == masked
 
 
+@pytest.mark.parametrize("mode", ("auto", "off"))
+def test_a_calibrated_detector_gap_is_no_ones_neighbour(tmp_path, monkeypatch, mode):
+    """Codex review 1, finding 5: the calibrated detector's gaps are invalid in the mask evidence as in the science,
+    whatever they read: an Eiger's read 4294967295 (``test_data/eiger``), which Auto leaves out and Off keeps. Row 61
+    is a gap: none of it is hot (it is unchanged above the cutoff, and its pixels would be on every frame's record),
+    (60, 100), stuck high with counts that vary beside it, is, and (62, 300), reading 0 beside it, is kept."""
+    from xrd_tools.analysis import stitch_operation
+
+    gaps = np.zeros((195, 487), dtype=bool)
+    gaps[61] = True
+    gaps.setflags(write=False)
+    monkeypatch.setattr(stitch_operation, "_detector_mask", lambda _diffractometer: gaps)
+    form = _edited_form(tmp_path / mode, "multigeometry", lambda _frame, _index: None, extra=3, raw_dtype="uint32",
+                        conditioning=StitchConditioning(mode), hot_pixel_cutoff=100., dead_pixels=True,
+                        unchanged_frames=5)
+    for index, path in enumerate(sorted(Path(form.image_dir).glob("sample_scan1_*.raw"))):
+        frame = np.full(form.detector_shape, 20 + index, dtype=np.uint32)
+        frame[61], frame[_STUCK], frame[62, 300] = 4294967295, 50_000 + 7 * index, 0
+        frame.tofile(path)
+    assert _stitched(form).bad_pixels == ((_STUCK[1], _STUCK[0]),)
+
+
 def test_a_saved_plan_names_a_masking_rule_the_owner_takes():
     """A saved Stitch plan's record is checked without the owner (and numpy), from 5 Unchanged frames as the owner."""
     from xrd_tools.analysis.module_transaction import _bad_pixels_record

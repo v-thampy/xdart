@@ -457,6 +457,64 @@ def test_p4_a_difference_points_hot_pixel_is_found_and_its_zero_is_not(qapp, mak
     np.testing.assert_array_equal(owner.snapshot.member_masks["1.1"], mask)
 
 
+def test_p4_a_calibrated_detector_gap_is_no_ones_neighbour(qapp, make_page, tmp_path, monkeypatch):
+    """Codex review 1, finding 5, Live RSM: the calibrated detector's gaps are invalid in the mask evidence, as in the
+    Run, whatever they read. Row 101 reads 65535 in every frame: none of it is hot, (100, 200), stuck high with counts
+    that vary beside it, is, and (102, 300), reading 0 beside it, is kept."""
+    from xrd_tools.analysis import live_preview_rsm
+
+    gaps = np.zeros((195, 487), dtype=bool)
+    gaps[101] = True
+    gaps.setflags(write=False)
+    monkeypatch.setattr(live_preview_rsm, "rsm_calibration_detector_mask", lambda _receipt: gaps)
+    page = make_page("rsm")
+    spec, images = _rsm_acquisition(page, tmp_path, values=(0, 0.001, 0.002, 0.003, 0.004))
+    for field, value in (("hot_pixels", "On"), ("dead_pixels", "On"), ("unchanged_frames", "5")):
+        page.set_field(field, value)
+    for index in range(5):
+        frame = np.full((195, 487), 40 + index, dtype=np.uint16)
+        frame[101], frame[100, 200], frame[102, 300] = 65535, 500 + index, 0
+        (images / f"{spec.stem}_scan1_{index:04d}.raw").write_bytes(frame.tobytes())
+    owner = start_preview(page, qapp)
+    _next(page, owner, qapp, lambda: owner.snapshot is not None and not owner.snapshot.mask_pending)
+    assert np.argwhere(owner.snapshot.member_masks["1.1"]).tolist() == [[100, 200]]
+
+
+def test_p4_stitch_leaves_a_calibrated_gap_out_of_its_evidence(qapp, make_page, tmp_path, monkeypatch):
+    """Codex review 1, finding 5, Live Stitch: the calibrated detector's gaps are invalid in the mask evidence, as in
+    the Run, whatever they read: an Eiger's read 4294967295, which Off keeps. Row 61 is a gap: none of it is hot,
+    (60, 100), stuck high with counts that vary beside it, is, and (62, 300), reading 0 beside it, is kept."""
+    from xrd_tools.analysis import stitch_operation
+    from xrd_tools.integrate.stitch_conditioning import StitchConditioning
+
+    gaps = np.zeros((195, 487), dtype=bool)
+    gaps[61] = True
+    gaps.setflags(write=False)
+    monkeypatch.setattr(stitch_operation, "_detector_mask", lambda _diffractometer: gaps)
+    page = make_page("stitch")
+    form, spec, _ = _stitch_acquisition(page, tmp_path)
+    form = replace(form, mode="1d", npt_azim_2d=30, npt_rad_2d=32, raw_dtype="uint32",
+                   conditioning=StitchConditioning("off"))
+    page.load_form(form)
+    for key, value in (("hot_pixels", "On"), ("dead_pixels", "On"), ("unchanged_frames", "5")):
+        page.set_field(key, value)
+
+    def point(label):
+        frame = np.full(form.detector_shape, 20 + label, dtype=np.uint32)
+        frame[61], frame[60, 100], frame[62, 300] = 4294967295, 50_000 + 7 * label, 0
+        frame.tofile(Path(form.image_dir) / f"sample_scan1_{label:04d}.raw")
+
+    point(0)
+    owner = start_preview(page, qapp)
+    for label, delta in enumerate((14.2, 14.4, 14.6, 14.8), 1):
+        _append_spec(spec, f"{delta} -10\n")
+        point(label)
+        advance_preview(page, owner, qapp)
+    _next(page, owner, qapp, lambda: owner.snapshot is not None and not owner.snapshot.mask_pending)
+    [mask] = owner.snapshot.member_masks.values()
+    assert np.argwhere(mask).tolist() == [[60, 100]]
+
+
 def test_p4_a_scans_mask_is_found_once_at_its_unchanged_frames_and_kept(qapp, make_page, tmp_path):
     """HOT-PIXEL-MASK-1229 (compute once): Live finds a scan's hot and dead pixels once, from its first Unchanged frames
     (5 here), replays the points so far with them, and keeps them, as the finite Run masks them. In those frames

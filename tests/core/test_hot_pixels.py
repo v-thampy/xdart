@@ -143,6 +143,50 @@ def test_a_dead_pixel_reads_the_offset_and_an_invalid_neighbour_keeps_it():
     assert not hot_pixel_mask(frames, None, dead=True).any()  # at a floor of 0, an Offset is a count
 
 
+def test_an_infinite_value_is_invalid_as_nan_is():
+    """Codex review 1, finding 5: a floating source's +inf is an invalid pixel, as NaN is, in each of the three tests:
+    never hot or dead, and no one's neighbour."""
+    def scan(edit):
+        frames = []
+        for index in range(5):
+            frame = np.full((8, 10), 30. + index)
+            edit(frame, index)
+            frames.append(frame)
+        return np.argwhere(hot_pixel_mask(frames, 100., dead=True, unchanged_frames=5)).tolist()
+
+    def isolated(frame, index):  # stuck high with counts that vary (never unchanged), beside +inf
+        frame[2, 2], frame[2, 3] = 500. + index, np.inf
+
+    def unchanged(frame, _index):  # +inf throughout: unchanged and above the cutoff
+        frame[5, 5] = np.inf
+
+    def dead(frame, _index):  # 0 beside +inf, which counts nothing
+        frame[4, 7], frame[4, 8] = 0., np.inf
+
+    assert scan(isolated) == [[2, 2]]
+    assert scan(unchanged) == []
+    assert scan(dead) == []
+
+
+@pytest.mark.parametrize("gap", (4294967295., -1., np.nan))
+def test_the_pixels_a_run_leaves_out_are_no_ones_neighbour(gap):
+    """What the Run leaves out (a calibrated detector's gaps, ``invalid``) is invalid as NaN is, whatever it reads: an
+    Eiger's gaps read 4294967295 (``test_data/eiger``), a PILATUS's -1, and Auto leaves either out (NaN). Column 3 is
+    a gap: none of it is hot (4294967295 is unchanged above the cutoff), (2, 2), stuck high with counts that vary beside
+    it, is, and (4, 2), reading 0 beside it, is kept (a neighbour invalid in every frame counts nothing)."""
+    gaps = np.zeros((8, 10), dtype=bool)
+    gaps[:, 3] = True
+    frames = []
+    for index in range(5):
+        frame = np.full((8, 10), 30. + index)
+        frame[:, 3] = gap
+        frame[2, 2], frame[4, 2] = 500. + index, 0.
+        frames.append(frame)
+    found = hot_pixel_mask(frames, 100., dead=True, unchanged_frames=5, invalid=gaps)
+    assert np.argwhere(found).tolist() == [[2, 2]]
+    assert BadPixelPolicy(100., True, 5).evidence(invalid=gaps).invalid is gaps
+
+
 def test_a_policy_names_what_a_run_masks():
     policy = BadPixelPolicy(100, True, 12)
     assert (policy.hot_cutoff, policy.dead, policy.unchanged_frames, policy.active) == (100., True, 12, True)

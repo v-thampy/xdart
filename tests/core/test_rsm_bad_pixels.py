@@ -222,3 +222,39 @@ def test_a_difference_member_with_hot_pixels_off_reads_no_frames_and_masks_none(
     masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
     assert [item["full_masked_pixel_count"] for item in masks] == [0]
     assert reads and all(reads), reads  # the science's reads only
+
+
+def test_a_calibrated_detector_gap_is_no_ones_neighbour(tmp_path, monkeypatch):
+    """Codex review 1, finding 5: the calibrated detector's gaps are invalid in the mask evidence as in the science
+    (S3c), whatever they read. Row 101 is a gap reading 65535, this detector's maximum, in every frame: none of it is
+    hot (it is unchanged above the cutoff), (100, 200), stuck high with counts that vary beside it, is, and (102, 300),
+    reading 0 beside it, is kept (a neighbour invalid in every frame counts nothing)."""
+    from tests.core.test_rsm_point_images import SHAPE, _form, _member
+
+    monkeypatch.setattr(rsm_operation, "_resolve_exact_rsm_q_bounds_active",
+                        lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
+    gaps = np.zeros(SHAPE, dtype=bool)
+    gaps[101] = True
+    gaps.setflags(write=False)
+    monkeypatch.setattr(rsm_operation, "rsm_calibration_detector_mask", lambda _receipt: gaps)
+    images = []
+    for index in range(5):
+        image = np.full(SHAPE, 40 + index, np.uint16)
+        image[101], image[100, 200], image[102, 300] = 65535, 500 + index, 0
+        images.append(image)
+    member = _member(tmp_path, "gapped", images, points=5)
+    form = replace(_form(tmp_path, member, "gapped-result", offset=1e-6),
+                   conditioning=RSMImageConditioning(1e-6, None, 100., True, 5))
+    request = prepare_rsm_tool_v2(form).request
+    assert request.plan.detector_mask is gaps
+    found, derive = [], rsm_operation._derive_rsm_v2_static_mask
+
+    def capture(*args, **kwargs):
+        full, cropped, receipt = derive(*args, **kwargs)
+        found.append(np.argwhere(full).tolist())
+        return full, cropped, receipt
+
+    monkeypatch.setattr(rsm_operation, "_derive_rsm_v2_static_mask", capture)
+    result = run_rsm_operation_v2(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    assert found == [[[100, 200]]]
