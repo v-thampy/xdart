@@ -18,6 +18,7 @@ partial document restores what it holds: the scan-43 one the tests ship names no
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -58,17 +59,22 @@ def page_settings(page) -> dict[str, Any]:
     return document
 
 
+def _project_path(value) -> Path | None:
+    root = str(value or "").strip()
+    return Path(os.path.abspath(Path(root).expanduser())) if root else None
+
+
 def _typed_values_document(page) -> dict[str, Any]:
     """The fit windows' typed values (NEXT-1212-RSM-FITTING item 11): a result under the current Project by its
     Project-relative POSIX path, any other (or every one, with Project blank) by its absolute path."""
     label, values = page._typed_store.values()
-    root = str(page._value("project_root") or "").strip()
+    root = _project_path(page._value("project_root"))
     saved = {}
     for path, value in values.items():
         key = path
-        if root:
+        if root is not None:
             try:
-                key = Path(path).relative_to(Path(root).expanduser()).as_posix()
+                key = Path(path).relative_to(root).as_posix()
             except ValueError:
                 pass
         saved[key] = value
@@ -84,24 +90,23 @@ def _typed_values(document) -> tuple[str, dict[str, float]] | None:
     section = document["fit_typed_values"]
     if not isinstance(section, dict):
         raise ValueError("Typed values: the section is malformed")
-    values = section.get("values", {})
-    if not isinstance(values, dict):
-        raise ValueError("Typed values: the values map each result to a number")
-    root = str(document.get("fields", {}).get("project_root") or "").strip()
+    label, values = check_typed_values(section.get("label", ""), section.get("values", {}))
+    root = _project_path(document.get("fields", {}).get("project_root"))
     resolved = {}
     for key, value in values.items():
-        if type(key) is not str or not key:
-            raise ValueError("Typed values: each value is named by its result")
         path = Path(key)
         if not path.is_absolute():
-            if ".." in path.parts or "\\" in key:
+            if path.anchor or ".." in path.parts or "\\" in key:
                 raise ValueError(f"Typed values: {key} is neither a Project-relative path without .. nor an absolute "
                                  "path")
-            if not root:
+            if root is None:
                 raise ValueError(f"Typed values: {key} is relative to Project, and these settings name no Project")
-            path = Path(root).expanduser() / path
-        resolved[str(path)] = value
-    return check_typed_values(section.get("label", ""), resolved)
+            path = root / path
+        absolute = os.path.abspath(path)
+        if absolute in resolved and resolved[absolute] != value:
+            raise ValueError(f"Typed values: conflicting values for {path.name}")
+        resolved[absolute] = value
+    return label, resolved
 
 
 def apply_page_settings(page, document: Any) -> None:

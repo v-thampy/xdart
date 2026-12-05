@@ -506,9 +506,13 @@ def check_typed_values(label, values):
     for name, value in values.items():
         if type(name) is not str or not name:
             raise ValueError('Typed values: each value is named by its result')
-        if type(value) not in {int, float} or not math.isfinite(value):
+        try:
+            number = float(value) if type(value) in {int, float} else math.nan
+        except OverflowError:
+            number = math.nan
+        if not math.isfinite(number):
             raise ValueError(f'Typed values: the value for {Path(name).name} is not a finite number')
-        checked[name] = float(value)
+        checked[name] = number
     return label, checked
 
 

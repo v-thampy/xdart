@@ -8,6 +8,7 @@ A new file, so the rows stay clear of the 1.2.29 page tests.
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from xdart.gui.pages.services import empty_host_services
 from xdart.gui.tabs.rsm.page import RSMPage
@@ -139,7 +140,6 @@ def test_t2_t3_typed_values_are_saved_with_the_rsm_settings_and_shared_by_the_li
 def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolute_path(qapp, tmp_path):
     """Review 1 F3: a malformed section is refused before any field applies; a result outside Project is saved by its
     absolute path; a Project edit never hands one project's value to another project's same-named result."""
-    import pytest
     project, other = tmp_path / "project", tmp_path / "other"
     project.mkdir()
     other.mkdir()
@@ -185,3 +185,37 @@ def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolu
         dispose(page, qapp)
         if restored is not None:
             dispose(restored, qapp)
+
+
+@pytest.mark.parametrize(("value", "alias"), [("warm", True), (12, True), (10**400, False)],
+                         ids=["invalid-alias", "conflicting-alias", "overflow"])
+def test_typed_settings_refuse_invalid_values_before_applying_fields(qapp, tmp_path, value, alias):
+    page, _axes, results = _page(tmp_path)
+    try:
+        before = page.settings()
+        name = results[0].inspection.path
+        values = {name: value}
+        if alias:
+            values[Path(name).name] = 108
+        document = {**before, "fields": {**before["fields"], "output_path": str(tmp_path / "changed")},
+                    "fit_typed_values": {"label": "Temperature (K)", "values": values}}
+        with pytest.raises(ValueError, match="Typed values"):
+            page.apply_settings(document)
+        assert page.settings() == before
+    finally:
+        dispose(page, qapp)
+
+
+def test_typed_settings_bind_relative_project_to_the_browsed_result(qapp, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path.parent)
+    page, _axes, results = _page(tmp_path)
+    try:
+        before = page.settings()
+        path = Path(results[0].inspection.path)
+        section = {"label": "Temperature (K)", "values": {path.name: 108}}
+        page.apply_settings({**before, "fields": {**before["fields"], "project_root": tmp_path.name},
+                             "fit_typed_values": section})
+        assert page._typed_store.values() == ("Temperature (K)", {str(path): 108})
+        assert page.settings()["fit_typed_values"] == section
+    finally:
+        dispose(page, qapp)
