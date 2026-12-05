@@ -1,4 +1,4 @@
-"""RSM-FOURC-1230 rows D0–D7 on his own data (Sr2IrO4_S6), frozen before the writer.
+"""RSM-FOURC-1230 rows D0–D8 on his own data (Sr2IrO4_S6), frozen before the writer.
 
 His picks (2026-12-04): fourc as RSM's own preset; one calibration per setup typed in Calibrate's 2 · Rough geometry
 and saved there; the ROI is a Mask File written with the mask window's Keep only; parity on scans 67 and 4, exact,
@@ -424,3 +424,43 @@ def test_d6_scan_29_normalized_by_i0_is_admitted(real_data, qapp):
 
 def test_d7_his_folder_is_untouched(real_data):
     assert _snapshot(DATA_ROOT) == real_data["before"]
+
+
+def test_d8_scan_4_runs_with_default_polarization_and_solid_angle(real_data, qapp):
+    project, setup = real_data["project"], real_data["setups"][4]
+    page = _page(qapp)
+    try:
+        page.set_field("output_path", str(project / "maps"))
+        _on_scan(page, qapp, real_data["run_project"], 4)
+        page.set_field("geometry_path", str(setup["calibration"]))
+        page.set_field("mask_path", str(setup["mask"]))
+        for axis in "hkl":
+            page.set_field(f"grid_{axis}", 40)
+        page.resolve_source()
+        _wait(page, qapp, lambda: not page.active(), seconds=120)
+        corrections = page.build_form().corrections
+        assert corrections.solid_angle and corrections.polarization_factor == 0.99
+        volumes = []
+        for name in ("d8-default", "d8-uncorrected"):
+            output_folder = project / name
+            output_folder.mkdir()
+            page.set_field("output_path", str(output_folder))
+            page.begin_preview()
+            _wait(page, qapp, lambda: not page.active(), seconds=300)
+            readiness = page.run_bar.readinessLabel.full_text()
+            assert readiness.startswith("Preview ready"), readiness  # parent refuses fourc
+            page.preview_dialog.hide()
+            output = Path(page.build_form().output_path)
+            page.begin_run()
+            _wait(page, qapp, lambda: not page.active(), seconds=600)
+            assert page.run_bar.readinessLabel.full_text() == f"Saved {output.name}"
+            volumes.append(page._results[str(output)].intensity)
+            page.set_field("solid_angle", "Off")
+            page.set_field("polarization", "")
+        corrected, uncorrected = volumes
+        finite = np.isfinite(uncorrected)
+        np.testing.assert_array_equal(np.isfinite(corrected), finite)
+        assert np.any(corrected[finite] != uncorrected[finite])
+        assert _snapshot(DATA_ROOT) == real_data["before"]
+    finally:
+        _close(page, qapp)

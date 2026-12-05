@@ -9,22 +9,24 @@ probe/crop_emulation_test.py in the task folder) and pasted verbatim.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from tests.core.test_rsm_calibration_geometry import ENERGY, _write_partner
+from tests.core.test_rsm_calibration_geometry import ENERGY, _canonical_partner, _write_partner
 from tests.core.test_rsm_operation_r2_real_data import _form, rsm_r2_project  # noqa: F401 (the fixture)
-from xrd_tools.analysis import rsm_values
+from xrd_tools.analysis import rsm_operation, rsm_values
 from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused, bind_rsm_member_geometry, capture_rsm_calibration_geometry, lower_rsm_effective_geometry,
-    rsm_effective_pixel_q_map,
+    rsm_calibration_geometry_input, rsm_effective_pixel_q_map,
 )
 from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, RSMOperationRefused, run_rsm_operation_v2
 from xrd_tools.analysis.rsm_values import (
-    RSMToolPreflightRefused, prepare_rsm_tool_v2, rsm_preflight_summary_lines,
+    RSMFrameSelector, RSMScanMemberForm, RSMToolFormV2, RSMToolPreflightRefused, prepare_rsm_tool_v2,
+    rsm_preflight_summary_lines,
 )
 from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
@@ -306,6 +308,18 @@ def test_c5_a_mask_file_that_masks_every_pixel_read_refuses_at_preview(rsm_r2_pr
         assert not (project / f"{name}.nexus").exists()
 
 
+@pytest.mark.parametrize(("rows", "columns"), [((60, 61), (100, 400)), ((40, 150), (200, 201))],
+                         ids=["one-row", "one-column"])
+def test_c5b_a_one_pixel_wide_mask_box_refuses_at_preview(rsm_r2_project, rows, columns):
+    project = rsm_r2_project
+    name = f"c5b-{rows[0]}-{columns[0]}"
+    form = _scan43(project, name, _mask(project, name, _box_mask(SHAPE, rows, columns)))
+    with pytest.raises(RSMToolPreflightRefused, match="at least 2 rows and 2 columns") as refused:
+        prepare_rsm_tool_v2(form)
+    assert refused.value.code == "RSM_MASK_INVALID"
+    assert not Path(form.output_path).exists()
+
+
 def test_c7_the_automatic_range_is_the_unmasked_pixels_extent(rsm_r2_project):
     """A masked corner leaves the box whole (no crop) but holds extremes: Auto is the extent of the unmasked pixels."""
     project = rsm_r2_project
@@ -356,3 +370,168 @@ def test_c8_a_legacy_only_memory_refusal_leaves_the_cropped_request_usable(rsm_r
     _mask(project, "c8", _box_mask(SHAPE, (40, 150), (100, 399)))  # same path, different pixels
     assert not prepare_rsm_tool_v2(form).output_current
     assert legacy_calls == [True]
+
+
+def _synthetic_fourc_form(project, plane, corrections):
+    import tifffile
+
+    partner = _fourc_partner(project, plane=plane, offsets=(0.0, 0.0))
+    _capture_partner(partner)  # parent rejects the calibration before it can construct a four-angle member
+    spec = project / "fourc_scan"
+    spec.write_text(
+        f"""#F fourc_scan
+#E 1
+#D Mon Jan 15 10:30:00 2024
+#O0 energy  chi  phi  tth
+
+#S 1 ascan th 10 11 1 1
+#D Mon Jan 15 10:30:00 2024
+#P0 {ENERGY} 7 0 30
+#G3 1 0 0 0 1 0 0 0 1
+#N 2
+#L th  Seconds
+10.0 1
+11.0 1
+""",
+        encoding="utf-8", newline="\n",
+    )
+    images = project / "images"
+    images.mkdir()
+    for index in range(2):
+        tifffile.imwrite(images / f"fourc_{index:04d}.tif", np.arange(117, dtype=np.uint16).reshape(9, 13) + index)
+    member = RSMScanMemberForm(
+        spec, "1.1", images, "fourc_", RSMFrameSelector(0, 1, 1), (9, 13), "uint16", 0,
+        tuple((role, MetadataColumnSelector(role)) for role in FOURC_ROLES),
+    )
+    return RSMToolFormV2(
+        project, rsm_calibration_geometry_input(partner.name), (member,),
+        rsm_operation.RSMImageConditioning(0.0, None, None), rsm_operation.RSMNormalizationPolicy.identity(),
+        (4, 5, 6), 1, 16 * 1024 * 1024, 16 * 1024 * 1024, project / "fourc.nexus",
+        corrections=corrections,
+    )
+
+
+@pytest.mark.parametrize(("plane", "sign"), [("vertical", 1), ("horizontal", -1)])
+def test_c9_fourc_polarization_matches_the_psic_plane_and_beam_formula(tmp_path, plane, sign):
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.corrections.frame_preparation import polarization_axes, polarization_weight
+
+    factor = 0.99
+    form = _synthetic_fourc_form(tmp_path, plane, RSMFrameCorrections(polarization_factor=factor))
+    request = prepare_rsm_tool_v2(form).request
+    effective = request.plan.effective_geometry
+    mapper = rsm_effective_pixel_q_map(effective)
+    state = rsm_operation._rsm_correction_state(
+        request.plan, mapper.header, effective.diffractometer_projection, request.preflight.geometry_asset_receipt)
+    psic = lower_rsm_effective_geometry(_capture_partner(_write_partner(
+        tmp_path, rotation=0, cch=(4.0, 6.0), name="psic", offsets=(0.0, 0.0))))
+    psic_mapper = rsm_effective_pixel_q_map(psic)
+    member, = request.preflight.members
+    angles = rsm_operation._rsm_v2_contribution_angles(member, member.contributions)
+    with xu_runtime_session() as session:
+        actual = rsm_operation._rsm_chunk_weights(state, mapper, session, angles, ENERGY, effective.roi)
+        nu, delta = (0, 30) if plane == "vertical" else (30, 0)
+        q = psic_mapper.pixel_q(_test_angles(0, 0, 0, 0, nu, delta), ENERGY, UB=np.eye(3),
+                                roi=psic.roi, runtime_session=session)
+        reference = psic.diffractometer_projection
+        beam, vertical = polarization_axes(reference.r_i, reference.detector_circles[0])
+        expected = polarization_weight(
+            *(axis[0] for axis in q), factor=factor, wavelength_A=float(session.xu.en2lam(ENERGY)),
+            beam=beam, vertical=vertical,
+        )
+    delta_rad = np.deg2rad(30)
+    center = 0.5 * (1 + np.cos(delta_rad) ** 2 + sign * factor * np.sin(delta_rad) ** 2)
+    assert actual[4, 6] == pytest.approx(center, rel=1e-9, abs=0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=0)
+
+
+def test_c10_fourc_gi_refuses_with_the_surface_normal_diagnostic(tmp_path):
+    from tests.core.test_rsm_gi_corrections import _acquisition_spec
+
+    form = _synthetic_fourc_form(
+        tmp_path, "vertical", RSMFrameCorrections(solid_angle=True, gi_corrections=_acquisition_spec()))
+    with pytest.raises(RSMToolPreflightRefused) as refused:
+        prepare_rsm_tool_v2(form)
+    assert refused.value.code == "RSM_GI_SURFACE_NORMAL_UNDEFINED", str(refused.value)
+    assert not Path(form.output_path).exists()
+
+
+def test_c11_live_geometry_and_bounds_match_the_finite_mask_crop(rsm_r2_project):
+    from xrd_tools.analysis.live_preview_rsm import RSMPreviewKernel, RSMPreviewOptions, _MemberCoordinates
+
+    project = rsm_r2_project
+    form = _scan43(
+        project, "c11", _mask(project, "c11", _box_mask(SHAPE, RECT[:2], RECT[2:])),
+        geometry_asset=rsm_calibration_geometry_input(_canonical_partner(project)),
+    )
+    request = prepare_rsm_tool_v2(form).request
+    source, = form.members
+    kernel = RSMPreviewKernel(
+        RSMPreviewOptions(
+            project_root=form.project_root, geometry_asset=form.geometry_asset, coordinate_frame=form.coordinate_frame,
+            conditioning=form.conditioning, normalization=form.normalization, bins=form.bins,
+            max_frame_bytes=form.max_frame_bytes, max_chunk_bytes=form.max_chunk_bytes, corrections=form.corrections,
+            ub=form.ub, motor_selectors=source.motor_selectors, detector_shape=source.detector_shape,
+            raw_dtype=source.raw_dtype,
+        ),
+        difference=False,
+    )
+    assert kernel.geometry.roi == RECT  # parent gives the uncropped detector
+    member, = request.preflight.members
+    angles = rsm_operation._rsm_v2_contribution_angles(member, member.contributions)
+    coordinates = _MemberCoordinates(member.energy_eV, np.asarray(member.ub))
+    with kernel.runtime() as session:
+        bounds = tuple(kernel.footprint(angles, coordinates, session).values())
+    assert bounds == request.preflight.common_grid.bounds == C4_RECT_BOUNDS
+
+
+def test_c12_live_detects_a_target_change_during_legacy_currency(rsm_r2_project, monkeypatch):
+    from xrd_tools.analysis.live_scans import LiveOutputChanged, LiveScanHandoff, LiveScanObserver
+    from xrd_tools.analysis.stitch_sources import StitchSourceSelection
+
+    form = _legacy_target_with_changed_mask(rsm_r2_project, "c12")
+    member, = form.members
+    selection = StitchSourceSelection(
+        "Spec", (member.spec_path,), member.scan, image_dir=member.image_dir, image_stem=member.image_stem)
+    observer = LiveScanObserver(
+        selection, {"detector_shape": member.detector_shape, "raw_dtype": member.raw_dtype,
+                    "raw_header_skip": member.raw_header_skip, "rotation": 0},
+        select_labels=member.frame_selector.select,
+    )
+    observer.poll(now=0)
+    row, = observer.poll(now=2).groups
+    handoff = LiveScanHandoff.from_ready(row, session_id="rsm", attempt_id="fourc-c12")
+    prepare = rsm_values.prepare_rsm_operation_v2
+
+    def change_target_during_legacy_check(*args, **kwargs):
+        request = prepare(*args, **kwargs)
+        if kwargs.get("mask_rule") == LEGACY_RULE:
+            target = Path(form.output_path)
+            current = target.stat()
+            os.utime(target, ns=(current.st_atime_ns, current.st_mtime_ns + 2_000_000_000))
+        return request
+
+    monkeypatch.setattr(rsm_values, "prepare_rsm_operation_v2", change_target_during_legacy_check)
+    with pytest.raises(LiveOutputChanged):
+        prepare_rsm_tool_v2(form, live_handoff=handoff)
+
+
+def test_c13_leased_gridding_accepts_fourc_angles():
+    from xrd_tools.core.geometry import DetectorHeader, Diffractometer, PixelQMap
+    from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+    from xrd_tools.rsm.gridding import RSMGridChunkLease, StreamingGridder
+
+    header = DetectorHeader(cch1=4.0, cch2=6.0, pwidth1=0.075, pwidth2=0.075,
+                            distance=1000.0, Nch1=9, Nch2=13)
+    mapper = PixelQMap(Diffractometer.fourc(), header)
+    shape = (1, 9, 13)
+    with xu_runtime_session() as session:
+        grid = StreamingGridder(mapper, (12, 12, 12), runtime_session=session)
+        grid.set_bounds((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0))
+        lease = RSMGridChunkLease.from_arrays(np.full(shape, 7.0), np.full(shape, 7.0), 1)
+        grid.add_leased(lease, _test_angles(10, 7, 0, 30), ENERGY, UB=np.eye(3))
+        assert grid.n_frames_processed == 1 and lease.consumed
+        intensity = grid.to_volume().intensity
+        finite = intensity[np.isfinite(intensity)]
+        assert finite.size
+        np.testing.assert_array_equal(finite, np.full(finite.shape, 7.0))
