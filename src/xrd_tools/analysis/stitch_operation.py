@@ -3341,9 +3341,12 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
     if not policy.active:
         return None, None
     found, shape, done = {}, None, 0
-    for labels in label_scans(request):
-        evidence = policy.evidence()
-        for label in labels[:policy.unchanged_frames]:
+    for labels, points in label_scans(request):
+        scan_policy = policy.for_points(points)  # a scan of Difference points: its hot pixels only
+        if not scan_policy.active:
+            continue
+        evidence = scan_policy.evidence()
+        for label in labels[:scan_policy.unchanged_frames]:
             cancelled()
             frame = signal(label)
             shape = frame.shape

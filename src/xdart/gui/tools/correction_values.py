@@ -50,8 +50,9 @@ TIPS = {
     "hot_cutoff": "The counts a hot pixel must exceed, before normalization. 100 by default.",
     "dead_pixels": (
         "Masks a dead detector pixel in each scan: one that reads 0 in all of the scan's first Unchanged frames "
-        "while each of its eight neighbours totals at least 20 counts over them. A shorter scan masks none. On by "
-        "default."),
+        "while each of its eight neighbours totals at least 20 counts over them. A shorter scan masks none, and so "
+        "does a scan of grouped Difference points (Image 2 - Image 1 reads 0 wherever both images read the same). "
+        "On by default."),
     "unchanged_frames": (
         "How many of each scan's first frames its hot and dead pixels are found from: at least 5, 10 by default. "
         "Fewer frames repeat a value by chance, so the unchanged and dead tests need this many."),

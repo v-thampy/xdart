@@ -373,12 +373,12 @@ class RSMPreviewWork:
         return self.kernel.condition(point, planes), self.kernel.angles(point), coordinates
 
     def _mask(self, member, point, sample):
-        policy = self.kernel.bad_pixels
+        policy = self.kernel.bad_pixels.for_points(point.policy)  # a member of Difference points: hot pixels only
         if not policy.active:
             return None
         key = member.key
-        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first (0 in a Difference point)
-            self.masks[key] = _HotMask(policy.evidence(floor=self.kernel.dead_floor(point)))
+        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first
+            self.masks[key] = _HotMask(policy.evidence(floor=self.options.conditioning.additive_offset))
         self.masks[key].add(sample[0])
         return self.masks[key]
 

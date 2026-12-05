@@ -322,7 +322,7 @@ class StitchPreviewWork:
     def _hot_mask(self, member_key, point, source, position, saturation):
         """The scan's hot- and dead-pixel mask; until it is found, a point adds its evidence the first time it is
         read (a growth replay also reads points not yet integrated)."""
-        policy = self.kernel.plan.bad_pixels
+        policy = self.kernel.plan.bad_pixels.for_points(point.policy)  # a scan of Difference points: hot pixels only
         if not policy.active:
             return None
         mask = self.masks.get(member_key)

@@ -4407,14 +4407,6 @@ def _rsm_member_point_policy(member):
     return None if value is None else PointImagePolicy.from_dict(value)
 
 
-def rsm_dead_pixel_floor(conditioning, point_policy=None) -> float:
-    """What a dead pixel reads in the frames RSM's mask pass sees (HOT-PIXEL-MASK-1229): the Offset, which every native
-    image receives first, so an Average or Select point keeps it; a Difference point's two Offsets cancel, to 0."""
-    if point_policy is not None and point_policy.operation == "difference":
-        return 0.0
-    return conditioning.additive_offset
-
-
 def _rsm_point_conditioning(member, conditioning):
     policy = _rsm_member_point_policy(member)
     if policy is None:
@@ -4533,8 +4525,10 @@ def _derive_rsm_v2_static_mask(
         )
         return None, None, receipt
     # HOT-PIXEL-MASK-1229's owner, found once from the member's first Unchanged frames; a dead pixel reads the Offset
-    # (a point's images received it before grouping), or 0 in a Difference point
-    evidence = policy.evidence(floor=rsm_dead_pixel_floor(plan.conditioning, _rsm_member_point_policy(member)))
+    # (a point's images received it before grouping). A member of Difference points finds no dead pixels, and nothing
+    # with Mask hot pixels off: it reads no frames and masks none.
+    policy = policy.for_points(_rsm_member_point_policy(member))
+    evidence = policy.evidence(floor=plan.conditioning.additive_offset) if policy.active else None
     completed = 0
     full_pixels = math.prod(member.detector_shape)
     cropped_pixels = math.prod(member.cropped_shape)
@@ -4543,7 +4537,7 @@ def _derive_rsm_v2_static_mask(
         full_pixels * np.dtype(bool).itemsize
         + cropped_pixels * np.dtype(bool).itemsize,
     ) + (0 if plan.detector_mask is None else plan.detector_mask.nbytes)
-    contributions = member.contributions[:policy.unchanged_frames]
+    contributions = member.contributions[:policy.unchanged_frames] if evidence is not None else ()
     for start in range(0, len(contributions), plan.chunk_size):
         if cancel_token is not None and cancel_token.is_set():
             raise RSMOperationRefused("CANCELLED")
@@ -4570,9 +4564,9 @@ def _derive_rsm_v2_static_mask(
                 except Exception:
                     pass
         conditioned = None
-    if completed != len(contributions) or evidence.frames != completed or not completed:
+    if evidence is not None and (completed != len(contributions) or evidence.frames != completed or not completed):
         raise RSMOperationRefused("RSM_STATIC_MASK_INVALID")
-    found = evidence.mask()  # None for a one-frame member: nothing is masked before two frames
+    found = None if evidence is None else evidence.mask()  # None for a one-frame member: nothing before two frames
     full_mask = np.ascontiguousarray(np.zeros(member.detector_shape, dtype=bool) if found is None else found,
                                      dtype=bool)
     full_mask.setflags(write=False)

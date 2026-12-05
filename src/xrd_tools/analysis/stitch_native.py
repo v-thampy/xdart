@@ -323,14 +323,18 @@ def native_bad_pixels_record(plan):
 
 
 def label_scans(request):
-    """The selected frame labels of each scan (manifest member), in order: a scan's hot and dead pixels are its
-    own, found from its first frames."""
+    """Each scan (manifest member), in order: its selected frame labels and its grouped points' ``PointImagePolicy``
+    (None for single images). A scan's hot and dead pixels are its own, found from its first frames."""
+    from xrd_tools.sources.point_images import PointImagePolicy
     labels = iter(request.module.source.selected_labels)
-    scans = tuple(tuple(next(labels) for _contribution in member.contributions)
-                  for member in _manifest_members(request.manifest))
+    scans = []
+    for member in _manifest_members(request.manifest):
+        points = json.loads(member.source_options_json).get("point_images")
+        scans.append((tuple(next(labels) for _contribution in member.contributions),
+                      None if points is None else PointImagePolicy.from_dict(points)))
     if next(labels, None) is not None:
         raise ValueError("the selected frames differ from the manifest's contributions")
-    return scans
+    return tuple(scans)
 
 
 def native_energy_selection(plan, metadata_energy_eV=None):
