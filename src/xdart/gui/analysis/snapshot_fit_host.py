@@ -285,6 +285,8 @@ class FitKind:
         """The analyzer's input from a loaded snapshot (worker)."""
         return snapshot
 
+    keep_batch_on_fit = True
+
     def drawable(self, outcome):
         """Whether ``outcome`` can be shown (worker and GUI): the stream keeps the last such outcome."""
         return outcome.overlay is not None
@@ -981,7 +983,7 @@ class SnapshotFitHost(QtCore.QObject):
         # a single fit while a batch's rows are held (NEXT-128-WINDOW-POLISH item 14, Codex R7 F5) is shown and changes
         # none of them: its input (a stored curve, or the trace Int shows) and settings need not be the batch's, so
         # one table would mix them; the next Batch replaces the rows (Reload or another source clears them)
-        kept = self._batch_held and request.action != 'batch'
+        kept = self._batch_held and request.action == 'fit' and self._kind.keep_batch_on_fit
         self._adopt_template(outcomes if latest is None else (latest[0],))
         if not kept:
             self.outcomes, self._keys = tuple(outcomes), keys

@@ -11,7 +11,7 @@ aligned); ``overlay`` is None (a region outcome carries its own axes, units, sha
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 
 import numpy as np
@@ -42,6 +42,7 @@ class Region2DInput:
     mask: np.ndarray | None = None
     sigma: np.ndarray | None = None
     reciprocal_transform: np.ndarray | None = None
+    reciprocal_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +55,7 @@ class Region3DInput:
     sigma: np.ndarray | None = None
     reciprocal_transform: np.ndarray | None = None
     orthonormal: bool = False
+    reciprocal_reason: str = ""
 
 
 def _run(label: str, region, expected: type, key: str, fit) -> AnalysisOutcome:
@@ -63,11 +65,15 @@ def _run(label: str, region, expected: type, key: str, fit) -> AnalysisOutcome:
         outcome = fit(region)
     except (RegionFitRefused, RegionFitCancelled, ValueError) as error:
         return AnalysisOutcome(label, ok=False, message=str(error))
-    # the available values only, as ``flat_params`` (the trend's and the table's): an unavailable one (a physical width
-    # without the result's metric) is no row of the CSV, never a blank value (B4)
+    if outcome.physical_reason and region.reciprocal_reason:
+        outcome = replace(outcome, physical_reason=region.reciprocal_reason.split(":", 1)[0])
+    if not outcome.diagnostics.success:
+        return AnalysisOutcome(label, ok=False, message=outcome.diagnostics.message,
+                               result=AnalysisResult(kind=key, payload=outcome))
+    # Only fitted, available values belong in the trend and CSV.
     available = tuple((name, estimate, unit) for name, estimate, unit in outcome._flat_items() if estimate is not None)
     result = AnalysisOutcome(
-        label=label, ok=outcome.diagnostics.success, params=outcome.flat_params(), overlay=None,
+        label=label, ok=True, params=outcome.flat_params(), overlay=None,
         result=AnalysisResult(kind=key, payload=outcome), message=outcome.diagnostics.message,
         parameter_values={name: estimate.value for name, estimate, _unit in available},
         parameter_errors={name: estimate.stderr for name, estimate, _unit in available},
@@ -110,7 +116,7 @@ class Region3DFitAnalyzer:
     """Frame-unit 3-D region fit: one to three seeded peaks (``profile``) plus an affine background."""
 
     seeds: Sequence[PeakSeed] = field(default_factory=tuple)
-    profile: str = "gaussian"
+    profile: str = field(default="gaussian", kw_only=True)
     background: str = "linear"
     use_uncertainties: bool = False
     kind: str = "peak_fit_3d"

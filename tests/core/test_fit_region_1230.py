@@ -312,6 +312,21 @@ def test_x2_a_plane_reports_two_widths_and_no_volumetric_centre_or_integral():
     assert not any(key.startswith(("p1.q_center_", "p1.q_integral", "p1.q_fwhm_3")) for key in flat)
 
 
+def test_3d_analyzer_keeps_the_existing_positional_background_and_uncertainty_options():
+    from xrd_tools.analysis.fitting.region_analyzers import REGION_3D_KEY, Region3DFitAnalyzer, Region3DInput
+    from xrd_tools.analysis.runner import AnalysisInput
+
+    values, data = _volume("gaussian")
+    axes = tuple(RegionAxis(name, axis) for name, axis in zip("hkl", values))
+    region = Region3DInput(data, axes, sigma=np.ones_like(data))
+    analyzer = Region3DFitAnalyzer((PeakSeed("p1", tuple(_CENTRE3)),), "constant", True)
+    outcome = analyzer.analyze(AnalysisInput("volume", np.empty(0), np.empty(0), metadata={REGION_3D_KEY: region}))
+    assert outcome.ok, outcome.message
+    assert outcome.result.payload.profile == "gaussian"
+    assert outcome.result.payload.background.kind == "constant"
+    assert outcome.result.payload.diagnostics.weighted
+
+
 def test_s1_an_undefined_sb_stays_with_its_own_component():
     """Review 1 F7: under a linear background that crosses zero, the peak over a positive background has S/B and its
     error; the other has none; every other estimate keeps its error."""

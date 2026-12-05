@@ -101,7 +101,7 @@ class RSMLineoutWindow(QtWidgets.QDialog):
                 self.rows[f'width_{axis}'] = FormRow(label=f'Full width {axis}', path=('lineout', f'width_{axis}'), value='')
                 self.rows[f'width_{axis}'].set_purpose_tooltip(
                     f'The full width averaged across {axis} (voxels within ± width / 2 of the point); empty: 3 bins; '
-                    '0: the nearest bin centre only')
+                    '0: a bin centre must match the point exactly')
             for row in self.rows.values():
                 self.card.add_row(row)
                 row.valueChanged.connect(self._edited)

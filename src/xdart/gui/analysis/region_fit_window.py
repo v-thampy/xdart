@@ -102,6 +102,8 @@ class _RegionKind(FitKind):
     with the notebook's replay, on the worker; the window's comparison panels, parameter rows and status on the GUI
     thread."""
 
+    keep_batch_on_fit = False
+
     def __init__(self, ndim):
         self.tool = f'region{ndim}d'
 
@@ -112,7 +114,7 @@ class _RegionKind(FitKind):
         return region_fit_input(self.tool, snapshot)
 
     def drawable(self, outcome):
-        return getattr(getattr(outcome, 'result', None), 'payload', None) is not None
+        return outcome.ok and getattr(getattr(outcome, 'result', None), 'payload', None) is not None
 
     def settings(self, host, action):
         return host.dialog.run_settings(action)
@@ -222,16 +224,17 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         actions.addWidget(self.pause_btn)
         actions.addWidget(self.batch_btn)
         outer.addLayout(actions)
-        self.status = QtWidgets.QLabel('')
-        self.status.setObjectName(f'region{ndim}dFitStatus')
+        status_card = SectionCard('', compact=True, collapsible=False)
+        self.status = status_card.status
         self.status.setWordWrap(True)
-        self.status.setToolTip(_STATUS_TIP)
-        outer.addWidget(self.status)
+        status_card.set_status_text('Select a recorded RSM result to fit.', tooltip=_STATUS_TIP)
+        outer.addWidget(status_card)
         self.trend.messageChanged.connect(self.status.setText)
         self.export_actions = FitExportActions(self, tool=f'region{ndim}d', snapshot=lambda: self.host.snapshot,
                                                settings=self.export_settings)
         self.host = SnapshotFitHost(f'region{ndim}d', self, current=self.current, scope=self.scope, dialog=self,
-                                    adapter=_RegionKind(ndim), trend_columns=True)
+                                    adapter=_RegionKind(ndim), trend_columns=True,
+                                    pin=lambda scope: None if scope is None else scope[:-1])
         self.export_actions.export = self.host._export
         self.trend.save.clicked.disconnect()
         self.trend.save.clicked.connect(self.host._choose_csv)
@@ -463,7 +466,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             return None
         index = None
         if self.ndim == 2 and indices is not None:
-            index = indices[[name for name, _values in self._payload.axes].index(self._plane())]
+            normal = self._plane()
+            index = normal, indices[[name for name, _values in self._payload.axes].index(normal)]
         return tuple(sorted(view.items())), index
 
     def _follow_main_view(self):
@@ -612,13 +616,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return tuple(seeds)
 
     def _shown_seeds(self):
-        """Seeds from the shown fit (his "From the current fit"): each component's fitted centre and FWHMs, its height
-        from each result's own data; None when no usable fit is shown."""
+        """Each shown component's fitted centre, native FWHMs and height, or None if no fit is shown."""
         shown, names = self.outcome, self._fitted_names() if self._payload is not None else ()
         if shown is None:
             return None
         seeds = []
-        for number, component in enumerate(shown.components, 1):
+        for component in shown.components:
             try:
                 centre = tuple(float(item.value) for item in component.center)
                 fwhm = tuple(float(item.value) for item in component.central_fwhm)
@@ -627,7 +630,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             if len(centre) != len(names) or not np.isfinite(centre).all():
                 return None
             usable = len(fwhm) == len(names) and np.isfinite(fwhm).all() and min(fwhm) > 0
-            seeds.append((str(getattr(component, 'id', f'p{number}')), centre, fwhm if usable else None, None))
+            height = float(component.height.value)
+            seeds.append((component.id, centre, fwhm if usable else None,
+                          height if math.isfinite(height) and height > 0 else None))
         return tuple(seeds)
 
     def run_settings(self, action):
@@ -759,12 +764,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 self._display_index = -1
                 self._repaint()
                 return
-            if self._ready and self._start() == BRIGHTEST and self._spot is not None:
-                names = [axis for axis, _values in self._payload.axes]
-                self._set_index(self._spot[names.index(self._plane())])
-            elif self._ready and self._main_view is not None and self._main_view[1] is not None:
-                names = [axis for axis, _values in self._payload.axes]
-                self._set_index(self._main_view[1][names.index(self._plane())])
+            if self._ready:
+                self._apply_start()
         self._input_changed()
 
     def _start_changed(self):

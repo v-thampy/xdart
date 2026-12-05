@@ -231,14 +231,17 @@ def region_fit_input(tool: str, snapshot, *, bounds=None, fallback_transform=Non
     mask = None if snapshot.mask is None else ~snapshot.mask  # snapshot True includes; region True excludes
     sigma = getattr(snapshot, "sigma", None)
     transform, orthonormal = _replay_metric(fallback_transform, fallback_orthonormal, snapshot, len(axes))
+    reason = getattr(snapshot, "reciprocal_reason", "")
     if tool == "region2d":
         if len(axes) != 2:
             raise ValueError("region2d recipe requires a selected two-dimensional slice")
-        key, region = REGION_2D_KEY, Region2DInput(snapshot.values, *axes, mask, sigma, transform)
+        key, region = REGION_2D_KEY, Region2DInput(snapshot.values, *axes, mask, sigma, transform,
+                                                reciprocal_reason=reason)
     else:
         if len(axes) != 3:
             raise ValueError("region3d recipe requires a selected fitting box")
-        key, region = REGION_3D_KEY, Region3DInput(snapshot.values, axes, mask, sigma, transform, orthonormal)
+        key, region = REGION_3D_KEY, Region3DInput(snapshot.values, axes, mask, sigma, transform, orthonormal,
+                                                reciprocal_reason=reason)
     return AnalysisInput(snapshot.key.result_identity, np.empty(0), np.empty(0), metadata={key: region})
 
 

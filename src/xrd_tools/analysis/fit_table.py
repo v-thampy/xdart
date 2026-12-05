@@ -98,7 +98,7 @@ def outcomes_table(outcomes, *, axis_unit="", contexts=None, model="", settings=
                 rows.append(FitTableRow(outcome.label, component, parameter, _number(value),
                                         _number(errors.get(name)), parameter_units.get(name, ""),
                                         status, outcome.message, **metadata))
-        elif payload is not None and hasattr(payload, "_flat_items"):
+        elif outcome.ok and payload is not None and hasattr(payload, "_flat_items"):
             for name, estimate, parameter_unit in payload._flat_items():
                 if estimate is not None:
                     component, parameter = _split_parameter(name)

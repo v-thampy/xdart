@@ -210,3 +210,17 @@ def test_x4_replay_uses_each_snapshots_own_metric_and_the_recipes_only_for_a_sna
     assert not any(name.startswith("p0.xi_") for name in analyze_recipe_snapshot(recipe, absent,
                                                                                  data_root=tmp_path).params)
     assert "p0.xi_1" in analyze_recipe_snapshot(recipe, legacy, data_root=tmp_path).params
+
+
+def test_a_recorded_invalid_metric_stays_invalid_in_native_notebook_replay(tmp_path):
+    from xrd_tools.notebooks import FitNotebookRecipe, SourceReference, run_recipe
+
+    payload, _key = _sources(tmp_path, ub=np.zeros((3, 3)))
+    bounds = tuple((name, (float(axis[0]), float(axis[-1]))) for name, axis in payload.axes)
+    reference = SourceReference(payload.inspection.path, "rsm_region", "invalid UB", payload.result_fingerprint,
+                                payload.inspection.request_fingerprint, selection=(("bounds", bounds),))
+    recipe = FitNotebookRecipe("region3d", reference, settings=(("background", "constant"),), orthonormal=True)
+    outcome = run_recipe(recipe, bundle_root=tmp_path)
+    assert outcome.ok, outcome.message
+    assert outcome.result.payload.physical_reason.startswith("RECIPROCAL_TRANSFORM_INVALID")
+    assert not any(".xi_" in name for name in outcome.params)

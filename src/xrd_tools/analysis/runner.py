@@ -23,7 +23,7 @@ is only pulled when an analyzer actually runs a fit.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 import numpy as np
@@ -750,7 +750,7 @@ class DisplayedPeakFitAnalyzer:
 
     def analyze(self, inp: Any) -> AnalysisOutcome:
         from xrd_tools.analysis.display_fit_operations import DisplayedPeakFitPlan, run_displayed_peak_fit
-        label, trace, _snapshot = _displayed_input(inp)
+        label, trace, snapshot = _displayed_input(inp)
         plan = DisplayedPeakFitPlan(trace, **_bound_template(dict(self.settings), self._template_identity))
         result = run_displayed_peak_fit(plan, cancel_token=self.cancel_token)
         self._template_identity = _first_template_identity(self._template_identity, plan, result)
@@ -776,7 +776,12 @@ class DisplayedPeakFitAnalyzer:
         for name in result.parameter_names:
             if name.startswith(("bg_", "bgx_")):
                 params[name] = float(values[name])
-        return _displayed_outcome(label, plan, result, params)
+        outcome = _displayed_outcome(label, plan, result, params)
+        reason = "" if snapshot is None else snapshot.reciprocal_reason
+        if outcome.ok and reason:
+            from xrd_tools.help_topics import next_step
+            return replace(outcome, message=f"{outcome.message}\n{reason}\n{next_step(reason.split(':', 1)[0])}")
+        return outcome
 
     def analyze_scan(self, inputs: Sequence[AnalysisInput]) -> AnalysisOutcome:
         raise NotImplementedError("DisplayedPeakFitAnalyzer is frame-unit; the runner calls analyze() per input.")

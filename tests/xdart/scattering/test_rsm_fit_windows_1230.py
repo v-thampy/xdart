@@ -413,6 +413,9 @@ def test_m2_native_solver_refusals_lead_with_the_code_and_next_step(qapp, tmp_pa
         from xrd_tools.help_topics import next_step
         next_action = next_step(code)
         assert next_action.startswith("Next action:") and next_action in status
+        assert not window.trend.rows
+        if code == "FIT_EVALUATION_LIMIT":
+            assert not window.host.outcomes[-1].params
     finally:
         close(qapp, window)
 
@@ -438,10 +441,12 @@ def test_m2_an_invalid_slice_leads_with_the_code_and_next_step(qapp, tmp_path):
         close(qapp, window)
 
 
-def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and_sb_are_rows(qapp, tmp_path):
+@pytest.mark.parametrize("ub,code", [(None, "RECIPROCAL_TRANSFORM_REQUIRED"),
+                                       (np.zeros((3, 3)), "RECIPROCAL_TRANSFORM_INVALID")])
+def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and_sb_are_rows(qapp, tmp_path, ub, code):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     axes = _axes((30, 32, 34))
-    bare = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), name="bare_rsm.nexus")
+    bare = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), name="bare_rsm.nexus", ub=ub)
     metric = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), name="ub_rsm.nexus", ub=UB)
     window = RegionFitWindow(ndim=2)
     try:
@@ -450,9 +455,9 @@ def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and
         window.fit()
         settle(qapp, window)
         assert window.outcome is not None
-        assert "RECIPROCAL_TRANSFORM_REQUIRED" in window.status.text()
+        assert code in window.status.text()
         from xrd_tools.help_topics import next_step
-        assert next_step("RECIPROCAL_TRANSFORM_REQUIRED") in window.status.text()
+        assert next_step(code) in window.status.text()
         assert not any(name.startswith("p1.xi_") for name in _rows(window))
         window.show_result(metric.inspection.path, metric)
         settle(qapp, window)
@@ -464,16 +469,40 @@ def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and
         close(qapp, window)
 
 
+def test_a_lineout_with_invalid_ub_reports_why_only_native_values_are_available(qapp, tmp_path):
+    from xdart.gui.tabs.rsm.fit_windows import RSMLineoutWindow
+    from xrd_tools.help_topics import next_step
+
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), ub=np.zeros((3, 3)))
+    window = RSMLineoutWindow()
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        window.fit_dialog.auto_check.setChecked(False)
+        window.fit_dialog.model_combo.setCurrentIndex(0)
+        window.fit_dialog.fit_btn.click()
+        settle(qapp, window)
+        assert window.host.outcomes[-1].ok, window.fit_dialog.status.text()
+        assert "xi_0" not in window.host.outcomes[-1].params
+        status = window.fit_dialog.status.text()
+        assert "RECIPROCAL_TRANSFORM_INVALID" in status and next_step("RECIPROCAL_TRANSFORM_INVALID") in status
+    finally:
+        close(qapp, window)
+
+
 # ---- H1, H3: "?" help and tooltips --------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_h1_h3_every_option_has_region_fit_help_and_every_addition_a_tooltip(qapp, tmp_path, ndim):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xdart.gui.widgets.controls_panel import SectionCard
     from xrd_tools.help_topics import get_topic, guide_path
     axes = _axes((20, 22, 24))
     payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)))
     window = RegionFitWindow(ndim=ndim)
     try:
+        assert any(card.status is window.status for card in window.findChildren(SectionCard))
         window.show_result(payload.inspection.path, payload)
         settle(qapp, window)
         for name, row in (*window.rows.items(), *window.range_rows.items()):
@@ -661,6 +690,7 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         assert tuple(settings["seeds"][0][1]) == pytest.approx(tuple(item.value for item in shown_component.center))
         assert tuple(settings["seeds"][0][2]) == pytest.approx(
             tuple(item.value for item in shown_component.central_fwhm))
+        assert settings["seeds"][0][3] == pytest.approx(shown_component.height.value)
         replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
                                                  data_root=namespace["DATA_ROOT"])
         assert [item.ok for item in replayed] == [True, True, False]
@@ -694,6 +724,51 @@ def test_b1_pause_resume_and_stop_follow_peak_fits_controls(qapp, tmp_path):
     finally:
         close(qapp, window)
 
+
+def test_region_fit_current_releases_the_held_batch_receipt(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+
+    payloads = _batch_payloads(tmp_path)[:2]
+    first = payloads[0][0]
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.configure_batch(_provider(payloads), source_root=tmp_path)
+        window.show_result(first.inspection.path, first)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        window.batch_btn.click()
+        settle(qapp, window)
+        assert window.host.holds_batch and len(window.trend.rows) == 2
+        window.fit_button.click()
+        settle(qapp, window)
+        assert window.outcome is not None, window.status.text()
+        assert not window.host.holds_batch
+        assert [item.label for item in window.host.outcomes] == [first.inspection.path]
+    finally:
+        close(qapp, window)
+
+
+def test_main_view_reapplies_its_point_cap_when_the_plane_normal_changes(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+
+    axes = _axes((2, 321, 329))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.0, 0.0, 0.0)))
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        window.set_main_view(tuple((name, (float(axis[0]), float(axis[-1]))) for name, axis in zip("hkl", axes)),
+                             indices=(1, 160, 164))
+        window.rows["start"].editor.setCurrentText("Main view")
+        settle(qapp, window)
+        window.rows["plane"].editor.setCurrentText("h")
+        settle(qapp, window)
+        counts = _count(axes, _bounds(window))
+        assert 4 <= counts[1] * counts[2] <= MAX_POINTS
+        assert "shrunk" in window.status.text(), window.status.text()
+    finally:
+        close(qapp, window)
 
 def _gated(provider, entered, gate):
     """The provider with its first result's load held until ``gate`` is set."""
@@ -950,8 +1025,9 @@ def test_b1_a_page_browse_or_project_edit_during_fit_all_waits_for_the_run(qapp,
     payloads = _batch_payloads(tmp_path)
     window = RegionFitWindow(ndim=2)
     gate, entered = threading.Event(), threading.Event()
+    selected = list(payloads)
     try:
-        provider = _gated(_provider(payloads), entered, gate)
+        provider = _gated(lambda selection: _provider(selected)(selection), entered, gate)
         first, second = payloads[0][0], payloads[1][0]
         window.configure_batch(provider, source_root=tmp_path)
         window.show_result(first.inspection.path, first)
@@ -960,6 +1036,7 @@ def test_b1_a_page_browse_or_project_edit_during_fit_all_waits_for_the_run(qapp,
         settle(qapp, window)
         window.batch_btn.click()
         _until(qapp, entered.is_set, limit=15)
+        selected[:] = [payloads[1]]  # RSM's live Browse selection now returns another list
         window.show_result(second.inspection.path, second)  # the page shows another result
         window.configure_batch(provider, source_root=tmp_path / "other")  # and its Project changes
         assert window.batch_btn.text() == STOP and window.source_root == tmp_path
