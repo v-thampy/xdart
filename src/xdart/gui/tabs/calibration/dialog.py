@@ -44,7 +44,8 @@ from xrd_tools.integrate.stitch_calibration import (
     CalibrationSessionResume, calibration_session_bytes,
 )
 from .fit_windows import (
-    PARAMETER_LABELS, RECORD_LABELS, CalibrationFitWindow, DirectBeamFitWindow, calibration_fit_text, direct_beam_fit_text,
+    PARAMETER_LABELS, RECORD_LABELS, CalibrationFitWindow, DirectBeamFitWindow, bad_pixel_text, calibration_fit_text,
+    direct_beam_fit_text,
 )
 
 if TYPE_CHECKING:
@@ -236,14 +237,18 @@ def _dispatch_job(request, cancelled, publish):
             raise OperationCancelled('source metadata cancelled')
         return prefix, energy, automatic, frame_count, source_problem
     if kind == 'refine':
+        from xrd_tools.corrections.hot_pixels import CALIBRATION_BAD_PIXELS
         from xrd_tools.integrate.stitch_autocalibration import refine_arm_from_scan
         spec, seed, options = arguments
+        options = {'bad_pixels': CALIBRATION_BAD_PIXELS, **options}  # the scan's hot and dead pixels: left out
         return refine_arm_from_scan(spec, seed, cancelled=cancelled,
                                     progress=_staged_progress(publish, _REFINE_STAGES), **options)
     if kind == 'stitch_preview':
+        from xrd_tools.corrections.hot_pixels import CALIBRATION_BAD_PIXELS
         from xrd_tools.integrate.stitch_calibration import stitch_calibrant_preview
         from xrd_tools.analysis.plans import StitchCancelled
         fit, spec, options = arguments
+        options = {'bad_pixels': CALIBRATION_BAD_PIXELS, **options}  # the scan's hot and dead pixels: left out
         try:
             return stitch_calibrant_preview(fit, spec, cancelled=cancelled,
                 progress=lambda done, total: publish(f'Stitching calibrant {done}/{total}', done, total), **options)
@@ -406,6 +411,9 @@ def fit_summary_text(fit):
         lines.append('Excluded frames: ' + (', '.join(f"{item['index']} ({item['reason']})"
                                                      for item in excluded) or 'none'))
         lines.append(f"Rejected outlier points: {automatic.get('rejected_points', 0)}")
+        masked = bad_pixel_text(automatic.get('bad_pixels'))
+        if masked:  # HOT-PIXEL-MASK-1229's rule, never silent
+            lines.append(f'Hot or dead pixels masked in every frame {masked}')
     return '\n'.join(lines) + '\n\n' + json.dumps(fit.asset['calibration'], indent=2)
 
 
@@ -1750,7 +1758,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.refine_button = QtWidgets.QPushButton('Refine automatically')
         self.refine_button.setToolTip('Finds ring points on frames across the whole calibrant scan, starting '
                                       'from the geometry above, and keeps the detector mount and sample offset '
-                                      'only when they predict held-out nu rows better.')
+                                      'only when they predict held-out nu rows better. The scan\'s hot and dead '
+                                      'pixels, found in its first 10 frames as Stitch finds them, are left out.')
         self.refine_button.clicked.connect(self._refine)
         auto.addRow(self.refine_button)
         self.fit_summary = ReadOnlyTextPane()  # the shared read-only text (Codex's stage-2b review F2)

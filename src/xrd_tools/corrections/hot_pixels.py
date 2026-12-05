@@ -18,6 +18,7 @@ there a stationary beam is unchanged too.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import islice
 import math
 
 import numpy as np
@@ -243,9 +244,28 @@ class BadPixelPolicy:
                                 invalid=invalid)
 
 
+#: CALIBRATION-HOT-PIXELS-1229: what the calibration window leaves out of its calibrant scan's automatic refinement and
+#: Stitch preview (the maintainer, 2026-12-05: "Preview and refinement"): Stitch's defaults.
+CALIBRATION_BAD_PIXELS = BadPixelPolicy(DEFAULT_HOT_PIXEL_CUTOFF, dead=True)
+
+
+def first_frames_mask(policy: BadPixelPolicy, frames, *, invalid=None) -> np.ndarray | None:
+    """``policy``'s mask from a scan's first Unchanged ``frames`` (an iterable of 2-D arrays, read lazily: no more are
+    taken), or None when it masks none: a scan's pixels found once, as RSM and Stitch find them. ``invalid`` is the
+    evidence's (the calibrated detector's gaps). An inactive policy reads no frame."""
+    if not policy.active:
+        return None
+    evidence = policy.evidence(invalid=invalid)
+    for frame in islice(frames, policy.unchanged_frames):
+        evidence.add(frame)
+    mask = evidence.mask()
+    return mask if mask is not None and mask.any() else None
+
+
 __all__ = [
-    "BadPixelPolicy", "DEAD_PIXEL_NEIGHBOUR_COUNTS", "DEFAULT_HOT_PIXEL_CUTOFF", "DEFAULT_UNCHANGED_FRAMES",
-    "HOT_PIXEL_ADD_BYTES", "HOT_PIXEL_RULE", "HOT_PIXEL_STATE_BYTES", "HotPixelEvidence", "MIN_UNCHANGED_FRAMES",
+    "BadPixelPolicy", "CALIBRATION_BAD_PIXELS", "DEAD_PIXEL_NEIGHBOUR_COUNTS", "DEFAULT_HOT_PIXEL_CUTOFF",
+    "DEFAULT_UNCHANGED_FRAMES", "HOT_PIXEL_ADD_BYTES", "HOT_PIXEL_RULE", "HOT_PIXEL_STATE_BYTES", "HotPixelEvidence",
+    "MIN_UNCHANGED_FRAMES", "first_frames_mask",
     "hot_pixel_mask",
     "isolated_hot_pixels",
 ]

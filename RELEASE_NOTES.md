@@ -81,6 +81,11 @@
 - **Region fits on a coarse last axis:** the resolution floor measures
   each axis in its own bins, so a resolved peak on a coarse l grid is no
   longer refused as undersampled.
+- **Hot pixels in the calibration window:** the automatic refinement and
+  the Stitch calibrant preview now leave out the calibrant scan's hot and
+  dead pixels, found from its first 10 frames as Stitch finds them. The
+  window names them. A stuck pixel no longer draws a dotted trail and a
+  comb of spikes in the preview, or adds false points to the ring search.
 
 ### Notes
 

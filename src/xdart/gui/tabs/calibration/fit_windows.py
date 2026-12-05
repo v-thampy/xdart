@@ -74,10 +74,21 @@ def calibration_fit_text(fit, kind='fit'):
         text += f" · energy {energy['refined_eV']:.1f} ± {energy['sigma_eV']:.1f} eV"
     if provenance.get('arm_model') == 'stacked_extended':
         text += ' · detector mount and sample offset refined'
+    masked = bad_pixel_text((provenance.get('automatic_refinement') or {}).get('bad_pixels'))
+    if masked:
+        text += f' · hot or dead pixels masked {masked}'
     at_limit = [PARAMETER_LABELS.get(name, (name, ''))[0] for name, row in parameters.items() if row['at_bound']]
     if at_limit:
         text += ' · at a limit: ' + ', '.join(at_limit)
     return text
+
+
+def bad_pixel_text(record):
+    """``(n): x …, y …`` for a ``bad_pixels`` record's [row, column] pixels, named (x, y) as Stitch's page names them,
+    or '' when it lists none (CALIBRATION-HOT-PIXELS-1229)."""
+    from xdart.gui.tools.correction_values import hot_pixel_text
+    pixels = (record or {}).get('pixels') or ()
+    return hot_pixel_text(sorted((int(column), int(row)) for row, column in pixels)) if pixels else ''
 
 
 class FitWindow(QtWidgets.QDialog):
@@ -171,6 +182,9 @@ class CalibrationFitWindow(FitWindow):
     _IMAGE = PanelKey(PanelRole.SLICE_2D, 'calibrant')
     _TRACE = PanelKey(PanelRole.PROJ_1D, 'calibrant')
     _LAYOUT = ((_IMAGE,), (_TRACE,))
+    _PREVIEW_TIP = ('Stitch the complete calibrant scan with the fitted geometry (no files are written). Its hot and '
+                    'dead pixels, found in its first 10 frames as Stitch finds them, are left out and named in the '
+                    'status line.')
     _UPPER = FitPanel(title='Ring residuals versus motor angle',
                       y_label='Δ|q| (10⁻³ Å⁻¹)', zero_line=True)
     _LOWER = FitPanel(title='Ring residuals versus expected ring Q',
@@ -190,8 +204,7 @@ class CalibrationFitWindow(FitWindow):
         self.pattern_view = ScientificView(self)
         self.pattern_view.set_hidden_tools('norm', 'background', 'raw', 'slice', 'phases', 'viewer_controls')
         self.pattern_view.prepare_keyed_layout(self._LAYOUT)
-        self.pattern_view.set_page_tools(('preview', 'Stitch calibrant',
-            'Stitch the complete calibrant scan with the fitted geometry (no files are written).'))
+        self.pattern_view.set_page_tools(('preview', 'Stitch calibrant', self._PREVIEW_TIP))
         self.pattern_view.commandRequested.connect(self._pattern_command)
         self.panels.addTab(self.pattern_view, 'Stitched calibrant')
         self.panels.addTab(self.view, 'Fit residuals')
@@ -252,19 +265,21 @@ class CalibrationFitWindow(FitWindow):
             edges=rsm_axis_bounds(values))
         preview = result.provenance['calibrant_preview']
         count = preview['frame_count']
+        masked = bad_pixel_text(preview.get('bad_pixels'))
         self.pattern_view.reconcile_keyed(KeyedPanelsProjection(self._LAYOUT, (
             KeyedImageProjection(image_key, 'Stitched calibrant', cake.intensity.T,
                 axis(cake.radial, 'Q (Å⁻¹)'), axis(cake.azimuthal, 'χ (°)'), 0, (), navigation=False),
             KeyedTraceProjection(trace_key, 'Stitched intensity profile',
                 axis(profile.radial, 'Q (Å⁻¹)'), profile.intensity, 'I (a.u.)')),
-            title=f"{preview['label']} · fitted geometry", status=f'{count} frames · solid angle on · polarization off · normalization None',
+            title=f"{preview['label']} · fitted geometry",
+            status=f'{count} frames · solid angle on · polarization off · normalization None'
+                   + (f' · hot or dead pixels masked {masked}' if masked else ''),
             log_scale=self.pattern_view.log_scale.isChecked(), color_map=self.pattern_view.color_map.currentText(),
             share_axis=True))
         provenance = self._fit.asset['provenance'] if self._fit is not None else {}
         calibrant = (provenance.get('automatic_refinement') or {}).get('calibrant')
         reason = self.pattern_view.set_keyed_calibrant_reference(image_key, calibrant, preview['wavelength_m'])
-        self.pattern_view.page_tool('preview').setToolTip(
-            'Stitch the complete calibrant scan with the fitted geometry (no files are written). ' +
+        self.pattern_view.page_tool('preview').setToolTip(f'{self._PREVIEW_TIP} ' +
             (reason if reason else f'Dashed {calibrant} reference peaks use the fitted wavelength. Display only.'))
 
     def closeEvent(self, event):

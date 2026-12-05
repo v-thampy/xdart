@@ -55,6 +55,10 @@ class ScanRingPoints:
     calibrant: object
     coverage: dict
     screening_bypassed_labels: tuple[int, ...] = ()
+    #: CALIBRATION-HOT-PIXELS-1229: the scan's hot and dead pixels left out, as (row, column) in the oriented image, and
+    #: the policy that found them (None: none was asked for)
+    bad_pixels: tuple[tuple[int, int], ...] = ()
+    bad_pixel_policy: object = None
 
 
 def _row_of(nu_motor, del_motor):
@@ -319,11 +323,41 @@ def _screen_scan_frames(exact, rows, diff, orientation, max_counts, frame_screen
             for verdict in screen_totals(totals, labels, nu, frame_screen) if verdict.excluded]
 
 
+def _scan_bad_pixels(exact, rows, diff, orientation, conditioning, max_counts, policy, cancelled):
+    """CALIBRATION-HOT-PIXELS-1229: the scan's hot and dead pixels (``policy``), found once from its first Unchanged
+    frames as the ring search reads them, the detector's gaps no one's neighbour, as Stitch finds them. Returns the
+    policy taken (a scan of grouped Difference points looks for hot pixels only) and their mask, or None."""
+    from xrd_tools.corrections.hot_pixels import first_frames_mask
+    from xrd_tools.integrate.multi import create_multigeometry_integrator_series_from_geometry
+    from xrd_tools.sources import open_source  # noqa: PLC0415
+    first = rows[:1]  # the detector's mask does not depend on the pose
+    motors = {name: np.array([row[1][name] for row in first], dtype=float) for name in _arm_motors(diff.stacked_arm)}
+    detector = next(iter(create_multigeometry_integrator_series_from_geometry(diff, motors))).detector
+    gaps = None if detector.mask is None else np.asarray(detector.mask, dtype=bool)
+    source = open_source(exact)
+    try:
+        policy = policy.for_points(getattr(source, 'point_image_policy', None))
+
+        def frames():
+            for row in rows:
+                if cancelled is not None and cancelled.is_set():
+                    raise InterruptedError('automatic refinement cancelled')
+                image, _grouped = _calibration_pixels(source, int(row[0]), orientation, conditioning, max_counts)
+                if image.shape != tuple(detector.shape):  # the ring search's own refusal, before it
+                    raise ValueError(f'frame {int(row[0])}: image shape differs from the calibration detector')
+                yield image
+        return policy, first_frames_mask(policy, frames(), invalid=gaps)
+    finally:
+        close = getattr(source, 'close', None)
+        if close is not None:
+            close()
+
+
 def extract_scan_ring_points(spec, geometry, *, source_motors=_SOURCE_MOTORS, image_rotation=0,
                              calibrant='LaB6', frame_indices=None, max_frames=48,
                              points_per_degree=2.0, max_counts=None, frame_screen=_CALIBRATION_SCREEN,
                              cancelled=None, progress=None, mask=None, image_flip=False,
-                             conditioning=None) -> ScanRingPoints:
+                             conditioning=None, bad_pixels=None) -> ScanRingPoints:
     """Extract calibrant ring points from frames across the scan's angle grid.
 
     Every frame of the scan is screened for dropped frames first, then frames
@@ -331,6 +365,8 @@ def extract_scan_ring_points(spec, geometry, *, source_motors=_SOURCE_MOTORS, im
     screened frames and each frame's ring search. ``mask`` (True: left out) is
     the calibration's mask in the oriented image, applied with the detector's. Each image is turned by
     ``image_rotation`` and mirrored left-right by ``image_flip`` (its camera's transform into Stitch's frame).
+    ``bad_pixels`` (a :class:`~xrd_tools.corrections.hot_pixels.BadPixelPolicy`; None: none) finds the scan's hot and
+    dead pixels from its first frames first, and leaves them out of the screen and the ring search with the mask.
     """
     from xrd_tools.integrate.multi import create_multigeometry_integrator_series_from_geometry
     from xrd_tools.sources import open_source  # noqa: PLC0415
@@ -352,8 +388,15 @@ def extract_scan_ring_points(spec, geometry, *, source_motors=_SOURCE_MOTORS, im
     # Screen every frame of the scan (cheap totals) before choosing, so each frame
     # is compared with all of its nu-row neighbours, not with a sparse selection.
     mask = None if mask is None else np.asarray(mask, dtype=bool)
+    taken = found = None
+    if bad_pixels is not None:
+        taken, found = _scan_bad_pixels(exact, rows, diff, orientation, conditioning, max_counts, bad_pixels,
+                                        cancelled)
+    search = mask
+    if found is not None and (mask is None or mask.shape == found.shape):  # another shape: the mask's own refusal
+        search = found if mask is None else mask | found
     scan_excluded = _screen_scan_frames(exact, rows, diff, orientation, max_counts,
-                                        frame_screen, cancelled, progress, mask, conditioning)
+                                        frame_screen, cancelled, progress, search, conditioning)
     dropped = {item['index'] for item in scan_excluded}
     if frame_indices is None:
         selected, coverage = stratified_frame_indices(
@@ -393,7 +436,7 @@ def extract_scan_ring_points(spec, geometry, *, source_motors=_SOURCE_MOTORS, im
                 valid &= ~np.asarray(integrator.detector.mask, dtype=bool)
             if max_counts is not None and not grouped:
                 valid &= image <= float(max_counts)
-            return image, _masked(valid, mask)
+            return image, _masked(valid, search)
 
         integrators = list(create_multigeometry_integrator_series_from_geometry(diff, motors))
         # An explicit selection may name a dropped frame; an automatic one never does.
@@ -435,7 +478,8 @@ def extract_scan_ring_points(spec, geometry, *, source_motors=_SOURCE_MOTORS, im
             close()
     if len(controls) < 3:
         raise ValueError('automatic refinement found ring points on fewer than three frames')
-    return ScanRingPoints(tuple(controls), tuple(frames), tuple(excluded), cal, coverage, bypassed)
+    left_out = () if found is None else tuple((int(row), int(col)) for row, col in np.argwhere(found))
+    return ScanRingPoints(tuple(controls), tuple(frames), tuple(excluded), cal, coverage, bypassed, left_out, taken)
 
 
 def _held_out(result, controls, calibrant, nu_motor, del_motor):
@@ -462,7 +506,8 @@ def refine_arm_from_scan(spec, geometry, *, source_motors=_SOURCE_MOTORS, image_
                          min_improvement=0.2, max_rms_q=0.03, cancelled=None,
                          progress=None, instrument_geometry=None, mask=None,
                          energy_bound_eV=None, bounds=None, distance_seed_m=None,
-                         distance_bounds_m=None, image_flip=False, conditioning=None) -> CalibrationFit:
+                         distance_bounds_m=None, image_flip=False, conditioning=None,
+                         bad_pixels=None) -> CalibrationFit:
     """Refine a stacked-arm calibration from its calibrant scan, automatically.
 
     Returns a MultiGeometry :class:`CalibrationFit` for :func:`save_calibration_fit`.
@@ -486,6 +531,10 @@ def refine_arm_from_scan(spec, geometry, *, source_motors=_SOURCE_MOTORS, image_
     bounds that exclude the seed are refused, never widened.
     ``conditioning`` is Int's calibration-only pixel band, applied during screening and ring extraction;
     it never changes the source pixels. None/off preserves the prior extraction path.
+    ``bad_pixels`` (a :class:`~xrd_tools.corrections.hot_pixels.BadPixelPolicy`; None: none) leaves the scan's hot and
+    dead pixels out of the screen and the ring search (:func:`extract_scan_ring_points`); the provenance's
+    ``automatic_refinement.bad_pixels`` records the rule and the pixels as [row, column] in the oriented image, apart
+    from the mask's SHA-256.
     """
     from xrd_tools.core.geometry.stacked_arm import arm_senses, arm_signs
     from xrd_tools.integrate.refine import ArmFitBounds
@@ -511,7 +560,8 @@ def refine_arm_from_scan(spec, geometry, *, source_motors=_SOURCE_MOTORS, image_
         spec, record, source_motors=source_motors, image_rotation=image_rotation, image_flip=image_flip,
         calibrant=calibrant, frame_indices=frame_indices, max_frames=max_frames,
         points_per_degree=points_per_degree, max_counts=max_counts,
-        frame_screen=frame_screen, cancelled=cancelled, progress=progress, mask=mask, conditioning=conditioning)
+        frame_screen=frame_screen, cancelled=cancelled, progress=progress, mask=mask, conditioning=conditioning,
+        bad_pixels=bad_pixels)
     poni = diff.calibration.poni
     recorded = calibration_recorded_energy_eV(record)
     if energy_bound_eV is not None and recorded is not None:  # ± the recorded energy, not a refined seed's
@@ -613,6 +663,9 @@ def refine_arm_from_scan(spec, geometry, *, source_motors=_SOURCE_MOTORS, image_
             positive_total_screening_bypassed_labels=list(points.screening_bypassed_labels))
     if conditioning is not None and conditioning.mode != 'off':
         provenance['automatic_refinement']['conditioning'] = conditioning.to_dict()
+    if points.bad_pixel_policy is not None:
+        provenance['automatic_refinement']['bad_pixels'] = {**points.bad_pixel_policy.record(),
+                                                            'pixels': [list(pixel) for pixel in points.bad_pixels]}
     if instrument_geometry is not None:  # which motor drives which circle, as the guided fit records it
         provenance['instrument_geometry'] = dict(instrument_geometry)
     if energy:

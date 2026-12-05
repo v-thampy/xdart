@@ -870,7 +870,7 @@ def _session_resume_from_record(value):
 
 def stitch_calibrant_preview(fit: CalibrationFit, spec: SourceSpec, *, mask=None, conditioning=None,
                             saturation=None, npt_rad=500, npt_azim=180, npt_1d=1500,
-                            radial_range=None, cancelled=None, progress=None):
+                            radial_range=None, cancelled=None, progress=None, bad_pixels=None):
     """Stitch the complete calibrant scan at its fitted geometry, without writing a result.
 
     The existing streaming Stitch owner produces the map and profile in one pass. Images and
@@ -878,8 +878,12 @@ def stitch_calibrant_preview(fit: CalibrationFit, spec: SourceSpec, *, mask=None
     energy is checked against the calibration's recorded energy, while integration keeps the
     fitted wavelength. No monitor normalization is inferred. Standard Stitch solid-angle
     correction is applied; polarization is off. The map uses Stitch's automatic χ extent.
+    ``bad_pixels`` (a :class:`~xrd_tools.corrections.hot_pixels.BadPixelPolicy`; None: none) finds the scan's hot and
+    dead pixels once from its first frames, as Stitch does, and leaves them out of every frame; the provenance's
+    ``calibrant_preview.bad_pixels`` records the rule and the pixels as [row, column] in the fitted camera frame
+    (CALIBRATION-HOT-PIXELS-1229).
     """
-    from xrd_tools.analysis.plans import StitchCancelled, StitchPlan, run_stitch
+    from xrd_tools.analysis.plans import StitchCancelled, StitchPlan, run_stitch, stitch_frame_signal
     from xrd_tools.analysis.stitch_operation import _OrientedSource, _detector_mask
     from xrd_tools.core.geometry import Diffractometer
     from xrd_tools.core.energy import wavelength_m_to_energy_eV
@@ -915,6 +919,19 @@ def stitch_calibrant_preview(fit: CalibrationFit, spec: SourceSpec, *, mask=None
     try:
         oriented = _OrientedSource(source, ImageOrientation(rotation=provenance.get('image_rotation', 0),
             flip_horizontal=provenance.get('image_flip', False)), 512 << 20)
+        policy = found = None
+        if bad_pixels is not None:
+            from xrd_tools.corrections.hot_pixels import first_frames_mask
+            policy = bad_pixels.for_points(getattr(source, 'point_image_policy', None))
+
+            def frames():  # the values Stitch integrates, before the found pixels are left out
+                for label in indices:
+                    if cancelled is not None and cancelled.is_set():
+                        raise StitchCancelled('calibrant preview cancelled')
+                    yield stitch_frame_signal(oriented, label, plan)
+            found = first_frames_mask(policy, frames(), invalid=geometric)
+            if found is not None:
+                plan = replace(plan, bad_pixels=dict.fromkeys(indices, np.flatnonzero(found)))
         result = run_stitch(plan, oriented, frame_indices=indices, workers=1,
             collect_frame_records=False, cancel_token=cancelled, progress_callback=progress)
         result.provenance['calibrant_preview'] = {'frame_count': len(indices),
@@ -922,6 +939,9 @@ def stitch_calibrant_preview(fit: CalibrationFit, spec: SourceSpec, *, mask=None
             'label': spec.uri.name + (f" · scan {spec.options['scan']}" if 'scan' in spec.options else ''),
             'wavelength_m': diff.calibration.poni.wavelength, 'normalization': 'None',
             'solid_angle': True, 'polarization': False}
+        if policy is not None:
+            result.provenance['calibrant_preview']['bad_pixels'] = {
+                **policy.record(), 'pixels': [] if found is None else np.argwhere(found).tolist()}
         return result
     finally:
         close = getattr(source, 'close', None)
