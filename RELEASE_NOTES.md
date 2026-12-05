@@ -38,11 +38,11 @@
 
 ### Fixes
 
-- **Grouped points in a turned Stitch:** with a turned or mirrored camera,
-  a MultiGeometry Stitch now turns each grouped point (two or more images a
-  point) and its Poisson error as it turns single frames. Before, it
-  integrated them unturned. With either mask on, Append stitches such an
-  output again; with both off, run it again with Replace.
+- **Grouped points in MultiGeometry Stitch:** with a turned or mirrored
+  camera, grouped signals and Poisson errors now follow the single-frame
+  orientation. A Stitch combining multiple scans also preserves the Poisson
+  errors calculated from each grouped point's images. With either mask on,
+  Append stitches such an output again. With both off, use Replace.
 
 ### Notes
 
