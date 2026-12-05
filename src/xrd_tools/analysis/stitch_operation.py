@@ -3037,12 +3037,16 @@ def stitch_contributor_raw_preview(payload, raw, frame_index, *, scan=None, sour
 
 
 def _recorded_bad_pixels(payload, frame_index, scan=None):
-    """A saved frame's scan hot and dead pixels (HOT-PIXEL-MASK-1229), [row, column] pairs; None when the Run masked
-    none (or saved none, before 1.2.29)."""
+    """A saved frame's scan hot and dead pixels (HOT-PIXEL-MASK-1229), [row, column] pairs, which the result lists once
+    a scan, by the source of its frames; None when the Run masked none in it (or saved none, before 1.2.29)."""
     from xrd_tools.io.nexus_record import frame_record_key
+    text = payload.inspection.frame_manifest_json
+    if text is None:
+        return None
+    saved = json.loads(text)
     key = frame_record_key(scan, frame_index)
-    row = next((item for item in payload.contributing_frames if item["key"] == key), None)
-    return None if row is None else row.get("bad_pixels")
+    row = next((item for item in saved["records"] if item["key"] == key), None)
+    return None if row is None else saved.get("bad_pixels", {}).get(row["identity"]["source_id"])
 
 
 def _without_recorded_pixels(image, pixels):
@@ -3094,7 +3098,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
     if not tables or tables[0].table.disposition is not AnalysisDisposition.COMPLETED:
         raise ValueError("Source metadata unavailable or changed: " + (tables[0].table.code if tables else "missing"))
     metadata = {item["name"]: item["value"] for item in contribution["values"]}
-    base = json.loads(payload.inspection.frame_manifest_json)["source_base"]
+    saved_frames = json.loads(payload.inspection.frame_manifest_json)
+    base = saved_frames["source_base"]
 
     def resolve(relative):
         path = resolve_source_master(relative, scan_file=payload.inspection.path, source_base=base, source_root=source_root)
@@ -3201,7 +3206,8 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
             return result
         frame.point_statistics_loader = statistics
     source = MemoryFrameSource([frame])
-    pixels = row.get("bad_pixels")  # HOT-PIXEL-MASK-1229: the scan's, as the Run left them out
+    # HOT-PIXEL-MASK-1229: its scan's, as the Run left them out, which the result lists once a scan, by its source
+    pixels = saved_frames.get("bad_pixels", {}).get(row["identity"]["source_id"])
     hot = None if not pixels else {0: np.ravel_multi_index(tuple(np.asarray(pixels, dtype=np.intp).T), raw.shape)}
     if backend == "multigeometry":
         result = run_stitch(replace(_runtime_plan(plan, diffractometer, saturation), bad_pixels=hot), source,
@@ -3350,10 +3356,10 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
     policy = request.plan.bad_pixels
     if not policy.active:
         return None, None
-    from xrd_tools.io.analysis_stitch_auxiliary import check_saved_bad_pixel_counts
+    from xrd_tools.io.analysis_stitch_auxiliary import check_saved_bad_pixel_count
 
     gaps = native_gap_mask(request.plan)  # the calibrated detector's, which the Run leaves out: no one's neighbour
-    found, scans, shape, done, entries = {}, [], None, 0, 0
+    found, scans, shape, done = {}, [], None, 0
     for labels, points in label_scans(request):
         scan_policy = policy.for_points(points)  # a scan of Difference points: its hot pixels only
         if not scan_policy.active:
@@ -3371,13 +3377,12 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
         evidence = None
         count = 0 if mask is None else int(np.count_nonzero(mask))
         if count:
-            entries += count * len(labels)
             try:
-                check_saved_bad_pixel_counts(count, entries)
+                check_saved_bad_pixel_count(count)  # before its pairs are made (Codex review 2, finding 4)
             except ValueError as error:
                 raise _bad_pixels_too_many(error) from None
             pixels = np.flatnonzero(mask)
-            scans.append((pixels, len(labels)))
+            scans.append((pixels, labels))
             found.update(dict.fromkeys(labels, pixels))
     if not found:
         return None, None
@@ -3388,14 +3393,16 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
 def _refuse_unsaveable_bad_pixels(request, scans, shape):
     """Codex review 1, finding 3: refuse, before any frame is integrated, scans' hot and dead pixels that the result's
     saved frame records could not hold (``analysis_stitch_auxiliary.frame_records_bound``), rather than integrate every
-    frame and then fail to save. ``scans``: each scan's flat indices and its number of frames."""
+    frame and then fail to save. ``scans``: each scan's flat indices and its frame labels. The result lists each scan's
+    pairs once, by the source of its frames (a group's members have distinct sources)."""
     from xrd_tools.io.analysis_stitch_auxiliary import frame_records_bound
 
-    def pairs():  # one scan's list at a time
-        for pixels, count in scans:
-            yield np.column_stack(np.unravel_index(pixels, shape)).tolist(), count
+    members = native_frame_members(request)  # in the order of the selected labels
+    position = {label: index for index, label in enumerate(request.module.source.selected_labels)}
+    saved = {members[position[labels[0]]]["identity"]["source_id"]:
+             np.column_stack(np.unravel_index(pixels, shape)).tolist() for pixels, labels in scans}
     try:
-        frame_records_bound(native_frame_members(request), pairs(), source_base=request.manifest.project_root)
+        frame_records_bound(members, saved, source_base=request.manifest.project_root)
     except ValueError as error:
         raise _bad_pixels_too_many(error) from None
 
@@ -3408,8 +3415,9 @@ def _bad_pixels_too_many(error):
 def _record_bad_pixels(records, labels, hot, shape):
     """Stamp each captured frame record with its scan's hot and dead pixels as [row, column] pairs (the frames' as
     the kernel read them), so its saved contributor view leaves them out too; return every masked (x, y). A scan's
-    records share one list and the summary unites each scan's pixels once (``_scan_bad_pixels`` finds one array a
-    scan), so neither grows with its frames (Codex review 1, finding 3)."""
+    records share one list, which the writer saves once, by the source of its frames
+    (``analysis_contributing_frames_manifest``), and the summary unites each scan's pixels once (``_scan_bad_pixels``
+    finds one array a scan), so neither grows with its frames (Codex review 1, finding 3)."""
     if hot is None:
         return ()
     scans = {id(pixels): pixels for pixels in hot.values()}

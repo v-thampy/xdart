@@ -19,14 +19,10 @@ _MAX_TEXT = 4096
 _SCREEN_VERDICT_KEYS = frozenset({"screen", "excluded"})
 _SCREEN_KEYS = _SCREEN_VERDICT_KEYS | {"positive_total_screening"}
 _SCREEN_STATUSES = frozenset({"ok", "empty", "partial", "unscreened"})
-#: HOT-PIXEL-MASK-1229: a frame record's scan hot and dead pixels, [row, column] pairs; at most this many
+#: HOT-PIXEL-MASK-1229: a scan's hot and dead pixels, [row, column] pairs, which a manifest lists once for the scan, by
+#: the source of its frames (the maintainer, 2026-12-04: "only one layout ever ships"): at most this many for one scan.
+#: A native Stitch refuses a scan with more before its science read (check_saved_bad_pixel_count)
 _MAX_HOT_PIXELS = 1 << 16
-#: and at most this many on all of a manifest's records together (a scan's, on each of its frames; four million, the
-#: maintainer's pick of 2026-12-04): reading them back makes each record's list again, about 160 bytes an entry, so four
-#: million peak near 602 MiB where 64 MiB of them would peak near 842 MiB, and checking every record's pairs takes about
-#: a second at save and again on reading (probe/manifest_cost.py, probe/bound_cost.py). A native Stitch refuses past it
-#: before its science read (frame_records_bound)
-_MAX_BAD_PIXEL_ENTRIES = 4_000_000
 _SNAPSHOT_ATTRS = {
     "adapter_id": "adapter_id", "size": "file_size", "mtime_ns": "file_mtime_ns",
     "frame_count": "frame_count", "dataset_path": "dataset_path",
@@ -157,34 +153,37 @@ def _screen_fields(value):
     return fields
 
 
-def _bad_pixel_fields(value):
-    """A frame's scan hot and dead pixels (HOT-PIXEL-MASK-1229) as [row, column] pairs; empty when its scan had none."""
-    if "bad_pixels" not in value:
-        return {}
-    pixels = value["bad_pixels"]
+def _bad_pixel_list(pixels):
+    """A scan's hot and dead pixels (HOT-PIXEL-MASK-1229): 1 to ``_MAX_HOT_PIXELS`` [row, column] pairs."""
     if (type(pixels) is not list or not 1 <= len(pixels) <= _MAX_HOT_PIXELS
             or any(type(pixel) is not list or len(pixel) != 2
                    or any(type(index) is not int or index < 0 for index in pixel) for pixel in pixels)):
         raise ValueError("contributing frame hot or dead pixels are invalid")
-    return {"bad_pixels": pixels}
+    return pixels
 
 
 def analysis_contributing_frames_manifest(records, *, source_base):
-    """Bind shared encoded thumbnails captured during the qualified science read."""
+    """Bind shared encoded thumbnails captured during the qualified science read. A record's ``bad_pixels`` are its
+    scan's hot and dead pixels (HOT-PIXEL-MASK-1229), which every record of the scan carries: the manifest lists each
+    scan's once, by the source of its frames (``identity.source_id``), and no record lists any."""
     from xrd_tools.io.nexus_record import _prepare_thumbnail
     records = tuple(records)
     members = analysis_contributing_frame_members(records, source_base=source_base)
-    result, entries = [], 0
+    result, scans = [], {}
     for record, member in zip(records, members, strict=True):
         prepared = _prepare_thumbnail(record["thumbnail"], dtype=record.get("thumbnail_dtype", "uint8"), thumbnail_mask=record.get("thumbnail_mask"))
-        hot = _bad_pixel_fields(record)
-        entries += len(hot.get("bad_pixels", ()))
+        pixels = record.get("bad_pixels")
+        known = scans.setdefault(member["identity"]["source_id"], pixels)
+        if known is not pixels and known != pixels:
+            raise ValueError("a scan's frame records carry different hot or dead pixels")
         result.append({**member, "mask_baked": bool(record.get("mask_baked", True)),
                        "thumbnail": _thumbnail_manifest(prepared.array, prepared.lut, prepared.mask, record.get("thumbnail_mask_baked", True)),
-                       **_screen_fields(record), **hot})
-    if entries > _MAX_BAD_PIXEL_ENTRIES:
-        raise ValueError("contributing frame hot or dead pixels exceed their bound")
-    return {"source_base": str(Path(source_base).expanduser().absolute()), "records": result}
+                       **_screen_fields(record)})
+    manifest = {"source_base": str(Path(source_base).expanduser().absolute()), "records": result}
+    saved = {source: _bad_pixel_list(pixels) for source, pixels in scans.items() if pixels is not None}
+    if saved:
+        manifest["bad_pixels"] = saved
+    return manifest
 
 
 def _canonical_text(value):
@@ -207,36 +206,31 @@ _RECORD_READ_BYTES = len(_canonical_text({
                   "mask_baked": False, "sha256": "0" * 64, "mask_sha256": "0" * 64}}).encode()) - 1
 
 
-def frame_records_bound(members, scans, *, source_base):
-    """HOT-PIXEL-MASK-1229 (Codex review 1, finding 3): before a native Stitch reads any frame, whether frame
-    records carrying each scan's hot and dead pixels can be saved. ``members`` are its frames'
-    (analysis_contributing_frame_members); ``scans`` yields, one scan at a time, its [row, column] pairs and how many of
-    the members carry them. Returns the most bytes their manifest can take: the members and the pairs exactly, each
-    record's mask flag, thumbnail and screen verdict, which the science read decides, at their longest. ValueError, in
-    words a refusal can show: a scan has more pairs than a record holds, the records list more than
-    ``_MAX_BAD_PIXEL_ENTRIES`` in all, or the manifest could pass its bound."""
-    members = list(members)
-    base = str(Path(source_base).expanduser().absolute())
-    size = len(_canonical_text({"source_base": base, "records": members}).encode()) + len(members) * _RECORD_READ_BYTES
-    entries = 0
-    for pairs, count in scans:
-        entries += len(pairs) * count
-        check_saved_bad_pixel_counts(len(pairs), entries)
-        size += count * (len(',"bad_pixels":') + len(_canonical_text(pairs)))
+def frame_records_bound(members, bad_pixels, *, source_base):
+    """HOT-PIXEL-MASK-1229 (Codex review 1, finding 3): before a native Stitch reads any frame, whether its frame
+    records and its scans' hot and dead pixels can be saved. ``members`` are its frames'
+    (analysis_contributing_frame_members); ``bad_pixels`` maps the source of each scan that has any to its [row, column]
+    pairs, which the manifest lists once for the scan. Returns the most bytes the manifest can take: the members and the
+    pairs exactly, each record's mask flag, thumbnail and screen verdict, which the science read decides, at their
+    longest. ValueError, in words a refusal can show: a scan has more pairs than a result holds for one scan, or the
+    manifest could pass its bound."""
+    manifest = {"source_base": str(Path(source_base).expanduser().absolute()), "records": list(members)}
+    for pairs in bad_pixels.values():
+        check_saved_bad_pixel_count(len(pairs))
+    if bad_pixels:
+        manifest["bad_pixels"] = dict(bad_pixels)
+    size = len(_canonical_text(manifest).encode()) + len(manifest["records"]) * _RECORD_READ_BYTES
     if size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"the frame records could take {size / 2**20:.2f} MiB with them, more than the "
                          f"{_MAX_MANIFEST_BYTES / 2**20:g} MiB a saved result holds")
     return size
 
 
-def check_saved_bad_pixel_counts(pixels, entries):
-    """Reject an oversized scan mask before building its frame records."""
+def check_saved_bad_pixel_count(pixels):
+    """Refuse a scan with more hot and dead pixels than a saved result holds for one scan, before its pairs are made."""
     if pixels > _MAX_HOT_PIXELS:
         raise ValueError(f"a scan has {pixels:,} hot or dead pixels, more than the {_MAX_HOT_PIXELS:,} a saved "
-                         "frame record holds")
-    if entries > _MAX_BAD_PIXEL_ENTRIES:
-        raise ValueError(f"the frame records would list {entries:,} hot or dead pixels in all (each scan's on each of "
-                         f"its frames), more than the {_MAX_BAD_PIXEL_ENTRIES:,} a saved result holds")
+                         "result holds for one scan")
 
 
 def analysis_contributing_frame_binding(members):
@@ -297,7 +291,7 @@ def inspect_contributing_frames(entry, provenance):
     manifest_ds = _direct(entry, "contributing_frames_json", h5py.Dataset)
     raw = text(manifest_ds, _MAX_MANIFEST_BYTES)
     manifest = json.loads(raw)
-    if canonical_frame_manifest(manifest) != raw or set(manifest) != {"source_base", "records"}:
+    if canonical_frame_manifest(manifest) != raw or set(manifest) - {"bad_pixels"} != {"source_base", "records"}:
         fail("contributing frame manifest differs")
     rows = manifest["records"]
     if type(rows) is not list or not 1 <= len(rows) <= _MAX_FRAMES:
@@ -309,7 +303,7 @@ def inspect_contributing_frames(entry, provenance):
     base = _text(manifest["source_base"], "Project root")
     if str(Path(base).expanduser().absolute()) != base:
         fail("contributing frame Project root is not absolute")
-    members = [{k: v for k, v in row.items() if k not in {"thumbnail", "mask_baked", "bad_pixels", *_SCREEN_KEYS}}
+    members = [{k: v for k, v in row.items() if k not in {"thumbnail", "mask_baked", *_SCREEN_KEYS}}
                for row in rows]
     screened = {bool(_SCREEN_KEYS & set(row)) for row in rows}
     if len(screened) != 1:
@@ -319,16 +313,12 @@ def inspect_contributing_frames(entry, provenance):
         grouped = "source_constituents" in row or "point_images" in row
         source_keys = {"source_constituents", "point_images"} if grouped else {
             "source_path", "source_frame_index", "source_snapshot"}
-        if set(row) - _SCREEN_KEYS - {"bad_pixels"} != {"key", "identity", "mask_baked", "thumbnail", *source_keys}:
+        if set(row) - _SCREEN_KEYS != {"key", "identity", "mask_baked", "thumbnail", *source_keys}:
             fail("contributing manifest fields differ")
         try:
             _screen_fields(row)
         except ValueError:
             fail("contributing frame screen verdict is invalid")
-        try:
-            _bad_pixel_fields(row)
-        except ValueError:
-            fail("contributing frame hot or dead pixels are invalid")
         parts = row["key"].split("/")
         if len(parts) not in {1, 2} or (len(parts) == 2 and not parts[0].startswith("scan_")):
             fail("contributing record address is invalid")
@@ -345,6 +335,15 @@ def inspect_contributing_frames(entry, provenance):
         originals.append(original)
     if analysis_contributing_frame_members(originals, source_base=base) != members:
         fail("contributing source identities are not canonical")
+    if "bad_pixels" in manifest:  # HOT-PIXEL-MASK-1229: each scan's once, by the source of its frames
+        saved = manifest["bad_pixels"]
+        if type(saved) is not dict or not saved or not set(saved) <= {row["identity"]["source_id"] for row in rows}:
+            fail("contributing frame hot or dead pixels name no scan of the result")
+        try:
+            for pixels in saved.values():
+                _bad_pixel_list(pixels)
+        except ValueError:
+            fail("contributing frame hot or dead pixels are invalid")
     if not analysis_contributing_frame_binding_matches(provenance.get("frame_members"), members):
         fail("contributing frames differ from the frozen selected members")
     frames = _direct(entry, "frames", h5py.Group)
