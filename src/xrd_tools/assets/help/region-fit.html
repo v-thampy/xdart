@@ -261,7 +261,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       <li><b>FIT_REGION_POINT_LIMIT</b> and <b>FIT_REGION_EMPTY</b>: the box is too large or too small.</li>
       <li><b>FIT_EVALUATION_LIMIT</b>: the solver stopped before converging. Seed the centre and FWHM, narrow the
         box, or choose a simpler background.</li>
-      <li>A centre on the box's edge means the peak is not inside the box: move or widen it.</li>
+      <li><b>FIT_CENTRE_AT_BOX_EDGE</b>: a fitted centre on the box's edge means the peak is not inside the box:
+        move the box onto the peak or widen it.</li>
     </ul>
   </section>
 

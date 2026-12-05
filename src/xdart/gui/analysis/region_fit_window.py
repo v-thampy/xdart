@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 
 import numpy as np
-from pyqtgraph.Qt import QtWidgets
+from pyqtgraph.Qt import QtCore, QtWidgets
 
 from xdart.gui.analysis.fit_export import FitExportActions
 from xdart.gui.analysis.peak_fit_dialog import (
@@ -30,7 +30,7 @@ from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
 from xdart.gui.widgets.retained_dialog import RetainedDialogKeyPolicy
 from xrd_tools.analysis.fit_snapshot import FitInputKey
 from xrd_tools.analysis.fit_sources import brightest_spot, rsm_brightest_spot, rsm_region_snapshot
-from xrd_tools.analysis.fitting.region import MAX_POINTS
+from xrd_tools.analysis.fitting.region import CENTRE_AT_BOX_EDGE, MAX_POINTS
 from xrd_tools.help_topics import diagnostic_words, next_step
 from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload
 from xrd_tools.notebooks.inputs import SourceReference
@@ -146,6 +146,9 @@ class _RegionKind(FitKind):
         message = str(diagnostics.message or '')
         if not diagnostics.success and _EVALUATION_LIMIT in message:
             return f'FIT_EVALUATION_LIMIT: {message}\n{next_step("FIT_EVALUATION_LIMIT")}'
+        uncertainty = str(diagnostics.uncertainty or '')
+        if uncertainty.startswith(CENTRE_AT_BOX_EDGE):  # told apart from other parameters at a bound
+            return f'{uncertainty}.\n{next_step(CENTRE_AT_BOX_EDGE)}'
         text = 'Fit complete' if outcome.ok else f'Fit did not converge: {message}'
         reason = str(payload.physical_reason or '')
         if reason:
@@ -175,6 +178,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._spot, self._ready = None, False
         #: the RSM page's Main view: ({axis: (low, high)}, its slice indices or None, the result it shows or None)
         self._main_view = None
+        #: what the last Main view set here (``_main_key``): an unchanged view (a slice step on another axis, a
+        #: repeated presentation) leaves the box, any edit of it and the shown fit as they are
+        self._applied_main = None
+        #: what the page sent during a Fit all ('batch': its results and Project; 'result': the result it shows),
+        #: taken once the run ends: a browse or a Project edit never drops a running Fit all
+        self._pending = {}
         #: what the status says of the box as it is loaded (a Main view shrunk to the cap)
         self._note = ''
         self._display_index = -1
@@ -317,12 +326,16 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.view.set_hidden_tools('norm', 'background', 'raw', 'raw_pane', 'slice', 'phases')
         self.view.commandRequested.connect(self._view_command)
         self.view.keyedRegionChanged.connect(self._region_changed)
-        self.trend = TrendView(self.split.displays, name=f'region{self.ndim}dFitTrend', x_label='Result',
+        self.split.add_display(self.view, 1)
+        # item 8: the results table and the trend in the options column, under the card, so the panels take the
+        # window's whole height (G1 at 1400 x 1000: 275 x 290 px each, against 347 x 150 under the view); a run
+        # leaves them usable (the mid-run Save CSV)
+        self.table = ResultsTable(_HEADERS, None, name=f'region{self.ndim}dFitTable', max_height=160)
+        self.trend = TrendView(None, name=f'region{self.ndim}dFitTrend', x_label='Result',
                                x_name='result', save_title='Save region fit parameters',
                                save_name='region_fit_params.csv')
-        self.table = ResultsTable(_HEADERS, self.split.displays, name=f'region{self.ndim}dFitTable', max_height=160)
-        for widget, stretch in ((self.view, 6), (self.trend, 2), (self.table, 1)):
-            self.split.add_display(widget, stretch)
+        self.split.add_card(self.table, locks=False)
+        self.split.add_card(self.trend, locks=False)
 
     def _build_axes(self, payload):
         """The plane choices and one box row per axis, for ``payload``'s axes."""
@@ -438,18 +451,38 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         for name in names:
             self.range_rows[name].set_values(*bounds[name])
         self._note, self._ready, self._display_index = note, True, -1
+        self._applied_main = self._main_key(self._main_view) if self._start() == MAIN_VIEW else None
+
+    def _main_key(self, main_view):
+        """What ``main_view`` sets in this window: its box and a plane's own slice index (a 3-D box takes no index),
+        for the result shown; None for no view or another result's."""
+        if main_view is None or self._payload is None:
+            return None
+        view, indices, result = main_view
+        if result is not None and result != self._name:
+            return None
+        index = None
+        if self.ndim == 2 and indices is not None:
+            index = indices[[name for name, _values in self._payload.axes].index(self._plane())]
+        return tuple(sorted(view.items())), index
+
+    def _follow_main_view(self):
+        """A window on Main view takes a changed Main view of the result it shows."""
+        result = None if self._main_view is None else self._main_view[2]
+        if (self._payload is not None and self._start() == MAIN_VIEW and result in (None, self._name)
+                and self._main_key(self._main_view) != self._applied_main):
+            self._apply_start()
+            self._input_changed()
 
     def set_main_view(self, bounds, indices=None, result=None):
         """The RSM page's Main view: its box ``((axis, (low, high)), ...)``, its slices' ``indices`` (one per axis; a
         plane takes its normal's) and the result it shows (None: whichever this window shows). A window on Main view
-        showing that result follows it."""
+        showing that result follows a change of it; during a Fit all, once the run ends."""
         self._main_view = ({str(name): (float(low), float(high)) for name, (low, high) in bounds},
                            None if indices is None else tuple(int(index) for index in indices),
                            None if result is None else str(result))
-        if (self._payload is not None and self._start() == MAIN_VIEW and not self._running
-                and (result is None or str(result) == self._name)):
-            self._apply_start()
-            self._input_changed()
+        if not self._running:
+            self._follow_main_view()
 
     def selection(self):
         """The box (every axis's native bounds) and, for a plane, its normal and the normal's coordinate at Slice index:
@@ -640,7 +673,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def configure_batch(self, provider, source_root=None):
         """The RSM page's results for Fit all (``provider(selection)`` returns cheap ``FitTarget``s, None: no Fit all)
-        and its Project, the notebooks' data root."""
+        and its Project, the notebooks' data root. During a Fit all, taken once the run ends."""
+        if self._running:
+            self._pending['batch'] = (provider, source_root)
+            return
         changed = source_root != self.host.source_root
         self._batch_provider = provider
         self.host.batch = None if provider is None else self.batch
@@ -662,6 +698,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if type(payload) is not AnalysisArtifactPayload or payload.kind is not AnalysisArtifactKind.RSM:
             raise TypeError('region fitting requires an admitted RSM AnalysisArtifactPayload')
         if payload is self._payload and str(name) == self._name:
+            self._pending.pop('result', None)
+            return
+        if self._running:  # a running Fit all goes on; the window moves to the page's result when it ends
+            self._pending['result'] = (name, payload)
             return
         self.host.forget_input()  # another result: a held Fit all keeps its rows (R2-F3)
         self._payload, self._name = payload, str(name)
@@ -799,6 +839,20 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.fit_button.setEnabled(not running)
         show_run(self, running, self._lock_inputs)
         self._sync_batch_button()
+        if not running:  # after the host has held the run's rows and receipt
+            QtCore.QTimer.singleShot(0, self, self._take_pending)
+
+    def _take_pending(self):
+        """What the page sent during a Fit all: its results and Project, then the result it shows, else its Main view."""
+        if self._running:
+            return
+        batch, result = self._pending.pop('batch', None), self._pending.pop('result', None)
+        if batch is not None:
+            self.configure_batch(*batch)
+        if result is not None:
+            self.show_result(*result)
+        else:
+            self._follow_main_view()
 
     def set_batch_progress(self, done, total):
         self.status.setText(f'Fitting all results… {done}/{total}')
@@ -903,6 +957,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     # ---- lifetime ----
 
     def release(self):
+        self._pending.clear()
         self._payload, self._spot, self._ready = None, None, False
         self._generation += 1
         self.advanced.hide()

@@ -57,7 +57,7 @@ import threading
 import numpy as np
 
 __all__ = [
-    "Estimate", "MAX_COMPONENTS", "MAX_PARAMETERS", "MAX_POINTS", "PeakSeed", "PhysicalComponent", "RegionAxis",
+    "CENTRE_AT_BOX_EDGE", "Estimate", "MAX_COMPONENTS", "MAX_PARAMETERS", "MAX_POINTS", "PeakSeed", "PhysicalComponent", "RegionAxis",
     "RegionBackground", "RegionComponent", "RegionDiagnostics", "RegionFitCancelled", "RegionFitOutcome",
     "RegionFitRefused", "RegionSlice", "fit_2d_region", "fit_3d_region", "fit_volume_region",
 ]
@@ -71,6 +71,9 @@ MAX_COMPONENTS = 3
 MAX_PARAMETERS = 34
 #: Lower bound on each Cholesky diagonal, in units of that axis's median bin spacing.
 WIDTH_FLOOR_BINS = 0.25
+#: The uncertainty's code when a component's fitted centre rests on the box edge (its bound): the peak is not inside
+#: the box (NEXT-1212-RSM-FITTING item 9, told apart from other parameters at a bound).
+CENTRE_AT_BOX_EDGE = "FIT_CENTRE_AT_BOX_EDGE"
 #: Upper bound on Cholesky entries, in normalized units (the region spans [-1, 1]).
 _SHAPE_BOUND = 4.0
 #: Principal directions whose eigenvalues differ by less than this fraction are unidentifiable.
@@ -652,7 +655,11 @@ def _fit_region(
                 f"component {seed.id!r} has minimum principal {profile} shape scale "
                 f"{minimum:.6g} bins; at least {WIDTH_FLOOR_BINS:g} bins are required")
     success = bool(solution.status > 0)
-    message, nfev, at_bound = str(solution.message), int(solution.nfev), bool(np.any(solution.active_mask != 0))
+    active = solution.active_mask != 0
+    message, nfev, at_bound = str(solution.message), int(solution.nfev), bool(np.any(active))
+    on_edge = tuple(seed.id for j, seed in enumerate(seeds)
+                    if np.any(active[layout.offset(j) + 1:layout.offset(j) + 1 + ndim]))
+    del active
     chisqr = float(2.0 * solution.cost)
     del solution, options  # release the solver's last Jacobian before the covariance's own
     dof = n_valid - layout.size
@@ -670,6 +677,9 @@ def _fit_region(
     reported_covariance = None
     if not success:
         uncertainty = "the solve did not converge"
+    elif on_edge:
+        uncertainty = (f"{CENTRE_AT_BOX_EDGE}: the centre of {', '.join(map(repr, on_edge))} is on the box edge, so "
+                       "the peak is not inside the box")
     elif at_bound:
         uncertainty = "a parameter is at its bound"
     else:

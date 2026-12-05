@@ -47,6 +47,8 @@ EXPECTED = {
     'RECIPROCAL_TRANSFORM_REQUIRED': "Widths in inverse angstroms, the correlation length and the Q centre need the result's UB matrix; the native fit still ran.\nNext action: process the RSM with its UB matrix, or in Q, then fit again for xi and the widths in inverse angstroms.",
     'RECIPROCAL_TRANSFORM_INVALID': 'The recorded UB matrix is not a usable reciprocal metric; the native fit still ran.\nNext action: check the lattice and orientation recorded with the RSM, reprocess it, then fit again.',
     'FIT_EVALUATION_LIMIT': 'The solver stopped at its evaluation limit before converging; the values shown are its last estimate.\nNext action: seed the centre and FWHM under Advanced, narrow the box, or choose a simpler background, then fit again.',
+    # item 9's centre on the box edge (added after the freeze: the advisor's review found it unimplemented)
+    'FIT_CENTRE_AT_BOX_EDGE': "A component's fitted centre rests on the edge of the box, so the peak is not inside it and that component's values are not reliable.\nNext action: move the box onto the peak or widen it, then fit again.",
 }
 
 
@@ -54,7 +56,7 @@ def test_f1_guidance_preserves_every_literal_and_exact_key():
     details = ('literal β\nline 2', 'SOURCE_NOT_FOUND')
     assert 'Next action: check the source and member paths' in diagnostic_text('SOURCE_NOT_FOUND', details)
     from xrd_tools.help_topics import _GUIDANCE
-    assert _GUIDANCE == EXPECTED and len(EXPECTED) == 44
+    assert _GUIDANCE == EXPECTED and len(EXPECTED) == 45  # 37 at da0efc715; item 9 adds eight
     for code, text in EXPECTED.items():
         assert diagnostic_text(code, ('detail', code)) == f'{code}\ndetail\n{code}\n\nGuidance\n{code}\n{text}'
         assert diagnostic_text('unknown', (code,)) == f'unknown\n{code}\n\nGuidance\n{code}\n{text}'

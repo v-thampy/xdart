@@ -329,3 +329,20 @@ def test_s1_an_undefined_sb_stays_with_its_own_component():
     assert flat["p1.signal_to_background"] == pytest.approx(300.0 / 15.0, rel=5e-3)
     assert flat["p1.signal_to_background_err"] > 0
     assert flat["p1.height_err"] > 0 and flat["p2.height_err"] > 0 and flat["bg.offset_err"] > 0
+
+
+# item 9 (added after the freeze: the advisor's review found the centre-on-edge case unimplemented)
+@pytest.mark.parametrize("centre, edge", [(1.25, True), (1.1, True), (0.9, False)])
+def test_m2_a_centre_on_the_box_edge_is_told_apart_from_other_parameters_at_a_bound(centre, edge):
+    from xrd_tools.analysis.fitting.region import CENTRE_AT_BOX_EDGE
+    x, y = np.linspace(-1, 1, 41), np.linspace(-1, 1, 39)
+    data = _gaussian((x, y), (centre, 0.1), (0.15, 0.2), height=400.0)
+    outcome = fit_2d_region(data, RegionAxis("h", x), RegionAxis("k", y), background="constant",
+                            seeds=(PeakSeed("p1", (0.97, 0.1)),))
+    uncertainty = outcome.diagnostics.uncertainty
+    if edge:  # the peak lies past the box: its centre rests on the h edge
+        assert uncertainty.startswith(f"{CENTRE_AT_BOX_EDGE}: the centre of 'p1'"), uncertainty
+        assert outcome.components[0].center[0].value == pytest.approx(1.0)
+    else:  # inside, near the edge: an ordinary fit
+        assert uncertainty == "available"
+        assert outcome.components[0].center[0].value == pytest.approx(centre, abs=1e-3)

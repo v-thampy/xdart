@@ -896,3 +896,145 @@ def test_r1_tio2_13_opens_unrefused_in_3d_at_the_bright_reflection_and_fits_slic
     finally:
         close(qapp, volume)
         close(qapp, plane)
+
+
+# ---- Stage B follow-ups (added after the freeze; the advisor's review of 3529d07a2) ----------------------------------
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_d5_an_unchanged_main_view_keeps_the_fit_and_a_box_edit(qapp, tmp_path, ndim):
+    """The page sends its view on every committed draw: a step on another slice normal, a repeated presentation or
+    another result's view changes nothing here; a changed box (or a plane's own slice) is followed."""
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)))
+    path = payload.inspection.path
+    window = RegionFitWindow(ndim=ndim)
+    try:
+        window.show_result(path, payload)
+        settle(qapp, window)
+        view = (("h", (-0.2, 1.4)), ("k", (-1.5, 0.1)), ("l", (0.2, 1.6)))
+        window.set_main_view(view, indices=(3, 4, 25), result=path)
+        window.rows["start"].editor.setCurrentText("Main view")
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        outcome = window.outcome
+        assert outcome is not None, window.status.text()
+        window.set_main_view(view, indices=(9, 11, 25), result=path)  # a step on another slice normal
+        window.set_main_view(view, indices=(9, 11, 25), result="elsewhere_rsm.nexus")  # another result's view
+        window.show_result(path, payload)  # a repeated presentation
+        settle(qapp, window)
+        assert window.outcome is outcome
+        _type_bounds(window.range_rows["h"], ("0.1", "1.2"))  # his own box edit
+        settle(qapp, window)
+        edited = _bounds(window)["h"]
+        window.set_main_view(view, indices=(9, 11, 25), result=path)  # the same view again: the edit stays
+        settle(qapp, window)
+        assert _bounds(window)["h"] == edited != (-0.2, 1.4)
+        window.set_main_view((("h", (-0.4, 1.2)),) + view[1:], indices=(9, 11, 25), result=path)  # a new box
+        settle(qapp, window)
+        assert _bounds(window)["h"] == (-0.4, 1.2)
+        if ndim == 2:
+            window.set_main_view((("h", (-0.4, 1.2)),) + view[1:], indices=(9, 11, 20), result=path)  # its own slice
+            settle(qapp, window)
+            assert int(window.rows["index"].editor.text()) == 20
+    finally:
+        close(qapp, window)
+
+
+def test_b1_a_page_browse_or_project_edit_during_fit_all_waits_for_the_run(qapp, tmp_path):
+    """A browse or a Project edit while Fit all runs never drops the run: the window takes them when it ends."""
+    import threading
+    from xdart.gui.analysis.peak_fit_dialog import STOP
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    payloads = _batch_payloads(tmp_path)
+    window = RegionFitWindow(ndim=2)
+    gate, entered = threading.Event(), threading.Event()
+    try:
+        provider = _gated(_provider(payloads), entered, gate)
+        first, second = payloads[0][0], payloads[1][0]
+        window.configure_batch(provider, source_root=tmp_path)
+        window.show_result(first.inspection.path, first)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        window.batch_btn.click()
+        _until(qapp, entered.is_set, limit=15)
+        window.show_result(second.inspection.path, second)  # the page shows another result
+        window.configure_batch(provider, source_root=tmp_path / "other")  # and its Project changes
+        assert window.batch_btn.text() == STOP and window.source_root == tmp_path
+        # item 8: the table and trend share the options column; a run locks the options, never them (Save CSV)
+        assert not window.range_rows["h"].editors[0].isEnabled()
+        assert window.trend.isEnabled() and window.table.isEnabled()  # (Save waits for a first row)
+        gate.set()
+        _until(qapp, lambda: window._name == second.inspection.path, limit=120)
+        settle(qapp, window)
+        assert window.host.holds_batch and len(window.host.outcomes) == 3
+        assert window.source_root == tmp_path / "other"
+    finally:
+        gate.set()
+        close(qapp, window)
+
+
+def test_m2_a_centre_on_the_box_edge_leads_the_status_with_its_code_and_next_step(qapp, tmp_path):
+    """Item 9 (added after the freeze): a box beside the peak fits to its edge, and the status says so."""
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xrd_tools.help_topics import next_step
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (1.2, -0.2, 0.1)))
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        _type_bounds(window.range_rows["h"], ("-1.0", "0.7"))  # the peak (h 1.2) lies past the box's high h edge
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        status = window.status.text()
+        assert status.startswith("FIT_CENTRE_AT_BOX_EDGE: the centre of 'p1'"), status
+        assert status.endswith(next_step("FIT_CENTRE_AT_BOX_EDGE"))
+    finally:
+        close(qapp, window)
+
+
+def test_r2_f5_a_locked_rectangle_refuses_a_real_scene_drag_that_moves_it_unlocked(qapp, tmp_path):
+    """R2-F5 beyond its flag (added after the freeze): a mouse drag sent to the panel's viewport leaves a locked
+    rectangle, its handles and the box as they were, and moves them once unlocked (the control)."""
+    from pyqtgraph.Qt import QtCore, QtGui
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.2, -0.2, 0.1)))
+    window = RegionFitWindow(ndim=2)
+    left, none = QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.MouseButton.NoButton
+
+    def drag(roi, dx=60):
+        view = roi.scene().views()[0]
+        viewport = view.viewport()
+        start = view.mapFromScene(roi.mapToScene(roi.boundingRect().center()))
+        steps = [(QtCore.QEvent.Type.MouseButtonPress, start, left, left)]
+        steps += [(QtCore.QEvent.Type.MouseMove, start + QtCore.QPoint(dx * k // 6, 0), none, left) for k in range(1, 7)]
+        steps += [(QtCore.QEvent.Type.MouseButtonRelease, start + QtCore.QPoint(dx, 0), left, none)]
+        for kind, position, button, buttons in steps:
+            QtWidgets.QApplication.sendEvent(viewport, QtGui.QMouseEvent(
+                kind, QtCore.QPointF(position), QtCore.QPointF(viewport.mapToGlobal(position)), button, buttons,
+                QtCore.Qt.KeyboardModifier.NoModifier))
+            qapp.processEvents()
+            time.sleep(.12)  # pyqtgraph starts a drag only after its press-to-move interval
+        settle(qapp, window)
+
+    try:
+        window.show()
+        window.resize(1400, 1000)
+        window.show_result(payload.inspection.path, payload)
+        settle(qapp, window)
+        roi = window.view.keyed_panel(window.view.keyed_projection.panels[0].key).region
+        before, box = tuple(roi.pos()), _bounds(window)["h"]
+        window.view.set_regions_locked(True)
+        drag(roi)
+        assert not any(handle.isEnabled() for handle in roi.getHandles())
+        assert tuple(roi.pos()) == before and _bounds(window)["h"] == box
+        window.view.set_regions_locked(False)
+        drag(roi)
+        assert tuple(roi.pos()) != before and _bounds(window)["h"] != box
+    finally:
+        close(qapp, window)
