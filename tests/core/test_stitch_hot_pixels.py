@@ -169,6 +169,34 @@ def test_a_grouped_scan_is_masked_named_and_viewed_as_its_frames_are(tmp_path, b
         np.testing.assert_array_equal(mine.raw, theirs.raw)
 
 
+@pytest.mark.parametrize(("rotation", "flip"), ((90, False), (270, True), (180, True)))
+def test_a_turned_grouped_points_signal_and_variance_are_turned_after_combining(rotation, flip):
+    """Finding 2: the source that turns frames turns a grouped point's combined signal and its Poisson variance (the
+    error model's) the same way, as it turns its one-image frames, whatever a quarter turn does to a non-square frame's
+    shape (``_OrientedSource.load_point_frame`` turns after combining too)."""
+    from xrd_tools.analysis.stitch_operation import _OrientedSource
+    from xrd_tools.core.geometry.diffractometer import ImageOrientation
+    from xrd_tools.core.scan import ScanFrame
+    from xrd_tools.sources.memory import MemoryFrameSource
+    from xrd_tools.sources.point_images import PointImagePolicy, combine_point_statistics
+
+    planes = (np.arange(12.).reshape(3, 4), 3 * np.arange(12.).reshape(3, 4)[::-1])
+    policy = PointImagePolicy(2, "average")
+
+    def statistics(label=0, conditioning=None, saturation=None, *, poisson=False, native_transform=None):
+        return combine_point_statistics(planes.__getitem__, range(2), policy, conditioning, saturation,
+                                        poisson=poisson, native_transform=native_transform)
+
+    frame = ScanFrame(index=0, image=planes[0])
+    frame.point_statistics_loader = statistics
+    orientation = ImageOrientation(rotation=rotation, flip_horizontal=flip)
+    turned = _OrientedSource(MemoryFrameSource([frame]), orientation, 1 << 20).frame_for(0)
+    found, plain = turned.point_statistics_loader(0, None, None, poisson=True), statistics(poisson=True)
+    np.testing.assert_array_equal(found.signal, orientation.apply(plain.signal))
+    np.testing.assert_array_equal(found.variance, orientation.apply(plain.variance))
+    assert found.exposure_multiplier == plain.exposure_multiplier
+
+
 @pytest.mark.parametrize(("cutoff", "masked"), ((100., ((_STUCK[1], _STUCK[0]),)), (None, ())))
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_a_difference_scans_hot_pixels_are_masked_and_its_zeros_kept(tmp_path, backend, cutoff, masked):
