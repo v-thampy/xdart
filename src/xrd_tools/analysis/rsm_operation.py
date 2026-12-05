@@ -4525,10 +4525,12 @@ def _derive_rsm_v2_static_mask(
         )
         return None, None, receipt
     # HOT-PIXEL-MASK-1229's owner, found once from the member's first Unchanged frames; a dead pixel reads the Offset
-    # (a point's images received it before grouping). A member of Difference points finds no dead pixels, and nothing
-    # with Mask hot pixels off: it reads no frames and masks none.
+    # (a point's images received it before grouping), and the calibrated detector's gaps, which the science leaves out
+    # whatever they read, are no one's neighbour. A member of Difference points finds no dead pixels, and nothing with
+    # Mask hot pixels off: it reads no frames and masks none.
     policy = policy.for_points(_rsm_member_point_policy(member))
-    evidence = policy.evidence(floor=plan.conditioning.additive_offset) if policy.active else None
+    evidence = (policy.evidence(floor=plan.conditioning.additive_offset, invalid=plan.detector_mask)
+                if policy.active else None)
     completed = 0
     full_pixels = math.prod(member.detector_shape)
     cropped_pixels = math.prod(member.cropped_shape)

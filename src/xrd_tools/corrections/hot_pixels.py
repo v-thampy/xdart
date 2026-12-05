@@ -8,10 +8,12 @@ default), a pixel exactly unchanged and above the cutoff in every frame is maske
 is masked before two frames: one frame cannot tell a stuck pixel from a sharp feature. RSM and Stitch find a scan's
 pixels once, from its first Unchanged frames (all of a shorter scan's), and mask them in every frame (``BadPixelPolicy``).
 
-Frames are the caller's values (counts plus any Offset, before normalization); NaN marks an invalid pixel, which is never
-hot or dead and is no one's neighbour (a neighbour invalid in every frame counts nothing). A scan of grouped Difference
-points finds no dead pixels (``BadPixelPolicy.for_points``). The direct-beam check uses the isolated part alone over
-every frame (``exact=False``): there a stationary beam is unchanged too.
+Frames are the caller's values (counts plus any Offset, before normalization). A value that is not finite (NaN, or a
+floating source's infinity) and a pixel the caller names ``invalid`` (what its Run leaves out: the calibrated detector's
+gaps, whatever they read) mark an invalid pixel, which is never hot or dead and is no one's neighbour (a neighbour
+invalid in every frame counts nothing). A scan of grouped Difference points finds no dead pixels
+(``BadPixelPolicy.for_points``). The direct-beam check uses the isolated part alone over every frame (``exact=False``):
+there a stationary beam is unchanged too.
 """
 from __future__ import annotations
 
@@ -50,16 +52,27 @@ def _shifted(shape, dr, dc):
     return target, source
 
 
-def isolated_hot_pixels(frame, cutoff: float) -> np.ndarray:
-    """One frame's pixels above ``cutoff`` and more than ten times each finite 8-neighbour, each neighbour read as one
-    shifted view of the frame: about 12 ms and 10 bytes a pixel on an Eiger 4M frame (``probe/hot_cost.py``)."""
+def isolated_hot_pixels(frame, cutoff: float, valid=None) -> np.ndarray:
+    """One frame's valid pixels above ``cutoff`` and more than ten times each valid 8-neighbour, each neighbour read as
+    one shifted view of the frame: about 13 ms and 10 bytes a pixel on an Eiger 4M frame, 55 ms when invalid pixels
+    could outshine one (``probe/hot_cost.py``). ``valid`` is the frame's finite pixels when None."""
     values = np.asarray(frame, dtype=float)
+    if valid is None:
+        valid = np.isfinite(values)
+    # An invalid neighbour is skipped. One that is NaN, -inf or at most a tenth of the cutoff cannot outshine a pixel
+    # above it, so a frame whose invalid pixels are all such (Auto's gaps, NaN) takes the plain pass.
+    outshines = not valid.all() and bool(np.any(values[~valid] > cutoff / 10))
     brightest = np.full(values.shape, -np.inf)
     for dr, dc in _NEIGHBOURS:
         target, source = _shifted(values.shape, dr, dc)
-        np.fmax(brightest[target], values[source], out=brightest[target])
-    brightest *= 10  # a NaN neighbour was skipped (fmax); with none valid, -inf
-    return (values > cutoff) & (values > brightest)
+        np.fmax(brightest[target], values[source], out=brightest[target],
+                where=valid[source] if outshines else True)
+    brightest *= 10  # an invalid neighbour was skipped; with none valid, -inf
+    hot = values > brightest
+    brightest = None  # before the cutoff's comparison: the add stays within HOT_PIXEL_ADD_BYTES
+    hot &= valid
+    hot &= values > cutoff
+    return hot
 
 
 def _weakest_neighbour(total: np.ndarray) -> np.ndarray:
@@ -87,16 +100,17 @@ def _cutoff(value) -> float:
 
 class HotPixelEvidence:
     """One scan's evidence, a frame at a time; ``mask()`` is the rule's mask over the frames added so far. ``cutoff``
-    None finds no hot pixels; ``dead`` finds dead pixels at ``floor`` (RSM's Offset). Holds, per pixel, an isolated
+    None finds no hot pixels; ``dead`` finds dead pixels at ``floor`` (RSM's Offset); ``invalid`` (the caller's read-only
+    boolean mask, held and not copied) names the pixels the Run leaves out. Holds, per pixel, an isolated
     frame count and, for the exact rule, the first frame (float64) and a flag; for dead pixels, a zero flag and a counts
     total (float32): 18 bytes a pixel at most, plus about 10 while a frame is added. ``complete`` says the Unchanged
     frames are in (RSM and Stitch add no more)."""
 
-    __slots__ = ("cutoff", "exact", "dead", "floor", "unchanged_frames", "frames", "_shape", "_first", "_exact",
-                 "_isolated", "_zero", "_total")
+    __slots__ = ("cutoff", "exact", "dead", "floor", "unchanged_frames", "invalid", "frames", "_shape", "_first",
+                 "_exact", "_isolated", "_zero", "_total")
 
     def __init__(self, cutoff: float | None, *, exact: bool = True, dead: bool = False,
-                 unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES, floor: float = 0.0) -> None:
+                 unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES, floor: float = 0.0, invalid=None) -> None:
         if cutoff is None and not dead:
             raise ValueError("the evidence finds hot or dead pixels")
         self.cutoff = None if cutoff is None else _cutoff(cutoff)
@@ -106,6 +120,10 @@ class HotPixelEvidence:
         self.floor = float(floor)
         if not math.isfinite(self.floor):
             raise ValueError("a dead pixel's value must be finite")
+        if invalid is not None and (type(invalid) is not np.ndarray or invalid.dtype != np.dtype(bool)
+                                    or invalid.ndim != 2):
+            raise ValueError("the pixels a Run leaves out are a 2-D boolean mask")
+        self.invalid = invalid
         self.frames = 0
         self._shape = self._first = self._exact = self._isolated = self._zero = self._total = None
 
@@ -113,6 +131,11 @@ class HotPixelEvidence:
         values = np.asarray(frame, dtype=float)
         if values.ndim != 2:
             raise ValueError("a hot-pixel frame is 2-D")
+        if self.invalid is not None and self.invalid.shape != values.shape:
+            raise ValueError("the pixels a Run leaves out differ in shape from its frames")
+        valid = np.isfinite(values)  # a floating source's infinity is invalid, as NaN is
+        if self.invalid is not None:
+            np.greater(valid, self.invalid, out=valid)  # valid and not left out
         if self._shape is None:
             self._shape = values.shape
             if self.cutoff is not None:
@@ -120,6 +143,7 @@ class HotPixelEvidence:
                 if self.exact:
                     self._first = np.array(values, dtype=float, copy=True, order="C")
                     self._exact = values > self.cutoff
+                    self._exact &= valid
             if self.dead:
                 self._zero = np.ones(values.shape, dtype=bool)
                 self._total = np.zeros(values.shape, dtype=np.float32)
@@ -128,11 +152,16 @@ class HotPixelEvidence:
         elif self.cutoff is not None and self.exact:
             self._exact &= values == self._first
         if self.cutoff is not None:
-            self._isolated += isolated_hot_pixels(values, self.cutoff)
-        if self.dead:
-            counted = values - self.floor  # one float buffer: the add stays within HOT_PIXEL_ADD_BYTES
+            self._isolated += isolated_hot_pixels(values, self.cutoff, valid)
+        if self.dead:  # one float buffer, and valid's reused: the add stays within HOT_PIXEL_ADD_BYTES
+            counted = values - self.floor
+            np.logical_not(valid, out=valid)
+            np.copyto(counted, np.nan, where=valid)  # an invalid pixel: never 0, and counts nothing
             tolerance = 1e-9 * max(1.0, abs(self.floor))  # a point's averaged images carry the Offset with rounding
-            self._zero &= (counted >= -tolerance) & (counted <= tolerance)  # NaN is never 0
+            zero = counted >= -tolerance
+            zero &= np.less_equal(counted, tolerance, out=valid)
+            self._zero &= zero
+            zero = None
             np.fmax(counted, 0., out=counted)  # NaN and anything under the floor count nothing
             self._total += counted
         self.frames += 1
@@ -164,9 +193,10 @@ class HotPixelEvidence:
 
 def hot_pixel_mask(frames, cutoff: float | None = DEFAULT_HOT_PIXEL_CUTOFF, *, exact: bool = True,
                    dead: bool = False, unchanged_frames: int = DEFAULT_UNCHANGED_FRAMES,
-                   floor: float = 0.0) -> np.ndarray | None:
+                   floor: float = 0.0, invalid=None) -> np.ndarray | None:
     """The rule's mask over ``frames`` (an iterable of 2-D arrays, every one of them), or None for fewer than two."""
-    evidence = HotPixelEvidence(cutoff, exact=exact, dead=dead, unchanged_frames=unchanged_frames, floor=floor)
+    evidence = HotPixelEvidence(cutoff, exact=exact, dead=dead, unchanged_frames=unchanged_frames, floor=floor,
+                                invalid=invalid)
     for frame in frames:
         evidence.add(frame)
     return evidence.mask()
@@ -207,8 +237,10 @@ class BadPixelPolicy:
             return replace(self, dead=False)
         return self
 
-    def evidence(self, *, floor: float = 0.0) -> HotPixelEvidence:
-        return HotPixelEvidence(self.hot_cutoff, dead=self.dead, unchanged_frames=self.unchanged_frames, floor=floor)
+    def evidence(self, *, floor: float = 0.0, invalid=None) -> HotPixelEvidence:
+        """A scan's evidence; ``invalid`` names the pixels its Run leaves out (the calibrated detector's gaps)."""
+        return HotPixelEvidence(self.hot_cutoff, dead=self.dead, unchanged_frames=self.unchanged_frames, floor=floor,
+                                invalid=invalid)
 
 
 __all__ = [

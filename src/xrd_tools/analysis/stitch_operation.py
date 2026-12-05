@@ -95,7 +95,7 @@ from xrd_tools.integrate.stitch_gi import StitchGI, native_stitch_holds
 from xrd_tools.analysis.stitch_native import (
     capture_mask, revalidate_mask, native_mask, native_plan_identity,
     native_provenance, capture_callback, geometry_facts, label_saturation,
-    capture_detector_image, native_detector_image, native_detector_mask, label_scans,
+    capture_detector_image, native_detector_image, native_detector_mask, native_gap_mask, label_scans,
 )
 from xrd_tools.corrections.hot_pixels import DEFAULT_UNCHANGED_FRAMES, BadPixelPolicy
 from xrd_tools.corrections.detector import DEFAULT_MIN_FLAT_FRACTION
@@ -3340,12 +3340,13 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
     policy = request.plan.bad_pixels
     if not policy.active:
         return None, None
+    gaps = native_gap_mask(request.plan)  # the calibrated detector's, which the Run leaves out: no one's neighbour
     found, shape, done = {}, None, 0
     for labels, points in label_scans(request):
         scan_policy = policy.for_points(points)  # a scan of Difference points: its hot pixels only
         if not scan_policy.active:
             continue
-        evidence = scan_policy.evidence()
+        evidence = scan_policy.evidence(invalid=gaps)
         for label in labels[:scan_policy.unchanged_frames]:
             cancelled()
             frame = signal(label)

@@ -19,7 +19,7 @@ from xrd_tools.analysis.plans import stitch_frame_signal
 from xrd_tools.analysis.live_preview_grid import enclosing_preview_bounds
 from xrd_tools.analysis.stitch_native import (
     calibration_detector, geometry_facts, native_detector_image, native_energy_selection,
-    native_mask, revalidate_mask,
+    native_gap_mask, native_mask, revalidate_mask,
 )
 from xrd_tools.analysis.stitch_native_values import capture_native_stitch_plan, resolve_stitch_gi
 from xrd_tools.analysis.xu_stitch_calibration import revalidate_xu_stitch_calibration
@@ -78,7 +78,7 @@ class _StitchPreviewKernel:
         self.base, self.motors, self.energy_name = capture_native_stitch_plan(form, project, form.gi)
         if type(self.base) is native.StitchOperationPlan:
             native._refuse_pre_frame_gi_calibration(self.base, project)
-        self.plan = None
+        self.plan = self.gaps = None
 
     def context(self, group):
         members = group.members
@@ -121,6 +121,8 @@ class _StitchPreviewKernel:
             receipt = self.plan.geometry
             diff, _orientation = native._runtime_geometry(receipt, receipt.content, metadata_energy_eV=energy)
             self.runtime_plan = native._runtime_plan(self.plan, diff)
+        # the calibrated detector's gaps, which the Run leaves out: no one's neighbour in a scan's evidence
+        self.gaps = native_gap_mask(self.plan) if self.plan.bad_pixels.active else None
         return old is not None
 
     def verify_assets(self):
@@ -244,9 +246,9 @@ class StitchPreviewWork:
             profile += image * (1 + (form.gi is not None))
         # Both native grids and their held frame parts can coexist during replay.
         window = FrameScreenPolicy(exclude=form.frame_screen).window
-        # each scan's hot- and dead-pixel evidence and mask, and one point's addition at a time
+        # each scan's hot- and dead-pixel evidence and mask, one point's addition at a time, and the gaps they leave out
         masks = (0 if not form.bad_pixels.active
-                 else pixels * ((HOT_PIXEL_STATE_BYTES + 2) * len(group.members) + HOT_PIXEL_ADD_BYTES))
+                 else pixels * ((HOT_PIXEL_STATE_BYTES + 2) * len(group.members) + HOT_PIXEL_ADD_BYTES + 1))
         return planes + pixels * 128 + profile * 6 * 8 * (4 + 2 * window) + masks
 
     def _clear_grid(self):
@@ -327,7 +329,7 @@ class StitchPreviewWork:
             return None
         mask = self.masks.get(member_key)
         if mask is None:
-            mask = self.masks[member_key] = _HotMask(policy.evidence())
+            mask = self.masks[member_key] = _HotMask(policy.evidence(invalid=self.kernel.gaps))
         if mask.pending and (member_key, point.identity) not in self.evidenced:
             self.evidenced.add((member_key, point.identity))
             mask.add(self.kernel.signal(source, position, saturation))

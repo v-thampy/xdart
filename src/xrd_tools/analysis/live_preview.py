@@ -377,8 +377,9 @@ class RSMPreviewWork:
         if not policy.active:
             return None
         key = member.key
-        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first
-            self.masks[key] = _HotMask(policy.evidence(floor=self.options.conditioning.additive_offset))
+        if key not in self.masks:  # a dead pixel reads the Offset, which the kernel adds first; gaps are no one's neighbour
+            self.masks[key] = _HotMask(policy.evidence(floor=self.options.conditioning.additive_offset,
+                                                       invalid=self.kernel.detector_mask))
         self.masks[key].add(sample[0])
         return self.masks[key]
 

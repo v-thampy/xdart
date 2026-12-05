@@ -16,11 +16,13 @@
   whose counts vary. A dead pixel reads 0 in all of those frames while each
   neighbour totals at least 20 counts. A scan of grouped Difference points
   is checked for hot pixels only: Image 2 - Image 1 reads 0 wherever both
-  images read the same. A scan shorter than Unchanged frames is checked on
-  all of its frames for the first kind of hot pixel only (no unchanged or
-  dead pixels); one frame masks nothing. Live masks a scan once it has the
-  Unchanged frames. Stitch's Complete line names the pixels it masked, and
-  its saved result records them on each frame.
+  images read the same. The calibrated detector's gaps, whatever they read,
+  and a frame's infinite values are never hot or dead and never count as a
+  neighbour. A scan shorter than Unchanged frames is checked on all of its
+  frames for the first kind of hot pixel only (no unchanged or dead pixels);
+  one frame masks nothing. Live masks a scan once it has the Unchanged
+  frames. Stitch's Complete line names the pixels it masked, and its saved
+  result records them on each frame.
 - **Direct-beam fit ignores a stuck pixel:** the Direct-beam fit finds the
   scan's hot pixels the same way (above 100 counts and more than ten times
   every neighbour in at least 90 % of the frames) and masks them in every

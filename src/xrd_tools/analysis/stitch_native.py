@@ -235,11 +235,9 @@ def calibration_detector_mask(value):
     return mask if mask.any() else None
 
 
-def native_detector_mask(plan):
-    """The calibrated detector's own mask (module gaps) in file orientation, read-only, which a dark's and a flat's
-    usability checks leave out of their counts, as Int's preflight passes it (AUD-9 stage 2b S3c): the XU
-    partner's rebuilt detector, or the pyFAI geometry's when the plan masks with it. None: no gaps, or a plan that
-    does not mask them (its run grids them, so its checks count them)."""
+def _turned_detector_mask(plan):
+    """The calibrated detector's own mask (module gaps) in its turned frame, the frame run_stitch takes, and the turn;
+    the mask None: no gaps, or a plan that does not mask them (its run grids them)."""
     from xrd_tools.analysis.stitch_operation import XuStitchOperationPlan, _detector_mask, _runtime_geometry
     if type(plan) is XuStitchOperationPlan:
         try:
@@ -249,10 +247,26 @@ def native_detector_mask(plan):
         _wavelength, _shape, orientation = geometry_facts(plan)
     else:
         if not plan.use_detector_mask:
-            return None
+            return None, None
         diffractometer, orientation = _runtime_geometry(plan.geometry, plan.geometry.content)
         turned = _detector_mask(diffractometer)
-    if turned is None or not turned.any():
+    return (None if turned is None or not turned.any() else turned), orientation
+
+
+def native_gap_mask(plan):
+    """The calibrated detector's gaps as the frames run_stitch takes are turned, which its run leaves out whatever they
+    read: no pixel of a scan's hot- and dead-pixel evidence (HOT-PIXEL-MASK-1229). None: no gaps, or a plan that
+    grids them."""
+    return _turned_detector_mask(plan)[0]
+
+
+def native_detector_mask(plan):
+    """The calibrated detector's own mask (module gaps) in file orientation, read-only, which a dark's and a flat's
+    usability checks leave out of their counts, as Int's preflight passes it (AUD-9 stage 2b S3c): the XU
+    partner's rebuilt detector, or the pyFAI geometry's when the plan masks with it. None: no gaps, or a plan that
+    does not mask them (its run grids them, so its checks count them)."""
+    turned, orientation = _turned_detector_mask(plan)
+    if turned is None:
         return None
     raw = orientation.unapply(turned)
     raw.setflags(write=False)
