@@ -940,6 +940,9 @@ class SnapshotFitHost(QtCore.QObject):
             except (ValueError, OSError) as error:  # the host names why it has nothing to batch
                 self.dialog.status.setText(str(error))
                 return
+            if not targets:
+                self.dialog.status.setText('FIT_BATCH_EMPTY: select or open results before Fit all.')
+                return
             self.set_trend_columns(n for target in targets for n in target.column_names)
             missing = self._typed_missing(targets)  # Fit all with Typed values waits for every value (item 11)
             if missing:

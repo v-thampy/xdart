@@ -725,6 +725,32 @@ def test_b1_pause_resume_and_stop_follow_peak_fits_controls(qapp, tmp_path):
         close(qapp, window)
 
 
+def test_empty_batch_inventory_keeps_the_preceding_fit_and_receipt(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+
+    payloads = _batch_payloads(tmp_path)[:2]
+    selected = list(payloads)
+    first = payloads[0][0]
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.configure_batch(lambda selection: _provider(selected)(selection), source_root=tmp_path)
+        window.show_result(first.inspection.path, first)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        window.batch_btn.click()
+        settle(qapp, window)
+        original = window.host.held_receipt
+        assert original is not None and len(window.trend.rows) == 2
+        selected.clear()
+        window.batch_btn.click()
+        settle(qapp, window)
+        assert window.status.text().startswith("FIT_BATCH_EMPTY"), window.status.text()
+        assert window.host.held_receipt is original and len(window.trend.rows) == 2
+    finally:
+        close(qapp, window)
+
+
 def test_an_all_refused_region_batch_clears_the_previous_comparison(qapp, tmp_path):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
 
