@@ -87,7 +87,7 @@ from xrd_tools.analysis.live_scans import LiveScanHandoff, LiveScanObserver, req
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
 from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused, capture_rsm_calibration_geometry, rsm_calibration_geometry_input,
-    rsm_calibration_project_file,
+    rsm_calibration_project_file, _FOURC_ROLES, _PSIC_ROLES,
 )
 from xrd_tools.analysis.rsm_operation import (
     RSMFrameCorrections, RSMImageConditioning, RSMNormalizationMode, RSMNormalizationPolicy, RSMOperationResultV2,
@@ -1399,8 +1399,9 @@ class RSMPage(QtWidgets.QWidget):
         self._tip("adv_dtype", "Pixel number type for RAW frames. < denotes little-endian and > denotes big-endian. "
                                "Eiger and NeXus frames read their type from the file.")
         self._tip("adv_header", "Bytes before the pixels in each raw image file.")
-        self._tip("adv_angle_mapping", "Which source column each psic circle reads, as role=column: mu, eta, chi, "
-                                       "phi, nu and del, each once. A column the scan repeats takes its "
+        self._tip("adv_angle_mapping", "Which source column each circle reads, as role=column. Psic uses mu, eta, "
+                                       "chi, phi, nu and del. Fourc uses th, chi, phi and tth. Give each role "
+                                       "once. A column the scan repeats takes its "
                                        "occurrence after # (nu=Nu#1 is the second Nu; #0, the first, is the "
                                        "default).")
         self._tip("frame_first", "The first frame of every scan (0 is the first).")
@@ -1697,7 +1698,7 @@ class RSMPage(QtWidgets.QWidget):
                                               self._value("frame_step")),
             detector_shape=(int(self._value("adv_rows")), int(self._value("adv_columns"))),
             raw_dtype=str(self._value("adv_dtype")), raw_header_skip=int(self._value("adv_header")),
-            motor_selectors=parse_rsm_angle_mapping(self._value("adv_angle_mapping")))
+            motor_selectors=self._parse_angle_mapping())
         return selection, options, self._queue_target(root) if outputs else None
 
     def _queue_target(self, project):
@@ -1830,7 +1831,7 @@ class RSMPage(QtWidgets.QWidget):
         setup = None if selection is None else selection.setup
         if setup is not None:
             if old_setup is None or old_setup.identity != setup.identity or restored is not None:
-                self._apply_calibration_defaults(selection, restored, edited)
+                self._apply_calibration_defaults(selection, restored, edited, previous)
             elif previous_problem == problem and setup.mask == old_setup.mask:
                 return False
         elif problem:
@@ -1851,7 +1852,7 @@ class RSMPage(QtWidgets.QWidget):
         self._fields[key] = replace(self._fields[key], value=value)
         self._rows[key].apply_field(self._fields[key])
 
-    def _apply_calibration_defaults(self, selection, restored, edited):
+    def _apply_calibration_defaults(self, selection, restored, edited, previous):
         setup = selection.setup
         defaults = {}
         if setup.detector is not None and setup.detector.raw_shape is not None:
@@ -1861,8 +1862,18 @@ class RSMPage(QtWidgets.QWidget):
             defaults["adv_dtype"] = dtype.name if dtype.isnative and dtype.name in _NATIVE_RAW_DTYPES else dtype.str
             defaults["adv_header"] = str(setup.raw_layout.header_bytes)
         aliases = dict(selection.motor_aliases)
-        selectors = self._calibration_angle_selectors()
-        if aliases and selectors:
+        roles = self._calibration_angle_roles(selection)
+        selectors = self._calibration_angle_selectors(roles)
+        replace_angle_mapping = False
+        if not selectors:
+            if previous is not None and restored is None:
+                replace_angle_mapping = roles != self._calibration_angle_roles(previous)
+            else:
+                other_roles = _PSIC_ROLES if roles == _FOURC_ROLES else _FOURC_ROLES
+                replace_angle_mapping = bool(self._calibration_angle_selectors(other_roles))
+            if replace_angle_mapping:
+                selectors = tuple((role, MetadataColumnSelector(role)) for role in roles)
+        if selectors and (aliases or replace_angle_mapping):
             defaults["adv_angle_mapping"] = format_rsm_angle_mapping(tuple(
                 (role, MetadataColumnSelector(aliases[role]))
                 if role in aliases and aliases[role] != selector.name else (role, selector)
@@ -1876,17 +1887,29 @@ class RSMPage(QtWidgets.QWidget):
             mask.locator.replace("\\", "/") if mask.base == "project" else str(mask.path or mask.locator)
         )
         if restored is not None and restored.get("identity") == list(setup.identity):
+            if replace_angle_mapping:
+                self._set_setup_row("adv_angle_mapping", defaults["adv_angle_mapping"])
             return
         for key, value in defaults.items():
-            if key not in edited:
+            if key not in edited or (key == "adv_angle_mapping" and replace_angle_mapping):
                 self._set_setup_row(key, value)
         current_mask = self._value("mask_path")
         if "mask_path" not in edited and (not current_mask or current_mask == previous_mask):
             self._set_setup_row("mask_path", self._calibration_mask_default or "")
 
-    def _calibration_angle_selectors(self):
+    @staticmethod
+    def _calibration_angle_roles(selection):
+        instrument = None if selection is None else selection.setup.instrument
+        return _FOURC_ROLES if instrument is not None and instrument.geometry == "fourc" else _PSIC_ROLES
+
+    def _parse_angle_mapping(self, roles=None):
+        if roles is None:
+            roles = self._calibration_angle_roles(self._calibration_selection)
+        return parse_rsm_angle_mapping(self._value("adv_angle_mapping"), roles=roles)
+
+    def _calibration_angle_selectors(self, roles):
         try:
-            return parse_rsm_angle_mapping(self._value("adv_angle_mapping"))
+            return self._parse_angle_mapping(roles)
         except ValueError:
             return ()  # Let the existing row and readiness name the incomplete operator draft.
 
@@ -1921,10 +1944,14 @@ class RSMPage(QtWidgets.QWidget):
                     origin += f" {selection.geometry_problem}"
             elif key == "adv_angle_mapping":
                 aliases = dict(selection.motor_aliases)
-                roles = [role for role, selector in self._calibration_angle_selectors()
-                         if aliases.get(role) == selector.name]
-                origin = ("From calibration: " + ", ".join(roles) + "; remaining roles are local."
-                          if roles else "Local motor mapping.")
+                roles = self._calibration_angle_roles(selection)
+                recorded = tuple(role for role, selector in self._calibration_angle_selectors(roles)
+                                 if aliases.get(role) == selector.name)
+                if recorded:
+                    suffix = "." if recorded == _FOURC_ROLES else "; remaining roles are local."
+                    origin = "From calibration: " + ", ".join(recorded) + suffix
+                else:
+                    origin = "Local motor mapping."
             elif key == "mask_path":
                 origin = ("Recorded default from calibration." if self._calibration_mask_default
                           and self._value(key) == self._calibration_mask_default else "Local mask choice.")
@@ -2446,7 +2473,7 @@ class RSMPage(QtWidgets.QWidget):
             except ValueError as error:
                 needs.append(f"Advanced frames ({error})")
         try:
-            parse_rsm_angle_mapping(self._value("adv_angle_mapping"))
+            self._parse_angle_mapping()
         except ValueError as error:
             needs.append(f"Advanced {error}")
         return needs

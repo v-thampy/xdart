@@ -1032,9 +1032,11 @@ def format_rsm_angle_mapping(motor_selectors) -> str:
                      for role, selector in motor_selectors)
 
 
-def parse_rsm_angle_mapping(text) -> tuple[tuple[str, MetadataColumnSelector], ...]:
-    """The Angle mapping row's ``role=column[#n]`` pairs (commas, semicolons or lines), every psic role exactly
-    once, in psic's order. A ValueError names what is wrong."""
+def parse_rsm_angle_mapping(text, *, roles=_PSIC_ROLES) -> tuple[tuple[str, MetadataColumnSelector], ...]:
+    """Parse one column and optional occurrence per circle, in the calibration's role order."""
+    if roles not in (_PSIC_ROLES, _FOURC_ROLES):
+        raise ValueError("Angle mapping: unknown RSM motor roles")
+    preset = "fourc" if roles == _FOURC_ROLES else "psic"
     pairs = {}
     for part in re.split(r"[,;\n]+", str(text or "")):
         if not part.strip():
@@ -1042,8 +1044,8 @@ def parse_rsm_angle_mapping(text) -> tuple[tuple[str, MetadataColumnSelector], .
         role, sep, column = (item.strip() for item in part.partition("="))
         if not sep or not role or not column:
             raise ValueError(f"Angle mapping: {part.strip()!r} is not role=column")
-        if role not in _PSIC_ROLES:
-            raise ValueError(f"Angle mapping: {role!r} is not a psic circle ({', '.join(_PSIC_ROLES)})")
+        if role not in roles:
+            raise ValueError(f"Angle mapping: {role!r} is not a {preset} circle ({', '.join(roles)})")
         if role in pairs:
             raise ValueError(f"Angle mapping: {role} is given twice")
         name, hash_mark, occurrence = column.partition("#")
@@ -1054,10 +1056,10 @@ def parse_rsm_angle_mapping(text) -> tuple[tuple[str, MetadataColumnSelector], .
         if not name.strip() or index < 0:
             raise ValueError(f"Angle mapping: {column!r} is not a column")
         pairs[role] = MetadataColumnSelector(name.strip(), index)
-    missing = [role for role in _PSIC_ROLES if role not in pairs]
+    missing = [role for role in roles if role not in pairs]
     if missing:
         raise ValueError(f"Angle mapping: {', '.join(missing)} not given")
-    return tuple((role, pairs[role]) for role in _PSIC_ROLES)
+    return tuple((role, pairs[role]) for role in roles)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1785,6 +1787,7 @@ class RSMToolPreflightSummaryV2:
     grid_bounds: tuple[tuple[float, float], ...] | None = None
     grid_range: tuple[tuple[float, float] | None, ...] | None = None
     detector_crop: tuple[int, int, int, int] | None = None
+    scattering_plane: str | None = None
     fingerprint: str = field(init=False)
     _claim: InitVar[object] = None
 
@@ -2113,6 +2116,7 @@ def _prepare_rsm_tool_v2(
     for ordinal, member in enumerate(form.members):
         if cancel_token is not None and cancel_token.is_set():
             raise RSMToolPreflightRefused("CANCELLED")
+        preset = "fourc" if len(member.motor_selectors) == len(_FOURC_ROLES) else "psic"
         selectors = required_rsm_selectors_v2(
             member.motor_selectors,
             form.normalization,
@@ -2129,7 +2133,7 @@ def _prepare_rsm_tool_v2(
                     role, selector = missing
                     raise RSMToolPreflightRefused(
                         "RSM_MOTOR_MISSING",
-                        f"entry {member.entry} of {Path(member.nexus_path).name}: the psic role {role} maps to "
+                        f"entry {member.entry} of {Path(member.nexus_path).name}: the {preset} role {role} maps to "
                         f"column {selector.name!r} (occurrence {selector.occurrence}), which the entry does not "
                         "record; map it in Angle mapping",
                     )
@@ -2190,7 +2194,7 @@ def _prepare_rsm_tool_v2(
                 role, selector = missing
                 raise RSMToolPreflightRefused(
                     "RSM_MOTOR_MISSING",
-                    f"scan {member.scan}: the psic role {role} maps to column {selector.name!r} "
+                    f"scan {member.scan}: the {preset} role {role} maps to column {selector.name!r} "
                     f"(occurrence {selector.occurrence}), which the scan does not record; map it in "
                     "Angle mapping",
                 )
@@ -2352,6 +2356,7 @@ def _prepare_rsm_tool_v2(
         grid_range=request.preflight.common_grid.grid_range,
         detector_crop=(None if request.plan.effective_geometry.roi == (0, -1, 0, -1)
                        else request.plan.effective_geometry.roi),
+        scattering_plane=request.plan.effective_geometry.scattering_plane,
         _claim=_PREFLIGHT_V2_FACTORY,
     )
     target = request.module.output.target
@@ -2463,6 +2468,14 @@ def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]
         crop_lines = (f"Detector crop: rows {row0}–{row1 - 1}, columns {col0}–{col1 - 1} of the stored image "
                       f"({(row1 - row0) * (col1 - col0):,} of {(rows - 1) * (cols - 1):,} mapped pixels), "
                       "from the Mask File",)
+    instrument_lines = ()
+    refinement = "on (its del/nu offsets, mount and energy offset)"
+    if summary.scattering_plane is not None:
+        instrument_lines = (
+            f"Diffractometer: fourc ({', '.join(_FOURC_ROLES)}), {summary.scattering_plane} scattering plane, "
+            "from the calibration's instrument record; mu and gam are not read",
+        )
+        refinement = "on (its 2θ and energy offsets)"
     lines = [
         *(() if not summary.detector_image_warnings else ("Warnings", *summary.detector_image_warnings, "")),
         f"Project: {summary.project_root}",
@@ -2485,8 +2498,9 @@ def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]
         ),
         *(() if summary.calibration is None else (
             "Geometry: the calibration on the Calibration row, refinement "
-            + ("on (its del/nu offsets, mount and energy offset)" if summary.calibration[0] else "off"),
+            + (refinement if summary.calibration[0] else "off"),
             *(() if summary.calibration_kind is None else (f"  calibration: {summary.calibration_kind}",)))),
+        *instrument_lines,
         *(() if summary.circle_directions is None else (f"Circle directions: {summary.circle_directions}",)),
         f"Asset raw: {summary.geometry_asset_raw_sha256}",
         f"Asset semantic: {summary.geometry_asset_semantic_fingerprint}",
