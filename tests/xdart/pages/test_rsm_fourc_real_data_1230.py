@@ -1,4 +1,4 @@
-"""RSM-FOURC-1230 rows D0-D7 on his own data (Sr2IrO4_S6), frozen before the writer.
+"""RSM-FOURC-1230 rows D0–D7 on his own data (Sr2IrO4_S6), frozen before the writer.
 
 His picks (2026-12-04): fourc as RSM's own preset; one calibration per setup typed in Calibrate's 2 · Rough geometry
 and saved there; the ROI is a Mask File written with the mask window's Keep only; parity on scans 67 and 4, exact,
@@ -40,7 +40,8 @@ from xrd_tools.analysis.rsm_geometry_asset import (
 )
 from xrd_tools.analysis.rsm_operation import RSMNormalizationPolicy, run_rsm_operation_v2
 from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
-from xrd_tools.core.geometry.camera import DetectorCamera
+from xrd_tools.core.geometry.camera import DetectorCamera, mounting_description
+from xrd_tools.integrate.calibration_setup import read_calibration_setup
 from xrd_tools.io.image import load_mask
 from xrd_tools.io.spec import get_energy_and_UB, read_spec_scan_columns
 
@@ -55,12 +56,13 @@ pytestmark = [
     pytest.mark.skipif(SPEC is None, reason=f"XDART_TEST_DATA must contain exactly one SPEC file matching {_SPEC_PATTERN}"),
 ]
 SHAPE = (1065, 1030)  # his Eiger 1M, stored
-# per setup: Calibrate's camera, distance (mm) and displayed beam pixel for his raw (row 530, column 515)
-# (probe/beam_pixel_map.txt), Keep only as he types his notebook's roi, and that roi's stored rows and columns
+# Calibrate uses the physical horizontal camera. The notebook used the rotated SPEC model's camera.
 SETUPS = {
-    67: {"name": "sr2iro4_analyzer", "camera": ("z-", "x+"), "distance": "1000", "beam": "530, 515",
+    67: {"name": "sr2iro4_analyzer", "camera": ("x+", "z+"), "notebook_camera": ("z-", "x+"),
+         "mounting": "180° CW, horizontal flip", "distance": "1000", "beam": (514, 530),
          "keep": "570, 750, 50, -50", "rect": (570, 750, 50, 980)},
-    4: {"name": "sr2iro4_no_analyzer", "camera": ("z+", "x-"), "distance": "402.9", "beam": "534, 514",
+    4: {"name": "sr2iro4_no_analyzer", "camera": ("x-", "z-"), "notebook_camera": ("z+", "x-"),
+        "mounting": "upright, horizontal flip", "distance": "402.9", "beam": (515, 534),
         "keep": "300, 500, 50, -50", "rect": (300, 500, 50, 980)},
 }
 ENERGY_KEV = "11.21501"  # 12.398419843320026 / #G1's 1.105520564 Å
@@ -92,7 +94,7 @@ def _on_scan(page, qapp, project: Path, scan: int):
     page.set_field("image_dir", str(IMAGES))
     page.set_field("normalization", normalization.NONE)
     page.set_field("offset", "0")
-    for key, off in (("static_hot", ""), ("hot_pixels", "Off"), ("dead_pixels", "Off")):  # the parent's / 1.2.29's
+    for key, off in (("static_hot", ""), ("hot_pixels", "Off"), ("dead_pixels", "Off")):  # before and after hot pixels
         if key in page._rows:
             page.set_field(key, off)
     page._threshold_edited(THRESHOLD_MIN, 0.0)
@@ -110,10 +112,14 @@ def _rough_calibration(page, qapp, project: Path, setup) -> Path:
     editor = dialog.geometry_editor
     editor.geometry.setCurrentIndex(editor.geometry.findData("fourc"))
     qapp.processEvents()
-    dialog.camera.set_value(DetectorCamera(*setup["camera"]))
+    editor.plane.setCurrentIndex(editor.plane.findData("horizontal"))
+    camera = DetectorCamera(*setup["camera"])
+    dialog.camera.set_value(camera)
+    beam = camera.image_orientation().apply_pixel((515, 530), SHAPE)
+    assert beam == setup["beam"]
     dialog.rough_mode.setCurrentIndex(dialog.rough_mode.findData("manual"))
     for key, value in (("beam_detector", "Eiger1M"), ("rough_distance", setup["distance"]),
-                       ("beam_pixel", setup["beam"]), ("rough_energy", ENERGY_KEV)):
+                       ("beam_pixel", f"{beam[0]:g}, {beam[1]:g}"), ("rough_energy", ENERGY_KEV)):
         dialog._set_field_text(key, value)
     target = (project / "calibration" / f"{setup['name']}.json").resolve()
     target.parent.mkdir(exist_ok=True)
@@ -125,6 +131,10 @@ def _rough_calibration(page, qapp, project: Path, setup) -> Path:
             qapp.processEvents()
             time.sleep(0.01)
     assert page._value("geometry_path") == str(target), dialog.status.text()
+    saved = read_calibration_setup(target, project, purpose="xu")
+    assert saved.camera == camera and mounting_description(saved.camera) == setup["mounting"]
+    assert saved.instrument.plane == "horizontal"
+    assert saved.xu_receipt.projection.value["acquisition"]["source_motors"] == {"del": None, "nu": "tth"}
     dialog.close()
     return target
 
@@ -163,15 +173,27 @@ def _keep_only_mask(page, qapp, project: Path, setup):
 def real_data(qapp, tmp_path_factory):
     before = _snapshot(DATA_ROOT)
     project = tmp_path_factory.mktemp("real-data-project")
+    # Finite RSM requires sources, assets and outputs under Project. The smallest shared tree lets us
+    # read the Drive-synced source in place while retaining all mutable assets and outputs in pytest's tmp.
+    run_project = Path(os.path.commonpath((project.resolve(), DATA_ROOT.resolve())))
+    output_folder = project / "maps"
+    output_folder.mkdir()
     page = _page(qapp)
-    built = {"project": project, "before": before, "page": page, "setups": {}}
+    built = {"project": project, "run_project": run_project, "before": before, "page": page, "setups": {}}
     try:
         for scan, setup in SETUPS.items():
             _on_scan(page, qapp, project, scan)
             calibration = _rough_calibration(page, qapp, project, setup)
             mask, from_window = _keep_only_mask(page, qapp, project, setup)
-            built["setups"][scan] = {"calibration": calibration, "mask": mask, "from_window": from_window,
-                                     "form": page.build_form()}
+            built["setups"][scan] = {"calibration": calibration, "mask": mask, "from_window": from_window}
+        for scan, saved in built["setups"].items():
+            page.set_field("output_path", str(output_folder))
+            _on_scan(page, qapp, run_project, scan)
+            page.set_field("geometry_path", str(saved["calibration"]))
+            page.set_field("mask_path", str(saved["mask"]))
+            page.resolve_source()
+            _wait(page, qapp, lambda: not page.active(), seconds=120)
+            saved["form"] = page.build_form()
         yield built
     finally:
         _close(page, qapp)
@@ -199,7 +221,7 @@ def _parity_form(form, output: Path, grid_range, mask_path=None):
 def _page_parity_run(real_data, qapp, scan, name, grid_range, *, mask_path=None):
     page, project = real_data["page"], real_data["project"]
     setup = real_data["setups"][scan]
-    _on_scan(page, qapp, project, scan)
+    _on_scan(page, qapp, real_data["run_project"], scan)
     page.set_field("geometry_path", str(setup["calibration"]))
     page.set_field("mask_path", str(setup["mask"] if mask_path is None else mask_path))
     output_folder = project / name
@@ -315,7 +337,8 @@ def test_d3_each_calibration_maps_the_beam_pixel_to_specs_own_hkl(real_data, sca
     effective = lower_rsm_effective_geometry(receipt)  # parent: the capture refuses fourc
     projection = effective.diffractometer_projection
     assert projection.sample_circles == ("z-", "y+", "z-") and projection.detector_circles == ("z-",)
-    assert tuple(projection.camera) == SETUPS[scan]["camera"]
+    assert effective.scattering_plane == "horizontal"
+    assert tuple(projection.camera) == SETUPS[scan]["notebook_camera"]
     mapper = rsm_effective_pixel_q_map(effective)
     energy, ub = get_energy_and_UB(str(SPEC), f"{scan}.1")
     columns, motors, _ = read_spec_scan_columns(str(SPEC), f"{scan}.1")
@@ -341,8 +364,9 @@ def test_d4_preview_names_fourc_its_ub_check_and_the_crop(real_data, qapp):
     page.begin_preview()
     _wait(page, qapp, lambda: not page.active(), seconds=300)
     text = page.preview_text.toPlainText()
-    assert ("Diffractometer: fourc (th, chi, phi, tth) from the calibration's instrument record; mu and gam are not "
-            "read") in text, (text, page.run_bar.readinessLabel.full_text())  # parent: Preview refuses fourc
+    assert ("Diffractometer: fourc (th, chi, phi, tth), horizontal scattering plane, from the calibration's "
+            "instrument record; mu and gam are not read") in text, (
+                text, page.run_bar.readinessLabel.full_text())  # parent: Preview refuses fourc
     ub = re.search(r"#G3; recomputed from \(0 0 1\) and \(-1 -1 22\) in fourc's directions it agrees to "
                    r"([0-9.eE+-]+)", text)
     assert ub is not None and float(ub.group(1)) <= 1e-6, text
@@ -359,13 +383,14 @@ def test_d5_the_notebook_export_replays_the_same_map(real_data):
     scan = 4
     x, y, z, ref, k0 = _pickle(scan)
     project = real_data["project"]
+    run_project = real_data["run_project"]
     form = _parity_form(real_data["setups"][scan]["form"], project / "d5.nexus", (None, None, (float(z[k0]), float(z[k0 + 199]))))
     configuration = json.loads(json.dumps(capture_rsm_forms((form,))))
-    restored, = _restore_forms("rsm", configuration, data_root=project, output_root=project)
+    restored, = _restore_forms("rsm", configuration, data_root=run_project, output_root=run_project)
     assert restored.fingerprint == form.fingerprint
     original = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)  # parent: refuses fourc
     assert original.terminal.disposition is ModuleDisposition.COMMITTED, original.terminal
-    replayed, = run_operation_replay("rsm", configuration, data_root=project, output_root=project / "replayed")
+    replayed, = run_operation_replay("rsm", configuration, data_root=run_project, output_root=project / "replayed")
     assert replayed.terminal.disposition is ModuleDisposition.COMMITTED, replayed.terminal
     assert replayed.payload.result_fingerprint == original.payload.result_fingerprint
 

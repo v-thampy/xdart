@@ -15,16 +15,19 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.core.test_rsm_calibration_geometry import _write_partner
+from tests.core.test_rsm_calibration_geometry import ENERGY, _write_partner
 from tests.core.test_rsm_operation_r2_real_data import _form, rsm_r2_project  # noqa: F401 (the fixture)
-from xrd_tools.analysis import rsm_operation
+from xrd_tools.analysis import rsm_values
 from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused, bind_rsm_member_geometry, capture_rsm_calibration_geometry, lower_rsm_effective_geometry,
+    rsm_effective_pixel_q_map,
 )
-from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, run_rsm_operation_v2
-from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2, rsm_preflight_summary_lines
+from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, RSMOperationRefused, run_rsm_operation_v2
+from xrd_tools.analysis.rsm_values import (
+    RSMToolPreflightRefused, prepare_rsm_tool_v2, rsm_preflight_summary_lines,
+)
 from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
-from xrd_tools.analysis.module_transaction import MetadataColumnSelector
+from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
 from xrd_tools.session.instrument import InstrumentGeometry
 
 FOURC_ROLES = ("th", "chi", "phi", "tth")
@@ -53,10 +56,6 @@ C3_HOLDS = ['gi-q-coordinate-correction', 'gi-intensity-corrections',
 # parent: the exact extent of every pixel but rows 0..19 x columns 0..39, from the full roi's q values
 C7_TOPLEFT_EXTENT = ((1.0006618137043954, 1.0507535379970891), (0.8498770429375965, 1.0602127849450003),
                      (2.8230899655686454, 3.18407314269762))
-# parent: the RECT-masked map, Auto (WHOLE)
-C8_PARENT_AUTO_RESULT = "6ccd9e6f7c5edfcabb4b3e16f3eea0f119fb79a5fe63df6365d1d371f91e4fc9"
-
-
 # --- S: the shared piece (xrd_tools.corrections.unmasked), mountable by Stitch unchanged ---------------------------
 
 def _box_mask(shape, rows, columns):
@@ -116,10 +115,22 @@ def _record(partner: Path, record: dict) -> None:
     sidecar.write_text(json.dumps(provenance), encoding="utf-8")
 
 
-def _fourc_partner(root: Path, *, arm="tth", name="cal", **record):
-    partner = _write_partner(root, rotation=0, cch=(4.0, 6.0), name=name, motors={"del": arm, "nu": None})
-    _record(partner, InstrumentGeometry("fourc", **record).to_record())
+def _fourc_partner(root: Path, *, plane="vertical", moving=None, arm="tth", name="cal", offsets=None, **record):
+    moving = moving or ("del" if plane == "vertical" else "nu")
+    if offsets is None:
+        offsets = (1.7, 0.0) if moving == "del" else (0.0, -0.8)
+    partner = _write_partner(root, rotation=0, cch=(4.0, 6.0), name=name, offsets=offsets,
+                             motors={role: arm if role == moving else None for role in ("del", "nu")})
+    _record(partner, InstrumentGeometry("fourc", plane=plane, **record).to_record())
     return partner
+
+
+def _capture_partner(path, *, refinement=True):
+    return capture_rsm_calibration_geometry(path.name, project_root=path.parent, refinement=refinement)
+
+
+def _test_angles(*values):
+    return tuple(np.array([value], dtype=np.float64) for value in values)
 
 
 def test_c1_a_fourc_record_with_a_single_arm_captures_lowers_and_binds(tmp_path):
@@ -129,11 +140,14 @@ def test_c1_a_fourc_record_with_a_single_arm_captures_lowers_and_binds(tmp_path)
     effective = lower_rsm_effective_geometry(receipt)
     projection = effective.diffractometer_projection
     assert effective.motor_roles == FOURC_ROLES
+    assert effective.scattering_plane == "vertical"
+    assert effective.angle_offsets == (0, 0, 0, 1.7)
     assert projection.sample_circles == ("z-", "y+", "z-") and projection.detector_circles == ("z-",)
     assert effective.circle_directions == "the calibration's instrument record: fourc, every circle as fourc's standard"
     psic = lower_rsm_effective_geometry(capture_rsm_calibration_geometry(
         _write_partner(tmp_path, rotation=0, cch=(4.0, 6.0), name="psic").name, project_root=tmp_path))
     assert psic.motor_roles == ("mu", "eta", "chi", "phi", "nu", "del")
+    assert psic.scattering_plane is None
     assert projection.camera == psic.diffractometer_projection.camera  # the raw camera mapped as psic's
     assert projection.r_i == psic.diffractometer_projection.r_i
     assert effective.detector_header.Nch1 == psic.detector_header.Nch1
@@ -148,23 +162,74 @@ def test_c1_a_fourc_record_with_a_single_arm_captures_lowers_and_binds(tmp_path)
             (role, MetadataColumnSelector(role)) for role in ("mu", "eta", "chi", "phi", "nu", "del")))
 
 
-@pytest.mark.parametrize("case", ["recordless", "psic", "twoc", "horizontal"])
+def test_c1_horizontal_fourc_rotates_the_psic_q_and_camera(tmp_path):
+    partner = _fourc_partner(tmp_path, plane="horizontal", name="horizontal")
+    receipt = _capture_partner(partner)  # parent: refuses fourc
+    assert receipt.motor_aliases == tuple((role, role) for role in FOURC_ROLES)
+    horizontal = lower_rsm_effective_geometry(receipt)
+    vertical = lower_rsm_effective_geometry(_capture_partner(_fourc_partner(tmp_path)))
+    psic = lower_rsm_effective_geometry(_capture_partner(_write_partner(
+        tmp_path, rotation=0, cch=(4.0, 6.0), name="psic", offsets=(0.0, -0.8))))
+    projection = horizontal.diffractometer_projection
+    assert horizontal.scattering_plane == "horizontal"
+    assert horizontal.angle_offsets == (0, 0, 0, -0.8)
+    assert projection.sample_circles == ("z-", "y+", "z-")
+    assert projection.detector_circles == ("z-",)
+    turn = {"x+": "z-", "z-": "x-", "x-": "z+", "z+": "x+"}
+    assert projection.camera == tuple(turn[axis] for axis in psic.diffractometer_projection.camera)
+    assert horizontal.circle_directions == (
+        "the calibration's instrument record: fourc, every circle as fourc's standard"
+        "; horizontal plane, mapped as fourc turned 90° about the beam"
+    )
+    assert len({horizontal.fingerprint, vertical.fingerprint, psic.fingerprint}) == 3
+    binding = bind_rsm_member_geometry(horizontal, member_ordinal=0, motor_selectors=tuple(
+        (role, MetadataColumnSelector(role)) for role in FOURC_ROLES))
+    assert tuple(role for role, _selector in binding.motor_selectors) == FOURC_ROLES
+    actual = rsm_effective_pixel_q_map(horizontal).pixel_q(_test_angles(11, 7, 0, 37), ENERGY, UB=np.eye(3))
+    px, py, pz = rsm_effective_pixel_q_map(psic).pixel_q(_test_angles(11, 0, 7, 0, 37, 0), ENERGY, UB=np.eye(3))
+    np.testing.assert_allclose(actual, (pz, py, -px), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("case", ["recordless", "psic", "twoc"])
 def test_c1_every_other_single_arm_keeps_its_refusal(tmp_path, case):
     partner = _write_partner(tmp_path, rotation=0, cch=(4.0, 6.0), motors={"del": "tth", "nu": None})
     if case != "recordless":
-        geometry, extra = {"psic": ("psic", {}), "twoc": ("twoc", {}),
-                           "horizontal": ("fourc", {"plane": "horizontal"})}[case]
-        _record(partner, InstrumentGeometry(geometry, **extra).to_record())
+        _record(partner, InstrumentGeometry(case).to_record())
     with pytest.raises(RSMGeometryAssetRefused) as refused:
         capture_rsm_calibration_geometry(partner.name, project_root=tmp_path)
     message = str(refused.value)
     assert refused.value.code == "RSM_CALIBRATION_UNSUPPORTED"
     if case == "twoc":
         assert "RSM needs psic's six circles or fourc's four" in message, message  # parent: "psic's six circles"
-    elif case == "horizontal":
-        assert "vertical" in message, message  # parent: "psic's six circles"
     else:
         assert "single 2θ arm" in message, message
+
+
+@pytest.mark.parametrize(("plane", "moving", "held"), [("vertical", "nu", "del"), ("horizontal", "del", "nu")])
+def test_c1_an_arm_in_the_wrong_scattering_plane_has_its_own_refusal(tmp_path, plane, moving, held):
+    partner = _fourc_partner(tmp_path, plane=plane, moving=moving)
+    expected = InstrumentGeometry("fourc", plane=plane).arm_mismatch((moving,), (held,))
+    assert expected
+    with pytest.raises(RSMGeometryAssetRefused) as refused:
+        _capture_partner(partner)
+    assert refused.value.code == "RSM_CALIBRATION_UNSUPPORTED"
+    assert expected in str(refused.value)
+
+
+@pytest.mark.parametrize(("plane", "held"), [("vertical", "nu"), ("horizontal", "del")])
+def test_c1_a_nonzero_held_offset_refuses_only_with_refinement(tmp_path, plane, held):
+    partner = _fourc_partner(tmp_path, plane=plane, offsets=(1.7, -0.8))
+    with pytest.raises(RSMGeometryAssetRefused, match=f"{held} offset"):
+        lower_rsm_effective_geometry(_capture_partner(partner))
+    assert lower_rsm_effective_geometry(_capture_partner(partner, refinement=False)).angle_offsets == ()
+
+
+def test_c1_horizontal_fourc_refuses_a_reversed_circle_by_name(tmp_path):
+    partner = _fourc_partner(tmp_path, plane="horizontal", reversed_circles=("chi",))
+    with pytest.raises(RSMGeometryAssetRefused) as refused:
+        lower_rsm_effective_geometry(_capture_partner(partner))
+    assert refused.value.code == "RSM_CALIBRATION_UNSUPPORTED"
+    assert "reversed" in str(refused.value) and "chi" in str(refused.value), str(refused.value)
 
 
 def test_c2_a_fourc_record_whose_2theta_motor_is_not_the_arms_refuses_naming_both(tmp_path):
@@ -190,23 +255,28 @@ def _scan43(project: Path, name: str, mask_path: str | None, **changes):
 
 
 def test_c3_an_interior_mask_keeps_the_parents_plan_map_and_holds(rsm_r2_project, monkeypatch):
-    """A Mask File whose unmasked box is the whole roi and whose masked pixels hold no extreme: identity, map and
-    holds are the parent's. The plan fingerprint holds the project's path, so it is compared with the old rule's at
-    the same path; the map and holds are the parent's literals."""
+    """An interior mask preserves the parent's bounds and map and uses its own plan for Append."""
     project = rsm_r2_project
     interior = np.zeros(SHAPE, dtype=bool)
     interior[100:105, 200:205] = True
     form = _scan43(project, "c3", _mask(project, "c3", interior))
     current = prepare_rsm_tool_v2(form).request
-    with monkeypatch.context() as patch:
-        patch.setattr(rsm_operation, "_RSM_MASK_RULE", LEGACY_RULE, raising=False)
-        legacy = prepare_rsm_tool_v2(form).request
     assert current.plan.effective_geometry.roi == (0, -1, 0, -1)
     assert current.preflight.common_grid.bounds == WHOLE
-    assert current.plan.fingerprint == legacy.plan.fingerprint
-    assert current.provenance["members"] == legacy.provenance["members"]
     assert current.provenance["holds"] == C3_HOLDS
     assert run_rsm_operation_v2(current).payload.result_fingerprint == C3_RESULT
+    prepare = rsm_values.prepare_rsm_operation_v2
+    rules = []
+
+    def remember_rule(*args, **kwargs):
+        rules.append(kwargs.get("mask_rule"))
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(rsm_values, "prepare_rsm_operation_v2", remember_rule)
+    again = prepare_rsm_tool_v2(form)
+    assert again.output_current
+    assert again.request.plan.fingerprint == current.plan.fingerprint
+    assert rules and LEGACY_RULE not in rules
 
 
 def test_c4_the_crop_is_the_mask_files_unmasked_box_and_maps_as_the_parent(rsm_r2_project):
@@ -250,25 +320,39 @@ def test_c7_the_automatic_range_is_the_unmasked_pixels_extent(rsm_r2_project):
     assert unmasked.plan.to_provenance()["q_bounds_policy"] == LEGACY_RULE  # no Mask File: the rules agree
 
 
-def test_c8_append_keeps_a_map_made_under_the_old_rule_and_replace_regrids_it(rsm_r2_project, monkeypatch):
-    """His pick: a map made before the rule stays current on Append (judged against the old rule); Replace and new
-    maps use the new rule. The old map is made here under the old rule, which must be the parent's (its literal)."""
+def _legacy_target_with_changed_mask(project, name):
+    form = _scan43(project, name, None)
+    older = prepare_rsm_tool_v2(form).request
+    assert older.plan.to_provenance()["q_bounds_policy"] == LEGACY_RULE
+    result = run_rsm_operation_v2(older)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED
+    mask_path = _mask(project, name, _box_mask(SHAPE, RECT[:2], RECT[2:]))
+    return _scan43(project, name, mask_path, overwrite=AnalysisArtifactOverwrite.REPLACE)
+
+
+def test_c8_a_legacy_only_memory_refusal_leaves_the_cropped_request_usable(rsm_r2_project, monkeypatch):
+    """Exercise the exact refusal branch with a real v2 output and a real v3 Replace."""
     project = rsm_r2_project
-    form = _scan43(project, "c8", _mask(project, "c8", _box_mask(SHAPE, RECT[:2], RECT[2:])))
-    assert prepare_rsm_tool_v2(form).request.plan.effective_geometry.roi == RECT  # parent: (0, -1, 0, -1)
-    with monkeypatch.context() as patch:
-        patch.setattr(rsm_operation, "_RSM_MASK_RULE", LEGACY_RULE, raising=False)
-        old = prepare_rsm_tool_v2(form)
-        assert old.request.plan.effective_geometry.roi == (0, -1, 0, -1)
-        assert old.request.preflight.common_grid.bounds == WHOLE
-        assert run_rsm_operation_v2(old.request).payload.result_fingerprint == C8_PARENT_AUTO_RESULT
-    again = prepare_rsm_tool_v2(form)
-    assert again.request.plan.effective_geometry.roi == RECT
-    assert again.output_current  # Append skips it: current under the old rule
-    replaced = run_rsm_operation_v2(  # what Replace runs
-        prepare_rsm_tool_v2(replace(form, overwrite=AnalysisArtifactOverwrite.REPLACE)).request)
+    form = _legacy_target_with_changed_mask(project, "c8")
+    prepare = rsm_values.prepare_rsm_operation_v2
+    legacy_calls = []
+
+    def refuse_legacy_only(*args, **kwargs):
+        if kwargs.get("mask_rule") == LEGACY_RULE:
+            legacy_calls.append(True)
+            raise RSMOperationRefused("Q_MEMORY_LIMIT_EXCEEDED")
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(rsm_values, "prepare_rsm_operation_v2", refuse_legacy_only)
+    cropped = prepare_rsm_tool_v2(form)
+    assert cropped.request.plan.effective_geometry.roi == RECT  # parent: (0, -1, 0, -1)
+    assert not cropped.output_current
+    assert legacy_calls == [True]
+    replaced = run_rsm_operation_v2(cropped.request)
+    assert replaced.terminal.disposition is ModuleDisposition.COMMITTED
     assert replaced.payload.result_fingerprint == C4_TYPED_RESULT
     after = prepare_rsm_tool_v2(form)
-    assert after.output_current and after.request.plan.fingerprint == again.request.plan.fingerprint
-    elsewhere = _scan43(project, "c8", _mask(project, "c8-moved", _box_mask(SHAPE, (40, 150), (100, 399))))
-    assert not prepare_rsm_tool_v2(elsewhere).output_current  # a changed mask is not current under either rule
+    assert after.output_current and after.request.plan.fingerprint == cropped.request.plan.fingerprint
+    _mask(project, "c8", _box_mask(SHAPE, (40, 150), (100, 399)))  # same path, different pixels
+    assert not prepare_rsm_tool_v2(form).output_current
+    assert legacy_calls == [True]
