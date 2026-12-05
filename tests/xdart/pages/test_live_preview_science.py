@@ -748,6 +748,8 @@ def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, f
     [mask] = snapshot.member_masks.values()
     assert np.argwhere(mask).tolist() == [[60, 100]]
     assert not np.allclose(snapshot.intensity, before.intensity, equal_nan=True)
+    # the shown mask outlives staging with the view, so the view's display charge holds it (Codex review 1, finding 3)
+    assert snapshot.display_bytes - before.display_bytes == mask.nbytes
 
 
 def test_p4_stitch_masks_a_difference_scans_hot_pixels_not_its_zeros(qapp, make_page, tmp_path):

@@ -215,6 +215,113 @@ def test_a_calibrated_detector_gap_is_no_ones_neighbour(tmp_path, monkeypatch, m
     assert _stitched(form).bad_pixels == ((_STUCK[1], _STUCK[0]),)
 
 
+def _run(form):
+    """A Run's result, and whether it integrated any frame (any "science" progress)."""
+    request, = prepare_stitch_tool(form).requests
+    stages = []
+    result = run_stitch_operation(request, progress_callback=lambda progress: stages.append(progress.stage))
+    return result, "science" in stages
+
+
+def _three_stuck(frame, index):
+    """Three stuck pixels off the ring; a shift beyond the frames' counts repeats no value, so nothing else is found."""
+    frame += 1000 * index
+    for pixel in (_STUCK, (20, 40), (170, 450)):
+        frame[pixel] = 50_000 + 7 * index
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrating(tmp_path, backend):
+    """Codex review 1, finding 3: a saved frame record holds at most 65,536 hot or dead pixels, so a scan with more is
+    refused before any frame is integrated, not when the result is saved after all of them. 337 columns off
+    MultiGeometry's synthetic ring (65,715 pixels) read 500 in every frame: unchanged above the cutoff, each is hot."""
+    columns = np.r_[0:169, 319:487] if backend == "multigeometry" else np.r_[0:337]
+
+    def edit(frame, _index):
+        frame[:, columns] = 500
+
+    result, integrated = _run(_edited_form(tmp_path / "many", backend, edit, extra=3, hot_pixel_cutoff=100.,
+                                           unchanged_frames=5))
+    assert (result.terminal.disposition, result.terminal.code) == (ModuleDisposition.REFUSED, "BAD_PIXELS_TOO_MANY")
+    assert "65,536" in result.terminal.diagnostic and not integrated
+
+
+def test_records_listing_more_pixels_than_a_result_holds_are_refused_before_integrating(tmp_path, monkeypatch):
+    """Codex review 1, finding 3: each frame record lists its scan's hot and dead pixels, and reading a saved result
+    back makes each record's list again (153 MiB for a million, probe/manifest_cost.py), so a result holds at most
+    ``_MAX_BAD_PIXEL_ENTRIES`` across its records and a Run that would pass it is refused before integrating. Three
+    stuck pixels on each of five frames are 15: with the limit at 14 the Run is refused, at 15 it saves them, and the
+    writer refuses those same records at 14."""
+    from xrd_tools.io import analysis_stitch_auxiliary as auxiliary
+
+    form = _edited_form(tmp_path / "three", "multigeometry", _three_stuck, extra=3, hot_pixel_cutoff=100.,
+                        unchanged_frames=5)
+    monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 14, raising=False)
+    result, integrated = _run(form)
+    assert (result.terminal.code, integrated) == ("BAD_PIXELS_TOO_MANY", False)
+    assert "15 hot or dead pixels" in result.terminal.diagnostic and "14" in result.terminal.diagnostic
+    writer, saved = auxiliary.analysis_contributing_frames_manifest, []
+    monkeypatch.setattr(auxiliary, "analysis_contributing_frames_manifest",
+                        lambda records, **options: saved.append((records, options)) or writer(records, **options))
+    monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 15)
+    rows = _stitched(form).payload.contributing_frames
+    assert [row["bad_pixels"] for row in rows] == [[[20, 40], list(_STUCK), [170, 450]]] * 5
+    (records, options), = saved
+    monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 14)
+    with pytest.raises(ValueError, match="hot or dead pixels"):
+        writer(records, **options)
+
+
+def test_records_past_the_saved_manifests_bound_are_refused_before_integrating(tmp_path, monkeypatch):
+    """Codex review 1, finding 3: a result's frame records are one saved manifest of at most 64 MiB, which the hot and
+    dead pixels on every record can pass, so a Run that could pass it is refused before integrating. Before the
+    science read each record's thumbnail and screen verdict count at their longest: with the bound one byte under the
+    manifest this Run saves, it is refused; with 400 bytes a record over, it saves the same manifest. The three
+    projects' paths are as long, so their manifests are too."""
+    from xrd_tools.io import analysis_stitch_auxiliary as auxiliary
+
+    def form(name):
+        return _edited_form(tmp_path / name, "multigeometry", _three_stuck, extra=3, hot_pixel_cutoff=100.,
+                            unchanged_frames=5)
+
+    size = len(_stitched(form("first")).payload.inspection.frame_manifest_json.encode())
+    monkeypatch.setattr(auxiliary, "_MAX_MANIFEST_BYTES", size - 1)
+    result, integrated = _run(form("under"))
+    assert (result.terminal.code, integrated) == ("BAD_PIXELS_TOO_MANY", False)
+    assert "MiB" in result.terminal.diagnostic
+    monkeypatch.setattr(auxiliary, "_MAX_MANIFEST_BYTES", size + 400 * 5)
+    assert len(_stitched(form("above")).payload.inspection.frame_manifest_json.encode()) == size
+
+
+def test_a_scans_records_share_one_list_of_its_pixels():
+    """Codex review 1, finding 3: a scan's frame records share one list of its hot and dead pixels, and the Run's
+    summary unites each scan's pixels once, so neither grows with its frames. Two scans of 100 frames each, 2,000
+    pixels a scan (Eiger 4M coordinates), 1,000 of them in both."""
+    import tracemalloc
+
+    from xrd_tools.analysis.stitch_operation import _record_bad_pixels
+
+    shape = (2167, 2070)
+    chosen = np.random.default_rng(0).choice(shape[0] * shape[1], 3000, replace=False)
+    first, second = np.sort(chosen[:2000]), np.sort(chosen[1000:])
+    labels = tuple(range(200))
+    records = [{"identity": {"contribution_index": index}} for index in labels]
+    hot = {**dict.fromkeys(labels[:100], first), **dict.fromkeys(labels[100:], second)}  # an array a scan, as found
+    tracemalloc.start()
+    try:
+        masked = _record_bad_pixels(records, labels, hot, shape)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    lists = [record["bad_pixels"] for record in records]
+    assert all(pairs is lists[0] for pairs in lists[:100]) and all(pairs is lists[100] for pairs in lists[100:])
+    for pairs, pixels in ((lists[0], first), (lists[100], second)):
+        assert pairs == np.column_stack(np.unravel_index(pixels, shape)).tolist()
+    rows, columns = np.unravel_index(np.sort(chosen), shape)
+    assert masked == tuple(sorted(zip(columns.tolist(), rows.tolist())))
+    assert peak < 2 << 20  # two scans' pairs and the summary, not one copy a frame (about 54 MiB)
+
+
 def test_a_saved_plan_names_a_masking_rule_the_owner_takes():
     """A saved Stitch plan's record is checked without the owner (and numpy), from 5 Unchanged frames as the owner."""
     from xrd_tools.analysis.module_transaction import _bad_pixels_record
