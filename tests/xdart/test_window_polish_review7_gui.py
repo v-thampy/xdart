@@ -32,6 +32,15 @@ def test_binding_a_template_keeps_the_batch_on_a_same_settings_refit(qapp, tmp_p
         _drain(qapp, host)
         assert len(host.outcomes) == 5 and all(each.ok for each in host.outcomes)
         assert row.identity
+        assert dialog.export_actions.buttons["jupyter"].isEnabled()
+        destination = tmp_path / "template_batch.ipynb"
+        host.export_to(destination)
+        import json
+        config = json.loads(destination.read_text("utf-8"))["cells"][1]["source"]
+        namespace = {}
+        exec(config, namespace)
+        recipe = namespace["recipe"]
+        assert dict(recipe.settings)["background_template_identity"] == row.identity
         dialog.source_row.frames_row.editor.previous.click()
         _drain(qapp, host)
         assert dialog.fit_source().frame == 3
@@ -42,6 +51,11 @@ def test_binding_a_template_keeps_the_batch_on_a_same_settings_refit(qapp, tmp_p
         # keeps its compact batch row (this row asserted its replacement before the contract; disclosed)
         assert host.outcomes[3].ok and host.outcomes[3].result is None and host._shown_outcome is not None
         assert dialog.status.text().endswith("The trend keeps the rows from Fit all; run Fit all again to refresh them.")
+
+        np.savetxt(template, np.column_stack((Q, np.full(Q.size, 13.), np.ones(Q.size))))
+        replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
+                                                  data_root=namespace["DATA_ROOT"])
+        assert all(not item.ok and "BACKGROUND_TEMPLATE_CHANGED" in item.message for item in replayed)
     finally:
         _close_page(page, qapp)
 

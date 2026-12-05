@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 import time
 import numpy as np
+import pytest
 from pyqtgraph.Qt import QtWidgets
 from xrd_tools.analysis.fit_snapshot import FitInputKey, FitInputSnapshot, FitAxis
 from xdart.gui.analysis.snapshot_fit_host import SnapshotFitHost, FitTarget
@@ -84,3 +85,91 @@ def test_replaced_or_changed_scope_cannot_adopt_completed_fit():
     assert not host.outcomes
     host.dialog.close()
     host.shutdown()
+
+
+def _lineout_receipt(tmp_path, *, second_exists=True):
+    from tests.core.test_fit_sources_1230 import UB, rsm_payload
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _axes, _volume, settle
+    from xdart.gui.tabs.rsm.fit_windows import RSMLineoutWindow
+    from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot
+    from xrd_tools.io.analysis_artifact import read_analysis_artifact
+
+    axes = _axes((30, 32, 34))
+    data = _volume(axes, (0.6, -0.7, 0.9))
+    first = rsm_payload(tmp_path, axes, data, name="first_rsm.nexus", ub=UB)
+    late = tmp_path / "second_rsm.nexus"
+    if second_exists:
+        second = rsm_payload(tmp_path, axes, data, name=late.name, ub=UB)
+        second_fingerprint = second.result_fingerprint
+    else:
+        second_fingerprint = None
+
+    def targets(selection):
+        chosen = dict(selection)
+
+        def load(path):
+            payload = read_analysis_artifact(path)
+            key = FitInputKey(path, path, payload.result_fingerprint, 1, selection=selection)
+            return rsm_lineout_snapshot(payload, key, axis=chosen["axis"], centre=chosen["centre"],
+                                        width=chosen["width"])
+
+        return tuple(FitTarget(path, lambda path=path: load(path))
+                     for path in (first.inspection.path, str(late)))
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = RSMLineoutWindow()
+    window.configure_batch(targets, source_root=tmp_path)
+    window.show_result(first.inspection.path, first)
+    settle(app, window)
+    window.fit_dialog.auto_check.setChecked(False)
+    window.fit_dialog.model_combo.setCurrentIndex(0)
+    window.fit_dialog.batch_btn.click()
+    settle(app, window)
+    return app, window, late, axes, data, second_fingerprint
+
+
+def test_held_export_completes_even_when_the_live_lineout_is_invalid(tmp_path, monkeypatch):
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+    from xdart.gui.widgets import file_dialogs
+
+    app, window, _late, _axes, _data, _fingerprint = _lineout_receipt(tmp_path)
+    try:
+        assert [outcome.ok for outcome in window.host.outcomes] == [True, True]
+        width = window.rows["width_k"].editor
+        width.setText("-1")
+        width.editingFinished.emit()
+        settle(app, window)
+        assert window.host.holds_batch
+        with pytest.raises(ValueError, match="FIT_LINEOUT_INVALID"):
+            window.selection()
+
+        destination = tmp_path / "held.ipynb"
+        monkeypatch.setattr(file_dialogs, "browse", lambda *args, **kwargs: (str(destination),))
+        window.fit_dialog.export_actions.buttons["jupyter"].click()
+        settle(app, window)
+        assert destination.is_file()
+        assert window.fit_dialog.status.text() == f"Exported {destination}"
+    finally:
+        close(app, window)
+
+
+@pytest.mark.parametrize("second_exists", [False, True], ids=["missing", "changed-metric"])
+def test_held_export_does_not_rebind_an_unopened_result(tmp_path, second_exists):
+    from tests.core.test_fit_sources_1230 import UB, rsm_payload
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close
+
+    app, window, late, axes, data, original = _lineout_receipt(tmp_path, second_exists=second_exists)
+    try:
+        assert [outcome.ok for outcome in window.host.outcomes] == [True, second_exists]
+        if second_exists:
+            late.unlink()
+        replacement = rsm_payload(tmp_path, axes, data, name=late.name, ub=2 * UB)
+        if second_exists:
+            assert replacement.result_fingerprint == original  # the fitted reciprocal metric nevertheless differs
+
+        destination = tmp_path / "held.ipynb"
+        with pytest.raises(ValueError, match=r"INPUT_(CHANGED|UNBOUND): .*second_rsm"):
+            window.host.export_to(destination)
+        assert not destination.exists()
+    finally:
+        close(app, window)

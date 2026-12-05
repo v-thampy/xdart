@@ -17,10 +17,10 @@ from xdart.gui.widgets.controls_panel import FormRow
 from xdart.gui.widgets.latest_request import LatestRequestOwner
 from xdart.gui.pages.operation_owner import OperationTerminalStatus
 from xdart.gui.pages.values import PageCleanup
-from xrd_tools.analysis.fit_snapshot import FitInputSnapshot
+from xrd_tools.analysis.fit_snapshot import FitInputKey, FitInputSnapshot
 from xrd_tools.analysis.fit_sources import phase_fit_snapshot
 from xrd_tools.analysis.runner import DisplayedPeakFitAnalyzer, DisplayedPhaseFitAnalyzer, run_batch
-from xrd_tools.notebooks.inputs import SourceReference
+from xrd_tools.notebooks.inputs import SourceReference, load_snapshot
 
 
 @dataclass(frozen=True)
@@ -65,7 +65,7 @@ class _Request:
     #: a Fit all's notebook as admitted (R1-F1): its export settings, or why the run cannot be exported
     export_settings: tuple | None = field(default=None, compare=False)
     export_refusal: str = ''
-    #: an export: each input's key as its run's fit read it (R2-F2; None: unchecked), each batch input's typed x and
+    #: an export: each input's binding as its run's fit read it (R2-F2; None: its load failed), each batch input's typed x and
     #: their label; ``held`` (a held run's export) is adopted whatever the window's request is now (R2-F1)
     bound: tuple = field(default=(), compare=False)
     xs: tuple = field(default=(), compare=False)
@@ -76,9 +76,16 @@ class _Request:
 
 
 @dataclass(frozen=True)
+class _BoundInput:
+    key: FitInputKey
+    metric: tuple
+    reference: SourceReference | None
+
+
+@dataclass(frozen=True)
 class _RunReceipt:
     """A held Fit all run (R1-F1, bound by R2-F2): its admitted request (inputs, settings, trend mode, typed values,
-    data root and notebook settings), each input its run reached with the key its fit read (None: its load failed),
+    data root and notebook settings), each input its run reached with the identity its fit read (None: its load failed),
     in order, and the input its notebook's current fit is (the shown fit's)."""
     request: _Request
     bound: tuple
@@ -168,6 +175,30 @@ def _snapshot(target, settings):
     return replace(snapshot, key=replace(snapshot.key, settings=plain_settings(dict(settings))))
 
 
+def _input_metric(snapshot):
+    # An HKL artifact's array fingerprint does not include its persisted UB.
+    transform = snapshot.reciprocal_transform
+    return (snapshot.wavelength_angstrom, snapshot.reciprocal_reason,
+            None if transform is None else tuple(map(tuple, transform)))
+
+
+def _bind_input(target, snapshot):
+    try:
+        reference = _reference(target)
+    except (OSError, ValueError):  # the admitted, detached fit remains usable
+        reference = None
+    if not isinstance(reference, SourceReference) or reference.result_fingerprint != snapshot.key.fingerprint:
+        reference = None  # a later sidecar must still match the input the run read
+    elif reference.file_facts is None:
+        try:
+            facts = Path(reference.original_path or snapshot.key.path).stat()
+        except OSError:
+            pass
+        else:
+            reference = replace(reference, file_facts=(facts.st_size, facts.st_mtime_ns))
+    return _BoundInput(snapshot.key, _input_metric(snapshot), reference)
+
+
 def _job(request, cancel, progress):
     if request.action == 'prepare':  # a window's slow default (its brightest spot), plain Python on the worker
         return request.inputs[0]()
@@ -186,13 +217,15 @@ def _job(request, cancel, progress):
     last, keys, xs = [None], {}, {}
     stream, position, total = request.stream, [0], len(request.inputs)
     typed = None if request.typed is None else dict(request.typed[1])
-    #: each input this run reached, with the key its fit read (None: its load failed): a held run's identities (R2-F2)
+    #: each input this run reached, with its receipt bound during loading (None: its load failed)
     reached = {}
 
     def load(index, target):
-        reached[index] = None
+        if stream is not None:
+            reached[index] = None
         snapshot = _snapshot(target, request.settings)
-        reached[index] = snapshot.key
+        if stream is not None:
+            reached[index] = _bind_input(target, snapshot)
         # Only the shown final input survives; the runner retains scalar rows for earlier fits.
         last[0] = snapshot
         label = snapshot.key.result_identity
@@ -242,25 +275,38 @@ def _write_export(request, cancel):
     """The request's notebook: its first input is the current fit, the rest its batch. A held run's inputs are
     checked against the keys its fits read (R2-F2): a result replaced since is refused by name, never captured again
     as if it were the input the run fitted."""
-    bound = request.bound or (None,) * len(request.inputs)
-
     def reference(index, item):
-        made = _reference(item)
-        key = bound[index]
-        if key is not None and isinstance(made, SourceReference) and made.result_fingerprint != key.fingerprint:
-            raise _changed(key)
-        return made
+        if not request.held:
+            return _reference(item)
+        if isinstance(item, SourceReference):
+            return item
+        if request.bound[index] is None:
+            name = Path(str(getattr(item, 'label', item))).name
+            raise ValueError(f'INPUT_UNBOUND: {name} could not be read during Fit all; run Fit all again to export it')
+        return None
 
     def snapshot(index, item):
         loaded = _snapshot(item, request.settings)
-        key = bound[index]
-        if key is not None and loaded.key.fingerprint != key.fingerprint:
-            raise _changed(key)
+        if request.held:
+            binding = request.bound[index]
+            if (replace(loaded.key, settings=binding.key.settings) != binding.key
+                    or _input_metric(loaded) != binding.metric):
+                raise _changed(binding.key)
         return loaded
 
-    current = snapshot(0, request.inputs[0])
+    primary = request.inputs[0]
+    primary_reference = reference(0, primary) if request.held else None
+    if primary_reference is not None:
+        current = load_snapshot(primary_reference, bundle_root=request.destination.parent, data_root=request.data_root)
+        binding = request.bound[0]
+        if binding is not None and _input_metric(current) != binding.metric:
+            raise _changed(binding.key)
+    else:
+        current = snapshot(0, primary)
     if cancel.is_set():
         return None
+    if not request.held:
+        primary_reference = reference(0, primary)
 
     def batch_inputs():
         for index, item in enumerate(request.inputs[1:], 1):
@@ -270,7 +316,7 @@ def _write_export(request, cancel):
             yield made if made is not None else snapshot(index, item)
     return write_fit_notebook(request.destination, current, request.kind, dict(request.settings),
                               batch_inputs=batch_inputs(), data_root=request.data_root, trend_column=request.column,
-                              reference=reference(0, request.inputs[0]), batch_x=request.xs, x_label=request.x_label)
+                              reference=primary_reference, batch_x=request.xs, x_label=request.x_label)
 
 
 class FitKind:
@@ -938,15 +984,16 @@ class SnapshotFitHost(QtCore.QObject):
                 return False
             request.then(terminal.payload)
             return False
-        try:
-            # plain projections on both sides: a substrate compares by its trace identity, never its arrays; a Fit all
-            # compares only what it is tied to (``pin``); a held run's export is the run's, whatever is shown now
-            scoped = (self._pin(request.scope) == self._pin(self.scope()) if request.action == 'batch'
-                      else request.scope == self.scope())
-            unchanged = request.held or (scoped and plain_settings(dict(request.settings))
-                                         == plain_settings(dict(self._request_settings(request.action))))
-        except (ValueError, KeyError, OSError):
-            unchanged = False
+        unchanged = True  # a held export never consults the live input or settings
+        if not request.held:
+            try:
+                # A substrate compares by trace identity. Fit all compares only what its scope is tied to.
+                scoped = (self._pin(request.scope) == self._pin(self.scope()) if request.action == 'batch'
+                          else request.scope == self.scope())
+                unchanged = (scoped and plain_settings(dict(request.settings))
+                             == plain_settings(dict(self._request_settings(request.action))))
+            except (ValueError, KeyError, OSError):
+                unchanged = False
         if not unchanged:
             if request.action == 'batch':
                 self._restore_trend()
@@ -1046,15 +1093,30 @@ class SnapshotFitHost(QtCore.QObject):
         """Whether the adopted rows are a batch's, which a single fit leaves as they are (R7 F5)."""
         return self._batch_held
 
-    @staticmethod
-    def _run_receipt(request, reached, outcomes, latest):
+    def _run_receipt(self, request, reached, outcomes, latest):
         """The adopted run's receipt: its request and the inputs it reached, the shown fit's input its current one
         (else the first input reached)."""
         shown = latest[0].label if latest is not None else outcomes[-1].label if outcomes else None
-        primary = next((index for index, key in reversed(reached) if key is not None
-                        and key.result_identity == shown), reached[0][0] if reached else 0)
-        # references, never arrays: the run's stream (its last shown frame) is not kept with it
-        return _RunReceipt(replace(request, stream=None), tuple(reached), primary)
+        primary = next((index for index, binding in reversed(reached) if binding is not None
+                        and binding.key.result_identity == shown), reached[0][0] if reached else 0)
+        inputs = [None] * len(request.inputs)
+        for index, binding in reached:
+            target = request.inputs[index]
+            if binding is not None:
+                # Release source-backed loaders and their closures. Sidecar fallback is checked against its binding.
+                inputs[index] = binding.reference if binding.reference is not None else target
+            else:
+                reference = getattr(target, 'reference', None)
+                inputs[index] = reference if isinstance(reference, SourceReference) else str(getattr(target, 'label', index))
+        if request.export_refusal.startswith('BACKGROUND_TEMPLATE_NOTEBOOK_UNAVAILABLE:'):
+            # The controls still match this run. Its fit may just have bound a reproducible template's identity.
+            try:
+                portable = self._kind.batch_export(self, request.settings)
+            except ValueError as error:
+                request = replace(request, export_refusal=str(error))
+            else:
+                request = replace(request, export_settings=portable, export_refusal='')
+        return _RunReceipt(replace(request, stream=None, inputs=tuple(inputs)), tuple(reached), primary)
 
     @property
     def held_receipt(self):
@@ -1066,10 +1128,10 @@ class SnapshotFitHost(QtCore.QObject):
         receipt = self.held_receipt
         if receipt is None:
             return None
-        key = dict(receipt.bound).get(receipt.primary)
+        binding = dict(receipt.bound).get(receipt.primary)
         target = receipt.request.inputs[receipt.primary]
-        return HeldExport(key.result_identity if key is not None else str(getattr(target, 'label', '')),
-                          '' if key is None else key.path, receipt.request.export_refusal)
+        return HeldExport(binding.key.result_identity if binding else str(getattr(target, 'label', target or '')),
+                          '' if binding is None else binding.key.path, receipt.request.export_refusal)
 
     def _held_export_request(self, destination):
         """The held run's notebook request: its current input and every input it reached, each checked against the key
