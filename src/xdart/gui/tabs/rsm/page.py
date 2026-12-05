@@ -622,6 +622,10 @@ class RSMPage(QtWidgets.QWidget):
         #: plane (float32, at most 2000 × 2000: 16 MB). Each computes on its own worker (item 6), keeping the image
         #: shown until the new one arrives (one more RGBA or plane meanwhile), and closes with the page.
         self._tool_windows = {}
+        #: the typed trend x of the page's fit windows (NEXT-1212-RSM-FITTING item 11, his "typed per result"): one
+        #: store, keyed by result path, shared by the lineout and region windows and saved with the settings
+        from xdart.gui.analysis.snapshot_fit_host import TypedValuesStore
+        self._typed_store = TypedValuesStore(self)
         self._shown_path = None
         self._shown = None  # (values, snapshot) drawn now
         #: Int's plot mode for the six panels, of RSM_PLOT_MODES: Overlay draws every selected result's 1-D curves
@@ -2206,7 +2210,7 @@ class RSMPage(QtWidgets.QWidget):
             if name == "lineout":
                 window.configure_batch(self._fit_targets, source_root=project)
             elif name in {"fit2d", "fit3d"}:
-                window.source_root = window.export_actions.source_root = project
+                window.configure_batch(self._region_targets, source_root=project)
 
     def _readiness_now(self):
         """("Needs …", False) or ("Ready · RSM · …", True), from committed values; the disk is asked only
@@ -3944,6 +3948,25 @@ class RSMPage(QtWidgets.QWidget):
         self.view.reconcile_keyed(state)
         self.view.set_coordinate_ranges(axes, values.coordinate_frame.axis_symbols, bounds)
         self._shown = (values, snapshot)
+        if not provisional:  # a Live preview is no result a region window fits
+            for name in ("fit2d", "fit3d"):
+                window = self._tool_windows.get(name)
+                if window is not None and window.isVisible():
+                    self._send_main_view(window, path, values, snapshot)
+
+    def _send_main_view(self, window, path, values, snapshot):
+        """A region window's Main view (NEXT-1212-RSM-FITTING item 5): the box this draw shows, as its bin centres
+        (the whole axis when uncropped), and its three slice indices, bound to the result drawn."""
+        if not path:
+            return
+        ranges = snapshot.state.ranges or tuple((0, len(axis)) for _name, axis in values.axes)
+        box = tuple((name, (float(axis[first]), float(axis[stop - 1])))
+                    for (name, axis), (first, stop) in zip(values.axes, ranges, strict=True))
+        try:
+            window.set_main_view(box, indices=tuple(int(index) for index in snapshot.state.axis_indices), result=path)
+        except Exception as error:  # the page's own six stay drawn
+            _LOG.exception("RSM region window Main view failed")
+            self._notice(f"RSM_TOOL_PRESENTATION_FAILED: {error}")
 
     def _display_ranges_changed(self, bounds):
         viewer = self._viewers.get(self._shown_path)
@@ -4114,10 +4137,12 @@ class RSMPage(QtWidgets.QWidget):
         window = self._tool_windows.get(name)
         if window is None:
             window = self._tool_windows[name] = factory(self)
+            if name in {"lineout", "fit2d", "fit3d"}:
+                window.use_typed_store(self._typed_store)
         if name == "lineout":
             window.configure_batch(self._fit_targets, source_root=self._value("project_root"))
         elif name in {"fit2d", "fit3d"}:
-            window.source_root = window.export_actions.source_root = self._value("project_root")
+            window.configure_batch(self._region_targets, source_root=self._value("project_root"))
         window.show()
         window.raise_()
         window.activateWindow()
@@ -4134,7 +4159,9 @@ class RSMPage(QtWidgets.QWidget):
                     if name == "lineout":
                         window.configure_batch(self._fit_targets, source_root=self._value("project_root"))
                     elif name in {"fit2d", "fit3d"}:
-                        window.source_root = window.export_actions.source_root = self._value("project_root")
+                        window.configure_batch(self._region_targets, source_root=self._value("project_root"))
+                        # before the result: a window on Main view opens it at the page's box, read once
+                        self._send_main_view(window, self._shown_path, viewer[1], viewer[2].current_snapshot)
                     native = name in {"lineout", "fit2d", "fit3d"}
                     window.show_result(self._shown_path if native else Path(self._shown_path).name,
                                        viewer[0] if native else viewer[1])
@@ -4144,16 +4171,30 @@ class RSMPage(QtWidgets.QWidget):
 
     def _fit_targets(self, selection):
         """Cheap native lineout descriptors; hydration and metadata reads stay on the fit worker."""
+        from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot
+        selected = dict(selection)
+        return self._result_targets(selection, "rsm_lineout", selection[:3], lambda payload, key: rsm_lineout_snapshot(
+            payload, key, axis=selected["axis"], centre=selected["centre"], width=selected["width"]))
+
+    def _region_targets(self, selection):
+        """Cheap native region descriptors for a region window's Fit all (NEXT-1212-RSM-FITTING item 10): each listed
+        result at the window's box, a plane by its normal's coordinate (each grid takes its own nearest plane)."""
+        from xrd_tools.analysis.fit_sources import rsm_region_snapshot
+        selected = dict(selection)
+        return self._result_targets(selection, "rsm_region", selection, lambda payload, key: rsm_region_snapshot(
+            payload, key, bounds=selected["bounds"], plane=selected.get("plane"), coordinate=selected.get("coordinate")))
+
+    def _result_targets(self, selection, reader, referenced, snapshot):
+        """The selected (else listed) results as cheap ``FitTarget``s: ``snapshot(payload, key)`` reads one on the fit
+        worker, with its trend columns; a resident result's notebook source is its ``reader`` at ``referenced``."""
         from xdart.gui.analysis.snapshot_fit_host import FitTarget
         from xrd_tools.analysis.fit_snapshot import FitInputKey
-        from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot
         from xrd_tools.analysis.trend_values import read_trend_values
         from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, read_analysis_artifact
         from xrd_tools.notebooks.inputs import SourceReference
         paths = self.browser.selected_results() or self.browser.listed_results()
         root = self._value("project_root")
         generation = self._form_revision
-        selected = dict(selection)
         targets = []
         for path in paths:
             resident = self._results.get(path)
@@ -4162,14 +4203,13 @@ class RSMPage(QtWidgets.QWidget):
                     path, expected_kind=AnalysisArtifactKind.RSM)
             def load(path=path, admitted=admitted):
                 payload = admitted()
-                key = FitInputKey(path, path, payload.result_fingerprint, generation, selection=selection)
-                return rsm_lineout_snapshot(payload, key, axis=selected["axis"],
-                                            centre=selected["centre"], width=selected["width"])
+                return snapshot(payload, FitInputKey(path, path, payload.result_fingerprint, generation,
+                                                     selection=selection))
             def trend(column, path=path, admitted=admitted):
                 return read_trend_values(((path, admitted()),), column, source_root=root)[0][1]
             reference = None if resident is None else SourceReference(
-                path, "rsm_lineout", path, resident.result_fingerprint,
-                resident.inspection.request_fingerprint, selection=selection[:3], original_path=path)
+                path, reader, path, resident.result_fingerprint,
+                resident.inspection.request_fingerprint, selection=referenced, original_path=path)
             targets.append(FitTarget(path, load, trend=trend, reference=reference))
         return tuple(targets)
 

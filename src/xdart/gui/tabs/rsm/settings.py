@@ -47,6 +47,7 @@ def page_settings(page) -> dict[str, Any]:
         calibration_setup=page._calibration_document(),
         # GI-CORRECTIONS-1222 M1: the corrections group's applied spec, in its own schema ({}: none)
         gi_corrections={} if page._gi_corrections_spec is None else page._gi_corrections_spec.to_dict(),
+        fit_typed_values=_typed_values_document(page),
     )
     if page._output_suggested:  # the Save Path follows the Project until a folder is chosen, and so it does restored
         document["fields"]["output_path"] = ""
@@ -57,9 +58,56 @@ def page_settings(page) -> dict[str, Any]:
     return document
 
 
+def _typed_values_document(page) -> dict[str, Any]:
+    """The fit windows' typed values (NEXT-1212-RSM-FITTING item 11): a result under the current Project by its
+    Project-relative POSIX path, any other (or every one, with Project blank) by its absolute path."""
+    label, values = page._typed_store.values()
+    root = str(page._value("project_root") or "").strip()
+    saved = {}
+    for path, value in values.items():
+        key = path
+        if root:
+            try:
+                key = Path(path).relative_to(Path(root).expanduser()).as_posix()
+            except ValueError:
+                pass
+        saved[key] = value
+    return {"label": label, "values": saved}
+
+
+def _typed_values(page, document) -> tuple[str, dict[str, float]] | None:
+    """A document's typed values keyed by absolute path, checked before any field applies; None without the section
+    (an older document keeps the page's). A relative key resolves against the document's own Project."""
+    from xdart.gui.analysis.snapshot_fit_host import check_typed_values
+    if "fit_typed_values" not in document:
+        return None
+    section = document["fit_typed_values"]
+    if not isinstance(section, dict):
+        raise ValueError("Typed values: the section is malformed")
+    values = section.get("values", {})
+    if not isinstance(values, dict):
+        raise ValueError("Typed values: the values map each result to a number")
+    root = str(document.get("fields", {}).get("project_root", page._value("project_root")) or "").strip()
+    resolved = {}
+    for key, value in values.items():
+        if type(key) is not str or not key:
+            raise ValueError("Typed values: each value is named by its result")
+        path = Path(key)
+        if not path.is_absolute():
+            if ".." in path.parts or "\\" in key:
+                raise ValueError(f"Typed values: {key} is neither a Project-relative path without .. nor an absolute "
+                                 "path")
+            if not root:
+                raise ValueError(f"Typed values: {key} is relative to Project, and these settings name no Project")
+            path = Path(root).expanduser() / path
+        resolved[str(path)] = value
+    return check_typed_values(section.get("label", ""), resolved)
+
+
 def apply_page_settings(page, document: Any) -> None:
     """Restore a settings document onto the page (see the module docstring)."""
     document = RSM_SETTINGS.validate(document)
+    typed = _typed_values(page, document)  # refused before any field applies
     before = tuple(page._value(key) for key in ("project_root", "geometry_path"))
     binding = document.get("calibration_setup", {})
     if (not isinstance(binding.get("identity"), (list, type(None)))
@@ -67,6 +115,8 @@ def apply_page_settings(page, document: Any) -> None:
         raise ValueError("RSM calibration setup identity is malformed")
     with page._defer_calibration_setup():
         _apply_settings_fields(page, document)
+    if typed is not None:
+        page._typed_store.set_values(*typed)
     after = tuple(page._value(key) for key in ("project_root", "geometry_path"))
     if "geometry_path" in document.get("fields", {}) or before != after:
         page._load_calibration_selection(restored=binding)

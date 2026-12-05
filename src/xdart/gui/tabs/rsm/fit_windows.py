@@ -37,6 +37,8 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self._spot = None
         self.host = self.fit_dialog = None
         self._batch_provider, self._source_root = None, None
+        #: the page's typed values, shared by its fit windows (item 11), applied when the host is built
+        self._typed_store = None
         # the fit's display gets the width Int's own Peak Fit gives it (G3): no margins of this window's own
         self._layout.setContentsMargins(0, 0, 0, 0)
 
@@ -60,11 +62,19 @@ class RSMLineoutWindow(QtWidgets.QDialog):
             return
         self.host = SnapshotFitHost('peak', self, current=self.current, scope=self.scope,
             batch=None if self._batch_provider is None else self.batch, source_root=self._source_root)
+        if self._typed_store is not None:
+            self.host.use_typed_store(self._typed_store)
         self.fit_dialog = self.host.dialog
         self.fit_dialog.setWindowFlags(QtCore.Qt.WindowType.Widget)
         self.fit_dialog.finished.connect(self.close)
         self._layout.addWidget(self.fit_dialog, 1)
         self.fit_dialog.split.open(self)  # the shared tool-window opening size (G3)
+
+    def use_typed_store(self, store):
+        """Share the page's typed values (one store for its fit windows, NEXT-1212-RSM-FITTING item 11)."""
+        self._typed_store = store
+        if self.host is not None:
+            self.host.use_typed_store(store)
 
     def show_result(self, name, payload):
         if type(payload) is not AnalysisArtifactPayload or payload.kind is not AnalysisArtifactKind.RSM:

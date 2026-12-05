@@ -173,7 +173,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._payload, self._name, self._generation = None, '', 0
         #: the shown result's brightest voxel (indices), found on the worker; whether the box is set for the result
         self._spot, self._ready = None, False
-        #: the RSM page's Main view: ({axis: (low, high)}, its slice indices or None)
+        #: the RSM page's Main view: ({axis: (low, high)}, its slice indices or None, the result it shows or None)
         self._main_view = None
         #: what the status says of the box as it is loaded (a Main view shrunk to the cap)
         self._note = ''
@@ -402,7 +402,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         bounds = {name: (float(np.min(values)), float(np.max(values))) for name, values in coordinates.items()}
         fitted, note = self._fitted_names(), ''
         if self._start() == MAIN_VIEW:
-            view, indices = self._main_view if self._main_view is not None else ({}, None)
+            view, indices, result = self._main_view if self._main_view is not None else ({}, None, None)
+            if result is not None and result != self._name:  # the page's view of another result
+                view, indices = {}, None
             if not view:
                 note = 'Main view: the RSM page has shown no view yet, so the box is the whole volume.'
             for name, (low, high) in view.items():
@@ -437,12 +439,15 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self.range_rows[name].set_values(*bounds[name])
         self._note, self._ready, self._display_index = note, True, -1
 
-    def set_main_view(self, bounds, indices=None):
-        """The RSM page's Main view: its box ``((axis, (low, high)), ...)`` and its slices' ``indices`` (one per axis;
-        a plane takes its normal's). A window on Main view follows it."""
+    def set_main_view(self, bounds, indices=None, result=None):
+        """The RSM page's Main view: its box ``((axis, (low, high)), ...)``, its slices' ``indices`` (one per axis; a
+        plane takes its normal's) and the result it shows (None: whichever this window shows). A window on Main view
+        showing that result follows it."""
         self._main_view = ({str(name): (float(low), float(high)) for name, (low, high) in bounds},
-                           None if indices is None else tuple(int(index) for index in indices))
-        if self._payload is not None and self._start() == MAIN_VIEW and not self._running:
+                           None if indices is None else tuple(int(index) for index in indices),
+                           None if result is None else str(result))
+        if (self._payload is not None and self._start() == MAIN_VIEW and not self._running
+                and (result is None or str(result) == self._name)):
             self._apply_start()
             self._input_changed()
 
@@ -628,6 +633,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def batch(self):
         return () if self._batch_provider is None else tuple(self._batch_provider(self.selection()))
+
+    def use_typed_store(self, store):
+        """Share the page's typed values (one store for its fit windows, item 11)."""
+        self.host.use_typed_store(store)
 
     def configure_batch(self, provider, source_root=None):
         """The RSM page's results for Fit all (``provider(selection)`` returns cheap ``FitTarget``s, None: no Fit all)
