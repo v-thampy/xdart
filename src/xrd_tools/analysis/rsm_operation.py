@@ -6709,12 +6709,13 @@ class RSMOperationExecutionV2:
         self._state = "running"
         self._progress_callback = progress_callback
         selected_frames = self.request.module.source.selected_frame_count
-        mask_frames = sum(  # each member's pixels are found once from its first Unchanged frames
-            min(len(member.contributions), self.request.plan.conditioning.unchanged_frames)
+        policy = self.request.plan.conditioning.bad_pixels
+        member_mask_frames = tuple(  # each active mask samples its member's first Unchanged frames
+            min(len(member.contributions), policy.unchanged_frames)
+            if policy.for_points(_rsm_member_point_policy(member)).active else 0
             for member in self.request.preflight.members
-            if member.mask_policy_intent[0] != "none"
         )
-        self._progress_total = selected_frames + mask_frames + 4
+        self._progress_total = selected_frames + sum(member_mask_frames) + 4
         self._emit("revalidate", 0)
         if cancel_token is not None and cancel_token.is_set():
             return self._terminal(ModuleDisposition.CANCELLED, "CANCELLED")
@@ -6782,9 +6783,10 @@ class RSMOperationExecutionV2:
                     self.live_accepted = True
                     if on_accepted is not None:
                         on_accepted(self.request.live_handoff)
-                for source_receipt, member in zip(
+                for source_receipt, member, mask_frames in zip(
                     self.request.module.source.members,
                     self.request.preflight.members,
+                    member_mask_frames,
                     strict=True,
                 ):
                     if cancel_token is not None and cancel_token.is_set():
@@ -6804,17 +6806,10 @@ class RSMOperationExecutionV2:
                                 member,
                                 self.request.plan,
                                 cancel_token=cancel_token,
-                                frame_callback=(
-                                    mask_progress
-                                    if member.mask_policy_intent[0]
-                                    != "none"
-                                    else None
-                                ),
+                                frame_callback=mask_progress if mask_frames else None,
                             )
                         )
-                        if member.mask_policy_intent[0] != "none":
-                            progress_completed += min(len(member.contributions),
-                                                      self.request.plan.conditioning.unchanged_frames)
+                        progress_completed += mask_frames
                         mask_receipts.append(mask_receipt)
                         full_mask = None
                         for start in range(

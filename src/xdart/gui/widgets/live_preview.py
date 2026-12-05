@@ -292,13 +292,18 @@ class LivePreviewOwner(QtCore.QObject):
                 request.target.points):
             self._done_target = request.target, len(request.target.points), request.target.ended, None
         if snapshot is None:
-            visible = self._snapshot
-            # The work screened all the input the view covers and keeps none of it (HOT-PIXEL-MASK-1229: a found mask)
-            obsolete = (visible is not None and visible.group_identity == request.target.identity
-                        and progress.replay_target is None and not progress.included
-                        and progress.held + progress.excluded >= len(visible.input_prefix.points))
-            if progress.invalidated or obsolete:
-                self._clear_snapshot(request.target.identity)
+            group = request.target.identity
+            if progress.invalidated:
+                self._clear_snapshot(group)
+            elif progress.replay_target is None and not progress.included:
+                # A replay can screen out everything, including a projection still waiting for display memory.
+                covered = progress.held + progress.excluded
+                staged = None if self._staged is None else self._staged.snapshot
+                visible = self._snapshot
+                if staged is not None and staged.group_identity == group and covered >= len(staged.input_prefix.points):
+                    self._staged = None
+                if visible is not None and visible.group_identity == group and covered >= len(visible.input_prefix.points):
+                    self._clear_snapshot(group)
             self._status("Preview waiting for complete points" if progress.waiting else "Preview screening points")
             return False
         if snapshot is not self._snapshot:
@@ -360,8 +365,8 @@ class LivePreviewOwner(QtCore.QObject):
             return
         visible = self._snapshot
         if visible is not None:
-            if snapshot.rank < visible.rank or (
-                    snapshot.rank == visible.rank and snapshot.group_identity != visible.group_identity):
+            # Rank arbitrates between groups. Within a group, a verified replay may remove the newest member's points.
+            if snapshot.group_identity != visible.group_identity and snapshot.rank <= visible.rank:
                 return
         elif self._saved is not None and snapshot.rank <= self._saved[0]:
             return

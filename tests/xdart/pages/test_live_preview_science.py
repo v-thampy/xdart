@@ -702,12 +702,14 @@ def test_p4_stitch_finds_a_scans_mask_once_and_keeps_it(qapp, make_page, tmp_pat
                                rtol=1e-6, equal_nan=True)
 
 
-@pytest.mark.parametrize(("frames", "shown"), (
-    ({0: 1, 1: 2, 3: 1, 4: 2}, [0, 1]),  # the same points: only their values change
-    ({0: 1, 3: 1, 4: 2}, [0]),  # fewer points: point 1 is empty once the stuck pixel goes
-    ({1: {(70, 2): 2}, 2: {(70, 200 + n): 50 for n in range(10)}, 3: 2, 4: 2}, None),  # none: 0, 1 and 2 are empty
+@pytest.mark.parametrize(("frames", "shown", "defer_display"), (
+    ({0: 1, 1: 2, 3: 1, 4: 2}, [0, 1], False),  # the same points: only their values change
+    ({0: 1, 3: 1, 4: 2}, [0], False),  # fewer points: point 1 is empty once the stuck pixel goes
+    ({1: {(70, 2): 2}, 2: {(70, 200 + n): 50 for n in range(10)}, 3: 2, 4: 2}, None, False),
+    ({1: {(70, 2): 2}, 2: {(70, 200 + n): 50 for n in range(10)}, 3: 2, 4: 2}, None, True),
 ))
-def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, frames, shown):
+def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, monkeypatch, frames, shown,
+                                                   defer_display):
     """HOT-PIXEL-MASK-1229 (Codex review 1, finding 1): when Live finds a scan's mask, the view shows the masked science
     at once, whatever the frame screen then keeps. Screening window 2, Unchanged frames 5: points 0 and 1 are shown
     before the mask; at point 4 the mask leaves out the stuck pixel (60, 100), which changes every frame's total and so
@@ -717,6 +719,9 @@ def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, f
     form, spec, _ = _stitch_acquisition(page, tmp_path)
     for key, value in (("hot_pixels", "On"), ("dead_pixels", "Off"), ("unchanged_frames", "5")):
         page.set_field(key, value)
+    if defer_display:
+        from xdart.gui.widgets import live_preview
+        monkeypatch.setattr(live_preview, "_DISPLAY_RESERVE_BYTES", 0)
 
     def raw(label):
         lit = frames.get(label, 0)
@@ -732,15 +737,22 @@ def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, f
         _append_spec(spec, f"{delta} -10\n")
         raw(label)
         advance_preview(page, owner, qapp)
-    _next(page, owner, qapp, lambda: owner.snapshot is not None
-          and [label for _, label in owner.snapshot.points] == [0, 1])
-    before = owner.snapshot
+    if defer_display:
+        _next(page, owner, qapp, lambda: owner._staged is not None
+              and [label for _, label in owner._staged.snapshot.points] == [0, 1])
+        assert owner.snapshot is None
+        before = owner._staged.snapshot
+    else:
+        _next(page, owner, qapp, lambda: owner.snapshot is not None
+              and [label for _, label in owner.snapshot.points] == [0, 1])
+        before = owner.snapshot
     assert before.mask_pending
     _append_spec(spec, "14.8 -10\n")
     raw(4)
     if shown is None:
-        _next(page, owner, qapp, lambda: owner.snapshot is None)
-        assert (owner.progress.included, owner.progress.excluded, owner.progress.held) == (0, 3, 2)
+        _next(page, owner, qapp, lambda: (owner.progress.included, owner.progress.excluded, owner.progress.held)
+              == (0, 3, 2))
+        assert owner.snapshot is None and owner._staged is None
         return
     _next(page, owner, qapp, lambda: owner.snapshot is not before and not owner.snapshot.mask_pending)
     snapshot = owner.snapshot
@@ -750,6 +762,44 @@ def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, f
     assert not np.allclose(snapshot.intensity, before.intensity, equal_nan=True)
     # the shown mask outlives staging with the view, so the view's display charge holds it (Codex review 1, finding 3)
     assert snapshot.display_bytes - before.display_bytes == mask.nbytes
+
+
+def test_p4_stitch_replay_can_remove_the_newest_scan_from_the_preview(qapp, make_page, tmp_path):
+    page = make_page("stitch")
+    form, spec, images = _stitch_acquisition(page, tmp_path, selection="[1-2]")
+    for key, value in (("hot_pixels", "On"), ("dead_pixels", "Off"), ("unchanged_frames", "5")):
+        page.set_field(key, value)
+
+    def write_frame(scan, label):
+        frame = np.full(form.detector_shape, label + 1 if scan == 1 else 0, dtype=np.int32)
+        if scan == 2:
+            frame[60, 100] = 50_000
+            if label == 1:
+                frame[70, 2] = 2
+            elif label == 2:
+                frame[70, 200:210] = 50
+            elif label >= 3:
+                frame[:] = 2
+                frame[60, 100] = 50_000
+        frame.tofile(images / f"sample_scan{scan}_{label:04d}.raw")
+
+    for label in range(5):
+        if label:
+            _append_spec(spec, f"{14 + label / 10:g} -10\n")
+        write_frame(1, label)
+    owner = start_preview(page, qapp)
+    _append_spec(spec, "\n" + _stitch_scan(spec, 2, (14., 14.2, 14.4, 14.6)))
+    for label in range(4):
+        write_frame(2, label)
+    _next(page, owner, qapp, lambda: owner.snapshot is not None and owner.snapshot.points[-1] == ("2.1", 1))
+    before = owner.snapshot
+    _append_spec(spec, "14.8 -10\n")
+    write_frame(2, 4)
+    older = tuple(("1.1", label) for label in range(5))
+    _next(page, owner, qapp, lambda: _prefix(owner, *older))
+    assert owner.snapshot.rank < before.rank
+    assert not owner.snapshot.mask_pending
+    assert owner.progress.excluded == 3
 
 
 def test_p4_stitch_masks_a_difference_scans_hot_pixels_not_its_zeros(qapp, make_page, tmp_path):

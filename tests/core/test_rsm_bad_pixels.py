@@ -217,11 +217,14 @@ def test_a_difference_member_with_hot_pixels_off_reads_no_frames_and_masks_none(
         return load(*args, science=science, **kwargs)
 
     monkeypatch.setattr(rsm_operation, "_load_rsm_v2_raw_chunk", counted)
-    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
+    progress = []
+    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request, progress_callback=progress.append)
     assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
     masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
     assert [item["full_masked_pixel_count"] for item in masks] == [0]
     assert reads and all(reads), reads  # the science's reads only
+    assert {item.total for item in progress} == {9}  # five science frames plus four fixed stages
+    assert all(item.stage != "static-mask" for item in progress)
 
 
 def test_a_calibrated_detector_gap_is_no_ones_neighbour(tmp_path, monkeypatch):

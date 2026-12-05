@@ -220,18 +220,23 @@ def frame_records_bound(members, scans, *, source_base):
     size = len(_canonical_text({"source_base": base, "records": members}).encode()) + len(members) * _RECORD_READ_BYTES
     entries = 0
     for pairs, count in scans:
-        if len(pairs) > _MAX_HOT_PIXELS:
-            raise ValueError(f"a scan has {len(pairs):,} hot or dead pixels, more than the {_MAX_HOT_PIXELS:,} a saved "
-                             "frame record holds")
         entries += len(pairs) * count
+        check_saved_bad_pixel_counts(len(pairs), entries)
         size += count * (len(',"bad_pixels":') + len(_canonical_text(pairs)))
-    if entries > _MAX_BAD_PIXEL_ENTRIES:
-        raise ValueError(f"the frame records would list {entries:,} hot or dead pixels in all (each scan's on each of "
-                         f"its frames), more than the {_MAX_BAD_PIXEL_ENTRIES:,} a saved result holds")
     if size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"the frame records could take {size / 2**20:.2f} MiB with them, more than the "
                          f"{_MAX_MANIFEST_BYTES / 2**20:g} MiB a saved result holds")
     return size
+
+
+def check_saved_bad_pixel_counts(pixels, entries):
+    """Reject an oversized scan mask before building its frame records."""
+    if pixels > _MAX_HOT_PIXELS:
+        raise ValueError(f"a scan has {pixels:,} hot or dead pixels, more than the {_MAX_HOT_PIXELS:,} a saved "
+                         "frame record holds")
+    if entries > _MAX_BAD_PIXEL_ENTRIES:
+        raise ValueError(f"the frame records would list {entries:,} hot or dead pixels in all (each scan's on each of "
+                         f"its frames), more than the {_MAX_BAD_PIXEL_ENTRIES:,} a saved result holds")
 
 
 def analysis_contributing_frame_binding(members):

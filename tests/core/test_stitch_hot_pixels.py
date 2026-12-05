@@ -197,6 +197,33 @@ def test_a_turned_grouped_points_signal_and_variance_are_turned_after_combining(
     assert found.exposure_multiplier == plain.exposure_multiplier
 
 
+def test_a_turned_stitch_of_two_grouped_scans_keeps_their_poisson_statistics(tmp_path):
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    def stitched(name, grouped):
+        form = _edited_form(tmp_path / name, "multigeometry", scans="[1-2]", hot_pixel_cutoff=100.,
+                            image_rotation=180, image_flip=True, error_model="poisson")
+        if grouped:
+            images = Path(form.image_dir)
+            choices = []
+            for scan in (1, 2):
+                frames = [path.read_bytes() for path in sorted(images.glob(f"sample_scan{scan}_*.raw"))]
+                for index, data in enumerate(frame for frame in frames for _ in range(2)):
+                    (images / f"sample_scan{scan}_{index:04d}.raw").write_bytes(data)
+                choices.append((form.spec_path, f"{scan}.1", PointImagePolicy(2, "average")))
+            form = replace(form, source_selection=replace(form.source_selection, point_image_choices=tuple(choices)))
+        return _stitched(form)
+
+    plain, grouped = stitched("plain", False), stitched("grouped", True)
+    assert grouped.bad_pixels == plain.bad_pixels == ((100, 134),)
+    np.testing.assert_allclose(grouped.payload.intensity, plain.payload.intensity, rtol=1e-12, equal_nan=True)
+    # Averaging two identical exposures halves the independently propagated variance.
+    # Each saved sigma has already been rounded to the record's floating-point precision.
+    tolerance = 2 * np.finfo(grouped.payload.sigma.dtype).eps
+    np.testing.assert_allclose(grouped.payload.sigma, plain.payload.sigma / np.sqrt(2), rtol=tolerance,
+                               equal_nan=True)
+
+
 @pytest.mark.parametrize(("cutoff", "masked"), ((100., ((_STUCK[1], _STUCK[0]),)), (None, ())))
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_a_difference_scans_hot_pixels_are_masked_and_its_zeros_kept(tmp_path, backend, cutoff, masked):
@@ -259,7 +286,7 @@ def _three_stuck(frame, index):
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
-def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrating(tmp_path, backend):
+def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrating(tmp_path, backend, monkeypatch):
     """Codex review 1, finding 3: a saved frame record holds at most 65,536 hot or dead pixels, so a scan with more is
     refused before any frame is integrated, not when the result is saved after all of them. 337 columns off
     MultiGeometry's synthetic ring (65,715 pixels) read 500 in every frame: unchanged above the cutoff, each is hot."""
@@ -268,10 +295,19 @@ def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrati
     def edit(frame, _index):
         frame[:, columns] = 500
 
+    unravel = np.unravel_index
+    expanded = []
+
+    def track_unravel(indices, *args, **kwargs):
+        expanded.append(np.size(indices))
+        return unravel(indices, *args, **kwargs)
+
+    monkeypatch.setattr(np, "unravel_index", track_unravel)
     result, integrated = _run(_edited_form(tmp_path / "many", backend, edit, extra=3, hot_pixel_cutoff=100.,
                                            unchanged_frames=5))
     assert (result.terminal.disposition, result.terminal.code) == (ModuleDisposition.REFUSED, "BAD_PIXELS_TOO_MANY")
     assert "65,536" in result.terminal.diagnostic and not integrated
+    assert max(expanded, default=0) <= 65_536
 
 
 def test_records_listing_more_pixels_than_a_result_holds_are_refused_before_integrating(tmp_path, monkeypatch):

@@ -2789,6 +2789,11 @@ class _SelectedStitchSource(BaseFrameSource):
     def load_point_frame(self, index, conditioning=None, saturation=None):
         from xrd_tools.integrate.stitch_conditioning import conditioned_stitch_frame
         return conditioned_stitch_frame(self._source, index, conditioning, saturation)
+    @property
+    def load_point_statistics(self):
+        # CompositeFrameSource must reopen a grouped point's operands for variance and exposure as well as signal.
+        return getattr(self._source, "load_point_statistics", None)
+
     def metadata_for(self, index): return self._source.metadata_for(index)
     def frame_for(self, index): return self._source.frame_for(index)
     @property
@@ -3345,8 +3350,10 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
     policy = request.plan.bad_pixels
     if not policy.active:
         return None, None
+    from xrd_tools.io.analysis_stitch_auxiliary import check_saved_bad_pixel_counts
+
     gaps = native_gap_mask(request.plan)  # the calibrated detector's, which the Run leaves out: no one's neighbour
-    found, scans, shape, done = {}, [], None, 0
+    found, scans, shape, done, entries = {}, [], None, 0, 0
     for labels, points in label_scans(request):
         scan_policy = policy.for_points(points)  # a scan of Difference points: its hot pixels only
         if not scan_policy.active:
@@ -3362,7 +3369,13 @@ def _scan_bad_pixels(request, signal, cancelled, progress):
             progress(done)
         mask = evidence.mask()
         evidence = None
-        if mask is not None and mask.any():
+        count = 0 if mask is None else int(np.count_nonzero(mask))
+        if count:
+            entries += count * len(labels)
+            try:
+                check_saved_bad_pixel_counts(count, entries)
+            except ValueError as error:
+                raise _bad_pixels_too_many(error) from None
             pixels = np.flatnonzero(mask)
             scans.append((pixels, len(labels)))
             found.update(dict.fromkeys(labels, pixels))
@@ -3384,8 +3397,12 @@ def _refuse_unsaveable_bad_pixels(request, scans, shape):
     try:
         frame_records_bound(native_frame_members(request), pairs(), source_base=request.manifest.project_root)
     except ValueError as error:
-        raise StitchOperationRefused("BAD_PIXELS_TOO_MANY", f"{error}; raise the Hot-pixel cutoff or Unchanged "
-                                     "frames, or turn off Mask hot pixels and Mask dead pixels") from None
+        raise _bad_pixels_too_many(error) from None
+
+
+def _bad_pixels_too_many(error):
+    return StitchOperationRefused("BAD_PIXELS_TOO_MANY", f"{error}; raise the Hot-pixel cutoff or Unchanged "
+                                  "frames, or turn off Mask hot pixels and Mask dead pixels")
 
 
 def _record_bad_pixels(records, labels, hot, shape):
