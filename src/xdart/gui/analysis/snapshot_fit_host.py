@@ -280,9 +280,8 @@ def _changed(key):
 
 
 def _write_export(request, cancel):
-    """The request's notebook: its first input is the current fit, the rest its batch. A held run's inputs are
-    checked against the keys its fits read (R2-F2): a result replaced since is refused by name, never captured again
-    as if it were the input the run fitted."""
+    """Write the primary input and the batch. For a held run, check the primary and any snapshots captured during
+    export against the admitted inputs. The other source references are checked when the notebook is replayed."""
     def reference(index, item):
         if not request.held:
             return _reference(item)
@@ -1106,8 +1105,8 @@ class SnapshotFitHost(QtCore.QObject):
         return self._batch_held
 
     def _run_receipt(self, request, reached, outcomes, latest):
-        """The adopted run's receipt: its request and the inputs it reached, the shown fit's input its current one
-        (else the first input reached)."""
+        """Bind the adopted run to its reached inputs. Prefer the shown fit's identity, or the last outcome's
+        identity when no fit can be shown. Fall back to the first reached input if the identity has no binding."""
         shown = latest[0].label if latest is not None else outcomes[-1].label if outcomes else None
         primary = next((index for index, binding in reversed(reached) if binding is not None
                         and binding.key.result_identity == shown), reached[0][0] if reached else 0)

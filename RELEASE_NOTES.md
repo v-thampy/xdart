@@ -35,28 +35,30 @@
   leaves the image in one corner of a view centred on the origin.
 - **RSM region fits reworked:** the RSM page's 2-D and 3-D region fit
   windows open on the result's brightest spot, or on the box and slices
-  the page shows (Start at: Brightest spot or Main view), within 100,000
-  points, instead of refusing a large volume. Each component is a
+  the page shows (Start at: Brightest spot or Main view). The starting
+  region is capped at 100,000 points. Each component is a
   Gaussian, Lorentzian² or pseudo-Voigt (3-D too) over a linear or
   constant background, or none; the table gives its centre, widths, S/B
   and, when the result records its UB matrix (or is in Q), its widths in
   Å⁻¹ and its correlation lengths ξ in Å. Data, model and residual panels
   sit beside the options, which hold the results table and the trend.
-  Fit all fits every result the page lists at the same box, starting
-  from the shown fit, with Pause and Stop; the trend plots each result
-  against its place or a value typed for it, which the page's settings
-  save. The CSV records the run and the notebook replays it. A refusal,
-  an unconverged fit or a fitted centre on the box's edge leads with its
-  code and the next step; each option has "?" help, and Help has an
-  illustrated region-fit guide.
+  Fit all fits the selected results, or all listed results when none
+  are selected, using the same box and starting from the shown fit.
+  It supports Pause and Stop. The trend plots each result against its
+  place or a value typed for it, which the page's settings save.
+  Diagnostics name common refusals, the evaluation limit and fitted
+  centres on a box edge, and suggest a next step. Each option has "?"
+  help, and Help has an illustrated region-fit guide.
 - **S/B and ξ in Peak Fit:** Peak Fit in Int, Stitch and the RSM lineout
   reports each peak's S/B (its height over the background at its centre),
-  and an RSM lineout with its UB also its HWHM in Å⁻¹ and ξ.
+  and an RSM lineout with a reciprocal-space transform also reports its
+  HWHM in Å⁻¹ and ξ in Å.
 - **RSM lineout defaults:** a new lineout runs through the brightest spot,
-  three grid steps wide.
+  three median grid steps wide along each transverse axis.
 - **Export after Fit all:** every fit window's CSV and notebook exports
-  write the finished run as it was fitted, whatever was edited since; the
-  notebook refuses, by name, a result file replaced after the run.
+  use the held run. CSV saves the fitted rows. Notebook export checks the
+  primary input and any data it captures. Replay checks the other
+  referenced results. Each notebook check names a changed input.
 
 ### Fixes
 
