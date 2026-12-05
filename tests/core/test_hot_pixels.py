@@ -111,11 +111,23 @@ def test_a_dead_pixel_is_masked_once_its_neighbours_total_twenty_counts_in_the_u
     assert not hot_pixel_mask(_dead_scan(10, 2.), 100.).any()  # dead pixels only when asked for
 
 
-def test_a_dead_pixel_beside_negative_neighbours_is_masked():
-    """A grouped Difference point's values are signed (Image 1 brighter gives negative ones), and its dead pixel reads 0:
-    a neighbour's values count by their size, so -3 in each of 10 frames totals 30 and -1.9 totals 19."""
-    assert np.argwhere(hot_pixel_mask(_dead_scan(10, -3.), None, dead=True)).tolist() == [[3, 4]]
-    assert not hot_pixel_mask(_dead_scan(10, -1.9), None, dead=True).any()
+def test_a_neighbour_under_the_floor_counts_nothing():
+    """A neighbour's values under the floor (a signed detector's -1, a float frame below 0) count nothing, as an invalid
+    one's do: -3 in each of 10 frames totals 0, so the zero beside it is kept. A grouped Difference point's signed values
+    never reach the dead test (``BadPixelPolicy.for_points``)."""
+    assert not hot_pixel_mask(_dead_scan(10, -3.), None, dead=True).any()
+
+
+def test_a_scan_of_difference_points_looks_for_hot_pixels_only():
+    """A Difference point is Image 2 - Image 1: a working pixel reading the same in both images reads 0 there, as a dead
+    one does, so a scan of them finds no dead pixels (the maintainer, 2026-12-04: "Skip for Difference")."""
+    from xrd_tools.sources.point_images import PointImagePolicy
+
+    policy = BadPixelPolicy(100., True, 5)
+    for points in (None, PointImagePolicy(2, "average"), PointImagePolicy(2, "select", 2)):
+        assert policy.for_points(points) == policy
+    assert policy.for_points(PointImagePolicy(2, "difference")) == BadPixelPolicy(100., False, 5)
+    assert not BadPixelPolicy(None, True, 5).for_points(PointImagePolicy(2, "difference")).active
 
 
 def test_a_dead_pixel_reads_the_offset_and_an_invalid_neighbour_keeps_it():

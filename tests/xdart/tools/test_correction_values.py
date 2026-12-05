@@ -19,6 +19,7 @@ def test_the_group_declares_its_rows_once_in_order():
         ("dead_pixels", "Mask dead pixels", "On", ("On", "Off"), False),
         ("unchanged_frames", "Unchanged frames", "10", (), False)]
     assert tuple(row.tip for row in rows) == tuple(corrections.TIPS[key] for key in corrections.CORRECTION_KEYS)
+    assert "Difference points" in corrections.TIPS["dead_pixels"]  # a scan of them looks for hot pixels only
     noted = corrections.correction_rows({"solid_angle": "Keep on."})
     assert noted[0].tip == corrections.TIPS["solid_angle"] + " Keep on." and noted[1:] == rows[1:]
     with pytest.raises(KeyError, match="no Corrections row error_model"):

@@ -164,12 +164,14 @@ def test_a_notebook_restores_rsm_conditioning_from_before_and_after_1229(tmp_pat
 
 
 @pytest.mark.parametrize("brighter", (2, 1))
-@pytest.mark.parametrize("operation", ("average", "difference", "select"))
-def test_a_grouped_members_dead_pixel_is_found_whichever_its_operation(tmp_path, monkeypatch, operation, brighter):
-    """A pixel reading 0 in every image of a grouped member (two images a point, five points), beside lit pixels, at
-    RSM's default Offset: an Average or Select point reads the Offset there, a Difference point 0 (its two Offsets
-    cancel); the member masks it either way, and whichever image is brighter (a Difference point is Image 2 - Image 1,
-    so its neighbours read +20 or -20)."""
+@pytest.mark.parametrize(("operation", "masked"), (("average", 2), ("difference", 1), ("select", 2)))
+def test_a_grouped_members_dead_pixel_is_found_unless_its_points_are_differences(tmp_path, monkeypatch, operation,
+                                                                               masked, brighter):
+    """A grouped member, two images a point and five points, at RSM's default Offset: (100, 200) reads 0 in every image
+    beside lit pixels, and (50, 50) is stuck high in every Image 2. An Average or Select point masks both. A Difference
+    point (Image 2 - Image 1) masks the hot pixel only: a working pixel reading the same in both images reads 0 there
+    as a dead one does, so its dead pixels are not looked for (the maintainer, 2026-12-04: "Skip for Difference"),
+    whichever image is brighter."""
     from tests.core.test_rsm_point_images import SHAPE, _form, _member
     from xrd_tools.sources.point_images import PointImagePolicy
 
@@ -179,11 +181,13 @@ def test_a_grouped_members_dead_pixel_is_found_whichever_its_operation(tmp_path,
     for index in range(10):
         image = np.full(SHAPE, 40 if (index % 2 == 0) == (brighter == 1) else 20, np.uint16)
         image[100, 200] = 0
+        if index % 2:
+            image[50, 50] = 5000
         images.append(image)
     member = _member(tmp_path, "grouped", images, PointImagePolicy(2, operation, image_index=2).to_dict(), points=5)
     form = replace(_form(tmp_path, member, "grouped-result", offset=1e-6),
-                   conditioning=RSMImageConditioning(1e-6, None, None, True, 5))
+                   conditioning=RSMImageConditioning(1e-6, None, 100., True, 5))
     result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)
     assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
     masks = json.loads(result.payload.execution_attestation_json)["member_masks"]
-    assert [item["full_masked_pixel_count"] for item in masks] == [1]
+    assert [item["full_masked_pixel_count"] for item in masks] == [masked]

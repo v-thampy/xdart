@@ -435,23 +435,25 @@ def _rsm_reference(page, snapshot, mask):
         return gridder.to_volume().intensity
 
 
-def test_p4_a_difference_points_dead_pixel_reads_zero_and_is_found(qapp, make_page, tmp_path):
-    """HOT-PIXEL-MASK-1229: a Difference point's two Offsets cancel, so a dead pixel reads 0 there, not RSM's Offset;
-    Live finds it from the member's first Unchanged frames (five points here), as the Run does."""
+def test_p4_a_difference_points_hot_pixel_is_found_and_its_zero_is_not(qapp, make_page, tmp_path):
+    """HOT-PIXEL-MASK-1229: a Difference point is Image 2 - Image 1, so a working pixel reading the same in both images
+    reads 0 there as a dead one does: Live looks for a Difference member's hot pixels only (the maintainer, 2026-12-04:
+    "Skip for Difference"), from its first Unchanged frames (five points here), as the Run does. (0, 0) is stuck high
+    in Image 2; (0, 3) reads 0 in both images."""
     page = make_page("rsm")
     spec, images = _rsm_acquisition(page, tmp_path, values=(0, 0.001, 0.002, 0.003, 0.004))
-    # the page's default Offset (the shared helper sets 0, which would hide the cancelled Offsets)
-    for field, value in (("offset", "1e-06"), ("hot_pixels", "Off"), ("dead_pixels", "On"), ("unchanged_frames", "5")):
+    # the page's default Offset (the shared helper sets 0)
+    for field, value in (("offset", "1e-06"), ("hot_pixels", "On"), ("dead_pixels", "On"), ("unchanged_frames", "5")):
         page.set_field(field, value)
     page.point_images.restore({"choices": [{
         "uri": str(spec), "scan": "1.1", "policy": PointImagePolicy(2, "difference").to_dict(),
     }]})
-    for index, value in enumerate((40, 65, 41, 66, 42, 67, 43, 68, 44, 69)):  # each point reads 25, (0, 3) 0 - 0
-        _raw(images / f"{spec.stem}_scan1_{index:04d}.raw", value, hot=(value, value, value, 0))
+    for index, value in enumerate((40, 65, 41, 66, 42, 67, 43, 68, 44, 69)):  # each point reads 25
+        _raw(images / f"{spec.stem}_scan1_{index:04d}.raw", value, hot=(5000 if index % 2 else value, value, value, 0))
     owner = start_preview(page, qapp)
     _next(page, owner, qapp, lambda: owner.snapshot is not None and not owner.snapshot.mask_pending)
     mask = np.zeros((195, 487), dtype=bool)
-    mask[0, 3] = True
+    mask[0, 0] = True
     np.testing.assert_array_equal(owner.snapshot.member_masks["1.1"], mask)
 
 
@@ -688,6 +690,37 @@ def test_p4_stitch_shows_the_masked_science_at_once(qapp, make_page, tmp_path, f
     [mask] = snapshot.member_masks.values()
     assert np.argwhere(mask).tolist() == [[60, 100]]
     assert not np.allclose(snapshot.intensity, before.intensity, equal_nan=True)
+
+
+def test_p4_stitch_masks_a_difference_scans_hot_pixels_not_its_zeros(qapp, make_page, tmp_path):
+    """HOT-PIXEL-MASK-1229, Live Stitch: a Difference point is Image 2 - Image 1, so a working pixel reading the same in
+    both images reads 0 there as a dead one does: Live masks a Difference scan's hot pixels, not its zeros (the
+    maintainer, 2026-12-04: "Skip for Difference"). Five points, each Image 2 its Image 1 plus a lit frame in which
+    (60, 100) is stuck high and (70, 300) reads 0."""
+    page = make_page("stitch")
+    form, spec, _ = _stitch_acquisition(page, tmp_path)
+    for key, value in (("hot_pixels", "On"), ("dead_pixels", "On"), ("unchanged_frames", "5")):
+        page.set_field(key, value)
+    page.point_images.restore({"choices": [{
+        "uri": str(spec), "scan": "1.1", "policy": PointImagePolicy(2, "difference").to_dict(),
+    }]})
+
+    def point(label):
+        first = np.full(form.detector_shape, 20, dtype=np.int32)
+        lit = np.full(form.detector_shape, 10 + label, dtype=np.int32)
+        lit[70, 300], lit[60, 100] = 0, 50_000
+        for index, frame in enumerate((first, first + lit)):
+            frame.tofile(Path(form.image_dir) / f"sample_scan1_{2 * label + index:04d}.raw")
+
+    point(0)
+    owner = start_preview(page, qapp)
+    for label, delta in enumerate((14.2, 14.4, 14.6, 14.8), 1):
+        _append_spec(spec, f"{delta} -10\n")
+        point(label)
+        advance_preview(page, owner, qapp)
+    _next(page, owner, qapp, lambda: owner.snapshot is not None and not owner.snapshot.mask_pending)
+    [mask] = owner.snapshot.member_masks.values()
+    assert np.argwhere(mask).tolist() == [[60, 100]]
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
