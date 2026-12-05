@@ -86,6 +86,8 @@
   dead pixels, found from its first 10 frames as Stitch finds them. The
   window names them. A stuck pixel no longer draws a dotted trail and a
   comb of spikes in the preview, or adds false points to the ring search.
+  The refinement's frame check can now also set aside a partial frame
+  whose low counts the stuck pixel had hidden.
 
 ### Notes
 
