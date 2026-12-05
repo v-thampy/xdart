@@ -318,6 +318,9 @@ class FitKind:
         """The adopted fit's parameters (and details)."""
         raise NotImplementedError
 
+    def clear_failed_comparison(self, host):
+        """Remove a stale comparison when this kind has no displayable outcome."""
+
     def says_outcome(self, outcome):
         """Whether a single fit's status is its outcome's message (else the details already show it)."""
         return True
@@ -1017,6 +1020,8 @@ class SnapshotFitHost(QtCore.QObject):
             self._shown_outcome = displayed
             self._draw_outcome(displayed)
             self._kind.show_details(self, displayed.result)
+        else:
+            self._kind.clear_failed_comparison(self)
         if request.action == 'batch':  # where the run stands at its end (item 14), a stopped one's frames kept
             fitted = sum(1 for each in self.outcomes if each.ok)
             self.dialog.status.setText((_STOPPED if stopped else _DONE).format(fitted=fitted,

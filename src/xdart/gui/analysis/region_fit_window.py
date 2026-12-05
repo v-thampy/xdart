@@ -138,6 +138,11 @@ class _RegionKind(FitKind):
     def show_details(self, host, result):
         host.dialog.show_parameters(result)
 
+    def clear_failed_comparison(self, host):
+        host.dialog.clear_input()
+        if host.snapshot is not None:
+            self.show_trace(host)
+
     def outcome_status(self, outcome):
         """A fit's status (item 9): a refusal or an unconverged solve leads with its code and next step; a fit without
         the result's metric says which values are missing and how to get them."""
