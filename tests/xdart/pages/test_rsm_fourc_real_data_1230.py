@@ -258,7 +258,7 @@ def _page_parity_run(real_data, qapp, scan, name, grid_range, *, mask_path=None)
 def _assert_saved_axes(result, x, y, z):
     # The artifact stores float32 axes. Round the independent notebook reference to that format.
     axes = dict(result.axes)
-    for name, expected in zip(("H", "K", "L"), (x, y, z), strict=True):
+    for name, expected in zip(("h", "k", "l"), (x, y, z), strict=True):
         assert axes[name].dtype == np.float32
         np.testing.assert_array_equal(axes[name], expected.astype(np.float32))
 
