@@ -373,6 +373,7 @@ class _KeyedImagePanel:
 
     def __init__(self, view: "ScientificView", key: PanelKey) -> None:
         self.key = key
+        self._view = view
         self.detector_picker = view._detector_picker
         self._detector_shape = None
         self.container = QtWidgets.QWidget()
@@ -512,6 +513,7 @@ class _KeyedImagePanel:
             signal = item.sigRegionChanged if live else item.sigRegionChangeFinished
             signal.connect(lambda _roi: moved())
             box.addItem(item)
+            item.setEnabled(not self._view.regions_locked)  # a run's locked rectangles stay locked when redrawn
         else:
             blocker = QtCore.QSignalBlocker(item)
             item.setPos((x0, y0), update=False, finish=False)
@@ -4640,6 +4642,20 @@ class ScientificView(QtWidgets.QFrame):
         if type(widgets) is not _KeyedImagePanel:
             raise KeyError(f"no keyed image panel {key!r}")
         widgets.set_region(region, lambda: self.keyedRegionChanged.emit(key, widgets.region_shown()))
+
+    @property
+    def regions_locked(self) -> bool:
+        """Whether every keyed panel's rectangles are locked (``set_regions_locked``)."""
+        return getattr(self, "_regions_locked", False)
+
+    def set_regions_locked(self, locked: bool) -> None:
+        """Lock (or unlock) every keyed panel's rectangles against the mouse, now and when drawn again: a window's
+        Fit all keeps the crop it admitted (NEXT-1212-RSM-FITTING R2-F5). A locked rectangle is a disabled item: it
+        takes no drag and sets no cursor."""
+        self._regions_locked = bool(locked)
+        for widgets in self._keyed_panels.values():
+            for item in getattr(widgets, "regions", {}).values():
+                item.setEnabled(not self._regions_locked)
 
     def keyed_region(self, key: PanelKey) -> RectRegion | None:
         """The keyed image panel's rectangle where it is now, or None."""

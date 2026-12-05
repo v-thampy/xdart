@@ -1555,7 +1555,7 @@ _GUIDANCE = {
     "ROI_RESULT_LIMIT_EXCEEDED": "The result exceeds the existing 64 MiB canonical admission cap.\nNext action: reduce requested frames or signal count; the cap is not a pixel-dimension limit.",
     # NEXT-1212-RSM-FITTING item 9: the region fit windows' refusals, each with its next step
     "PEAK_UNDERSAMPLED": "The peak is narrower than the fit can resolve: under a quarter of a bin along an axis.\nNext action: use finer measured sampling or a finer RSM grid, down to the instrument's resolution floor; or seed a FWHM under Advanced, which may change the solution.",
-    "FIT_REGION_POINT_LIMIT": "A region fit takes at most 100,000 points.\nNext action: narrow the box along its longest axis, or fit a 2-D slice.",
+    "FIT_REGION_POINT_LIMIT": "A region fit takes at most 100,000 points.\nNext action: narrow the box to the size the status suggests, about its centre.",
     "FIT_REGION_EMPTY": "The box holds fewer than two bins along an axis, or no finite data.\nNext action: widen the box so that each axis spans at least two bins of recorded data.",
     "FIT_SLICE_INDEX_INVALID": "The slice index or coordinate lies outside the recorded axis.\nNext action: choose a slice index within the axis, or Start at Brightest spot.",
     "RECIPROCAL_TRANSFORM_REQUIRED": "Widths in inverse angstroms, the correlation length and the Q centre need the result's UB matrix; the native fit still ran.\nNext action: process the RSM with its UB matrix, or in Q, then fit again for xi and the widths in inverse angstroms.",

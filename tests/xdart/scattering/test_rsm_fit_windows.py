@@ -145,13 +145,27 @@ def test_2d_rectangle_edit_invalidates_fit_and_uses_native_coordinates(qapp, tmp
 def test_oversized_box_refuses_and_release_drops_running_fit(qapp, tmp_path):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     window = RegionFitWindow(ndim=3)
+
+    def type_box(low, high):  # real text edits, committed (R2-F5: the rows' model is what the window reads)
+        for name in ('h', 'k', 'l'):
+            row = window.range_rows[name]
+            for editor, bound in zip(row.editors, (low, high)):
+                editor.selectAll()
+                editor.insert(bound)
+            row.editors[-1].editingFinished.emit()
+
     try:
         window.show_result('large', payload(tmp_path, (47, 49, 51)))
-        assert not window.active() and 'POINT_LIMIT' in window.card.status.text()
-        for name in ('h', 'k', 'l'):
-            low, high = window.range_rows[name].editors
-            low.setText('-.8')
-            high.setText('.8')
+        settle(qapp, window)
+        # 1.2.30 (NEXT-1212-RSM-FITTING item 5, D4, superseding the refusal at open): the box opens on the largest
+        # cube within the cap; a typed box over it is refused with its counts and next step (M1)
+        assert 'POINT_LIMIT' not in window.status.text()
+        type_box('-2', '2')
+        window.fit()
+        settle(qapp, window)
+        assert window.status.text().startswith('FIT_REGION_POINT_LIMIT') and '117,453' in window.status.text()
+        type_box('-.8', '.8')
+        settle(qapp, window)
         window.fit()
         window.release()
         settle(qapp, window)

@@ -145,10 +145,11 @@ def pause_button(parent=None):
     return button
 
 
-def show_run(dialog, running):
-    """A window as its Fit all starts or ends (both windows): Fit all reads Stop and Pause shows, unpaused; the run's
-    options, the fit range on the plot and Reload are locked until it ends (the maintainer's "Lock during a run
-    (Recommended)": an option changed mid-run would make the run's results unadoptable)."""
+def show_run(dialog, running, lock_inputs=None):
+    """A window as its Fit all starts or ends (every fit window): Fit all reads Stop and Pause shows, unpaused; the
+    run's options, the fit range on the plot and Reload are locked until it ends (the maintainer's "Lock during a run
+    (Recommended)": an option changed mid-run would make the run's results unadoptable). A window whose inputs are not
+    a fit range and Reload (a region window's rectangle) locks them with its own ``lock_inputs(running)``."""
     running = bool(running)
     dialog._stopping = False
     dialog.batch_btn.setText(STOP if running else FIT_ALL)
@@ -156,6 +157,9 @@ def show_run(dialog, running):
     dialog.pause_btn.setEnabled(running)
     show_run_paused(dialog, False)
     dialog.split.set_options_locked(running)
+    if lock_inputs is not None:
+        lock_inputs(running)
+        return
     dialog.fit_view.set_fit_range_locked(running)
     dialog.refresh_btn.setEnabled(not running)
 

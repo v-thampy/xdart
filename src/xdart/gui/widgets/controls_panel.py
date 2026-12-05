@@ -1405,12 +1405,16 @@ class RangeRow(QtWidgets.QWidget):
         high,
         toggle=None,
         display_decimals: int | None = None,
+        display_significant: int | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self.setObjectName("controlsRangeRow")
         self._entries: list[tuple[tuple[str, ...], str]] = []
         self._display_decimals = display_decimals
+        #: show the bounds to this many significant digits (NEXT-1212-RSM-FITTING item 8): presentation only, the
+        #: exact model value is what an unedited bound harvests
+        self._display_significant = display_significant
         self._model_text_by_path: dict[tuple[str, ...], str] = {}
         self._display_label = str(label)
         #: the row's purpose (``set_purpose_tooltip``) and each bound's disabled reason, kept apart as FormRow's
@@ -1569,8 +1573,28 @@ class RangeRow(QtWidgets.QWidget):
     def _model_text(value) -> str:
         return "" if value is None else str(value)
 
+    def set_values(self, low, high) -> None:
+        """Set both bounds as the row's exact model values, shown in its display format (a window's projection, such
+        as a rectangle dragged on its plot): no ``valueChanged``; an unedited bound harvests the exact value."""
+        for edit, path, value in ((self._low, self._low_path, low), (self._high, self._high_path, high)):
+            self._model_text_by_path[path] = self._model_text(value)
+            with QtCore.QSignalBlocker(edit):
+                edit.setText(self._display_text(value))
+            edit.setModified(False)
+
+    def values(self) -> tuple[str, str]:
+        """Both bounds as their window reads them: an edited bound's text, else its exact model value (also while
+        the row is locked, which ``current_edits`` skips)."""
+        return (self._current_edit_value(self._low, self._low_path),
+                self._current_edit_value(self._high, self._high_path))
+
     def _display_text(self, value) -> str:
         text = self._model_text(value)
+        if self._display_significant is not None and text:
+            try:
+                return format(float(value), f".{self._display_significant}g")
+            except (TypeError, ValueError):
+                return text
         if self._display_decimals is None or not text:
             return text
         try:

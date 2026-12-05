@@ -220,8 +220,13 @@ def _job(request, cancel, progress):
     # a run's Pause and Stop are read before each frame; the owner's cancel stops any request
     should_stop = cancel.is_set if stream is None else (
         lambda: stream.hold(cancel, lambda stage: progress(stage, position[0], total)))
-    outcomes = run_batch(analyzer, tuple(lambda index=index, target=target: load(index, target)
-                                         for index, target in enumerate(request.inputs)),
+    def loader(index, target):
+        def load_one():
+            return load(index, target)
+        # a failed load is reported under its result's name, never its place (R1-F2)
+        load_one.label = str(getattr(target, 'label', index))
+        return load_one
+    outcomes = run_batch(analyzer, tuple(loader(index, target) for index, target in enumerate(request.inputs)),
                          should_cancel=should_stop,
                          on_progress=lambda done, total: progress('Fitting', done, total),
                          on_frame=None if stream is None else frame_fitted, compact=True)
@@ -314,6 +319,19 @@ class FitKind:
     def says_outcome(self, outcome):
         """Whether a single fit's status is its outcome's message (else the details already show it)."""
         return True
+
+    def outcome_status(self, outcome):
+        """A single fit's status line (``says_outcome``): its message, else whether it completed."""
+        return outcome.message or ('Fit complete' if outcome.ok else 'Fit refused')
+
+    def explain(self, message):
+        """A failed request's status line from its message (a kind may add the code's next step)."""
+        return message
+
+    def batch_export(self, host, settings):
+        """A Fit all's notebook settings as admitted with its fit ``settings`` (R1-F1): the export form of the
+        options now, unless the kind runs from settings of its own (a region run's seeds from the shown fit)."""
+        return self.settings(host, 'export')
 
     def adopt(self, host, outcomes):
         """A fit's echo on the window's own rows (a template's identity)."""
@@ -727,7 +745,7 @@ class SnapshotFitHost(QtCore.QObject):
         if action == 'batch':
             # the run's notebook as admitted (R1-F1): a later option edit neither changes nor blocks it
             try:
-                export_settings = self._kind.settings(self, 'export')
+                export_settings = self._kind.batch_export(self, settings)
             except ValueError as error:
                 export_refusal = str(error)
             export_refusal = export_refusal or getattr(self.dialog.export_actions, 'unavailable_reason', '')
@@ -932,7 +950,7 @@ class SnapshotFitHost(QtCore.QObject):
         if terminal.status is not OperationTerminalStatus.RETURNED:
             if request.action == 'batch':
                 self._restore_trend()
-            message = terminal.failure_message or terminal.status.value
+            message = self._kind.explain(terminal.failure_message or terminal.status.value)
             self.dialog.status.setText(message)
             source = getattr(self.dialog, 'source_row', None)
             if source is not None and 'FIT_SOURCE_' in message:
@@ -1002,7 +1020,7 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog.status.setText((_STOPPED if stopped else _DONE).format(fitted=fitted,
                                                                                 total=len(request.inputs)))
         elif self._kind.says_outcome(outcome):
-            self.dialog.status.setText(outcome.message or ('Fit complete' if outcome.ok else 'Fit refused'))
+            self.dialog.status.setText(self._kind.outcome_status(outcome))
         if kept:
             self.note_batch_kept()
         self.note_other_result()  # a run that finished after Int moved on keeps its rows, and says so
@@ -1010,6 +1028,11 @@ class SnapshotFitHost(QtCore.QObject):
         if source is not None and 'FIT_SOURCE_' in (outcome.message or ''):
             source.report_problem(outcome.message)
         return outcome.ok
+
+    @property
+    def shown_outcome(self):
+        """The fit drawn now (an ``AnalysisOutcome``), or None."""
+        return self._shown_outcome
 
     @property
     def holds_batch(self):

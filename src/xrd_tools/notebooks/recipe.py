@@ -121,13 +121,20 @@ def recipe_analyzer(recipe: FitNotebookRecipe, *, data_root: str | Path):
         paths = settings.get("cif_paths", ())
         settings["cif_paths"] = tuple(Path(path) if Path(path).is_absolute() else Path(data_root) / path for path in paths)
         return DisplayedPhaseFitAnalyzer(settings, sequential=sequential)
+    return region_analyzer(recipe.tool, settings)
+
+
+def region_analyzer(tool: str, settings, *, cancel_token=None):
+    """The public region analyzer of ``tool`` (region2d or region3d) with literal settings: one factory for a fit
+    window's fits and a notebook's replay (NEXT-1212-RSM-FITTING item 10), so both give the same numbers. Seed tuples:
+    stable ID, centre, optional FWHMs, optional height, all native coordinates."""
     from xrd_tools.analysis.fitting.region import PeakSeed
     from xrd_tools.analysis.fitting.region_analyzers import Region2DFitAnalyzer, Region3DFitAnalyzer
-    # Seed tuples: stable ID, centre, optional FWHMs, optional height, all native coordinates.
+    settings = dict(settings)
     seeds = tuple(PeakSeed(*seed) for seed in settings.pop("seeds", ()))
     settings.pop("region_bounds", None)
-    analyzer = Region2DFitAnalyzer if recipe.tool == "region2d" else Region3DFitAnalyzer
-    return analyzer(seeds=seeds, **settings)
+    analyzer = Region2DFitAnalyzer if tool == "region2d" else Region3DFitAnalyzer
+    return analyzer(seeds=seeds, cancel_token=cancel_token, **settings)
 
 
 def native_fit_range(settings, snapshot):
@@ -190,13 +197,20 @@ def analyze_recipe_snapshot(recipe, snapshot, *, data_root, analyzer=None):
 
 
 def _region_input(recipe, snapshot):
+    return region_fit_input(recipe.tool, snapshot, bounds=dict(recipe.settings).get("region_bounds"),
+                            fallback_transform=recipe.reciprocal_transform, fallback_orthonormal=recipe.orthonormal)
+
+
+def region_fit_input(tool: str, snapshot, *, bounds=None, fallback_transform=None, fallback_orthonormal=False):
+    """A region fit's analyzer input from its snapshot (a fit window's and a notebook's, one conversion), optionally
+    cropped to native ``bounds``; its metric is the snapshot's own statement, the fallback only for a snapshot that
+    states nothing (a sidecar captured before 1.2.30)."""
     from xrd_tools.analysis.fitting.region import RegionAxis
     from xrd_tools.analysis.fitting.region_analyzers import REGION_2D_KEY, REGION_3D_KEY, Region2DInput, Region3DInput
     from xrd_tools.analysis.runner import AnalysisInput
     import numpy as np
     from dataclasses import replace
     from xrd_tools.analysis.fit_snapshot import FitAxis
-    bounds = dict(recipe.settings).get("region_bounds")
     if bounds is not None:
         bounds = dict(bounds)
         selectors, selected_axes = [], []
@@ -216,8 +230,8 @@ def _region_input(recipe, snapshot):
     axes = tuple(RegionAxis(axis.name, axis.values, axis.unit) for axis in snapshot.axes)
     mask = None if snapshot.mask is None else ~snapshot.mask  # snapshot True includes; region True excludes
     sigma = getattr(snapshot, "sigma", None)
-    transform, orthonormal = _replay_metric(recipe, snapshot, len(axes))
-    if recipe.tool == "region2d":
+    transform, orthonormal = _replay_metric(fallback_transform, fallback_orthonormal, snapshot, len(axes))
+    if tool == "region2d":
         if len(axes) != 2:
             raise ValueError("region2d recipe requires a selected two-dimensional slice")
         key, region = REGION_2D_KEY, Region2DInput(snapshot.values, *axes, mask, sigma, transform)
@@ -228,7 +242,7 @@ def _region_input(recipe, snapshot):
     return AnalysisInput(snapshot.key.result_identity, np.empty(0), np.empty(0), metadata={key: region})
 
 
-def _replay_metric(recipe, snapshot, ndim):
+def _replay_metric(fallback_transform, fallback_orthonormal, snapshot, ndim):
     """Each input replays with its own snapshot's metric statement (review 1 F1): its columns, or none when it states
     why it has none. The recipe's explicit transform (a volume's) is only the fallback for a snapshot that states
     nothing, a sidecar captured before 1.2.30."""
@@ -239,8 +253,7 @@ def _replay_metric(recipe, snapshot, ndim):
     if getattr(snapshot, "reciprocal_reason", ""):
         return None, False
     if ndim == 3:
-        return (None if recipe.reciprocal_transform is None else np.asarray(recipe.reciprocal_transform),
-                recipe.orthonormal)
+        return (None if fallback_transform is None else np.asarray(fallback_transform), fallback_orthonormal)
     return None, False
 
 

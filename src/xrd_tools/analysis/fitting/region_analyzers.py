@@ -63,14 +63,15 @@ def _run(label: str, region, expected: type, key: str, fit) -> AnalysisOutcome:
         outcome = fit(region)
     except (RegionFitRefused, RegionFitCancelled, ValueError) as error:
         return AnalysisOutcome(label, ok=False, message=str(error))
+    # the available values only, as ``flat_params`` (the trend's and the table's): an unavailable one (a physical width
+    # without the result's metric) is no row of the CSV, never a blank value (B4)
+    available = tuple((name, estimate, unit) for name, estimate, unit in outcome._flat_items() if estimate is not None)
     result = AnalysisOutcome(
         label=label, ok=outcome.diagnostics.success, params=outcome.flat_params(), overlay=None,
         result=AnalysisResult(kind=key, payload=outcome), message=outcome.diagnostics.message,
-        parameter_values={name: estimate.value if estimate is not None else None
-                          for name, estimate, _unit in outcome._flat_items()},
-        parameter_errors={name: estimate.stderr if estimate is not None else None
-                          for name, estimate, _unit in outcome._flat_items()},
-        parameter_units={name: unit for name, _estimate, unit in outcome._flat_items()},
+        parameter_values={name: estimate.value for name, estimate, _unit in available},
+        parameter_errors={name: estimate.stderr for name, estimate, _unit in available},
+        parameter_units={name: unit for name, _estimate, unit in available},
     )
     return result
 
