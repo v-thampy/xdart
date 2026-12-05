@@ -863,7 +863,7 @@ def test_t3_the_lineout_windows_fit_all_uses_typed_values_too(qapp, tmp_path):
         replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
                                                  data_root=namespace["DATA_ROOT"])
         assert [item.ok for item in replayed] == [True, True]
-        assert "p0_xi" in replayed[0].params and "p0_xi" not in replayed[1].params
+        assert "xi_0" in replayed[0].params and "xi_0" not in replayed[1].params  # outcome params name it xi_0
     finally:
         close(qapp, window)
 
