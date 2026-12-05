@@ -325,7 +325,7 @@ def test_rsm_v2_matches_independent_authenticated_oracle(
         )
         for item in attestation["member_masks"]:
             # HOT-PIXEL-MASK-1229: the stuck pixel raw [23, 442], hot in every frame of scans 42 and 43, which the
-            # exact rule missed (test_the_new_rule_masks_scan_43s_stuck_pixel_alone)
+            # exact rule missed (test_the_new_rule_masks_the_stuck_pixel_alone)
             assert item["mask_policy"] == (
                 "first-frames-hot-or-dead-pixels-v2"
             )
@@ -363,25 +363,29 @@ def test_the_default_on_scan_43_reference(rsm_r2_project):
 
 
 @pytest.mark.slow
-def test_the_new_rule_masks_scan_43s_stuck_pixel_alone(rsm_r2_project):
-    """HOT-PIXEL-MASK-1229: on scan 43 the maintainer's rule masks raw [23, 442] (above 100 and ten times every
-    neighbour in all 61 frames, never twice the same value, so the exact rule missed it) and nothing else: the map
-    equals the masking-off map with that pixel masked by hand. The re-pinned references differ by it alone."""
+@pytest.mark.parametrize(("scans", "bins"), tuple(_SCIENCE), ids=("scan43-40", "scan43-200", "scan42-43-40",
+                                                                   "scan42-43-200"))
+def test_the_new_rule_masks_the_stuck_pixel_alone(rsm_r2_project, scans, bins):
+    """HOT-PIXEL-MASK-1229: on scans 42 and 43 the maintainer's rule masks raw [23, 442] (above 100 and ten times
+    every neighbour in all of each scan's first frames, never twice the same value, so the exact rule missed it) and
+    nothing else: each re-pinned reference is the masking-off map with that pixel masked by hand (Codex review 1,
+    finding 6: the combined and 200³ re-pins as well as scan 43's 40³)."""
     from dataclasses import replace
 
-    on = _form(rsm_r2_project, (43,), 40)
+    on = _form(rsm_r2_project, scans, bins)
     mask = np.zeros((195, 487), bool)
     mask[23, 442] = True
     np.save(rsm_r2_project / "stuck-pixel.npy", mask)
     by_hand = bind_rsm_form_assets(replace(
         on, conditioning=replace(on.conditioning, static_hot_threshold=None),
         corrections=replace(on.corrections, mask_path=str(rsm_r2_project / "stuck-pixel.npy")),
-        output_path=rsm_r2_project / "rsm-r2-43-40-by-hand.nexus"))
+        output_path=Path(on.output_path).with_name(f"{Path(on.output_path).stem}-by-hand.nexus")))
     try:
         found = run_rsm_operation_v2(prepare_rsm_tool_v2(on).request).payload
         given = run_rsm_operation_v2(prepare_rsm_tool_v2(by_hand).request).payload
         masks = json.loads(found.execution_attestation_json)["member_masks"]
-        assert [item["full_masked_pixel_count"] for item in masks] == [1]
+        assert [item["full_masked_pixel_count"] for item in masks] == [1] * len(scans)
+        assert _array_sha256(found.intensity) == _SCIENCE[(scans, bins)]["intensity"]
         assert np.array_equal(found.intensity, given.intensity, equal_nan=True)
     finally:
         for path in (on.output_path, by_hand.output_path):
