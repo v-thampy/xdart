@@ -218,8 +218,8 @@ def test_c4_the_crop_is_the_mask_files_unmasked_box_and_maps_as_the_parent(rsm_r
     assert [member.cropped_shape for member in request.preflight.ordered_members] == [(110, 300)]
     assert request.preflight.common_grid.bounds == C4_RECT_BOUNDS
     assert request.plan.to_provenance()["q_bounds_policy"] == CURRENT_RULE
-    assert ("Detector crop: rows 40–150, columns 100–400 of the stored image (33,000 of 94,284 pixels), from the "
-            "Mask File") in rsm_preflight_summary_lines(preflight.summary)
+    assert ("Detector crop: rows 40–149, columns 100–399 of the stored image (33,000 of 94,284 pixels), from the "
+            "Mask File") in rsm_preflight_summary_lines(preflight.summary)  # inclusive ends: 110 x 300 pixels
     result = run_rsm_operation_v2(request)
     assert result.payload.result_fingerprint == C4_TYPED_RESULT  # the parent's map of this mask on this range
 

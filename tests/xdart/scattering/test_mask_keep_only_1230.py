@@ -46,10 +46,24 @@ def _run(request):
     return terminal
 
 
-def test_keep_only_alone_publishes_the_exact_rectangle_without_the_editor(tmp_path, monkeypatch):
+def _no_binary(tmp_path: Path, monkeypatch) -> None:
+    """No pyFAI-drawmask beside the interpreter or on PATH (resolve_mask_executable() finds none)."""
+    folder = tmp_path / "nobin"
+    folder.mkdir(exist_ok=True)
+    interpreter = folder / "python"
+    interpreter.write_text("fixture")
+    interpreter.chmod(0o700)
+    monkeypatch.setattr(authoring.sys, "executable", str(interpreter))
+    monkeypatch.setenv("PATH", str(folder))
+    assert authoring.resolve_mask_executable() is None
+
+
+@pytest.mark.parametrize("drawmask", ["installed", "absent"])
+def test_keep_only_alone_publishes_the_exact_rectangle_without_the_editor(tmp_path, monkeypatch, drawmask):
     """M2 (run_mask): the rectangle is the mask (1 outside, 0 inside), qualified and published as an edited mask is,
-    and pyFAI-drawmask never runs."""
-    _binary(tmp_path, monkeypatch)
+    and pyFAI-drawmask never runs. Save mask needs no pyFAI-drawmask: it is admitted and published when none is
+    installed (parent: prepare_mask_request refuses "pyFAI-drawmask is unavailable on PATH." for every request)."""
+    (_binary if drawmask == "installed" else _no_binary)(tmp_path, monkeypatch)
     calls = _install_process(monkeypatch, np.ones(SHAPE, dtype=bool))
     request = prepare_mask_request(str(_source(tmp_path)), keep_only=KEEP, draw=False)  # parent: no keep_only
     terminal = _run(request)

@@ -142,16 +142,21 @@ def _keep_only_mask(page, qapp, project: Path, setup):
         page.set_field("mask_path", str(path))
         dialog.close()
         return path, False
+    saved = []
+    dialog.maskSaved.connect(saved.append)  # the second setup's Mask File may already hold the first's mask
     keep_only.setText(setup["keep"])
     dialog.save_mask.click()
+
+    def adopted():
+        return bool(saved) and Path(str(page._value("mask_path"))).resolve() == Path(saved[0]).resolve()
     deadline = time.monotonic() + 120
-    while not str(page._value("mask_path")).endswith("-mask.edf") and time.monotonic() < deadline:
+    while not adopted() and time.monotonic() < deadline:
         qapp.processEvents()
         page._poll()
         time.sleep(0.01)
-    assert str(page._value("mask_path")).endswith("-mask.edf"), dialog.status.text()
+    assert adopted() and saved[0].endswith("-mask.edf"), (saved, page._value("mask_path"), dialog.status.text())
     dialog.close()
-    return Path(page._value("mask_path")), True
+    return Path(saved[0]), True
 
 
 @pytest.fixture(scope="module")
@@ -303,7 +308,7 @@ def test_d4_preview_names_fourc_its_ub_check_and_the_crop(real_data, qapp):
     ub = re.search(r"#G3; recomputed from \(0 0 1\) and \(-1 -1 22\) in fourc's directions it agrees to "
                    r"([0-9.eE+-]+)", text)
     assert ub is not None and float(ub.group(1)) <= 1e-6, text
-    assert ("Detector crop: rows 570–750, columns 50–980 of the stored image (167,400 of 1,094,856 pixels), from "
+    assert ("Detector crop: rows 570–749, columns 50–979 of the stored image (167,400 of 1,094,856 pixels), from "
             "the Mask File") in text, text
     assert page._value("adv_angle_mapping") == "th=th, chi=chi, phi=phi, tth=tth"
     tips = [widget.toolTip() for widget in (page._rows["adv_angle_mapping"],
