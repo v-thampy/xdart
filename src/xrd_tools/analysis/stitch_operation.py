@@ -3078,7 +3078,15 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
             raise StitchCancelled("contributor inspection cancelled")
 
     cancelled()
-    row = next(item for item in payload.contributing_frames if item["key"] == frame_record_key(scan, frame_index))
+    text = payload.inspection.frame_manifest_json
+    saved_frames = {} if text is None else json.loads(text)
+    key = frame_record_key(scan, frame_index)
+    row = next(item for item in saved_frames.get("records", ()) if item["key"] == key)
+    source_id = row["identity"]["source_id"]
+    base = saved_frames["source_base"]
+    pixels = saved_frames.get("bad_pixels", {}).get(source_id)
+    # Keep only this contributor's facts while nested readers decode the manifest.
+    del saved_frames
     provenance = json.loads(payload.provenance_json)
     saved = provenance["plan"]
     if saved["mode"] != "2d":
@@ -3090,16 +3098,13 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
     manifest = provenance["source"]["input_manifest"]
     members = manifest.get("members", (manifest,))
     member_index = next(i for i, item in enumerate(members)
-        if item["source"]["module_source_fingerprint"] == row["identity"]["source_id"])
+        if item["source"]["module_source_fingerprint"] == source_id)
     contribution = next(item for item in members[member_index]["contributions"] if item["label"] == frame_index)
-    tables = read_stitch_metadata(payload, source_root=source_root, cancel_token=cancel_token,
-                                 source_id=row["identity"]["source_id"])
+    tables = read_stitch_metadata(payload, source_root=source_root, cancel_token=cancel_token, source_id=source_id)
     cancelled()
     if not tables or tables[0].table.disposition is not AnalysisDisposition.COMPLETED:
         raise ValueError("Source metadata unavailable or changed: " + (tables[0].table.code if tables else "missing"))
     metadata = {item["name"]: item["value"] for item in contribution["values"]}
-    saved_frames = json.loads(payload.inspection.frame_manifest_json)
-    base = saved_frames["source_base"]
 
     def resolve(relative):
         path = resolve_source_master(relative, scan_file=payload.inspection.path, source_base=base, source_root=source_root)
@@ -3206,8 +3211,6 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
             return result
         frame.point_statistics_loader = statistics
     source = MemoryFrameSource([frame])
-    # HOT-PIXEL-MASK-1229: its scan's, as the Run left them out, which the result lists once a scan, by its source
-    pixels = saved_frames.get("bad_pixels", {}).get(row["identity"]["source_id"])
     hot = None if not pixels else {0: np.ravel_multi_index(tuple(np.asarray(pixels, dtype=np.intp).T), raw.shape)}
     if backend == "multigeometry":
         result = run_stitch(replace(_runtime_plan(plan, diffractometer, saturation), bad_pixels=hot), source,
@@ -3399,8 +3402,8 @@ def _refuse_unsaveable_bad_pixels(request, scans, shape):
 
     members = native_frame_members(request)  # in the order of the selected labels
     position = {label: index for index, label in enumerate(request.module.source.selected_labels)}
-    saved = {members[position[labels[0]]]["identity"]["source_id"]:
-             np.column_stack(np.unravel_index(pixels, shape)).tolist() for pixels, labels in scans}
+    saved = ((members[position[labels[0]]]["identity"]["source_id"],
+              np.column_stack(np.unravel_index(pixels, shape)).tolist()) for pixels, labels in scans)
     try:
         frame_records_bound(members, saved, source_base=request.manifest.project_root)
     except ValueError as error:

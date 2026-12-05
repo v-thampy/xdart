@@ -172,15 +172,18 @@ def analysis_contributing_frames_manifest(records, *, source_base):
     result, scans = [], {}
     for record, member in zip(records, members, strict=True):
         prepared = _prepare_thumbnail(record["thumbnail"], dtype=record.get("thumbnail_dtype", "uint8"), thumbnail_mask=record.get("thumbnail_mask"))
+        source = member["identity"]["source_id"]
         pixels = record.get("bad_pixels")
-        known = scans.setdefault(member["identity"]["source_id"], pixels)
+        if "bad_pixels" in record and (pixels is None or scans.get(source) is not pixels):
+            _bad_pixel_list(pixels)
+        known = scans.setdefault(source, pixels)
         if known is not pixels and known != pixels:
             raise ValueError("a scan's frame records carry different hot or dead pixels")
         result.append({**member, "mask_baked": bool(record.get("mask_baked", True)),
                        "thumbnail": _thumbnail_manifest(prepared.array, prepared.lut, prepared.mask, record.get("thumbnail_mask_baked", True)),
                        **_screen_fields(record)})
     manifest = {"source_base": str(Path(source_base).expanduser().absolute()), "records": result}
-    saved = {source: _bad_pixel_list(pixels) for source, pixels in scans.items() if pixels is not None}
+    saved = {source: pixels for source, pixels in scans.items() if pixels is not None}
     if saved:
         manifest["bad_pixels"] = saved
     return manifest
@@ -207,21 +210,21 @@ _RECORD_READ_BYTES = len(_canonical_text({
 
 
 def frame_records_bound(members, bad_pixels, *, source_base):
-    """HOT-PIXEL-MASK-1229 (Codex review 1, finding 3): before a native Stitch reads any frame, whether its frame
-    records and its scans' hot and dead pixels can be saved. ``members`` are its frames'
-    (analysis_contributing_frame_members); ``bad_pixels`` maps the source of each scan that has any to its [row, column]
-    pairs, which the manifest lists once for the scan. Returns the most bytes the manifest can take: the members and the
-    pairs exactly, each record's mask flag, thumbnail and screen verdict, which the science read decides, at their
-    longest. ValueError, in words a refusal can show: a scan has more pairs than a result holds for one scan, or the
-    manifest could pass its bound."""
+    """Bound the canonical frame manifest before integration. ``members`` are its frame identities and ``bad_pixels``
+    yields one ``(source_id, pairs)`` per masked scan. Members and pairs count exactly; thumbnail and screening fields
+    take their maximum size. Refuse as soon as the limit is exceeded, without expanding the remaining scans."""
     manifest = {"source_base": str(Path(source_base).expanduser().absolute()), "records": list(members)}
-    for pairs in bad_pixels.values():
-        check_saved_bad_pixel_count(len(pairs))
-    if bad_pixels:
-        manifest["bad_pixels"] = dict(bad_pixels)
     size = len(_canonical_text(manifest).encode()) + len(manifest["records"]) * _RECORD_READ_BYTES
+    if size <= _MAX_MANIFEST_BYTES:
+        for index, (source, pairs) in enumerate(bad_pixels):
+            check_saved_bad_pixel_count(len(pairs))
+            # Add the real table field, then count each canonical entry without its outer braces.
+            size += 1 if index else len(',"bad_pixels":{}')
+            size += len(_canonical_text({source: pairs}).encode()) - 2
+            if size > _MAX_MANIFEST_BYTES:
+                break
     if size > _MAX_MANIFEST_BYTES:
-        raise ValueError(f"the frame records could take {size / 2**20:.2f} MiB with them, more than the "
+        raise ValueError(f"the frame records could take at least {size / 2**20:.2f} MiB, more than the "
                          f"{_MAX_MANIFEST_BYTES / 2**20:g} MiB a saved result holds")
     return size
 

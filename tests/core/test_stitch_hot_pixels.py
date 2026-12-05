@@ -6,6 +6,7 @@ view leaves them out too. Mask hot pixels is the form's ``hot_pixel_cutoff``, Ma
 from dataclasses import replace
 import json
 from pathlib import Path
+import weakref
 
 import numpy as np
 import pytest
@@ -130,7 +131,7 @@ def test_a_scans_pixels_are_found_from_its_first_unchanged_frames_only(tmp_path)
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
-def test_a_saved_frames_one_frame_view_leaves_its_hot_pixels_out(tmp_path, backend):
+def test_a_saved_frames_one_frame_view_leaves_its_hot_pixels_out(tmp_path, backend, monkeypatch):
     """The saved 2-D result's frame records name the pixel; its one-frame view reduces the frame without it, as a
     pixel made invalid is reduced, and shows it blank in the raw frame."""
     def stitched(name, **changes):
@@ -139,6 +140,22 @@ def test_a_saved_frames_one_frame_view_leaves_its_hot_pixels_out(tmp_path, backe
     masked = stitched("masked", hot_pixel_cutoff=100.)
     invalid = stitched("invalid", conditioning=_INVALID)
     plain = stitched("plain")
+    class DecodedManifest(dict):
+        pass
+
+    text = masked.payload.inspection.frame_manifest_json
+    loads = json.loads
+    decoded = []
+
+    def track_manifest(value, *args, **kwargs):
+        manifest = loads(value, *args, **kwargs)
+        if value == text:
+            assert all(receipt() is None for receipt in decoded)
+            manifest = DecodedManifest(manifest)
+            decoded.append(weakref.ref(manifest))
+        return manifest
+
+    monkeypatch.setattr(json, "loads", track_manifest)
     for row in masked.payload.contributing_frames:
         scan, frame = row["key"].split("/")
         views = [read_stitch_contributor_view(result.payload, int(frame[6:]), scan=scan[5:])
@@ -148,6 +165,7 @@ def test_a_saved_frames_one_frame_view_leaves_its_hot_pixels_out(tmp_path, backe
         expected = np.array(views[2].raw, dtype=float)
         expected[_STUCK] = np.nan
         np.testing.assert_array_equal(views[0].raw, expected)
+    assert len(decoded) >= 2
 
 
 @pytest.mark.parametrize(("backend", "turn", "pixel"), (
@@ -353,8 +371,9 @@ def test_the_writer_refuses_a_scans_records_that_carry_different_pixels(tmp_path
     (records, options), = saved
     *first, last = [dict(record) for record in records]
     assert last["bad_pixels"] == [list(_STUCK)]
-    for edited in ({**last, "bad_pixels": [[1, 2]]}, {k: v for k, v in last.items() if k != "bad_pixels"}):
-        with pytest.raises(ValueError, match="different hot or dead pixels"):
+    for edited in ({**last, "bad_pixels": [[1, 2]]}, {k: v for k, v in last.items() if k != "bad_pixels"},
+                   {**last, "bad_pixels": None}, {**last, "bad_pixels": [[float(_STUCK[0]), _STUCK[1]]]}):
+        with pytest.raises(ValueError, match="hot or dead pixels"):
             writer([*first, edited], **options)
 
 
@@ -412,6 +431,40 @@ def test_records_past_the_saved_manifests_bound_are_refused_before_integrating(t
     assert "MiB" in result.terminal.diagnostic
     monkeypatch.setattr(auxiliary, "_MAX_MANIFEST_BYTES", size + 400 * 5)
     assert len(_stitched(form("above")).payload.inspection.frame_manifest_json.encode()) == size
+
+
+def test_an_oversized_table_is_refused_before_expanding_later_scans(tmp_path, monkeypatch):
+    from xrd_tools.analysis.stitch_native import native_frame_members
+    from xrd_tools.io import analysis_stitch_auxiliary as auxiliary
+
+    form = _edited_form(tmp_path / "group", "multigeometry", scans="[1,2]", hot_pixel_cutoff=100.)
+    for index, path in enumerate(sorted(Path(form.image_dir).glob("sample_scan2_*.raw"))):
+        frame = np.fromfile(path, dtype=np.int32).reshape(form.detector_shape)
+        frame[20, 40] = 60_000 + index
+        frame.tofile(path)
+    request, = prepare_stitch_tool(form).requests
+    members = native_frame_members(request)
+    source_base = request.manifest.project_root
+    manifest = {"source_base": str(source_base), "records": members}
+    table = {members[0]["identity"]["source_id"]: [list(_STUCK)],
+             members[2]["identity"]["source_id"]: [[20, 40]]}
+    members_only = auxiliary.frame_records_bound(members, (), source_base=source_base)
+    table_bytes = len(auxiliary.canonical_frame_manifest({**manifest, "bad_pixels": table}).encode())
+    base_bytes = len(auxiliary.canonical_frame_manifest(manifest).encode())
+    assert auxiliary.frame_records_bound(members, table.items(), source_base=source_base) == (
+            members_only + table_bytes - base_bytes)
+    monkeypatch.setattr(auxiliary, "_MAX_MANIFEST_BYTES", members_only)
+    expanded = []
+    unravel = np.unravel_index
+
+    def track_unravel(indices, *args, **kwargs):
+        expanded.append(np.size(indices))
+        return unravel(indices, *args, **kwargs)
+
+    monkeypatch.setattr(np, "unravel_index", track_unravel)
+    result, integrated = _run(form)
+    assert (result.terminal.code, integrated) == ("BAD_PIXELS_TOO_MANY", False)
+    assert expanded == [1]  # scan 1 already crosses the byte limit
 
 
 def test_a_scans_records_share_one_list_of_its_pixels():
