@@ -104,6 +104,8 @@ _EFFECTIVE_FACTORY = object()
 _MEMBER_BINDING_FACTORY = object()
 _CALIBRATION_FACTORY = object()
 _PSIC_ROLES = ("mu", "eta", "chi", "phi", "nu", "del")
+_FOURC_ROLES = ("th", "chi", "phi", "tth")
+_HORIZONTAL_FOURC_TURN = {"x+": "z-", "z-": "x-", "x-": "z+", "z+": "x+"}
 _MAX_RSM_MEMBERS = 16
 
 
@@ -870,6 +872,9 @@ class RSMEffectiveGeometry:
     #: The instrument record is psic's mirror image (``InstrumentGeometry.is_mirror``): RSM maps through the mirror
     #: into SPEC's handedness (``PixelQMap.mirror``). In the fingerprint only when set.
     mirror: bool = False
+    #: Fourc maps in SPEC's Eulerian frame, with the laboratory plane carried separately.
+    scattering_plane: str | None = None
+    motor_roles: tuple[str, ...] = _PSIC_ROLES
     _claim: InitVar[object] = None
 
     def __post_init__(self, _claim: object) -> None:
@@ -880,6 +885,9 @@ class RSMEffectiveGeometry:
             or self.source not in {"asset", "calibration"}
             or type(self.mirror) is not bool
             or (self.mirror and self.source != "calibration")
+            or self.scattering_plane not in (None, "vertical", "horizontal")
+            or (self.scattering_plane is not None and (self.source != "calibration" or self.mirror))
+            or self.motor_roles != (_PSIC_ROLES if self.scattering_plane is None else _FOURC_ROLES)
             or (self.source == "asset"
                 and self.asset_semantic_fingerprint != _RESOURCE_SEMANTIC_FINGERPRINT)
             or type(self.asset_semantic_fingerprint) is not str
@@ -918,8 +926,7 @@ class RSMMemberGeometryBinding:
             or type(self.effective_geometry_fingerprint) is not str
             or len(self.effective_geometry_fingerprint) != 64
             or type(self.motor_selectors) is not tuple
-            or len(self.motor_selectors) != len(_PSIC_ROLES)
-            or tuple(item[0] for item in self.motor_selectors) != _PSIC_ROLES
+            or tuple(item[0] for item in self.motor_selectors) not in (_PSIC_ROLES, _FOURC_ROLES)
             or type(self.fingerprint) is not str
             or len(self.fingerprint) != 64
         ):
@@ -964,8 +971,7 @@ def _effective_diffractometer_value(diffractometer: object) -> tuple[object, ...
 def lower_rsm_effective_geometry(
     receipt: RSMGeometryAssetReceipt,
 ) -> RSMEffectiveGeometry:
-    """Revalidate and lower one exact asset to the pinned psic geometry, or a calibration window's xrayutilities
-    partner (``RSMCalibrationGeometryReceipt``) to the same raw-frame psic description."""
+    """Revalidate and lower the pinned psic asset or a calibration window's xrayutilities partner."""
 
     if type(receipt) is RSMCalibrationGeometryReceipt:
         return _lower_calibration_geometry(receipt)
@@ -1119,12 +1125,16 @@ def bind_rsm_member_geometry(
         raise TypeError("RSM member binding requires exact effective geometry")
     if type(member_ordinal) is not int or not 0 <= member_ordinal < _MAX_RSM_MEMBERS:
         raise TypeError("RSM member ordinal must be an exact integer from 0 to 15")
-    if type(motor_selectors) is not tuple or len(motor_selectors) != len(_PSIC_ROLES):
-        raise TypeError("RSM motor selectors must be one exact six-tuple")
+    roles = effective_geometry.motor_roles
+    if roles == _FOURC_ROLES and type(motor_selectors) is tuple and len(motor_selectors) != len(roles):
+        raise ValueError("RSM fourc needs four motor selectors")
+    if type(motor_selectors) is not tuple or len(motor_selectors) != len(roles):
+        count = "six" if roles == _PSIC_ROLES else "four"
+        raise TypeError(f"RSM motor selectors must be one exact {count}-tuple")
     from xrd_tools.analysis.module_transaction import MetadataColumnSelector
 
     admitted: list[tuple[str, MetadataColumnSelector]] = []
-    for expected_role, item in zip(_PSIC_ROLES, motor_selectors, strict=True):
+    for expected_role, item in zip(roles, motor_selectors, strict=True):
         if (
             type(item) is not tuple
             or len(item) != 2
@@ -1193,8 +1203,8 @@ class RSMCalibrationGeometryReceipt:
     setup: CalibrationSetup = field(repr=False)
     motor_aliases: tuple[tuple[str, str], ...]
     refinement: bool = True
-    #: The calibration's instrument record (``InstrumentGeometry.to_record()`` as canonical JSON) from the
-    #: partner's provenance, which gives every circle's direction (decision 2); None when it records none.
+    #: Canonical JSON for the instrument record that supplies circle directions. Psic uses the partner's
+    #: provenance. Fourc uses the setup's instrument, which also supplies the scattering plane.
     instrument_record: str | None = None
     _claim: InitVar[object] = None
 
@@ -1274,20 +1284,35 @@ def capture_rsm_calibration_geometry(
             )
         _refuse("RSM_CALIBRATION_UNSUPPORTED", f"{named.name}: {error}")
     check_rsm_calibration_identity(setup.content_identity, expected_content_identity)
-    if setup.instrument is not None and setup.instrument.geometry != "psic":
+    instrument = setup.instrument
+    if instrument is not None and instrument.geometry not in ("psic", "fourc"):
         _refuse("RSM_CALIBRATION_UNSUPPORTED",
-                f"Calibration records a {setup.instrument.geometry} instrument; RSM needs psic's six circles")
+                f"Calibration records a {instrument.geometry} instrument; RSM needs psic's six circles or fourc's four")
     calibration = setup.xu_receipt
     motors = calibration.projection.value["acquisition"]["source_motors"]
-    if any(motor is None for motor in motors.values()):
-        _refuse(
-            "RSM_CALIBRATION_UNSUPPORTED",
-            f"{setup.asset_path.name} is a single 2θ arm (one detector circle held at zero); RSM needs psic's two",
-        )
-    partner_provenance = setup.partner_provenance if setup.partner_path is not None else setup.provenance
-    partner_instrument = partner_provenance.get("instrument_geometry")
-    record = _calibration_instrument_record(partner_instrument)
-    aliases = _rsm_calibration_motor_aliases(setup, partner_instrument)
+    if instrument is not None and instrument.geometry == "fourc":
+        moving = tuple(role for role, motor in motors.items() if motor is not None)
+        held = tuple(role for role, motor in motors.items() if motor is None)
+        mismatch = instrument.arm_mismatch(moving, held)
+        if mismatch:
+            _refuse("RSM_CALIBRATION_UNSUPPORTED", mismatch)
+        arm_role = instrument.as_psic()["tth"]
+        motor = instrument.motor("tth")
+        if motors[arm_role] != motor:
+            _refuse("RSM_CALIBRATION_UNSUPPORTED",
+                    f"Calibration instrument names tth as {motor!r}, but its XU arm binds {motors[arm_role]!r}")
+        record = json.dumps(instrument.to_record(), sort_keys=True, separators=(",", ":"))
+        aliases = instrument.motors
+    else:
+        if any(motor is None for motor in motors.values()):
+            _refuse(
+                "RSM_CALIBRATION_UNSUPPORTED",
+                f"{setup.asset_path.name} is a single 2θ arm (one detector circle held at zero); RSM needs psic's two",
+            )
+        partner_provenance = setup.partner_provenance if setup.partner_path is not None else setup.provenance
+        partner_instrument = partner_provenance.get("instrument_geometry")
+        record = _calibration_instrument_record(partner_instrument)
+        aliases = _rsm_calibration_motor_aliases(setup, partner_instrument)
     fingerprint = analysis_canonical_fingerprint(
         "rsm-calibration-geometry-receipt-v1",
         (calibration.fingerprint, calibration.semantic_fingerprint, calibration.raw_sha256, refinement,
@@ -1685,26 +1710,58 @@ def _lower_calibration_geometry(receipt: RSMCalibrationGeometryReceipt) -> RSMEf
         Nch1=raw_shape[0],
         Nch2=raw_shape[1],
     )
-    diffractometer = replace(
-        Diffractometer.psic(
-            mu=_PSIC_ROLES[0], eta=_PSIC_ROLES[1], chi=_PSIC_ROLES[2], phi=_PSIC_ROLES[3],
-            nu=_PSIC_ROLES[4], del_=_PSIC_ROLES[5],
-        ),
-        sample_circles=tuple(xu_value["sample_axes"]),
-        detector_circles=tuple(xu_value["detector_axes"]),
-        r_i=tuple(float(item) for item in xu_value["incident_beam"]),
-        camera=camera.to_xu(),
-        hxrd_n=tuple(float(item) for item in xu_value["inplane_reference"]),
-        hxrd_q=tuple(float(item) for item in xu_value["surface_normal_reference"]),
-        hxrd_geometry=xu_value["geometry"],
-    )
+    instrument = receipt.setup.instrument
+    fourc = instrument is not None and instrument.geometry == "fourc"
+    scattering_plane = instrument.plane if fourc else None
+    beam = tuple(float(item) for item in xu_value["incident_beam"])
+    raw_camera = camera.to_xu()
+    detector_axes = tuple(xu_value["detector_axes"])
+    directions = "psic's standard (the calibration records no instrument)"
+    mirror = False
+    if fourc:
+        diff = Diffractometer.fourc(om="th")
+        if scattering_plane == "horizontal":
+            if instrument.reversed_circles:
+                _refuse("RSM_CALIBRATION_UNSUPPORTED",
+                        f"Horizontal fourc cannot map reversed circles: {', '.join(instrument.reversed_circles)}")
+            sample = diff.sample_circles
+            arm_axis = diff.detector_circles[0]
+            fitted_axis = _HORIZONTAL_FOURC_TURN[detector_axes[0]]
+            raw_camera = tuple(_HORIZONTAL_FOURC_TURN[axis] for axis in raw_camera)
+        else:
+            axes = dict(instrument.circle_axes())
+            sample = tuple(axes[role] for role in _FOURC_ROLES[:-1])
+            arm_axis = axes["tth"]
+            fitted_axis = detector_axes[1]
+        if fitted_axis != arm_axis:
+            _refuse("RSM_CALIBRATION_UNSUPPORTED",
+                    f"the calibration's fourc arm turns as {fitted_axis}, but its instrument record needs {arm_axis}")
+        diffractometer = replace(diff, sample_circles=sample, detector_circles=(arm_axis,),
+                                 r_i=beam, camera=raw_camera)
+        directions = ("the calibration's instrument record: fourc, "
+                      + ("reversed " + ", ".join(instrument.reversed_circles) if instrument.reversed_circles
+                         else "every circle as fourc's standard"))
+        if scattering_plane == "horizontal":
+            directions += "; horizontal plane, mapped as fourc turned 90° about the beam"
+    else:
+        diffractometer = replace(
+            Diffractometer.psic(
+                mu=_PSIC_ROLES[0], eta=_PSIC_ROLES[1], chi=_PSIC_ROLES[2], phi=_PSIC_ROLES[3],
+                nu=_PSIC_ROLES[4], del_=_PSIC_ROLES[5],
+            ),
+            sample_circles=tuple(xu_value["sample_axes"]),
+            detector_circles=detector_axes,
+            r_i=beam,
+            camera=raw_camera,
+            hxrd_n=tuple(float(item) for item in xu_value["inplane_reference"]),
+            hxrd_q=tuple(float(item) for item in xu_value["surface_normal_reference"]),
+            hxrd_geometry=xu_value["geometry"],
+        )
     # Decision 2 (the maintainer, 2026-10-01: "Xu provides a way to specify the actual circle directions on the
     # instrument. Shouldn't that be used?"): every circle's direction is the calibration's instrument record's,
     # sample and detector circles alike; the partner's detector circles must already be the record's (its fit was
     # made in them). Without a record, psic's standard directions, as the partner carries them.
-    directions = "psic's standard (the calibration records no instrument)"
-    mirror = False
-    if receipt.instrument_record is not None:
+    if not fourc and receipt.instrument_record is not None:
         from xrd_tools.session.instrument import InstrumentGeometry
 
         record = InstrumentGeometry.from_record(json.loads(receipt.instrument_record))
@@ -1743,14 +1800,23 @@ def _lower_calibration_geometry(receipt: RSMCalibrationGeometryReceipt) -> RSMEf
     area_mount, angle_offsets, energy_offset = (0.0, 0.0, 0.0), (), 0.0
     if receipt.refinement:
         offsets = acquisition["detector_offsets_deg"]
-        angle_offsets = (0.0, 0.0, 0.0, 0.0, float(offsets["nu"]), float(offsets["del"]))
-        if "detrot_deg" in detector:
-            area_mount = (
-                float(detector["detrot_deg"]),
-                float(detector["tilt_deg"]),
-                _raw_tiltazimuth(frame.to_xu(), camera.to_xu(), float(detector["tiltazimuth_deg"]),
-                                 xu_value["incident_beam"]),
-            )
+        if fourc:
+            moving = instrument.as_psic()["tth"]
+            held = "nu" if moving == "del" else "del"
+            if offsets[held] != 0:
+                _refuse("RSM_CALIBRATION_UNSUPPORTED", f"the held fourc {held} offset must be zero")
+            if detector.get("detrot_deg", 0) or detector.get("tilt_deg", 0):
+                _refuse("RSM_CALIBRATION_UNSUPPORTED", "a single fourc arm cannot have a detector mount refinement")
+            angle_offsets = (0.0, 0.0, 0.0, float(offsets[moving]))
+        else:
+            angle_offsets = (0.0, 0.0, 0.0, 0.0, float(offsets["nu"]), float(offsets["del"]))
+            if "detrot_deg" in detector:
+                area_mount = (
+                    float(detector["detrot_deg"]),
+                    float(detector["tilt_deg"]),
+                    _raw_tiltazimuth(frame.to_xu(), camera.to_xu(), float(detector["tiltazimuth_deg"]),
+                                     xu_value["incident_beam"]),
+                )
         if "source_energy_eV" in acquisition:
             energy_offset = float(acquisition["energy_eV"]) - float(acquisition["source_energy_eV"])
     image_orientation = ImageOrientation()
@@ -1773,6 +1839,8 @@ def _lower_calibration_geometry(receipt: RSMCalibrationGeometryReceipt) -> RSMEf
         roi,
         xu_runtime_requirements_projection(requirements),
     ) + ((("mirror", True),) if mirror else ())  # every other geometry keeps its identity
+    if fourc:
+        identity += (("scattering_plane", scattering_plane),)
     fingerprint = analysis_canonical_fingerprint(
         "rsm-effective-geometry-calibration-v1", identity
     )
@@ -1793,6 +1861,8 @@ def _lower_calibration_geometry(receipt: RSMCalibrationGeometryReceipt) -> RSMEf
         calibration_energy_eV=calibration_energy,
         circle_directions=directions,
         mirror=mirror,
+        scattering_plane=scattering_plane,
+        motor_roles=_FOURC_ROLES if fourc else _PSIC_ROLES,
         _claim=_EFFECTIVE_FACTORY,
     )
 

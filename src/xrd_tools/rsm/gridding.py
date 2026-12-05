@@ -895,8 +895,14 @@ class StreamingGridder:
         if type(self._runtime_session) is not XuRuntimeSession:
             raise TypeError("RSM leased gridding requires an explicit XU runtime")
         session = require_active_xu_runtime_session(self._runtime_session)
-        if type(angles) not in {tuple, list} or len(angles) != 6:
-            raise ValueError("RSM leased gridding requires six angle arrays")
+        from xrd_tools.core.geometry import Diffractometer
+
+        geometry = self.mapper.diff_config
+        fourc = (type(geometry) is Diffractometer and geometry.preset == "fourc"
+                 and len(geometry.sample_circles) == 3 and len(geometry.detector_circles) == 1)
+        if type(angles) not in {tuple, list} or len(angles) != (4 if fourc else 6):
+            count = "four" if fourc else "six"
+            raise ValueError(f"RSM leased gridding requires {count} angle arrays")
         angle_values = tuple(np.asarray(value, dtype=np.float64) for value in angles)
         if any(
             value.ndim != 1

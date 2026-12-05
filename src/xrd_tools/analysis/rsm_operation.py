@@ -55,6 +55,7 @@ from xrd_tools.analysis.module_transaction import (
     _rsm_v2_module_request,
 )
 from xrd_tools.analysis.rsm_geometry_asset import (
+    _FOURC_ROLES,
     RSMCalibrationGeometryReceipt,
     RSMEffectiveGeometry,
     RSMGeometryAssetRefused,
@@ -1737,18 +1738,22 @@ class _RSMCapturedMemberFacts:
 _STANDARD_PSIC_AXES = ("x+", "z-", "y+", "z-", "x+", "z-")  # mu, eta, chi, phi, nu, del
 
 
-def _rsm_reversed_circles(mapper: PixelQMap) -> tuple[str, ...]:
-    """The psic circles a map turns other than psic's standard way (by role). A mirror's map
+def _is_rsm_fourc_projection(projection) -> bool:
+    return (type(projection) is Diffractometer and projection.preset == "fourc"
+            and len(projection.sample_circles) == 3 and len(projection.detector_circles) == 1)
+
+
+def _rsm_reversed_circles(mapper: PixelQMap, roles, standard_axes) -> tuple[str, ...]:
+    """The circles a map turns other than the preset's standard way (by role). A mirror's map
     (``PixelQMap.mirror``) is read through the mirror, where it maps: the circles still reversed there (17-2's
     phi, for now)."""
-    from xrd_tools.rsm.orientation import ROLE_ORDER
     from xrd_tools.session.instrument import mirrored_axis
     axes = tuple(mapper.diff_config.sample_circles) + tuple(mapper.diff_config.detector_circles)
-    if len(axes) != len(_STANDARD_PSIC_AXES):
+    if len(axes) != len(standard_axes):
         return ()
     if mapper.mirror:
         axes = tuple(mirrored_axis(axis) for axis in axes)
-    return tuple(role for role, axis, plain in zip(ROLE_ORDER, axes, _STANDARD_PSIC_AXES) if axis != plain)
+    return tuple(role for role, axis, plain in zip(roles, axes, standard_axes, strict=True) if axis != plain)
 
 
 def _rsm_orientation_ub(analysis, g3, mapper: PixelQMap, runtime_session) -> tuple[np.ndarray, str]:
@@ -1765,7 +1770,8 @@ def rsm_spec_orientation_ub(spec_path, scan_key, g3, mapper: PixelQMap, runtime_
     its rounding, or they cannot be trusted in another: psic's standard model then keeps ``#G3`` (with a warning),
     any other refuses. And a recompute within the rounding of ``#G3`` is ``#G3`` itself, so its bytes and every
     identity are unchanged. A model other than psic's standard needs the reflections
-    (``RSM_ORIENTATION_REFLECTIONS_MISSING``).
+    (``RSM_ORIENTATION_REFLECTIONS_MISSING``). SPEC's fourc records use the same reflection slots,
+    with ``mu`` and ``nu`` held at zero and ``eta`` and ``del`` standing for ``th`` and ``tth``.
 
     A mirror's map (``PixelQMap.mirror``, 17-2) recomputes through the mirror: SPEC's labels are its psic model's,
     which is the mirror image's, so a pure mirror's recompute is ``#G3`` and only what stays reversed there (17-2's
@@ -1775,7 +1781,15 @@ def rsm_spec_orientation_ub(spec_path, scan_key, g3, mapper: PixelQMap, runtime_
     from xrd_tools.rsm.orientation import ROLE_ORDER, ROUNDING, relative_difference, spec_orientation
 
     g3 = np.asarray(g3, dtype=np.float64)
-    reversed_roles = _rsm_reversed_circles(mapper)
+    fourc = _is_rsm_fourc_projection(mapper.diff_config)
+    if fourc:
+        reference = Diffractometer.fourc()
+        sample, detector = reference.sample_circles, reference.detector_circles
+        roles, preset_name = _FOURC_ROLES, "fourc"
+    else:
+        sample, detector = _STANDARD_PSIC_AXES[:4], _STANDARD_PSIC_AXES[4:]
+        roles, preset_name = ROLE_ORDER, "psic"
+    reversed_roles = _rsm_reversed_circles(mapper, roles, sample + detector)
     plain = not reversed_roles and not any(mapper.angle_offsets)
     try:
         orientation = spec_orientation(
@@ -1790,15 +1804,28 @@ def rsm_spec_orientation_ub(spec_path, scan_key, g3, mapper: PixelQMap, runtime_
             "this scan's header holds no orientation reflections (#G1) to recompute its UB in the instrument's "
             "directions; give a UB, or map in Q coordinates",
         )
+    if fourc:
+        held = tuple(ROLE_ORDER.index(role) for role in ("mu", "nu"))
+        if any(item.angles[index] != 0.0 for item in orientation.reflections for index in held):
+            raise RSMOperationRefused(
+                "RSM_ORIENTATION_REFLECTIONS_MISSING",
+                "fourc orientation reflections (#G1) must hold mu and nu at zero; give a UB, or map in Q coordinates",
+            )
+        projected = tuple(ROLE_ORDER.index(role) for role in ("eta", "chi", "phi", "del"))
+        orientation = replace(orientation, reflections=tuple(
+            replace(item, angles=tuple(item.angles[index] for index in projected))
+            for item in orientation.reflections
+        ))
     named = " and ".join(
         "(" + " ".join(f"{value:g}" for value in item.hkl) + ")" for item in orientation.reflections)
-    model = "the instrument's directions" + (" through the mirror" if mapper.mirror else "")
+    model = ("fourc's directions" if fourc else "the instrument's directions") + (
+        " through the mirror" if mapper.mirror else "")
     standard = mapper if plain and not mapper.mirror else replace(
         mapper,
         diff_config=replace(
             mapper.diff_config,
-            sample_circles=_STANDARD_PSIC_AXES[:4],
-            detector_circles=_STANDARD_PSIC_AXES[4:],
+            sample_circles=sample,
+            detector_circles=detector,
         ),
         angle_offsets=(),
         mirror=False,
@@ -1807,20 +1834,20 @@ def rsm_spec_orientation_ub(spec_path, scan_key, g3, mapper: PixelQMap, runtime_
     if self_check > ROUNDING:
         if plain:
             return g3, (f"#G3, kept; ⚠ its own reflections {named} give it only to {self_check:.3g} (relative) in "
-                        "psic's standard directions, so they are not a psic #G1 this RSM can check it by")
+                        f"{preset_name}'s standard directions, so they are not a {preset_name} #G1 this RSM can check it by")
         raise RSMOperationRefused(
             "RSM_ORIENTATION_REFLECTIONS_MISSING",
-            f"this scan's reflections {named} do not reproduce its own #G3 in psic's standard directions "
+            f"this scan's reflections {named} do not reproduce its own #G3 in {preset_name}'s standard directions "
             f"({self_check:.3g}, relative), so its UB cannot be recomputed in the instrument's; give a UB",
         )
     if plain and not mapper.mirror:
-        return g3, f"#G3; recomputed from {named} in the instrument's directions it agrees to {self_check:.2g}"
+        return g3, f"#G3; recomputed from {named} in {model} it agrees to {self_check:.2g}"
     recomputed = mapper.orientation_ub(orientation, runtime_session=runtime_session)
     difference = relative_difference(recomputed, g3)
     if difference <= ROUNDING:
         return g3, f"#G3; recomputed from {named} in {model} it agrees to {difference:.2g}"
     moved = sorted({role for role in reversed_roles for item in orientation.reflections
-                    if abs(math.remainder(item.angles[ROLE_ORDER.index(role)], 180.0)) > 1e-6})
+                    if abs(math.remainder(item.angles[roles.index(role)], 180.0)) > 1e-6})
     note = "" if not moved else "; reversed circles away from 0° or 180° there: " + ", ".join(moved)
     return recomputed, (f"recomputed from {named} in {model}; #G3 differs by "
                         f"{difference:.3g} (relative){note}")
@@ -3389,10 +3416,14 @@ def _rsm_v2_provenance(
 def _rsm_v2_holds(plan) -> tuple[str, ...]:
     """RSM's declared holds: a GI-corrected RSM applies the intensity corrections (GI-CORRECTIONS-1222 M1), so it
     no longer holds them; the q-coordinate correction stays held (M4). Every other RSM keeps the holds it had."""
-    bound = getattr(plan, "corrections", None)
-    if bound is None or bound.corrections.gi_corrections is None:
-        return _RSM_V2_HOLDS
-    return tuple(hold for hold in _RSM_V2_HOLDS if hold != "gi-intensity-corrections")
+    holds = _RSM_V2_HOLDS
+    if plan.effective_geometry.scattering_plane is not None:
+        holds = tuple("non-psic-custom-two-circle-and-sixc-geometry-assets"
+                      if hold == "non-psic-custom-fourc-two-circle-and-sixc-geometry-assets" else hold
+                      for hold in holds)
+    if plan.corrections is not None and plan.corrections.corrections.gi_corrections is not None:
+        holds = tuple(hold for hold in holds if hold != "gi-intensity-corrections")
+    return holds
 
 
 @dataclass(eq=False, frozen=True, slots=True)
@@ -4044,7 +4075,7 @@ def _rsm_v2_contribution_angles(
         type(contributions) is not tuple
         or not contributions
         or tuple(role for role, _selector in member.geometry_binding.motor_selectors)
-        != _PSIC_ROLES
+        not in (_PSIC_ROLES, _FOURC_ROLES)
     ):
         raise RSMOperationRefused("RSM_MEMBER_IDENTITY_MISMATCH")
     values = []
@@ -4220,9 +4251,15 @@ def _rsm_correction_state(plan, header, diffractometer, asset=None, *,
                                       f"the calibration's solid angle is {solid.shape}, the detector {shape}")
     axes = None
     if bound.corrections.polarization_factor is not None:
-        # the outer detector circle (nu) is the vertical; the Diffractometer's or a legacy config's stack
+        # Psic's nu and a horizontal fourc's arm are vertical. For vertical fourc, the
+        # beam and arm axis span the horizontal plane. The axis sign cancels in the weight.
         circles = getattr(diffractometer, "detector_circles", None) or diffractometer.detector_rot
         axes = polarization_axes(diffractometer.r_i, circles[0])
+        if _is_rsm_fourc_projection(diffractometer) and type(asset) is RSMCalibrationGeometryReceipt:
+            instrument = asset.setup.instrument
+            if instrument is not None and instrument.plane == "vertical":
+                beam, arm = axes
+                axes = beam, np.cross(beam, arm)
     return _RSMCorrectionState(bound, invalid, images["dark"], images["flat"], solid, axes)
 
 
@@ -4246,8 +4283,12 @@ def _rsm_chunk_weights(state, mapper, session, angles, energy, roi):
     ``frame_weights``' order (solid × polarization, then × flat) is kept band by band, and each distinct pose
     is computed once."""
     from xrd_tools.corrections.frame_preparation import frame_weights, polarization_weight
+    fourc = _is_rsm_fourc_projection(mapper.diff_config)
     gi = None if state is None else getattr(state.bound.corrections, "gi_corrections", None)
     if gi is not None:
+        if fourc:
+            from xrd_tools.analysis.rsm_gi import _surface_frame
+            _surface_frame(mapper)  # Live reaches this path without the finite Preview's GI validation.
         return _rsm_gi_chunk_weights(state, mapper, session, angles, energy, roi, gi)
     if state is None or (state.solid is None and state.axes is None and state.flat is None):
         return None
@@ -4264,8 +4305,10 @@ def _rsm_chunk_weights(state, mapper, session, angles, energy, roi):
         weights = np.ascontiguousarray(weights, dtype=np.float64)
         weights.setflags(write=False)
         return weights
-    nu, delta = (np.asarray(angles[index], dtype=np.float64) for index in (4, 5))
-    poses = [(float(a), float(b)) for a, b in zip(nu, delta)]
+    sample_count = 3 if fourc else 4
+    arm_indices = (3,) if fourc else (4, 5)
+    arm = (np.asarray(angles[index], dtype=np.float64) for index in arm_indices)
+    poses = [tuple(float(angle) for angle in pose) for pose in zip(*arm, strict=True)]
     weights = np.empty(shape if len(set(poses)) == 1 else (len(poses), *shape), dtype=np.float64)
     xu_module, _numpy = session.active_modules()
     # the energy q is mapped with: a refined calibration's offset included (C7b), so the scatter is elastic
@@ -4288,7 +4331,7 @@ def _rsm_chunk_weights(state, mapper, session, angles, energy, roi):
         # the detector pose alone, in the lab frame (the sample circles at zero, an identity UB): the elastic
         # scattered direction of each pixel, as the circles turn (a mirror's map unmirrored: the beam's
         # polarization is physical, and a left-right mirror leaves its weight unchanged anyway)
-        lab = tuple(np.zeros(1) for _ in range(4)) + (np.array([pose[0]]), np.array([pose[1]]))
+        lab = tuple(np.zeros(1) for _ in range(sample_count)) + tuple(np.array([angle]) for angle in pose)
         for start in range(0, shape[0], band):
             stop = min(start + band, shape[0])
             qx, qy, qz = lab_mapper.pixel_q(lab, float(energy), UB=np.eye(3), roi=roi, runtime_session=session,
@@ -4709,7 +4752,8 @@ def _resolve_exact_rsm_q_bounds_active(
         raise ValueError("RSM q-bound memory limit is outside the R2 bound")
     if cancel_token is not None and type(cancel_token) is not threading.Event:
         raise TypeError("RSM cancellation token must be exact threading.Event")
-    if type(angles) not in {tuple, list} or len(angles) != 6:
+    angle_count = 4 if _is_rsm_fourc_projection(mapper.diff_config) else 6
+    if type(angles) not in {tuple, list} or len(angles) != angle_count:
         raise RSMOperationRefused("RSM_MEMBER_Q_BOUNDS_INVALID")
     values = tuple(np.asarray(item, dtype=np.float64) for item in angles)
     if not values or values[0].ndim != 1 or len(values[0]) < 1:
@@ -5548,7 +5592,10 @@ def resolve_exact_rsm_q_bounds(
         raise ValueError("RSM q-bound chunk byte limit is outside the R1 bound")
     if cancel_token is not None and type(cancel_token) is not threading.Event:
         raise TypeError("RSM cancellation token must be exact threading.Event")
-    if type(angles) not in {tuple, list} or len(angles) != 6:
+    angle_count = 4 if _is_rsm_fourc_projection(mapper.diff_config) else 6
+    if type(angles) not in {tuple, list} or len(angles) != angle_count:
+        if angle_count == 4:
+            raise ValueError("RSM fourc q-bound resolution requires four angle arrays")
         raise ValueError("RSM psic q-bound resolution requires six angle arrays")
     values = tuple(np.asarray(item, dtype=np.float64) for item in angles)
     if not values or values[0].ndim != 1 or len(values[0]) < 1:

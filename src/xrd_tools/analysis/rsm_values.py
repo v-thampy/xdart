@@ -28,6 +28,7 @@ from xrd_tools.analysis.module_transaction import (
     ModuleSourceReceipt,
 )
 from xrd_tools.analysis.rsm_geometry_asset import (
+    _FOURC_ROLES,
     RSMCalibrationGeometryInput,
     RSMGeometryAssetInput,
     RSMGeometryAssetRefused,
@@ -299,10 +300,11 @@ class RSMToolForm:
 def _rsm_member_motor_selectors(
     value: object,
 ) -> tuple[tuple[str, MetadataColumnSelector], ...]:
-    if type(value) is not tuple or len(value) != len(_PSIC_ROLES):
+    if type(value) is not tuple or len(value) not in (len(_PSIC_ROLES), len(_FOURC_ROLES)):
         raise TypeError("RSM member motor selectors must be one exact six-tuple")
+    roles = _FOURC_ROLES if len(value) == len(_FOURC_ROLES) else _PSIC_ROLES
     admitted: list[tuple[str, MetadataColumnSelector]] = []
-    for expected, item in zip(_PSIC_ROLES, value, strict=True):
+    for expected, item in zip(roles, value, strict=True):
         if (
             type(item) is not tuple
             or len(item) != 2
@@ -311,7 +313,7 @@ def _rsm_member_motor_selectors(
         ):
             raise TypeError("RSM member motor selector binding is invalid")
         admitted.append((expected, item[1]))
-    if len({(item.name, item.occurrence) for _role, item in admitted}) != 6:
+    if len({(item.name, item.occurrence) for _role, item in admitted}) != len(roles):
         raise ValueError("RSM member motor selector occurrences must be unique")
     return tuple(admitted)
 
