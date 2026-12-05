@@ -124,19 +124,34 @@ def test_row_a_scan_43_with_every_correction_off_is_the_reference_and_the_correc
     values = np.zeros((195, 487), dtype=bool)
     values[:, :243] = True
     np.save(mask, values)
+    off_bounds = None
     for name, corrections in (("off", RSMFrameCorrections()),
                               ("on", RSMFrameCorrections(solid_angle=True, polarization_factor=0.99)),
-                              ("mask", RSMFrameCorrections(mask_path=str(mask)))):
-        result = run_rsm_operation_v2(_request(rsm_r2_project, f"run-{name}", corrections))
+                              ("mask", RSMFrameCorrections(mask_path=str(mask))),
+                              ("mask-auto", RSMFrameCorrections(mask_path=str(mask)))):
+        range_settings = {"grid_range": off_bounds} if name == "mask" else {}
+        request = _request(rsm_r2_project, f"run-{name}", corrections, **range_settings)
+        if name == "off":
+            off_bounds = request.plan.common_grid.bounds
+        result = run_rsm_operation_v2(request)
         assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
         results[name] = result.payload
     assert results["off"].result_fingerprint == REFERENCE
     off, on = (np.asarray(results[name].intensity) for name in ("off", "on"))
     assert np.array_equal(np.isfinite(off), np.isfinite(on))
     assert not np.allclose(off[np.isfinite(off)], on[np.isfinite(on)])
+    for (off_name, off_axis), (mask_name, mask_axis) in zip(results["off"].axes, results["mask"].axes, strict=True):
+        assert off_name == mask_name
+        np.testing.assert_array_equal(off_axis, mask_axis)
     assert 0 < np.isfinite(np.asarray(results["mask"].intensity)).sum() < np.isfinite(off).sum()
     assert results["on"].result_fingerprint != REFERENCE
     assert json.loads(results["on"].provenance_json)["plan"]["frame_corrections"]["solid_angle"] is True
+    full = np.array([(axis[0], axis[-1]) for _, axis in results["off"].axes])
+    cropped = np.array([(axis[0], axis[-1]) for _, axis in results["mask-auto"].axes])
+    assert np.all(cropped[:, 0] >= full[:, 0]) and np.all(cropped[:, 1] <= full[:, 1]), (cropped, full)
+    assert np.any(cropped[:, 0] > full[:, 0]) or np.any(cropped[:, 1] < full[:, 1]), (
+        "Mask File Auto bounds must tighten on at least one axis", cropped, full
+    )
 
 
 @pytest.mark.slow
