@@ -177,7 +177,13 @@ def test_lineout_mounts_peak_dialog_and_same_native_snapshot_for_fit(qapp, tmp_p
         actual = target.load()
         assert actual.key.path == actual.key.result_identity == identity
         assert target.reference.path == identity
-        expected = rsm_lineout_snapshot(admitted, actual.key, axis='h', centre=(0., 0., 0.), width=(0., 0., 0.))
+        # the 1.2.30 defaults (NEXT-1212-RSM-FITTING item 6, superseding centre (0, 0, 0) and width 0): through the
+        # brightest spot, three median steps wide
+        from xrd_tools.analysis.fit_sources import rsm_brightest_spot
+        spot = rsm_brightest_spot(admitted)
+        centre = tuple(float(values[index]) for (_name, values), index in zip(admitted.axes, spot))
+        width = tuple(3 * float(np.median(np.diff(values))) for _name, values in admitted.axes)
+        expected = rsm_lineout_snapshot(admitted, actual.key, axis='h', centre=centre, width=width)
         np.testing.assert_array_equal(actual.values, expected.values)
         window.fit_dialog.auto_check.setChecked(False)
         window.fit_dialog.model_combo.setCurrentIndex(0)

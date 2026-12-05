@@ -29,6 +29,9 @@ class FitTableRow:
     coordinate_units: tuple = ()
     model: str = ""
     settings: tuple = ()
+    #: the trend x the run plotted (typed values or a trend column; None with neither) and its label
+    x: float | None = None
+    x_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,12 +43,13 @@ def _number(value):
     return float(value) if value is not None and math.isfinite(float(value)) else None
 
 
-def outcomes_table(outcomes, *, axis_unit="", contexts=None, model="", settings=()) -> FitTable:
+def outcomes_table(outcomes, *, axis_unit="", contexts=None, model="", settings=(), xs=None, x_label="") -> FitTable:
     """Project complete or compact outcomes with optional detached input keys/snapshots.
 
     ``contexts`` is a sequence aligned with outcomes or a mapping from their labels to keys/snapshots. With
     no outcomes it projects those current requests as ``not fit`` rows, so settings and identity can be exported
     before the first successful fit. Scientific values/errors/units are the public owners' scalar projection.
+    ``xs`` maps an outcome's label to the trend x its run plotted (typed values or a trend column), named ``x_label``.
     """
     outcomes = list(outcomes)
     is_mapping = isinstance(contexts, Mapping)
@@ -71,7 +75,8 @@ def outcomes_table(outcomes, *, axis_unit="", contexts=None, model="", settings=
                         path=getattr(key, "original_path", "") or getattr(key, "path", ""),
                         fingerprint=getattr(key, "fingerprint", getattr(key, "result_fingerprint", "")),
                         selection=selected, coordinate_units=units, model=model,
-                        settings=settings_pairs or tuple(getattr(key, "settings", ())))
+                        settings=settings_pairs or tuple(getattr(key, "settings", ())),
+                        x=_number((xs or {}).get(outcome.label)), x_label=str(x_label) if xs else "")
         status = "not fit" if outcome.message == "not fit" else "ok" if outcome.ok else "failed"
         result = outcome.result
         payload = getattr(result, "payload", None)
@@ -135,11 +140,12 @@ def table_csv(table: FitTable) -> str:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, lineterminator="\n")
     writer.writerow(("input", "component", "parameter", "value", "stderr", "unit", "status", "message",
-                     "result_identity", "path", "fingerprint", "selection", "coordinate_units", "model", "settings"))
+                     "result_identity", "path", "fingerprint", "selection", "coordinate_units", "model", "settings",
+                     "x", "x_label"))
     for row in table.rows:
         writer.writerow((row.input, row.component, row.parameter, row.value, row.stderr, row.unit, row.status, row.message,
                          row.result_identity, row.path, row.fingerprint, _json(row.selection),
-                         _json(row.coordinate_units), row.model, _json(row.settings)))
+                         _json(row.coordinate_units), row.model, _json(row.settings), row.x, row.x_label))
     return stream.getvalue()
 
 

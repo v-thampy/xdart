@@ -30,6 +30,9 @@ class FitNotebookRecipe:
     reciprocal_transform: tuple[tuple[float, ...], ...] | None = None
     orthonormal: bool = False
     trend_column: str = ""
+    #: a Fit all's typed trend x (NEXT-1212-RSM-FITTING item 11): its label, and each batch reference's x by label
+    x_label: str = ""
+    typed_x: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self):
         if self.tool not in {"peak", "phase", "region2d", "region3d"}:
@@ -38,6 +41,13 @@ class FitNotebookRecipe:
             raise TypeError("notebook input is a snapshot/source reference and title is text")
         if type(self.trend_column) is not str:
             raise TypeError("a notebook trend column is text")
+        if type(self.x_label) is not str:
+            raise TypeError("a notebook x label is text")
+        typed = tuple(tuple(item) for item in (self.typed_x.items() if type(self.typed_x) is dict else self.typed_x))
+        if any(len(item) != 2 or type(item[0]) is not str or type(item[1]) not in {int, float}
+               or not math.isfinite(item[1]) for item in typed):
+            raise ValueError("typed notebook x values are finite numbers named by their input's label")
+        object.__setattr__(self, "typed_x", tuple((label, float(x)) for label, x in typed))
         pairs = self.settings.items() if type(self.settings) is dict else self.settings
         settings = tuple((name, _plain(value)) for name, value in pairs)
         if any(type(name) is not str for name, _ in settings) or len(dict(settings)) != len(settings):
@@ -54,11 +64,13 @@ def recipe_to_json(recipe: FitNotebookRecipe) -> str:
     def reference(item):
         from dataclasses import asdict
         return {"kind": "source" if type(item) is SourceReference else "snapshot", **asdict(item)}
-    return json.dumps({"schema": "fit-notebook-recipe-v1", "tool": recipe.tool, "input": reference(recipe.input),
-                       "settings": dict(recipe.settings), "batch": [reference(item) for item in recipe.batch],
-                       "title": recipe.title, "reciprocal_transform": recipe.reciprocal_transform,
-                       "orthonormal": recipe.orthonormal, "trend_column": recipe.trend_column},
-                      ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    value = {"schema": "fit-notebook-recipe-v1", "tool": recipe.tool, "input": reference(recipe.input),
+             "settings": dict(recipe.settings), "batch": [reference(item) for item in recipe.batch],
+             "title": recipe.title, "reciprocal_transform": recipe.reciprocal_transform,
+             "orthonormal": recipe.orthonormal, "trend_column": recipe.trend_column}
+    if recipe.x_label or recipe.typed_x:  # written only when set: an older reader's recipe is unchanged
+        value.update(x_label=recipe.x_label, typed_x=[list(item) for item in recipe.typed_x])
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def recipe_from_json(text: str) -> FitNotebookRecipe:

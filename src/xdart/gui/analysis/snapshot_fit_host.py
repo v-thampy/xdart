@@ -5,10 +5,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-import numpy as np
-from pyqtgraph.Qt import QtCore
+import math
 
-from xdart.gui.analysis.fit_export import plain_settings, write_fit_notebook
+import numpy as np
+from pyqtgraph.Qt import QtCore, QtWidgets
+
+from xdart.gui.analysis.fit_export import HeldExport, plain_settings, write_fit_notebook
 from xdart.gui.tabs.scattering.fit_view import FitPanel, FitProjection, FitSeries
 from xdart.gui.tabs.scattering.results_table import peak_parameter_rows, phase_result_rows
 from xdart.gui.widgets.controls_panel import FormRow
@@ -18,6 +20,7 @@ from xdart.gui.pages.values import PageCleanup
 from xrd_tools.analysis.fit_snapshot import FitInputSnapshot
 from xrd_tools.analysis.fit_sources import phase_fit_snapshot
 from xrd_tools.analysis.runner import DisplayedPeakFitAnalyzer, DisplayedPhaseFitAnalyzer, run_batch
+from xrd_tools.notebooks.inputs import SourceReference
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,30 @@ class _Request:
     stream: object = field(default=None, compare=False)
     #: the kind's adapter (``FitKind``): its worker methods are plain Python, never a Qt object
     adapter: object = field(default=None, compare=False)
+    #: a Fit all in typed mode (NEXT-1212-RSM-FITTING R2-F4): ``(label, ((result, x), ...))``, the values admitted;
+    #: the worker then reads no trend column
+    typed: tuple | None = None
+    #: a Fit all's notebook as admitted (R1-F1): its export settings, or why the run cannot be exported
+    export_settings: tuple | None = field(default=None, compare=False)
+    export_refusal: str = ''
+    #: an export: each input's key as its run's fit read it (R2-F2; None: unchecked), each batch input's typed x and
+    #: their label; ``held`` (a held run's export) is adopted whatever the window's request is now (R2-F1)
+    bound: tuple = field(default=(), compare=False)
+    xs: tuple = field(default=(), compare=False)
+    x_label: str = ''
+    held: bool = False
+    #: a 'prepare' step's GUI-thread continuation, given its worker computation's value
+    then: object = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class _RunReceipt:
+    """A held Fit all run (R1-F1, bound by R2-F2): its admitted request (inputs, settings, trend mode, typed values,
+    data root and notebook settings), each input its run reached with the key its fit read (None: its load failed),
+    in order, and the input its notebook's current fit is (the shown fit's)."""
+    request: _Request
+    bound: tuple
+    primary: int
 
 
 class _BatchRun:
@@ -142,39 +169,38 @@ def _snapshot(target, settings):
 
 
 def _job(request, cancel, progress):
+    if request.action == 'prepare':  # a window's slow default (its brightest spot), plain Python on the worker
+        return request.inputs[0]()
     settings = dict(request.settings)
     if request.action == 'capture':  # a template: the fit's own input, a phase fit's converted to Å⁻¹
         snapshot = _snapshot(request.inputs[0], request.settings)
         if cancel.is_set():
             return None
         return request.adapter.prepare(snapshot).trace_input()
-    if request.action in {'reload', 'export'}:
+    if request.action == 'export':
+        return _write_export(request, cancel)
+    if request.action == 'reload':
         snapshot = _snapshot(request.inputs[0], request.settings)
-        if cancel.is_set():
-            return None
-        if request.action == 'export':
-            def batch_inputs():
-                for item in request.inputs[1:]:
-                    if cancel.is_set():
-                        raise ValueError('CANCELLED: notebook export cancelled')
-                    reference = _reference(item)
-                    yield reference if reference is not None else _snapshot(item, request.settings)
-            return write_fit_notebook(request.destination, snapshot, request.kind, settings,
-                                      batch_inputs=batch_inputs(), data_root=request.data_root, trend_column=request.column,
-                                      reference=_reference(request.inputs[0]))
-        return snapshot
+        return None if cancel.is_set() else snapshot
     analyzer = request.adapter.analyzer(settings, cancel, request.sequential)
     last, keys, xs = [None], {}, {}
     stream, position, total = request.stream, [0], len(request.inputs)
+    typed = None if request.typed is None else dict(request.typed[1])
+    #: each input this run reached, with the key its fit read (None: its load failed): a held run's identities (R2-F2)
+    reached = {}
 
-    def load(target):
+    def load(index, target):
+        reached[index] = None
         snapshot = _snapshot(target, request.settings)
+        reached[index] = snapshot.key
         # Only the shown final input survives; the runner retains scalar rows for earlier fits.
         last[0] = snapshot
         label = snapshot.key.result_identity
         keys[label] = snapshot.key
         xs[label] = getattr(target, 'x', None)
-        if request.column and isinstance(target, FitTarget) and target.trend is not None:
+        if typed is not None:  # typed mode (R2-F4): the value admitted for this result, never a metadata lookup
+            xs[label] = typed.get(getattr(target, 'label', label))
+        elif request.column and isinstance(target, FitTarget) and target.trend is not None:
             try:
                 value = target.trend(request.column)
                 xs[label] = value.value if value.available else None
@@ -194,11 +220,52 @@ def _job(request, cancel, progress):
     # a run's Pause and Stop are read before each frame; the owner's cancel stops any request
     should_stop = cancel.is_set if stream is None else (
         lambda: stream.hold(cancel, lambda stage: progress(stage, position[0], total)))
-    outcomes = run_batch(analyzer, tuple(lambda target=target: load(target) for target in request.inputs),
+    outcomes = run_batch(analyzer, tuple(lambda index=index, target=target: load(index, target)
+                                         for index, target in enumerate(request.inputs)),
                          should_cancel=should_stop,
                          on_progress=lambda done, total: progress('Fitting', done, total),
                          on_frame=None if stream is None else frame_fitted, compact=True)
-    return tuple(outcomes), last[0], keys, xs
+    return tuple(outcomes), last[0], keys, xs, tuple(sorted(reached.items(), key=lambda item: item[0]))
+
+
+def _changed(key):
+    return ValueError(f"INPUT_CHANGED: {Path(key.path).name} has changed since Fit all read it; run Fit all again to "
+                      "export it")
+
+
+def _write_export(request, cancel):
+    """The request's notebook: its first input is the current fit, the rest its batch. A held run's inputs are
+    checked against the keys its fits read (R2-F2): a result replaced since is refused by name, never captured again
+    as if it were the input the run fitted."""
+    bound = request.bound or (None,) * len(request.inputs)
+
+    def reference(index, item):
+        made = _reference(item)
+        key = bound[index]
+        if key is not None and isinstance(made, SourceReference) and made.result_fingerprint != key.fingerprint:
+            raise _changed(key)
+        return made
+
+    def snapshot(index, item):
+        loaded = _snapshot(item, request.settings)
+        key = bound[index]
+        if key is not None and loaded.key.fingerprint != key.fingerprint:
+            raise _changed(key)
+        return loaded
+
+    current = snapshot(0, request.inputs[0])
+    if cancel.is_set():
+        return None
+
+    def batch_inputs():
+        for index, item in enumerate(request.inputs[1:], 1):
+            if cancel.is_set():
+                raise ValueError('CANCELLED: notebook export cancelled')
+            made = reference(index, item)
+            yield made if made is not None else snapshot(index, item)
+    return write_fit_notebook(request.destination, current, request.kind, dict(request.settings),
+                              batch_inputs=batch_inputs(), data_root=request.data_root, trend_column=request.column,
+                              reference=reference(0, request.inputs[0]), batch_x=request.xs, x_label=request.x_label)
 
 
 class FitKind:
@@ -350,6 +417,53 @@ class _PhaseKind(_PeakKind):
 _KINDS = {'peak': _PeakKind(), 'phase': _PhaseKind()}
 
 
+#: the Trend column choice that plots each result against a value typed for it (NEXT-1212-RSM-FITTING item 11)
+TYPED_VALUES = 'Typed values'
+
+
+def check_typed_values(label, values):
+    """A typed-values pair as the store keeps it: a text label and {result: finite number}; else ValueError naming
+    Typed values."""
+    if type(label) is not str:
+        raise ValueError('Typed values: the x label is text')
+    if not isinstance(values, dict):
+        raise ValueError('Typed values: the values map each result to a number')
+    checked = {}
+    for name, value in values.items():
+        if type(name) is not str or not name:
+            raise ValueError('Typed values: each value is named by its result')
+        if type(value) not in {int, float} or not math.isfinite(value):
+            raise ValueError(f'Typed values: the value for {Path(name).name} is not a finite number')
+        checked[name] = float(value)
+    return label, checked
+
+
+class TypedValuesStore(QtCore.QObject):
+    """Typed trend x per result (NEXT-1212-RSM-FITTING item 11, his "typed per result"): a label and {result path: x}.
+    A page shares one store among its fit windows (``SnapshotFitHost.use_typed_store``); a host otherwise keeps its
+    own."""
+
+    changed = QtCore.Signal(str, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._label, self._values = '', {}
+
+    def values(self):
+        return self._label, dict(self._values)
+
+    def set_values(self, label, values):
+        label, values = check_typed_values(label, dict(values))
+        if (label, values) == (self._label, self._values):
+            return
+        self._label, self._values = label, values
+        self.changed.emit(label, dict(values))
+
+
+def _typed_text(value):
+    return '' if value is None else f'{value:.12g}'
+
+
 _UNNAMED_CAPTURE = ("a result page's trace is not named by a NeXus file and frame; choose its file to save or export "
                     "the template")
 #: a single fit's status while a batch's rows are held (NEXT-128-WINDOW-POLISH item 14, R7 F5), on both routes
@@ -371,8 +485,12 @@ BATCH_OTHER = "Int now shows another result: the trend keeps this Fit all's rows
 
 class SnapshotFitHost(QtCore.QObject):
     """Mount Int's fit dialogs with explicit Batch capability, never unholding Int's own profile."""
+
+    #: the typed values changed (their store's, shared or the host's own): ``(label, {result: x})``
+    typedValuesChanged = QtCore.Signal(str, object)
+
     def __init__(self, kind, parent=None, *, current, scope, batch=None, source_root=None, dialog=None,
-                 owns_phase_source=True, pin=None, adapter=None):
+                 owns_phase_source=True, pin=None, adapter=None, trend_columns=False):
         super().__init__(parent)
         from .peak_fit_dialog import PeakFitDialog
         from .phase_fit_dialog import PhaseFitDialog
@@ -382,6 +500,16 @@ class SnapshotFitHost(QtCore.QObject):
         self.outcomes, self.snapshot, self._keys = (), None, {}
         self._last_settings = ()
         self._batching = False
+        #: a result page's host builds its own window, and a single fit of it is dropped by Fit all (``_batch``)
+        self._result_page = dialog is None
+        #: the held Fit all run (``_RunReceipt``), as long as its rows are held (R2-F3)
+        self._receipt = None
+        #: the adopted rows' trend x as the CSV writes it (typed values or a trend column; None: neither), its label,
+        #: and the trend's x label for them (None: the trend's own)
+        self._csv_xs, self._x_label, self._trend_x_label = None, '', None
+        self._typed_store = None
+        self.use_typed_store(TypedValuesStore(self))
+        self.typed_editor, self.typed_rows, self.typed_label_row, self.typed_values_button = None, {}, None, None
         #: whether shutdown also stops the Fitter's Add CIF… worker (Int's page owns it for the windows it mounts)
         self._owns_phase_source = bool(owns_phase_source)
         self.owner = LatestRequestOwner(_job, self._done, same=lambda a, b: a is b, progress=self._progress,
@@ -411,6 +539,10 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog, self.column_row = dialog, None
             self._kind.mount(self)
             dialog.pause_btn.clicked.connect(self._pause)
+            dialog.export_actions.held = self.held_export
+            if trend_columns:  # a window's own Batch card takes the Trend column row (the region windows)
+                self._build_column_row()
+                dialog.add_batch_row(self.column_row)
             return
         self.dialog = (PeakFitDialog if kind == 'peak' else PhaseFitDialog)(parent=parent,
             vnext_submit=self._action, allow_batch=batch is not None)
@@ -419,12 +551,10 @@ class SnapshotFitHost(QtCore.QObject):
         self.dialog.trend.save.clicked.disconnect()
         self.dialog.trend.save.clicked.connect(self._choose_csv)
         self.dialog.export_actions.export = self._export
+        self.dialog.export_actions.held = self.held_export
         self.dialog.export_actions.source_root = source_root() if callable(source_root) else source_root
         self.dialog._export_snapshot_provider = self.current
-        self.column_row = FormRow(label='Trend column', path=('fit', 'trend_column'), value='Result order',
-                                   kind='combo', choices=('Result order',))
-        self.column_row.editor.setEditable(True)
-        self.column_row.setToolTip('Contributing-row mean of this scan column; missing values are unavailable')
+        self._build_column_row()
         self.dialog.busy_probe = lambda: self.computing  # Load settings waits for a fit (both tools)
         if kind == 'phase':  # Phase Analysis keeps it in its Batch card
             self.dialog.add_batch_row(self.column_row)
@@ -437,21 +567,137 @@ class SnapshotFitHost(QtCore.QObject):
     def computing(self):
         return self.owner.computing
 
+    def _build_column_row(self):
+        """The Trend column row: Result order, Typed values (with its editor's button) or a scan column."""
+        self.column_row = FormRow(label='Trend column', path=('fit', 'trend_column'), value='Result order',
+                                   kind='combo', choices=('Result order', TYPED_VALUES))
+        self.column_row.editor.setEditable(True)
+        self.column_row.setToolTip('Contributing-row mean of this scan column; missing values are unavailable. '
+                                   'Typed values: a number you type for each result, such as its temperature.')
+        self.typed_values_button = QtWidgets.QPushButton('Edit typed values…')
+        self.typed_values_button.setObjectName('typedValuesButton')
+        self.typed_values_button.setAutoDefault(False)
+        self.typed_values_button.setToolTip('Type the x value of each listed result (such as its temperature) and the '
+                                            "trend's x label; Fit all plots the results against them.")
+        self.typed_values_button.clicked.connect(self.edit_typed_values)
+        self.column_row.add_trailing_widget(self.typed_values_button)
+        self.column_row.editor.currentTextChanged.connect(self._sync_typed_button)
+        self._sync_typed_button()
+
+    def _sync_typed_button(self, *_args):
+        if self.typed_values_button is not None:
+            self.typed_values_button.setVisible(self.typed_mode)
+
     @property
     def trend_column(self):
         if self.column_row is None:
             return ''
         value = self.column_row.editor.currentText().strip()
-        return '' if value == 'Result order' else value
+        return '' if value in {'Result order', TYPED_VALUES} else value
+
+    @property
+    def typed_mode(self):
+        """Whether Fit all plots each result against its typed value (the Trend column's Typed values)."""
+        return self.column_row is not None and self.column_row.editor.currentText().strip() == TYPED_VALUES
 
     def set_trend_columns(self, names):
         if self.column_row is None:
             return
         combo = self.column_row.editor
         current = combo.currentText()
+        blocker = QtCore.QSignalBlocker(combo)
         combo.clear()
-        combo.addItems(('Result order', *dict.fromkeys(str(n) for n in names)))
+        combo.addItems(('Result order', TYPED_VALUES,
+                        *dict.fromkeys(str(n) for n in names if str(n) not in {'Result order', TYPED_VALUES})))
         combo.setCurrentText(current)
+        del blocker
+        self._sync_typed_button()
+
+    # ---- typed values (NEXT-1212-RSM-FITTING item 11) ----
+
+    def use_typed_store(self, store):
+        """Share ``store`` (a page's ``TypedValuesStore``, one for its fit windows) in place of this host's own."""
+        if store is self._typed_store:
+            return
+        if self._typed_store is not None:
+            self._typed_store.changed.disconnect(self.typedValuesChanged)
+        self._typed_store = store
+        store.changed.connect(self.typedValuesChanged)
+
+    def typed_values(self):
+        """``(label, {result: x})``: the typed values now (a held run plots those it was admitted with)."""
+        return self._typed_store.values()
+
+    def set_typed_values(self, label, values):
+        self._typed_store.set_values(label, values)
+
+    def edit_typed_values(self):
+        """Edit typed values…: Int's Advanced editor with the x label and one row per listed result."""
+        from xdart.gui.tabs.scattering.advanced_editor import AdvancedDialog
+        try:
+            listed = [] if self.batch is None else list(dict.fromkeys(target.label for target in self.batch()))
+        except (ValueError, OSError) as error:
+            self.dialog.status.setText(str(error))
+            return
+        if self.typed_editor is not None:
+            old, self.typed_editor = self.typed_editor, None
+            old.close()
+            old.deleteLater()
+        label, values = self.typed_values()
+        editor = AdvancedDialog(self.dialog, title='Typed values', object_name='typedValuesDialog')
+        self.typed_label_row = FormRow(label='x label', path=('typed_values', 'label'), value=label)
+        self.typed_label_row.set_purpose_tooltip("The trend's x-axis label for these values, such as Temperature (K)")
+        self.typed_label_row.valueChanged.connect(lambda *_args: self._typed_edited())
+        self.typed_rows = {}
+        for name in listed:
+            row = FormRow(label=Path(name).name, path=('typed_values', name), value=_typed_text(values.get(name)))
+            row.set_purpose_tooltip(f'The x value of {name} in the trend (a number); empty: none yet')
+            row.valueChanged.connect(lambda *_args: self._typed_edited())
+            self.typed_rows[name] = row
+        editor.add_group('Trend x', (self.typed_label_row,))
+        editor.add_group('One value per listed result', tuple(self.typed_rows.values()))
+        self.typed_editor = editor
+        editor.show()
+        editor.raise_()
+
+    def _typed_edited(self):
+        """A committed edit in the typed-values editor: every row read again into the store."""
+        if self.typed_label_row is None:
+            return
+        _label, values = self.typed_values()
+        for name, row in self.typed_rows.items():
+            text = row.editor.text().strip()
+            if not text:
+                values.pop(name, None)
+                continue
+            try:
+                number = float(text)
+            except ValueError:
+                number = math.nan
+            if not math.isfinite(number):
+                self.dialog.status.setText(f'TYPED_VALUE_INVALID: {Path(name).name}: {text} is not a finite number')
+                return
+            values[name] = number
+        self.set_typed_values(self.typed_label_row.editor.text().strip(), values)
+
+    def _typed_admission(self):
+        """Typed mode's values for a request, ``(label, ((result, x), ...))``, or None outside typed mode."""
+        if not self.typed_mode:
+            return None
+        label, values = self.typed_values()
+        return label, tuple(sorted(values.items()))
+
+    def _typed_missing(self, targets):
+        """Typed mode's refusal while a listed result has no value, naming them ('' : none missing)."""
+        if not self.typed_mode:
+            return ''
+        _label, values = self.typed_values()
+        missing = [Path(target.label).name for target in targets if target.label not in values]
+        if not missing:
+            return ''
+        names = ', '.join(missing[:5]) + (f' and {len(missing) - 5} more' if len(missing) > 5 else '')
+        return (f'TYPED_VALUES_MISSING: no typed value for {names}; type one for each listed result under Edit typed '
+                'values…')
 
     def _request(self, action, inputs, destination=None):
         source = getattr(self.dialog, 'source_row', None)
@@ -477,11 +723,29 @@ class SnapshotFitHost(QtCore.QObject):
         elif action == 'reload':
             self.dialog.fit_btn.setEnabled(False)
         sequential = action == 'batch' and self._kind.sequential(self)
+        typed, export_settings, export_refusal, xs = self._typed_admission(), None, '', ()
+        if action == 'batch':
+            # the run's notebook as admitted (R1-F1): a later option edit neither changes nor blocks it
+            try:
+                export_settings = self._kind.settings(self, 'export')
+            except ValueError as error:
+                export_refusal = str(error)
+            export_refusal = export_refusal or getattr(self.dialog.export_actions, 'unavailable_reason', '')
+            self._trend_axis(typed)
+        elif action == 'export' and typed is not None:
+            xs = tuple(dict(typed[1]).get(getattr(item, 'label', None)) for item in tuple(inputs)[1:])
         self.owner.ask(_Request(action, self.kind, self.scope(), settings, tuple(inputs),
                                 self.trend_column, destination,
                                 self.source_root() if callable(self.source_root) else self.source_root,
                                 sequential=sequential, stream=_BatchRun() if action == 'batch' else None,
-                                adapter=self._kind))
+                                adapter=self._kind, typed=typed if action in {'batch', 'export'} else None,
+                                export_settings=export_settings, export_refusal=export_refusal, xs=xs,
+                                x_label='' if typed is None or not xs else typed[0]))
+
+    def _trend_axis(self, typed):
+        """The trend's x label for rows of a request in typed mode (its label), else the trend's own."""
+        if self.dialog is not None:
+            self.dialog.trend.set_x_label(None if typed is None else (typed[0] or TYPED_VALUES))
 
     def _progress(self, request, progress):
         """A running Fit all's count in the status (or its Pause or Stop), its fitted frames into the trend and its
@@ -549,6 +813,7 @@ class SnapshotFitHost(QtCore.QObject):
         """A Batch ended unadopted (cancelled, refused or failed): the trend shows the adopted fits' rows again."""
         if self.dialog is not None:
             self.dialog.trend.clear()
+            self.dialog.trend.set_x_label(self._trend_x_label)
             self.dialog.trend.set_rows(self._trend_rows, phase_names=self._trend_phases)
 
     def _request_settings(self, action):
@@ -590,7 +855,7 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog.set_batch_stopping()
             self.dialog.status.setText(_STOPPING)
             return
-        if self.computing and self.column_row is not None:  # a result page's single fit: dropped, as before
+        if self.computing and self._result_page:  # a result page's single fit: dropped, as before
             self.owner.release()
             self._end_stream()
             self.dialog.set_batch_running(False)
@@ -607,7 +872,20 @@ class SnapshotFitHost(QtCore.QObject):
                 self.dialog.status.setText(str(error))
                 return
             self.set_trend_columns(n for target in targets for n in target.column_names)
+            missing = self._typed_missing(targets)  # Fit all with Typed values waits for every value (item 11)
+            if missing:
+                self.dialog.status.setText(missing)
+                return
             self._request('batch', targets)
+
+    def prepare(self, compute, then, status='Preparing…'):
+        """Run ``compute`` (plain Python, no Qt object) on the fit worker, then ``then(value)`` on the GUI thread
+        unless a newer request replaced it: a window's slow default, such as the brightest spot of a large volume, stays
+        off the GUI thread and counts as the window's work while it runs."""
+        self._batching = False
+        self._end_stream()
+        self.dialog.status.setText(status)
+        self.owner.ask(_Request('prepare', self.kind, None, (), (compute,), adapter=self._kind, then=then))
 
     def _pause(self):
         """Pause or Resume a running Fit all (item 14: "add a Pause/Resume button in addition to Cancel"): paused, it
@@ -631,13 +909,19 @@ class SnapshotFitHost(QtCore.QObject):
         if self.dialog is None:  # a retired host: its window is gone
             return False
         self.dialog.set_batch_running(False)
+        if request.action == 'prepare':
+            if terminal.status is not OperationTerminalStatus.RETURNED:
+                self.dialog.status.setText(terminal.failure_message or terminal.status.value)
+                return False
+            request.then(terminal.payload)
+            return False
         try:
             # plain projections on both sides: a substrate compares by its trace identity, never its arrays; a Fit all
-            # compares only what it is tied to (``pin``)
+            # compares only what it is tied to (``pin``); a held run's export is the run's, whatever is shown now
             scoped = (self._pin(request.scope) == self._pin(self.scope()) if request.action == 'batch'
                       else request.scope == self.scope())
-            unchanged = (scoped and plain_settings(dict(request.settings))
-                         == plain_settings(dict(self._request_settings(request.action))))
+            unchanged = request.held or (scoped and plain_settings(dict(request.settings))
+                                         == plain_settings(dict(self._request_settings(request.action))))
         except (ValueError, KeyError, OSError):
             unchanged = False
         if not unchanged:
@@ -666,7 +950,7 @@ class SnapshotFitHost(QtCore.QObject):
                 return False
             self._show_trace()
             return True
-        outcomes, snapshot, keys, xs = terminal.payload
+        outcomes, snapshot, keys, xs, reached = terminal.payload
         run = request.stream if request.action == 'batch' else None
         latest = None if run is None else run.latest()
         stopped = run is not None and run.stopped and len(outcomes) < len(request.inputs)
@@ -689,12 +973,20 @@ class SnapshotFitHost(QtCore.QObject):
             self._batch_held = request.action == 'batch'
             self._batch_scope = request.scope if self._batch_held else None
             self._noted_scope = None
+            self._receipt = self._run_receipt(request, reached, outcomes, latest) if self._batch_held else None
+            # the CSV's x (typed values or a trend column), and the trend's x label, as this run plotted them
+            plotted = request.typed is not None or bool(request.column)
+            self._csv_xs = {each.label: xs.get(each.label) for each in outcomes} if plotted else None
+            self._x_label = (request.typed[0] or TYPED_VALUES) if request.typed is not None else request.column
+            self._trend_x_label = None if request.typed is None else (request.typed[0] or TYPED_VALUES)
+            self.dialog.trend.set_x_label(self._trend_x_label)
             # Binding the template's content identity is a result of this fit, not a settings edit: the CSV names the
             # bound form (Codex R7 F2)
             self._last_settings = plain_settings(dict(self._request_settings(request.action)))
             self.dialog.trend.clear()
             # every row in one redraw (item 14): one ``set_row`` per outcome redrew every row each time
             self.dialog.trend.set_rows(self._trend_rows, phase_names=self._trend_phases)
+            self._refresh_export()
         if not outcomes:
             return False
         outcome = outcomes[-1]
@@ -723,6 +1015,70 @@ class SnapshotFitHost(QtCore.QObject):
     def holds_batch(self):
         """Whether the adopted rows are a batch's, which a single fit leaves as they are (R7 F5)."""
         return self._batch_held
+
+    @staticmethod
+    def _run_receipt(request, reached, outcomes, latest):
+        """The adopted run's receipt: its request and the inputs it reached, the shown fit's input its current one
+        (else the first input reached)."""
+        shown = latest[0].label if latest is not None else outcomes[-1].label if outcomes else None
+        primary = next((index for index, key in reversed(reached) if key is not None
+                        and key.result_identity == shown), reached[0][0] if reached else 0)
+        # references, never arrays: the run's stream (its last shown frame) is not kept with it
+        return _RunReceipt(replace(request, stream=None), tuple(reached), primary)
+
+    @property
+    def held_receipt(self):
+        """The held Fit all run, while its rows are held (R2-F3), or None."""
+        return self._receipt if self._batch_held else None
+
+    def held_export(self):
+        """The held run as the export buttons see it (``HeldExport``), or None."""
+        receipt = self.held_receipt
+        if receipt is None:
+            return None
+        key = dict(receipt.bound).get(receipt.primary)
+        target = receipt.request.inputs[receipt.primary]
+        return HeldExport(key.result_identity if key is not None else str(getattr(target, 'label', '')),
+                          '' if key is None else key.path, receipt.request.export_refusal)
+
+    def _held_export_request(self, destination):
+        """The held run's notebook request: its current input and every input it reached, each checked against the key
+        its fit read, with the run's settings, trend mode, typed values and data root (R1-F1, R2-F1, R2-F2)."""
+        receipt = self.held_receipt
+        request = receipt.request
+        if request.export_refusal or request.export_settings is None:
+            raise ValueError(request.export_refusal or 'FIT_EXPORT_UNAVAILABLE: this Fit all cannot be exported')
+        keys = dict(receipt.bound)
+        reached = tuple(index for index, _key in receipt.bound)
+        order = (receipt.primary, *reached)
+        typed = None if request.typed is None else dict(request.typed[1])
+        xs = () if typed is None else tuple(typed.get(getattr(request.inputs[index], 'label', None))
+                                            for index in reached)
+        return _Request('export', request.kind, request.scope, request.export_settings,
+                        tuple(request.inputs[index] for index in order), request.column, Path(destination),
+                        request.data_root, adapter=request.adapter, typed=request.typed,
+                        bound=tuple(keys.get(index) for index in order), xs=xs,
+                        x_label='' if typed is None else (request.typed[0] or TYPED_VALUES), held=True)
+
+    def _refresh_export(self):
+        actions = None if self.dialog is None else getattr(self.dialog, 'export_actions', None)
+        if actions is not None:
+            actions.refresh()
+
+    def forget_input(self):
+        """The input is changing (a crop, the shown result or Project): a held Fit all keeps its rows and receipt and
+        only the shown frame and fit go (R2-F3); with none held, everything goes (``invalidate``)."""
+        if self._batch_held:
+            self.forget_shown()
+        else:
+            self.invalidate()
+
+    def follow_input(self):
+        """``forget_input``, then read the current input."""
+        if self._batch_held:
+            self.read_frame()
+        else:
+            self.reload()
 
     def shows_other_result(self):
         """Whether held rows are of a result the window no longer shows while their run's tie (``pin``) holds: Int's
@@ -774,6 +1130,7 @@ class SnapshotFitHost(QtCore.QObject):
         self.outcomes, self._keys, self._trend_rows, self._trend_phases = (), {}, [], ()
         self._batch_held = False
         self._batch_scope = self._noted_scope = None
+        self._receipt, self._csv_xs, self._x_label, self._trend_x_label = None, None, '', None
         if self.dialog is not None:
             if running:  # a dropped run's Stop, Pause and locks go with it
                 self.dialog.set_batch_running(False)
@@ -781,6 +1138,8 @@ class SnapshotFitHost(QtCore.QObject):
             if self.dialog.source_row is not None:
                 self.dialog.source_row.set_busy('')
             self.dialog.trend.clear()
+            self.dialog.trend.set_x_label(None)
+            self._refresh_export()
 
     def forget_shown(self):
         """A step to another frame of the same result (NEXT-128-WINDOW-POLISH item 14): the shown frame and its fit go
@@ -815,7 +1174,18 @@ class SnapshotFitHost(QtCore.QObject):
         self.dialog = None
 
     def _export(self, path):
+        """Export (the worker): a held Fit all run's notebook (R2-F1), else the current request's."""
         try:
+            if self.held_receipt is not None:
+                request = self._held_export_request(path)
+                if self._batching:  # Fit all owns the worker until it ends
+                    self.dialog.status.setText(_RUN_WAITS)
+                    return
+                self.owner.forget()
+                self.dialog.status.setText('Exporting…')
+                self._end_stream()
+                self.owner.ask(request)
+                return
             current = self.current()
             targets = () if self.batch is None else tuple(self.batch())
             self._request('export', (current, *targets), Path(path))
@@ -823,22 +1193,26 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog.status.setText(str(error))
 
     def export_to(self, path):
-        """Direct publication interface, also used by scripts/tests; GUI uses the worker path."""
-        settings = self.dialog.export_actions.settings()
-        frozen = plain_settings(settings)
+        """Direct publication interface, also used by scripts/tests; GUI uses the worker path. A held Fit all run's
+        notebook (R2-F1), else the current request's."""
+        if self.held_receipt is not None:
+            return _write_export(self._held_export_request(path), threading.Event())
         inputs = () if self.batch is None else tuple(self.batch())
-        batch = (_reference(item) or _snapshot(item, frozen) for item in inputs)
         current = self.current()
-        return write_fit_notebook(path, _snapshot(current, frozen), self.kind, settings,
-                                  batch_inputs=batch, trend_column=self.trend_column,
-                                  data_root=self.source_root() if callable(self.source_root) else self.source_root,
-                                  reference=_reference(current))
+        typed = self._typed_admission()
+        xs = () if typed is None else tuple(dict(typed[1]).get(getattr(item, 'label', None)) for item in inputs)
+        return _write_export(_Request('export', self.kind, None, self._request_settings('export'), (current, *inputs),
+                                      self.trend_column, Path(path),
+                                      self.source_root() if callable(self.source_root) else self.source_root,
+                                      adapter=self._kind, xs=xs, x_label='' if not xs else typed[0]),
+                             threading.Event())
 
     def export_csv(self, path):
         from xrd_tools.analysis.fit_table import outcomes_table, table_csv
         unit = '' if self.snapshot is None else self.snapshot.axes[0].unit
         table = outcomes_table(self.outcomes, axis_unit=unit, contexts=self._keys,
-                              model=self.kind, settings=dict(self._last_settings))
+                              model=self.kind, settings=dict(self._last_settings), xs=self._csv_xs,
+                              x_label=self._x_label)
         Path(path).write_text(table_csv(table), encoding='utf-8')
 
     def _choose_csv(self):

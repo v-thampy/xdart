@@ -1983,9 +1983,13 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         dialog.background_template_row.restore((source, None))
 
     def _fit_export(self, kind, path):
-        """Export: a file source's notebook names its file and frames (the host); Int's display's, as before."""
+        """Export: a held Fit all run's notebook, whatever Int shows now (NEXT-1212-RSM-FITTING R2-F1, his "Every
+        window"); else a file source's notebook names its file and frames (the host); Int's display's, as before."""
         dialog, host = self._fit_dialog(kind), self._fit_hosts.get(kind)
         if dialog is None:
+            return
+        if host is not None and host.held_receipt is not None:
+            host._export(path)
             return
         source = dialog.fit_source()
         if host is not None and source is not None:

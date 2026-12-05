@@ -135,6 +135,7 @@ class TrendView(QtWidgets.QWidget):
         super().__init__(parent)
         self.setObjectName(name)
         self._x_name, self._order = x_name, bool(order)
+        self._x_defaults = (x_label, x_name)
         self._save_title, self._save_name = save_title, save_name
         self._series_only = bool(series_only)
         self._identity_column = identity_column
@@ -286,6 +287,13 @@ class TrendView(QtWidgets.QWidget):
         if unit != self._value_unit:
             self._value_unit = unit
             self.redraw()
+
+    def set_x_label(self, label: str | None = None) -> None:
+        """The x axis's label and the CSV's x column for rows plotted against typed values (NEXT-1212-RSM-FITTING
+        item 11); None: the trend's own (its frame or result place)."""
+        x_label, x_name = self._x_defaults if label is None else (str(label), str(label))
+        self._x_name = x_name
+        self.plot.setLabel("bottom", x_label)
 
     def set_row(self, identity: str, x: float | None, params: Mapping[str, float], *, phase_names=()) -> None:
         """One result's parameters: its row is replaced (a re-fit), or added; a result with no parameters adds

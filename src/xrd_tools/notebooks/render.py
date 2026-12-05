@@ -54,6 +54,9 @@ def render_notebook(recipe, *, format: str, bundle_root: str = ".", data_root: s
     if recipe.trend_column:
         header += (f"\nSelected trend column: {recipe.trend_column}. TREND_COLUMN preserves this choice for advanced "
                    "callers of the existing read_trend_values API with DATA_ROOT; no trend is loaded automatically.\n")
+    if recipe.typed_x:
+        header += (f"\nTyped trend x: {recipe.x_label or 'x'}. recipe.typed_x gives each batch input's value by its "
+                   "label, as Fit all plotted it.\n")
     if format == "jupyter":
         viewer = _code("""
             # Re-executing this cell disposes the previous controls and callbacks.

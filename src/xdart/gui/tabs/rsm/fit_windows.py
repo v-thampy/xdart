@@ -8,7 +8,7 @@ from xdart.gui.analysis.snapshot_fit_host import FitTarget, SnapshotFitHost
 from xdart.gui.pages.values import CloseReceipt, PageCleanup
 from xdart.gui.widgets.controls_panel import FormRow, SectionCard
 from xrd_tools.analysis.fit_snapshot import FitInputKey
-from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot
+from xrd_tools.analysis.fit_sources import rsm_brightest_spot, rsm_lineout_snapshot
 from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload
 from xrd_tools.notebooks.inputs import SourceReference
 
@@ -33,9 +33,12 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self._layout.addWidget(self.card)
         self.rows = {}
         self._payload, self._name, self._generation = None, '', 0
+        #: the shown result's brightest spot (native coordinates), found on the fit worker; None until then
+        self._spot = None
         self.host = self.fit_dialog = None
         self._batch_provider, self._source_root = None, None
-        self.resize(650, 900)
+        # the fit's display gets the width Int's own Peak Fit gives it (G3): no margins of this window's own
+        self._layout.setContentsMargins(0, 0, 0, 0)
 
     def configure_batch(self, provider, source_root=None):
         if self.host is not None and (provider is None) != (self.host.batch is None):
@@ -46,11 +49,11 @@ class RSMLineoutWindow(QtWidgets.QDialog):
             self.host.batch = None if provider is None else self.batch
             self.host.source_root = source_root
             self.fit_dialog.export_actions.source_root = source_root
-            if changed:
+            if changed:  # a held Fit all keeps its rows and its admitted Project (R1-F1, R2-F3)
                 self._generation += 1
-                self.host.invalidate()
+                self.host.forget_input()
                 if self._payload is not None:
-                    self.host.reload()
+                    self._read()
 
     def _mount_host(self):
         if self.host is not None:
@@ -61,15 +64,17 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self.fit_dialog.setWindowFlags(QtCore.Qt.WindowType.Widget)
         self.fit_dialog.finished.connect(self.close)
         self._layout.addWidget(self.fit_dialog, 1)
+        self.fit_dialog.split.open(self)  # the shared tool-window opening size (G3)
 
     def show_result(self, name, payload):
         if type(payload) is not AnalysisArtifactPayload or payload.kind is not AnalysisArtifactKind.RSM:
             raise TypeError('lineout fitting requires an admitted RSM AnalysisArtifactPayload')
         if payload is self._payload and str(name) == self._name:
             return
-        if self.host is not None:
-            self.host.invalidate()
+        if self.host is not None:  # another result shown: a held Fit all keeps its rows (R2-F3)
+            self.host.forget_input()
         self._payload, self._name = payload, str(name)
+        self._spot = None
         self._generation += 1
         self.setWindowTitle(f'RSM Lineout Fit — {Path(str(name)).name}')
         names = tuple(name for name, _axis in payload.axes)
@@ -77,26 +82,64 @@ class RSMLineoutWindow(QtWidgets.QDialog):
             self.card.clear_rows()
             self.rows = {'axis': FormRow(label='Along axis', path=('lineout', 'axis'),
                                         value=names[0], kind='combo', choices=names)}
+            self.rows['axis'].set_purpose_tooltip('The native axis the lineout runs along; the others are averaged '
+                                                  'over their full widths')
             for axis in names:
                 self.rows[f'center_{axis}'] = FormRow(label=f'Through {axis}', path=('lineout', f'center_{axis}'), value='')
-                self.rows[f'width_{axis}'] = FormRow(label=f'Full width {axis}', path=('lineout', f'width_{axis}'), value='0')
+                self.rows[f'center_{axis}'].set_purpose_tooltip(
+                    f'The point the lineout passes through, in native {axis}; empty: the brightest spot')
+                self.rows[f'width_{axis}'] = FormRow(label=f'Full width {axis}', path=('lineout', f'width_{axis}'), value='')
+                self.rows[f'width_{axis}'].set_purpose_tooltip(
+                    f'The full width averaged across {axis} (voxels within ± width / 2 of the point); empty: 3 bins; '
+                    '0: the nearest bin centre only')
             for row in self.rows.values():
                 self.card.add_row(row)
                 row.valueChanged.connect(self._edited)
                 row.draftChanged.connect(self._draft_changed)
-        for axis, values in payload.axes:
-            self.rows[f'center_{axis}'].editor.setPlaceholderText(f'Auto: {(values[0]+values[-1])/2:.6g}')
+        self._show_defaults()
         self._mount_host()
-        self.host.reload()
+        self._read()
+
+    def _read(self):
+        """Read the lineout, once its brightest spot is known: it is found on the fit worker first (a large volume takes
+        a while), and the lineout is read after it."""
+        if self._spot is not None:
+            self.host.follow_input()
+            return
+        payload, generation = self._payload, self._generation
+        self.host.prepare(lambda: rsm_brightest_spot(payload),
+                          lambda spot: self._spot_found(payload, generation, spot), 'Finding the brightest spot…')
+
+    def _spot_found(self, payload, generation, spot):
+        if payload is not self._payload or generation != self._generation:
+            return
+        self._spot = tuple(float(values[index]) for (_name, values), index in zip(payload.axes, spot))
+        self._show_defaults()
+        self.host.follow_input()
+
+    def _widths(self):
+        """Each axis's default full width: three of its median steps (item 6, his "Brightest spot, 3-bin box")."""
+        return tuple(3.0 * float(np.median(np.diff(values))) if len(values) > 1 else 0.0
+                     for _name, values in self._payload.axes)
+
+    def _show_defaults(self):
+        """The empty rows' placeholders: the brightest spot (once found) and three bins."""
+        for index, ((axis, _values), width) in enumerate(zip(self._payload.axes, self._widths())):
+            centre = 'finding…' if self._spot is None else f'{self._spot[index]:.6g}'
+            self.rows[f'center_{axis}'].editor.setPlaceholderText(f'Auto: brightest spot ({centre})')
+            self.rows[f'width_{axis}'].editor.setPlaceholderText(f'Auto: 3 bins ({width:.6g})')
 
     def selection(self):
         if self._payload is None:
             raise ValueError('FIT_INPUT_UNAVAILABLE: select an RSM result')
         centre, width = [], []
-        for name, axis in self._payload.axes:
+        for index, ((name, _axis), default) in enumerate(zip(self._payload.axes, self._widths())):
             text = self.rows[f'center_{name}'].editor.text().strip()
-            centre.append(float(text) if text else float((axis[0]+axis[-1])/2))
-            width.append(float(self.rows[f'width_{name}'].editor.text()))
+            if not text and self._spot is None:
+                raise ValueError('FIT_INPUT_LOADING: finding the brightest spot')
+            centre.append(float(text) if text else self._spot[index])
+            text = self.rows[f'width_{name}'].editor.text().strip()
+            width.append(float(text) if text else default)
         if not np.isfinite((*centre, *width)).all() or any(value < 0 for value in width):
             raise ValueError('FIT_LINEOUT_INVALID: finite native points and nonnegative full bandwidths required')
         return (('axis', self.rows['axis'].current_value()), ('centre', tuple(centre)),
@@ -125,12 +168,15 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         return () if self._batch_provider is None else tuple(self._batch_provider(self.selection()))
 
     def _edited(self, *_args):
-        if self.host is not None:
-            self.host.reload()
+        if self.host is not None and self._payload is not None:  # a crop edit: a held Fit all keeps its rows (R2-F3)
+            self.host.forget_input()
+            self._read()
 
     def _draft_changed(self, *_args):
         if self.host is not None:
-            self.host.invalidate()
+            self.host.forget_input()
+            if self._payload is not None and self._spot is None:
+                self._read()  # the brightest spot is still wanted
 
     @property
     def computing(self):
