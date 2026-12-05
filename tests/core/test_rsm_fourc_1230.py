@@ -23,6 +23,7 @@ from xrd_tools.analysis.rsm_geometry_asset import (
 )
 from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, run_rsm_operation_v2
 from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused, prepare_rsm_tool_v2, rsm_preflight_summary_lines
+from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector
 from xrd_tools.session.instrument import InstrumentGeometry
 
@@ -264,7 +265,8 @@ def test_c8_append_keeps_a_map_made_under_the_old_rule_and_replace_regrids_it(rs
     again = prepare_rsm_tool_v2(form)
     assert again.request.plan.effective_geometry.roi == RECT
     assert again.output_current  # Append skips it: current under the old rule
-    replaced = run_rsm_operation_v2(again.request)  # what Replace runs
+    replaced = run_rsm_operation_v2(  # what Replace runs
+        prepare_rsm_tool_v2(replace(form, overwrite=AnalysisArtifactOverwrite.REPLACE)).request)
     assert replaced.payload.result_fingerprint == C4_TYPED_RESULT
     after = prepare_rsm_tool_v2(form)
     assert after.output_current and after.request.plan.fingerprint == again.request.plan.fingerprint
