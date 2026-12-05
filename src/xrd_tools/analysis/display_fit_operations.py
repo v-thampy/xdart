@@ -178,9 +178,15 @@ class DisplayedTraceInput:
     trace_fingerprint: str = ""
     storage_bytes: int = 0
     sigma: np.ndarray | None = None
+    #: NEXT-1212-RSM-FITTING: inverse angstrom per axis unit (an RSM lineout's metric column norm), so a peak's HWHM
+    #: and correlation length reach angstrom; None (Int, Stitch, a notebook pattern) keeps every digest as it was
+    axis_scale: float | None = None
     def __post_init__(self) -> None:
         if not isinstance(self.receipt, DisplayedTraceReceipt) or any(type(value) is not str for value in (self.label, self.axis_unit, self.title)) or type(self.epoch) is not int:
             raise TypeError("invalid displayed trace identity")
+        if self.axis_scale is not None and (type(self.axis_scale) is not float or not math.isfinite(self.axis_scale)
+                                            or self.axis_scale <= 0):
+            raise ValueError("a displayed trace's axis scale is a finite positive float, or None")
         axis, intensity = _frozen_array(self.axis), _frozen_array(self.intensity)
         if axis.shape != intensity.shape:
             raise ValueError("displayed axis and intensity must have equal shape")
@@ -194,6 +200,8 @@ class DisplayedTraceInput:
                 raise ValueError("displayed sigma and intensity must have equal shape")
             object.__setattr__(self, "sigma", sigma)
             identity += ("sigma", sigma)
+        if self.axis_scale is not None:
+            identity += ("axis_scale", self.axis_scale)
         fingerprint = _digest(identity, allow_missing=True)
         object.__setattr__(self, "axis", axis)
         object.__setattr__(self, "intensity", intensity)
@@ -553,6 +561,52 @@ def _parameters(params: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[float
         error = None if error is None or not math.isfinite(float(error)) else float(error)
         names.append(name); values.append(value); errors.append(error)
     return tuple(names), tuple(values), tuple(errors)
+def _derived_peak_rows(plan: DisplayedPeakFitPlan, fit_result: Any, names: tuple[str, ...],
+                       values: tuple[float, ...], errors: tuple[float | None, ...]):
+    """NEXT-1212-RSM-FITTING (his "In Peak Fit everywhere"; "xi = 1/kappa, plus HWHM"): each peak's derived rows,
+    appended after the fitted parameters, each gated on its own inputs and absent when unavailable (an absent row is
+    unavailable, as for an error).
+
+    * ``p{i}_sb``: the peak height (``p{i}_height``, or for a profile without one, the fitted component alone at its
+      centre) over the sum of every background component (a template included) at ``p{i}_center``; only where that
+      background is finite and positive.
+    * ``p{i}_hwhm_q`` (inverse angstrom) and ``p{i}_xi = 1/HWHM`` (angstrom): only with the trace's axis scale and a
+      finite positive ``p{i}_fwhm`` (a split profile's total, so its HWHM is half of it).
+
+    Derived rows carry no error of their own; they count toward the result's name limits."""
+    value_of = dict(zip(names, values))
+    prefixes = sorted({name.split("_", 1)[0] for name in names if name.endswith("_center")
+                       and name.split("_", 1)[0][:1] == "p" and name.split("_", 1)[0][1:].isdigit()},
+                      key=lambda prefix: int(prefix[1:]))
+    extra: list[tuple[str, float]] = []
+    scale = plan.trace.axis_scale
+    for prefix in prefixes:
+        centre = value_of.get(f"{prefix}_center")
+        if centre is None or not math.isfinite(centre):
+            continue
+        at_centre = fit_result.eval_components(x=np.array([centre], dtype=float))
+        background = sum((float(np.asarray(curve, dtype=float).ravel()[0]) for key, curve in at_centre.items()
+                          if "background" in str(key).lower() or str(key).lower().startswith("bg")), 0.0)
+        height = value_of.get(f"{prefix}_height")
+        if height is None and f"{prefix}_" in at_centre:
+            height = float(np.asarray(at_centre[f"{prefix}_"], dtype=float).ravel()[0])
+        if height is not None and math.isfinite(height) and math.isfinite(background) and background > 0:
+            ratio = height / background
+            if math.isfinite(ratio):
+                extra.append((f"{prefix}_sb", ratio))
+        fwhm = value_of.get(f"{prefix}_fwhm")
+        if scale is not None and fwhm is not None and math.isfinite(fwhm) and fwhm > 0:
+            hwhm_q = fwhm * scale / 2.0
+            extra += [(f"{prefix}_hwhm_q", hwhm_q), (f"{prefix}_xi", 1.0 / hwhm_q)]
+    if not extra:
+        return names, values, errors
+    if len(names) + len(extra) > _MAX_FIT_PARAMETERS:
+        raise _Refusal("FIT_PARAMETER_LIMIT_EXCEEDED", "fit parameter limit exceeded")
+    if sum(len(name.encode("utf-8")) for name in (*names, *(item for item, _value in extra))) > \
+            _MAX_PARAMETER_NAMES_BYTES:
+        raise _Refusal("FIT_RESULT_LIMIT_EXCEEDED", "parameter names exceed limit")
+    return (names + tuple(name for name, _value in extra), values + tuple(value for _name, value in extra),
+            errors + (None,) * len(extra))
 def _fit_message(value: Any) -> str:
     message = str(value)
     if len(message.encode("utf-8")) > _MAX_DIAGNOSTIC_BYTES:
@@ -636,7 +690,7 @@ def run_displayed_peak_fit(
         if cancel_token is not None and cancel_token.is_set():
             return _cancelled_peak(plan)
         fit_result = payload.fit_result
-        names, values, errors = _parameters(payload.params)
+        names, values, errors = _derived_peak_rows(plan, fit_result, *_parameters(payload.params))
         plan_fp, policy_fp = _digest(_fit_plan_value(plan)), _digest((_PEAK_POLICY_VERSION,))
         scalar = (
             "completed", "OK", notes, plan.trace.trace_fingerprint,

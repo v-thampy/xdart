@@ -710,6 +710,12 @@ def _displayed_outcome(label: str, plan: Any, result: Any, params: "dict[str, fl
         parameter = name.split("_", 1)[-1]
         if parameter in {"center", "sigma", "fwhm"}:
             units[name] = result.axis_unit
+        elif parameter == "sb":  # NEXT-1212-RSM-FITTING: S/B is unitless, xi angstrom, HWHM inverse angstrom
+            units[name] = ""
+        elif parameter == "xi":
+            units[name] = "Å"
+        elif parameter == "hwhm_q":
+            units[name] = "Å⁻¹"
         elif name.endswith(("_a", "_b", "_c")):
             units[name] = "Å"
         elif name.endswith(("_alpha", "_beta", "_gamma")):
@@ -730,7 +736,8 @@ class DisplayedPeakFitAnalyzer:
     :class:`AnalysisInput`) fitted with ``settings``, ``DisplayedPeakFitPlan``'s fields but its trace. Its params are
     each peak's ``center_i``, ``center_err_i`` (only when the fit estimated it: an unknown error is no zero), then
     every other parameter of the peak as ``<name>_i`` (``fwhm``, ``height``, ``amplitude``, ``sigma``, then the
-    shape's: ``fraction``, ``sigma_r``, ``expon``, a Voigt's γ as ``voigt_gamma``), and the background's own
+    shape's: ``fraction``, ``sigma_r``, ``expon``, a Voigt's γ as ``voigt_gamma``, then the derived ``sb``,
+    ``hwhm_q`` and ``xi`` when available), and the background's own
     (``bg_…``, a template's ``bg_A`` and ``bgx_…``), the trend's families; its result the ``DisplayedPeakFitResult``.
     ``cancel_token`` cancels a fit between its steps; an lmfit solve under way is drained, not interrupted."""
 

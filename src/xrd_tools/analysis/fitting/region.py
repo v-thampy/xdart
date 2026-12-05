@@ -9,9 +9,9 @@ the centre and ``Sigma_j = L_j L_j^T`` a full symmetric positive-definite shape 
 with positive diagonal bounds (no unconstrained covariance entries, no Euler angles). Profiles ``g``:
 
 * ``gaussian``: ``exp(-r2/2)``; ``Sigma`` is the covariance; FWHM = 2 sqrt(2 ln 2) sqrt(lambda) (2-D and 3-D);
-* ``lorentzian2``: ``(1 + r2)^-2``; FWHM = 2 sqrt(sqrt(2) - 1) sqrt(lambda) (2-D);
+* ``lorentzian2``: ``(1 + r2)^-2``; FWHM = 2 sqrt(sqrt(2) - 1) sqrt(lambda) (2-D and 3-D);
 * ``pseudovoigt``: common-HWHM mixture ``(1-eta) exp(-ln2 r2) + eta (1 + (sqrt2-1) r2)^-2``; FWHM = 2 sqrt(lambda)
-  for every ``eta`` (2-D), the same convention as the corrected ``PseudoVoigt2DModel``.
+  for every ``eta`` (2-D and 3-D), the same convention as the corrected ``PseudoVoigt2DModel``.
 
 The background is ``none``, ``constant`` or ``linear`` (a plane in 2-D, affine in 3-D) about the region's centre.
 
@@ -40,6 +40,11 @@ FWHMs ``2 sqrt(2 ln 2) sqrt(Sigma_ii)`` and thin central-slice FWHMs, height and
 ``A (2 pi)^(3/2) sqrt(det Sigma)`` (coordinate-volume units, not counts); physical principal FWHMs and directions
 only through a reciprocal transform ``J`` (native -> Cartesian Q, ``Sigma_Q = J Sigma J^T``, the RSM UB
 authority's 2 pi convention), unavailable without one; near-degenerate directions are marked unidentifiable.
+A 2-D plane takes ``J``'s two columns for its own axes (3x2): two physical widths, and no Q centre or Q integral,
+which would need the plane normal's contribution. Physical widths come with each principal direction's HWHM in
+Angstrom^-1 and a correlation length ``xi`` in Angstrom (the maintainer's "xi = 1/kappa, plus HWHM", no resolution
+correction): ``1/HWHM`` for the Gaussian and pseudo-Voigt, ``1/kappa = 1/sqrt(lambda)`` for the squared Lorentzian.
+S/B is each component's height over the fitted background at its own centre.
 Strain, tilt and relaxation are a separate reference-dependent calculation.
 """
 from __future__ import annotations
@@ -136,7 +141,8 @@ class Estimate:
 
 @dataclass(frozen=True, slots=True)
 class PhysicalComponent:
-    """A 3-D component in Cartesian Q (Angstrom^-1) through the supplied reciprocal transform."""
+    """A component in Cartesian Q (Angstrom^-1) through the supplied reciprocal transform: a volume's full shape
+    and centre, or a plane's two widths (``center_q`` empty, ``integral`` None)."""
 
     center_q: tuple[Estimate, ...]
     covariance_q: np.ndarray
@@ -145,7 +151,10 @@ class PhysicalComponent:
     #: of an axis is arbitrary); None when the direction is unidentifiable (a near-equal principal width)
     principal_directions: tuple[np.ndarray | None, ...]
     identifiable: tuple[bool, ...]
-    integral: Estimate  # intensity x Angstrom^-3
+    integral: Estimate | None  # intensity x Angstrom^-3; None for a plane
+    #: each principal direction's HWHM (Angstrom^-1) and correlation length (Angstrom; None for a zero width)
+    principal_hwhm: tuple[Estimate, ...] = ()
+    correlation_length: tuple[Estimate | None, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +173,8 @@ class RegionComponent:
     rotation_identifiable: bool | None = None
     fraction: Estimate | None = None  # pseudo-Voigt
     physical: PhysicalComponent | None = None
+    #: height over the fitted background at the centre; None without a background or where it is not positive
+    signal_to_background: Estimate | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,11 +261,13 @@ def _profile_integral(kind: str, ndim: int, eta) -> float:
     """``integral of g(|z|^2) d^n z`` (so a component integrates to ``A sqrt(det Sigma)`` times this)."""
     if kind == "gaussian":
         return (2.0 * math.pi) ** (ndim / 2.0)
-    if ndim != 2:
-        raise ValueError(f"the {kind} profile is defined for 2-D regions only")
-    if kind == "lorentzian2":
-        return math.pi
-    return (1.0 - eta) * math.pi / LN2 + eta * math.pi / _KAPPA
+    if ndim not in (2, 3):
+        raise ValueError(f"the {kind} profile is defined for 2-D and 3-D regions")
+    if kind == "lorentzian2":  # (1 + r^2)^-2 integrates to pi (2-D) and pi^2 (3-D)
+        return math.pi if ndim == 2 else math.pi ** 2
+    if ndim == 2:
+        return (1.0 - eta) * math.pi / LN2 + eta * math.pi / _KAPPA
+    return (1.0 - eta) * (math.pi / LN2) ** 1.5 + eta * math.pi ** 2 / _KAPPA ** 1.5
 
 
 def _component_terms(layout: _Layout, p: np.ndarray, j: int, t: np.ndarray):
@@ -349,9 +362,11 @@ class _Report:
                 names += [(j, "eig", 0), (j, "eig", 1), (j, "angle")]
             if layout.profile == "pseudovoigt":
                 names.append((j, "fraction"))
-            if transform is not None:
+            if transform is not None and n == 3:
                 names += [(j, "qcenter", i) for i in range(3)] + [(j, "qcov", a, b) for a, b in _sym_entries(3)]
                 names += [(j, "qeig", i) for i in range(3)] + [(j, "qintegral")]
+            elif transform is not None:  # a plane (3x2 columns): its two physical widths only, rank two
+                names += [(j, "qeig", i) for i in range(2)]
         self.names = tuple(names)
         self.index = {name: k for k, name in enumerate(self.names)}
         self.angles = np.array([name[-1] == "angle" for name in self.names])
@@ -384,11 +399,13 @@ class _Report:
                 out += [eigenvalues[1], eigenvalues[0], _wrap_angle(math.degrees(math.atan2(major[1], major[0])))]
             if layout.profile == "pseudovoigt":
                 out.append(eta)
-            if self.transform is not None:
+            if self.transform is not None and n == 3:
                 sigma_q = self.transform @ sigma @ self.transform.T
                 out += list(self.transform @ centre) + [sigma_q[a, b] for a, b in _sym_entries(3)]
                 out += list(np.linalg.eigvalsh(sigma_q)[::-1])
                 out.append(integral * abs(np.linalg.det(self.transform)))
+            elif self.transform is not None:
+                out += list(np.linalg.eigvalsh(self.transform @ sigma @ self.transform.T)[::-1][:2])
         return np.asarray(out, dtype=np.float64)
 
     def covariance(self, p: np.ndarray, parameter_covariance: np.ndarray) -> np.ndarray:
@@ -563,8 +580,9 @@ def _fit_region(
                 continue
             line = masked[nearest[:i] + (slice(None),) + nearest[i + 1:]]
             hw = _half_width(line, axis.values, nearest[i], base + height / 2.0)
-            spacing = float(np.median(np.abs(np.diff(axis.values))))
-            widths[i] = (hw if hw else 2.0 * spacing) / r_half / half[i]
+            # REGION-FLOOR-LAST-AXIS-1230: this axis's own entry; ``spacing`` stays the per-axis array the
+            # resolution floor below measures every axis in
+            widths[i] = (hw if hw else 2.0 * spacing[i]) / r_half / half[i]
         x0[o] = height
         lower_bound[o] = 0.0
         x0[o + 1:o + 1 + ndim] = centre
@@ -697,7 +715,7 @@ def _fit_region(
                               for value, item in ((eigen[i], estimate((j, "eig", i))) for i in range(2)))
             rotation = estimate((j, "angle")) if identifiable else None
         if transform is not None:
-            physical = _physical(report, reported, reported_covariance, estimate, j)
+            physical = _physical(report, reported, reported_covariance, estimate, j, sigma_native)
         components.append(RegionComponent(
             id=seed.id, profile=profile, height=estimate((j, "height")),
             center=tuple(estimate((j, "center", i)) for i in range(ndim)),
@@ -708,6 +726,7 @@ def _fit_region(
             integral=estimate((j, "integral")), principal_fwhm=principal, rotation_deg=rotation,
             rotation_identifiable=identifiable,
             fraction=estimate((j, "fraction")) if profile == "pseudovoigt" else None, physical=physical,
+            signal_to_background=_signal_to_background(report, reported, reported_covariance, j),
         ))
     background_outcome = RegionBackground(
         background, tuple(float(value) for value in mid),
@@ -727,32 +746,78 @@ def _fit_region(
                             physical_reason if transform is None else None, layout, parameters, mid, half)
 
 
-def _physical(report: _Report, reported, reported_covariance, estimate, j: int) -> PhysicalComponent:
-    sigma_q = np.empty((3, 3))
-    for a, b in _sym_entries(3):
-        sigma_q[a, b] = sigma_q[b, a] = reported[report.index[(j, "qcov", a, b)]]
-    eigenvalues, vectors = np.linalg.eigh(sigma_q)
-    eigenvalues, vectors = eigenvalues[::-1], vectors[:, ::-1]
-    names = [report.index[(j, "qeig", i)] for i in range(3)]
+def _physical(report: _Report, reported, reported_covariance, estimate, j: int,
+              sigma_native: np.ndarray) -> PhysicalComponent:
+    """Physical widths through the transform: a volume's full Q shape (3x3), or a plane's two widths (3x2)."""
+    rank = report.layout.ndim
+    if rank == 3:
+        sigma_q = np.empty((3, 3))
+        for a, b in _sym_entries(3):
+            sigma_q[a, b] = sigma_q[b, a] = reported[report.index[(j, "qcov", a, b)]]
+    else:
+        sigma_q = report.transform @ sigma_native @ report.transform.T
+        sigma_q = (sigma_q + sigma_q.T) / 2.0
+    _all, vectors = np.linalg.eigh(sigma_q)
+    vectors = vectors[:, ::-1][:, :rank]
+    eigenvalues = np.array([reported[report.index[(j, "qeig", i)]] for i in range(rank)])
+    names = [report.index[(j, "qeig", i)] for i in range(rank)]
     flags = tuple(all(_separated(eigenvalues, i, k, reported_covariance, (names[i], names[k]))
-                      for k in range(3) if k != i) for i in range(3))
+                      for k in range(rank) if k != i) for i in range(rank))
     directions = []
-    for i in range(3):
+    for i in range(rank):
         if not flags[i]:
             directions.append(None)
             continue
         direction = vectors[:, i] * (1.0 if vectors[np.argmax(np.abs(vectors[:, i])), i] >= 0 else -1.0)
         direction.flags.writeable = False
         directions.append(direction)
-    widths = []
-    for i in range(3):
+    profile = report.layout.profile
+    r_half = _HALF_HEIGHT_RADIUS[profile]
+    # xi = 1/HWHM (Gaussian, pseudo-Voigt) or 1/kappa = 1/sqrt(lambda) (squared Lorentzian)
+    xi_scale = 1.0 if profile == "lorentzian2" else r_half
+    widths, hwhm, xi = [], [], []
+    for i in range(rank):
         item = estimate((j, "qeig", i))
-        value = max(eigenvalues[i], 0.0)
-        widths.append(Estimate(FWHM_PER_SIGMA * math.sqrt(value), None if item.stderr is None or value == 0
-                               else FWHM_PER_SIGMA * item.stderr / (2.0 * math.sqrt(value))))
+        root = math.sqrt(max(float(eigenvalues[i]), 0.0))
+        root_err = None if item.stderr is None or root == 0 else item.stderr / (2.0 * root)  # d sqrt(l)
+        widths.append(Estimate(2.0 * r_half * root, None if root_err is None else 2.0 * r_half * root_err))
+        hwhm.append(Estimate(r_half * root, None if root_err is None else r_half * root_err))
+        xi.append(None if root == 0 else Estimate(
+            1.0 / (xi_scale * root), None if root_err is None else root_err / (xi_scale * root * root)))
     sigma_q.flags.writeable = False
-    return PhysicalComponent(tuple(estimate((j, "qcenter", i)) for i in range(3)), sigma_q, tuple(widths),
-                             tuple(directions), flags, estimate((j, "qintegral")))
+    volumetric = rank == 3
+    return PhysicalComponent(
+        tuple(estimate((j, "qcenter", i)) for i in range(3)) if volumetric else (), sigma_q, tuple(widths),
+        tuple(directions), flags, estimate((j, "qintegral")) if volumetric else None, tuple(hwhm), tuple(xi))
+
+
+def _signal_to_background(report: _Report, reported, reported_covariance, j: int) -> Estimate | None:
+    """``A_j / B(c_j)`` with ``B(c) = b0 + b . (c - r_ref)``, computed after the report so its layout stays fixed and
+    no finite difference straddles ``B = 0``. The error is ``g^T C g`` over the reported covariance of height, offset,
+    slopes and centre, ``g`` analytic. None without a background or where it is not positive at the centre."""
+    layout = report.layout
+    if not layout.n_background:
+        return None
+    n = layout.ndim
+    linear = layout.background == "linear"
+    keys = [(j, "height"), ("bg", "offset")] + ([("bg", "slope", i) for i in range(n)] if linear else [])
+    keys += [(j, "center", i) for i in range(n)]
+    index = [report.index[key] for key in keys]
+    values = np.asarray(reported, dtype=np.float64)[index]
+    height, offset = float(values[0]), float(values[1])
+    slopes = values[2:2 + n] if linear else np.zeros(n)
+    displacement = values[-n:] - report.mid
+    background = offset + float(slopes @ displacement)
+    if not (math.isfinite(background) and background > 0.0 and math.isfinite(height)):
+        return None
+    stderr = None
+    if reported_covariance is not None:
+        factor = -height / background ** 2
+        gradient = np.array([1.0 / background, factor] + (list(factor * displacement) if linear else [])
+                            + list(factor * slopes))
+        variance = float(gradient @ np.asarray(reported_covariance)[np.ix_(index, index)] @ gradient)
+        stderr = math.sqrt(max(variance, 0.0)) if math.isfinite(variance) else None
+    return Estimate(height / background, stderr)
 
 
 @dataclass(frozen=True, slots=True)
@@ -863,7 +928,12 @@ class RegionFitOutcome:
                     yield f"{c.id}.q_center_{name}", item, "A^-1"
                 for i, item in enumerate(c.physical.principal_fwhm, start=1):
                     yield f"{c.id}.q_fwhm_{i}", item, "A^-1"
+                for i, item in enumerate(c.physical.principal_hwhm, start=1):
+                    yield f"{c.id}.q_hwhm_{i}", item, "A^-1"
+                for i, item in enumerate(c.physical.correlation_length, start=1):
+                    yield f"{c.id}.xi_{i}", item, "A"
                 yield f"{c.id}.q_integral", c.physical.integral, "I·A^-3"
+            yield f"{c.id}.signal_to_background", c.signal_to_background, ""
         if self.background.kind != "none":
             yield "bg.offset", self.background.offset, "I"
         for name, item in zip(names, self.background.slopes):
@@ -909,14 +979,29 @@ def fit_2d_region(
     background: str = "linear",
     mask=None,
     sigma=None,
+    reciprocal_transform=None,
     cancel_token: threading.Event | None = None,
 ) -> RegionFitOutcome:
     """Fit one or more rotated 2-D peaks plus a plane to ``data`` in ``(x, y)`` order (``data[i, j]`` at
     ``(x[i], y[j])``). ``x``/``y`` are :class:`RegionAxis` or arrays of bin centres; profiles ``gaussian``,
-    ``lorentzian2`` or ``pseudovoigt``; ``mask`` True excludes a sample; ``sigma`` selects a weighted fit."""
+    ``lorentzian2`` or ``pseudovoigt``; ``mask`` True excludes a sample; ``sigma`` selects a weighted fit.
+    ``reciprocal_transform`` is the 3x2 matrix whose columns take the plane's two native axes to Cartesian Q in
+    Angstrom^-1 (the slice's UB columns, 2 pi included); without it, physical widths are unavailable."""
+    transform, reason = _plane_transform(reciprocal_transform)
     return _fit_region(data, (_as_axis(x, "x"), _as_axis(y, "y")), seeds=seeds, profile=profile,
-                       background=background, mask=mask, sigma=sigma, transform=None, physical_reason=None,
+                       background=background, mask=mask, sigma=sigma, transform=transform, physical_reason=reason,
                        cancel_token=cancel_token)
+
+
+def _plane_transform(reciprocal_transform):
+    """A plane's 3x2 columns, finite and of rank two, or (None, the reason)."""
+    if reciprocal_transform is None:
+        return None, "RECIPROCAL_TRANSFORM_REQUIRED"
+    matrix = np.array(reciprocal_transform, dtype=np.float64, copy=True)
+    if matrix.shape != (3, 2) or not np.all(np.isfinite(matrix)) or np.linalg.matrix_rank(matrix) < 2:
+        raise ValueError("a plane's reciprocal transform must be a finite 3x2 matrix of rank two")
+    matrix.flags.writeable = False
+    return matrix, None
 
 
 def _reciprocal_transform(reciprocal_transform, orthonormal: bool):
@@ -934,6 +1019,7 @@ def fit_3d_region(
     axes: Sequence[RegionAxis],
     *,
     seeds: Sequence[PeakSeed] = (),
+    profile: str = "gaussian",
     background: str = "linear",
     mask=None,
     sigma=None,
@@ -941,7 +1027,8 @@ def fit_3d_region(
     orthonormal: bool = False,
     cancel_token: threading.Event | None = None,
 ) -> RegionFitOutcome:
-    """Fit one to three seeded Gaussians plus an affine background jointly over a 3-D region (axis order).
+    """Fit one to three seeded peaks (``gaussian``, ``lorentzian2`` or ``pseudovoigt``) plus an affine background
+    jointly over a 3-D region (axis order).
 
     ``reciprocal_transform`` is the 3x3 matrix taking native coordinates to Cartesian Q in Angstrom^-1 (for an
     H/K/L volume, its persisted UB with 2 pi included, admitted by ``rsm_coordinate_matrix``); ``orthonormal``
@@ -952,7 +1039,7 @@ def fit_3d_region(
     if len(axes) != 3 or any(type(axis) is not RegionAxis for axis in axes):
         raise ValueError("a 3-D region needs three RegionAxis objects")
     transform, reason = _reciprocal_transform(reciprocal_transform, orthonormal)
-    return _fit_region(data, axes, seeds=seeds, profile="gaussian", background=background, mask=mask,
+    return _fit_region(data, axes, seeds=seeds, profile=profile, background=background, mask=mask,
                        sigma=sigma, transform=transform, physical_reason=reason, cancel_token=cancel_token)
 
 
@@ -961,6 +1048,7 @@ def fit_volume_region(
     box: Mapping[str, tuple[float, float]] | None = None,
     *,
     seeds: Sequence[PeakSeed] = (),
+    profile: str = "gaussian",
     background: str = "linear",
     mask=None,
     sigma=None,
@@ -1008,5 +1096,5 @@ def fit_volume_region(
     data = _box_view(volume.intensity, selectors)
     orthonormal = frame is RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU
     transform, reason = _reciprocal_transform(reciprocal_transform, orthonormal)
-    return _fit_region(data, axes, seeds=seeds, profile="gaussian", background=background, mask=boxed[0],
+    return _fit_region(data, axes, seeds=seeds, profile=profile, background=background, mask=boxed[0],
                        sigma=boxed[1], transform=transform, physical_reason=reason, cancel_token=cancel_token)

@@ -3,8 +3,10 @@
 Selections keep native bin centres and linear intensity. No display Log, colour
 map, current GUI source, or guessed uncertainty enters a fit.
 """
+from collections import OrderedDict
 from dataclasses import replace
 import json
+import threading
 import numpy as np
 
 from xrd_tools.analysis.fit_snapshot import FitAxis, FitInputKey, FitInputSnapshot
@@ -50,36 +52,65 @@ def stitch_fit_snapshot(payload, key: FitInputKey, *, coordinate='Q', phase=Fals
     return phase_fit_snapshot(snapshot) if phase else snapshot
 
 
-def _rsm_volume(payload):
+def _rsm_frame(payload):
     from xrd_tools.rsm.coordinate_frame import rsm_coordinate_frame_from_axes
+    return rsm_coordinate_frame_from_axes(tuple(n for n, _ in payload.axes),
+                                          tuple(u for _, u in payload.inspection.axis_units))
+
+
+def _rsm_volume(payload):
     from xrd_tools.rsm.volume import RSMVolume
-    axes = payload.axes
-    units = payload.inspection.axis_units
-    frame = rsm_coordinate_frame_from_axes(tuple(n for n, _ in axes), tuple(u for _, u in units))
-    return RSMVolume.from_axes(frame, axes, payload.intensity)
+    return RSMVolume.from_axes(_rsm_frame(payload), payload.axes, payload.intensity)
 
 
 def rsm_lineout_snapshot(payload, key, *, axis, centre, width):
+    """A native lineout along ``axis`` with its metric column (``rsm_reciprocal_metric``)."""
     from xrd_tools.rsm.lineout import axis_lineouts
     cut = axis_lineouts(_rsm_volume(payload), centre, width, axes=(axis,))[axis]
+    names = tuple(n for n, _ in payload.axes)
+    matrix, reason = rsm_reciprocal_metric(payload)
     return FitInputSnapshot(key, (FitAxis(axis, cut.unit or 'r.l.u.', cut.coordinates),), cut.intensity,
-                            cut.available)
+                            cut.available, reciprocal_transform=None if matrix is None else
+                            matrix[:, [names.index(axis)]], reciprocal_reason=reason)
 
 
-def rsm_region_snapshot(payload, key, *, bounds, plane=None, index=None):
-    """A native box, or a native axis plane cropped by the same box. No volume copy."""
+def _plane_index(values, coordinate) -> int:
+    """The nearest bin to ``coordinate``, which must lie on the recorded axis (within half an edge step)."""
+    values = np.asarray(values, dtype=float)
+    try:
+        coordinate = float(coordinate)
+    except (TypeError, ValueError):
+        raise ValueError(f'FIT_SLICE_INDEX_INVALID: {coordinate!r} is no coordinate') from None
+    low, high = float(np.min(values)), float(np.max(values))
+    step = float(np.median(np.abs(np.diff(values)))) if values.size > 1 else 0.0
+    if not np.isfinite(coordinate) or not low - step / 2 <= coordinate <= high + step / 2:
+        raise ValueError(f'FIT_SLICE_INDEX_INVALID: {coordinate:g} lies beyond the recorded axis '
+                         f'({low:g} to {high:g})')
+    return int(np.argmin(np.abs(values - coordinate)))
+
+
+def rsm_region_snapshot(payload, key, *, bounds, plane=None, index=None, coordinate=None):
+    """A native box, or a native axis plane cropped by the same box, with its axes' metric columns. No volume copy.
+    The plane is ``index`` on ``plane``, or the bin nearest ``coordinate`` (a recipe replays the plane it fitted by
+    its coordinate, so another result's grid takes its own nearest plane)."""
     names = tuple(n for n, _ in payload.axes)
     units = dict(payload.inspection.axis_units)
     values = payload.intensity
     axes = payload.axes
+    kept = list(range(len(names)))
     if plane is not None:
         k = names.index(plane)
+        if coordinate is not None:
+            if index is not None:
+                raise ValueError('FIT_SLICE_INDEX_INVALID: give a plane index or a coordinate, not both')
+            index = _plane_index(axes[k][1], coordinate)
         if type(index) is not int or not 0 <= index < values.shape[k]:
-            raise ValueError('FIT_SLICE_INDEX_INVALID')
+            raise ValueError(f'FIT_SLICE_INDEX_INVALID: {plane} has bins 0 to {values.shape[k] - 1}')
         slices = [slice(None)] * 3
         slices[k] = index
         values = values[tuple(slices)]
         axes = tuple(item for i, item in enumerate(axes) if i != k)
+        kept.remove(k)
     selectors, selected = [], []
     for name, coords in axes:
         low, high = dict(bounds)[name]
@@ -92,14 +123,17 @@ def rsm_region_snapshot(payload, key, *, bounds, plane=None, index=None):
     shape = tuple(axis.values.size for axis in selected)
     if np.prod(shape) > (100_000 if len(shape) == 3 else 1_000_000):
         raise ValueError('FIT_REGION_POINT_LIMIT: narrow the native ranges')
-    return FitInputSnapshot(key, tuple(selected), values[tuple(selectors)])
+    matrix, reason = rsm_reciprocal_metric(payload)
+    return FitInputSnapshot(key, tuple(selected), values[tuple(selectors)],
+                            reciprocal_transform=None if matrix is None else matrix[:, kept],
+                            reciprocal_reason=reason)
 
 
 def rsm_reciprocal_transform(payload):
     """Physical widths require a persisted metric; absence is explicit, never inferred."""
     from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame, rsm_coordinate_matrix
-    volume = _rsm_volume(payload)
-    if volume.coordinate_frame is RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU:
+    frame = _rsm_frame(payload)
+    if frame is RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU:
         return np.eye(3)
     provenance = json.loads(payload.provenance_json)
     recorded = provenance.get('geometry', {}).get('ub')
@@ -108,7 +142,117 @@ def rsm_reciprocal_transform(payload):
     if not matrices or any(not np.array_equal(matrices[0], matrix) for matrix in matrices[1:]):
         return None
     # RSM's persisted UB is in the Q convention consumed by rsm_coordinate_matrix.
-    return rsm_coordinate_matrix(volume.coordinate_frame, matrices[0])
+    return rsm_coordinate_matrix(frame, matrices[0])
+
+
+def rsm_reciprocal_metric(payload):
+    """``(matrix, reason)``: the persisted metric (``rsm_reciprocal_transform``) and "", or None and why: an H/K/L
+    result without one UB (``RECIPROCAL_TRANSFORM_REQUIRED``) or with a recorded UB the matrix owner refuses
+    (``RECIPROCAL_TRANSFORM_INVALID``). Never raises for the UB, so a native fit runs without it (review 1 F6)."""
+    try:
+        matrix = rsm_reciprocal_transform(payload)
+    except (ValueError, TypeError) as error:
+        return None, f'RECIPROCAL_TRANSFORM_INVALID: the recorded UB is not a usable metric ({error})'
+    if matrix is None:
+        return None, ('RECIPROCAL_TRANSFORM_REQUIRED: this H/K/L result records no single UB, which widths in '
+                      'inverse angstrom and correlation lengths need (reduce it with its UB)')
+    return np.asarray(matrix, dtype=float), ''
+
+
+# ---- one brightest-spot owner (NEXT-1212-RSM-FITTING; his "Brightest spot, 3-bin box") ---------------------------
+
+#: voxels scored per block of leading-axis planes, so a large volume holds a few block-sized float64 arrays
+_SPOT_BLOCK_VOXELS = 1 << 21
+_SPOT_CACHE: "OrderedDict[tuple, tuple[int, ...]]" = OrderedDict()
+_SPOT_CACHE_LOCK = threading.Lock()
+_SPOT_CACHE_SIZE = 32
+
+
+def _box_sum(array):
+    """Each element's clipped 3 x 3 (x 3) neighbourhood sum, in place of a copy."""
+    total = array.copy()
+    for axis in range(array.ndim):
+        if array.shape[axis] < 2:
+            continue
+        shifted = total.copy()
+        lead = [slice(None)] * array.ndim
+        rest = [slice(None)] * array.ndim
+        lead[axis], rest[axis] = slice(1, None), slice(None, -1)
+        total[tuple(lead)] += shifted[tuple(rest)]
+        total[tuple(rest)] += shifted[tuple(lead)]
+    return total
+
+
+def _edge_counts(n):
+    """How many of the 3 neighbours along an axis of length ``n`` lie inside it."""
+    counts = np.full(n, 3.0)
+    if n == 1:
+        counts[:] = 1.0
+    else:
+        counts[0] = counts[-1] = 2.0
+    return counts
+
+
+def brightest_spot(data) -> tuple[int, ...]:
+    """The brightest spot of a 2-D or 3-D array, as an index tuple (HANDOFF item 5).
+
+    Score: the NaN-mean of each voxel's 3 x 3 (x 3) neighbourhood, clipped at the edges, over voxels that are finite
+    themselves and have at least half of their (clipped) neighbourhood finite; the highest score wins, a tie the lowest
+    flat index. With no such voxel, the brightest finite voxel; with none, ``FIT_INPUT_EMPTY``. Sums and counts are
+    float64, a block of leading planes at a time."""
+    data = np.asarray(data)
+    if data.ndim not in (2, 3) or data.size == 0:
+        raise ValueError('brightest_spot takes a non-empty 2-D or 3-D array')
+    shape = data.shape
+    plane = int(np.prod(shape[1:]))
+    block = max(1, _SPOT_BLOCK_VOXELS // max(plane, 1))
+    edges = [_edge_counts(n) for n in shape[1:]]
+    size_rest = edges[0] if len(edges) == 1 else np.multiply.outer(edges[0], edges[1])
+    lead_counts = _edge_counts(shape[0])
+    best = (-np.inf, None)
+    brightest = (-np.inf, None)
+    for start in range(0, shape[0], block):
+        stop = min(shape[0], start + block)
+        low, high = max(0, start - 1), min(shape[0], stop + 1)
+        slab = np.asarray(data[low:high], dtype=np.float64)
+        finite = np.isfinite(slab)
+        sums = _box_sum(np.where(finite, slab, 0.0))
+        counts = _box_sum(finite.astype(np.float64))
+        rows = slice(start - low, start - low + (stop - start))
+        sums, counts, own = sums[rows], counts[rows], finite[rows]
+        values = slab[rows]
+        sizes = lead_counts[start:stop].reshape((-1,) + (1,) * (data.ndim - 1)) * size_rest
+        eligible = own & (2.0 * counts >= sizes)
+        if eligible.any():
+            scores = np.where(eligible, sums / np.where(counts > 0, counts, 1.0), -np.inf)
+            at = int(np.argmax(scores))
+            if scores.flat[at] > best[0]:
+                best = (float(scores.flat[at]), start * plane + at)
+        if own.any():
+            raw = np.where(own, values, -np.inf)
+            at = int(np.argmax(raw))
+            if raw.flat[at] > brightest[0]:
+                brightest = (float(raw.flat[at]), start * plane + at)
+    chosen = best[1] if best[1] is not None else brightest[1]
+    if chosen is None:
+        raise ValueError('FIT_INPUT_EMPTY: the result holds no finite intensity')
+    return tuple(int(i) for i in np.unravel_index(chosen, shape))
+
+
+def rsm_brightest_spot(payload) -> tuple[int, ...]:
+    """``brightest_spot`` of an admitted RSM result's volume, cached per result (path and admission fingerprint).
+    Blocking: hosts call it on their fit worker."""
+    key = (str(payload.inspection.path), str(payload.result_fingerprint))
+    with _SPOT_CACHE_LOCK:
+        if key in _SPOT_CACHE:
+            _SPOT_CACHE.move_to_end(key)
+            return _SPOT_CACHE[key]
+    spot = brightest_spot(payload.intensity)
+    with _SPOT_CACHE_LOCK:
+        _SPOT_CACHE[key] = spot
+        while len(_SPOT_CACHE) > _SPOT_CACHE_SIZE:
+            _SPOT_CACHE.popitem(last=False)
+    return spot
 
 
 # ---- the fit windows' file Source (NEXT-128-WINDOW-POLISH item 11) -------------------------------------------------

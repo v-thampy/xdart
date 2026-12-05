@@ -33,13 +33,15 @@ REGION_3D_KEY = "fit_region_3d"
 
 @dataclass(frozen=True, slots=True)
 class Region2DInput:
-    """A detached 2-D region in ``(x, y)`` data order; ``mask`` True excludes; ``sigma`` admitted or None."""
+    """A detached 2-D region in ``(x, y)`` data order; ``mask`` True excludes; ``sigma`` admitted or None;
+    ``reciprocal_transform`` the plane's 3x2 metric columns (native -> Cartesian Q) or None."""
 
     data: np.ndarray
     x: RegionAxis
     y: RegionAxis
     mask: np.ndarray | None = None
     sigma: np.ndarray | None = None
+    reciprocal_transform: np.ndarray | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +95,8 @@ class Region2DFitAnalyzer:
                 raise RegionFitRefused("WEIGHTS_UNUSABLE", "the input carries no admitted uncertainties")
             return fit_2d_region(item.data, item.x, item.y, seeds=tuple(self.seeds), profile=self.profile,
                                  background=self.background, mask=item.mask,
-                                 sigma=item.sigma if self.use_uncertainties else None, cancel_token=self.cancel_token)
+                                 sigma=item.sigma if self.use_uncertainties else None,
+                                 reciprocal_transform=item.reciprocal_transform, cancel_token=self.cancel_token)
 
         return _run(inp.label, region, Region2DInput, REGION_2D_KEY, fit)
 
@@ -103,9 +106,10 @@ class Region2DFitAnalyzer:
 
 @dataclass
 class Region3DFitAnalyzer:
-    """Frame-unit 3-D region fit: one to three seeded Gaussians plus an affine background."""
+    """Frame-unit 3-D region fit: one to three seeded peaks (``profile``) plus an affine background."""
 
     seeds: Sequence[PeakSeed] = field(default_factory=tuple)
+    profile: str = "gaussian"
     background: str = "linear"
     use_uncertainties: bool = False
     kind: str = "peak_fit_3d"
@@ -118,7 +122,8 @@ class Region3DFitAnalyzer:
         def fit(item: Region3DInput):
             if self.use_uncertainties and item.sigma is None:
                 raise RegionFitRefused("WEIGHTS_UNUSABLE", "the input carries no admitted uncertainties")
-            return fit_3d_region(item.data, item.axes, seeds=tuple(self.seeds), background=self.background,
+            return fit_3d_region(item.data, item.axes, seeds=tuple(self.seeds), profile=self.profile,
+                                 background=self.background,
                                  mask=item.mask, sigma=item.sigma if self.use_uncertainties else None,
                                  reciprocal_transform=item.reciprocal_transform, orthonormal=item.orthonormal,
                                  cancel_token=self.cancel_token)

@@ -100,6 +100,12 @@ def capture_snapshot(snapshot: FitInputSnapshot, path: str) -> CapturedInput:
                 "fingerprint": key.fingerprint, "selection": key.selection, "background": key.background,
                 "settings": key.settings}, "axes": [(axis.name, axis.unit) for axis in snapshot.axes],
                 "wavelength_angstrom": snapshot.wavelength_angstrom, "xrd_tools_version": __version__}
+    # NEXT-1212-RSM-FITTING (review 1 F1): an RSM input's metric statement, written only when it states one, so a
+    # sidecar without it (Int, Stitch, before 1.2.30) reads back as stating nothing
+    if snapshot.reciprocal_transform is not None:
+        metadata["reciprocal_transform"] = snapshot.reciprocal_transform.tolist()
+    if snapshot.reciprocal_reason:
+        metadata["reciprocal_reason"] = snapshot.reciprocal_reason
     raw = json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     arrays = {"values": snapshot.values, "metadata": np.frombuffer(raw, dtype=np.uint8)}
     arrays.update((f"axis_{i}", axis.values) for i, axis in enumerate(snapshot.axes))
@@ -146,6 +152,10 @@ def load_snapshot(reference: SnapshotReference | SourceReference, *, bundle_root
             keywords = {}
             if "sigma" in data.files:
                 keywords["sigma"] = data["sigma"]
+            if meta.get("reciprocal_transform") is not None:
+                keywords["reciprocal_transform"] = np.asarray(meta["reciprocal_transform"], dtype=float)
+            if meta.get("reciprocal_reason"):
+                keywords["reciprocal_reason"] = str(meta["reciprocal_reason"])
             return FitInputSnapshot(FitInputKey(**key), axes, data["values"],
                                     data["mask"] if "mask" in data.files else None,
                                     meta["wavelength_angstrom"], **keywords)
@@ -224,5 +234,5 @@ def _load_source(reference: SourceReference, *, data_root):
     function = {"stitch": fit_sources.stitch_fit_snapshot, "rsm_lineout": fit_sources.rsm_lineout_snapshot,
                 "rsm_region": fit_sources.rsm_region_snapshot}[reference.reader]
     fields = {"stitch": ("coordinate", "diagnostic", "phase"), "rsm_lineout": ("axis", "centre", "width"),
-              "rsm_region": ("bounds", "plane", "index")}[reference.reader]
+              "rsm_region": ("bounds", "plane", "index", "coordinate")}[reference.reader]
     return function(payload, key, **{name: selection[name] for name in fields if name in selection})

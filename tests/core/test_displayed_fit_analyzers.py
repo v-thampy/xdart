@@ -38,8 +38,9 @@ def test_a_batch_fits_each_snapshot_with_the_displayed_policy_and_projects_the_t
     for outcome in outcomes:
         # NEXT-128-WINDOW-POLISH item 14 (the maintainer's "the track options should also show the other peak pars
         # ... as well as the peak independent bg pars"): every peak parameter and the background's own
+        # NEXT-1212-RSM-FITTING: the derived S/B (his "In Peak Fit everywhere") joins the trend's families
         assert set(outcome.params) == {"center_0", "center_err_0", "fwhm_0", "height_0", "amplitude_0", "sigma_0",
-                                       "bg_c"}
+                                       "sb_0", "bg_c"}
         assert outcome.params["fwhm_0"] == pytest.approx(2.354820 * 0.03, rel=0.02)
         overlay = outcome.overlay
         assert overlay.x.shape == overlay.traces["fit"].shape == overlay.traces["residual"].shape

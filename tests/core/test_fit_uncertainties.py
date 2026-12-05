@@ -32,7 +32,10 @@ def test_owned_sigma_is_optional_and_only_weighting_changes_the_default_fit():
     weighted = DisplayedPeakFitAnalyzer({**settings, 'use_uncertainties': True}).analyze(s)
     direct = run_peak_fit(PeakFitPlan(positions=(2.5,), n_peaks=1, model='gaussian', background='constant',
                                     fit_kwargs={'weights': 1 / s.sigma}), s.axes[0].values, s.values).payload
-    assert weighted.ok and weighted.result.parameter_values == tuple(float(v.value) for v in direct.params.values())
+    # NEXT-1212-RSM-FITTING: the fitted parameters come first; the derived S/B row (no error of its own) follows them
+    fitted = len(direct.params)
+    assert weighted.ok and weighted.result.parameter_values[:fitted] == tuple(float(v.value) for v in direct.params.values())
+    assert weighted.result.parameter_names[fitted:] == ("p0_sb",)
     assert weighted.result.parameter_values != default.result.parameter_values
     np.testing.assert_array_equal(weighted.result.residual, s.values - weighted.result.fit)
     inp = AnalysisInput('scan', s.axes[0].values, s.values, s.sigma, x_unit='A^-1')

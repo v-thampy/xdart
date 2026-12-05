@@ -204,16 +204,32 @@ def _region_input(recipe, snapshot):
     axes = tuple(RegionAxis(axis.name, axis.values, axis.unit) for axis in snapshot.axes)
     mask = None if snapshot.mask is None else ~snapshot.mask  # snapshot True includes; region True excludes
     sigma = getattr(snapshot, "sigma", None)
+    transform, orthonormal = _replay_metric(recipe, snapshot, len(axes))
     if recipe.tool == "region2d":
         if len(axes) != 2:
             raise ValueError("region2d recipe requires a selected two-dimensional slice")
-        key, region = REGION_2D_KEY, Region2DInput(snapshot.values, *axes, mask, sigma)
+        key, region = REGION_2D_KEY, Region2DInput(snapshot.values, *axes, mask, sigma, transform)
     else:
         if len(axes) != 3:
             raise ValueError("region3d recipe requires a selected fitting box")
-        transform = None if recipe.reciprocal_transform is None else np.asarray(recipe.reciprocal_transform)
-        key, region = REGION_3D_KEY, Region3DInput(snapshot.values, axes, mask, sigma, transform, recipe.orthonormal)
+        key, region = REGION_3D_KEY, Region3DInput(snapshot.values, axes, mask, sigma, transform, orthonormal)
     return AnalysisInput(snapshot.key.result_identity, np.empty(0), np.empty(0), metadata={key: region})
+
+
+def _replay_metric(recipe, snapshot, ndim):
+    """Each input replays with its own snapshot's metric statement (review 1 F1): its columns, or none when it states
+    why it has none. The recipe's explicit transform (a volume's) is only the fallback for a snapshot that states
+    nothing, a sidecar captured before 1.2.30."""
+    import numpy as np
+    own = getattr(snapshot, "reciprocal_transform", None)
+    if own is not None:
+        return np.asarray(own, dtype=float), False
+    if getattr(snapshot, "reciprocal_reason", ""):
+        return None, False
+    if ndim == 3:
+        return (None if recipe.reciprocal_transform is None else np.asarray(recipe.reciprocal_transform),
+                recipe.orthonormal)
+    return None, False
 
 
 def run_recipe(recipe: FitNotebookRecipe, *, bundle_root: str | Path, data_root: str | Path | None = None,

@@ -94,6 +94,12 @@ class FitInputSnapshot:
     mask: np.ndarray | None = None
     wavelength_angstrom: float | None = None
     sigma: np.ndarray | None = None
+    #: NEXT-1212-RSM-FITTING: the persisted metric's columns for this input's own axes (3 x n, native -> Cartesian Q
+    #: in inverse angstrom; identity columns for a Q-frame RSM), or None
+    reciprocal_transform: np.ndarray | None = None
+    #: why there is no metric ("RECIPROCAL_TRANSFORM_REQUIRED: ..." or "RECIPROCAL_TRANSFORM_INVALID: ..."); "" with
+    #: one, and "" without one only for an input that states nothing (a sidecar captured before 1.2.30)
+    reciprocal_reason: str = ""
 
     def __post_init__(self) -> None:
         if type(self.key) is not FitInputKey:
@@ -121,12 +127,22 @@ class FitInputSnapshot:
         if wavelength is not None and (type(wavelength) not in {int, float} or not math.isfinite(wavelength)
                                        or wavelength <= 0):
             raise ValueError("a fit input's wavelength is a finite positive number of angstrom, or None")
+        if type(self.reciprocal_reason) is not str:
+            raise TypeError("a fit input's reciprocal reason is text")
+        if self.reciprocal_transform is not None:
+            transform = np.array(self.reciprocal_transform, dtype=float, copy=True, order="C")
+            if transform.shape != (3, len(self.axes)) or not np.isfinite(transform).all():
+                raise ValueError("a fit input's reciprocal transform is a finite 3 x n matrix, one column per axis")
+            if self.reciprocal_reason:
+                raise ValueError("a fit input with a reciprocal transform states no reason for lacking one")
+            transform.flags.writeable = False
+            object.__setattr__(self, "reciprocal_transform", transform)
 
     @property
     def storage_bytes(self) -> int:
         """Owned numeric storage, for bounded fit and export residency."""
         return sum(value.nbytes for value in
-                   (self.values, self.mask, self.sigma, *(axis.values for axis in self.axes))
+                   (self.values, self.mask, self.sigma, self.reciprocal_transform, *(axis.values for axis in self.axes))
                    if value is not None)
 
     def is_current(self, key: FitInputKey) -> bool:
@@ -150,8 +166,11 @@ class FitInputSnapshot:
         axis, key = self.axes[0], self.key
         receipt = DisplayedTraceReceipt(_SCHEMA, key.generation, key.fingerprint, key.result_identity,
                                         Path(key.path), ";".join(f"{name}={value!r}" for name, value in key.selection))
+        scale = None if self.reciprocal_transform is None else float(np.linalg.norm(self.reciprocal_transform[:, 0]))
         return DisplayedTraceInput(axis.values, self.fitted_values(), axis.name, axis.unit, key.result_identity, 0,
-                                   receipt, sigma=self.sigma)
+                                   receipt, sigma=self.sigma,
+                                   axis_scale=scale if scale is not None and math.isfinite(scale) and scale > 0
+                                   else None)
 
 
 __all__ = ["BACKGROUND_POLICIES", "FitAxis", "FitInputKey", "FitInputSnapshot"]

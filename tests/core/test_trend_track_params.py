@@ -40,7 +40,9 @@ def test_every_peak_parameter_and_the_backgrounds_own_reach_the_trend(model, bac
     assert {"height_0", "height_1"} <= set(outcome.params) or model == "split_pseudovoigt"
     for name in bg:
         assert outcome.params[name] == pytest.approx(values[name])
-    assert set(outcome.params) - {"center_err_0", "center_err_1"} == (
+    # NEXT-1212-RSM-FITTING: the derived S/B rows (his "In Peak Fit everywhere") are present only where the background
+    # at a centre is positive, so they are set apart from the exact fitted set
+    assert set(outcome.params) - {"center_err_0", "center_err_1", "sb_0", "sb_1"} == (
         {f"{trend.get(name, name)}_{index}" for name in peak for index in (0, 1)} | bg)
     # the trend's order: the centre, its error, the widths, height and area first; the background last
     families = list(dict.fromkeys(key.rpartition("_")[0] if key.rpartition("_")[2].isdigit() else key
