@@ -2871,17 +2871,20 @@ class _OrientedSource(BaseFrameSource):
         return self._orientation.apply(image)
 
     def frame_for(self, index: int):
-        """The frame, a grouped point's statistics oriented as its frames are (they are the image run_stitch takes)."""
+        """The frame, a grouped point's statistics oriented as its frames are (they are the image run_stitch takes):
+        combined, then turned with their Poisson variance, as ``load_point_frame`` turns a point's frame."""
         frame = self._source.frame_for(index)
         loader = frame.point_statistics_loader
         if loader is None or self._orientation.is_identity:
             return frame
-        from xrd_tools.integrate.stitch_conditioning import condition_stitch_frame
         orientation = self._orientation
 
+        def turned(array):
+            return None if array is None else np.ascontiguousarray(orientation.apply(array))
+
         def statistics(label=index, conditioning=None, saturation=None, *, poisson=False):
-            return loader(label, conditioning, saturation, poisson=poisson, native_transform=lambda native:
-                          orientation.apply(condition_stitch_frame(native, conditioning, saturation)))
+            result = loader(label, conditioning, saturation, poisson=poisson)
+            return replace(result, signal=turned(result.signal), variance=turned(result.variance))
 
         return replace(frame, point_statistics_loader=statistics)
 
