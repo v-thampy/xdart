@@ -541,3 +541,28 @@ def test_c13_leased_gridding_accepts_fourc_angles():
         finite = intensity[np.isfinite(intensity)]
         assert finite.size
         np.testing.assert_array_equal(finite, np.full(finite.shape, 7.0))
+
+
+def test_c14_hot_pixel_evidence_uses_the_full_frame_before_the_mask_file_crop(rsm_r2_project):
+    from tests.core.test_rsm_operation_r2_real_data import _FULL_MASK_SHA256
+
+    project = rsm_r2_project
+    rectangle = _mask(project, "c14", _box_mask(SHAPE, RECT[:2], RECT[2:]))
+    form = _scan43(project, "c14", rectangle)
+    request = prepare_rsm_tool_v2(form).request
+    assert request.plan.conditioning.bad_pixels.active
+    result = run_rsm_operation_v2(request)
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+    receipt, = json.loads(result.payload.execution_attestation_json)["member_masks"]
+    assert receipt["full_shape"] == list(SHAPE)
+    assert receipt["full_masked_pixel_count"] == 1
+    assert receipt["full_raw_digest"] == _FULL_MASK_SHA256
+    # Scan 43's stuck pixel at raw [23, 442] is outside RECT, but it was still found above.
+    assert receipt["cropped_shape"] == [110, 300]
+    assert receipt["cropped_masked_pixel_count"] == 0
+
+    conditioning = RSMImageConditioning(form.conditioning.additive_offset, form.conditioning.high_threshold, None)
+    off = prepare_rsm_tool_v2(replace(form, conditioning=conditioning))
+    assert off.request.plan.effective_geometry.roi == request.plan.effective_geometry.roi == RECT
+    assert off.request.plan.common_grid.bounds == request.plan.common_grid.bounds == C4_RECT_BOUNDS
+    assert not off.output_current
