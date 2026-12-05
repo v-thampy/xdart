@@ -196,16 +196,60 @@ def _parity_form(form, output: Path, grid_range, mask_path=None):
                    grid_range=grid_range, **changes)
 
 
-def _assert_voxel_parity(result, x, y, z, ref, k0):
-    axes = dict(result.payload.axes)
-    np.testing.assert_allclose(axes["H"], x, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(axes["K"], y, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(axes["L"], z[k0:k0 + 200], rtol=0, atol=1e-12)
-    mine = np.asarray(result.payload.intensity)[:, :, 1:199]
-    theirs = ref[:, :, k0 + 1:k0 + 199]
+def _page_parity_run(real_data, qapp, scan, name, grid_range, *, mask_path=None):
+    page, project = real_data["page"], real_data["project"]
+    setup = real_data["setups"][scan]
+    _on_scan(page, qapp, project, scan)
+    page.set_field("geometry_path", str(setup["calibration"]))
+    page.set_field("mask_path", str(setup["mask"] if mask_path is None else mask_path))
+    output_folder = project / name
+    output_folder.mkdir()
+    page.set_field("output_path", str(output_folder))
+    page.set_field("solid_angle", "Off")
+    page.set_field("polarization", "")
+    page.set_field("grid", "Full 200×200×200")
+    for axis, limits in zip("hkl", grid_range, strict=True):
+        page.set_field(f"{axis}_range_auto", limits is None)
+        if limits is not None:
+            page.set_field(f"{axis}_range_low", limits[0])
+            page.set_field(f"{axis}_range_high", limits[1])
+
+    page.begin_preview()
+    _wait(page, qapp, lambda: not page.active(), seconds=300)
+    readiness = page.run_bar.readinessLabel.full_text()
+    assert readiness.startswith("Preview ready"), readiness  # parent refuses the fourc calibration
+    page.preview_dialog.hide()
+    form = page.build_form()
+    assert form.grid_range == grid_range and form.bins == (200, 200, 200)
+    output = str(form.output_path)
+    page.begin_run()
+    _wait(page, qapp, lambda: not page.active(), seconds=600)
+    assert page.run_bar.readinessLabel.full_text() == f"Saved {Path(output).name}"
+    committed = page._results[output]
+    assert page.reopen(output)
+    _wait(page, qapp, lambda: not page.active())
+    reopened = page._results[output]
+    assert reopened is not committed and reopened.result_fingerprint == committed.result_fingerprint
+    return reopened
+
+
+def _assert_saved_axes(result, x, y, z):
+    # The artifact stores float32 axes. Round the independent notebook reference to that format.
+    axes = dict(result.axes)
+    for name, expected in zip(("H", "K", "L"), (x, y, z), strict=True):
+        assert axes[name].dtype == np.float32
+        np.testing.assert_array_equal(axes[name], expected.astype(np.float32))
+
+
+def _assert_voxel_parity(result, x, y, z, ref, k0, *, finite_voxels):
+    _assert_saved_axes(result, x, y, z[k0:k0 + 200])
+    mine = np.asarray(result.intensity)[:, :, 1:199]
+    assert mine.dtype == np.float32
+    theirs = ref[:, :, k0 + 1:k0 + 199].astype(np.float32)
     empty = np.isnan(mine)
-    assert np.array_equal(theirs[empty], np.zeros(int(empty.sum()))), "an empty voxel must be his 0"
-    np.testing.assert_allclose(mine[~empty], theirs[~empty], rtol=1e-9, atol=0)
+    assert np.all(theirs[empty] == 0), "an empty voxel must be his 0"
+    assert np.count_nonzero(np.isfinite(mine)) == finite_voxels
+    np.testing.assert_array_equal(mine[~empty], theirs[~empty])
     assert np.unravel_index(np.nanargmax(mine), mine.shape) == np.unravel_index(np.argmax(theirs), theirs.shape)
 
 
@@ -227,32 +271,29 @@ def test_d0_the_masks_come_from_the_mask_windows_keep_only(real_data):
         np.testing.assert_array_equal(load_mask(str(real_data["setups"][scan]["mask"])), _outside(setup["rect"]))
 
 
-def test_d1_scan_67_matches_his_pickle_voxel_for_voxel(real_data):
+def test_d1_scan_67_matches_his_pickle_voxel_for_voxel(real_data, qapp):
     scan = 67
     x, y, z, ref, k0 = _pickle(scan)
     rule = real_data["project"] / "d1-his-rule-mask.npy"
     np.save(rule, (_outside(SETUPS[scan]["rect"]) | _constant_pixels(scan, SETUPS[scan]["rect"])).astype(np.uint8))
-    form = _parity_form(real_data["setups"][scan]["form"], real_data["project"] / "d1.nexus",
-                        ((float(x[0]), float(x[-1])), (float(y[0]), float(y[-1])), (float(z[k0]), float(z[k0 + 199]))),
-                        mask_path=rule)
-    request = prepare_rsm_tool_v2(form).request  # parent: refuses fourc
-    assert request.plan.effective_geometry.roi == SETUPS[scan]["rect"]
-    assert request.provenance["holds"] == FOURC_HOLDS
-    result = run_rsm_operation_v2(request)
-    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
-    _assert_voxel_parity(result, x, y, z, ref, k0)
+    result = _page_parity_run(
+        real_data, qapp, scan, "d1",
+        ((float(x[0]), float(x[-1])), (float(y[0]), float(y[-1])), (float(z[k0]), float(z[k0 + 199]))),
+        mask_path=rule,
+    )
+    assert json.loads(result.provenance_json)["holds"] == FOURC_HOLDS
+    assert "rows 570–749, columns 50–979" in real_data["page"].preview_text.toPlainText()
+    _assert_voxel_parity(result, x, y, z, ref, k0, finite_voxels=1_054_115)
 
 
-def test_d1_scan_67_as_he_runs_it_keeps_his_peak_and_lineout(real_data):
+def test_d1_scan_67_as_he_runs_it_keeps_his_peak_and_lineout(real_data, qapp):
     """His science setup (the Keep only rectangle alone, H and K Auto): xdart keeps the constant pixels his rule
     blanks, so the peak voxel is his and the 7 × 7 L lineout through it is within 1e-4 (3.5e-5 measured)."""
     scan = 67
     x, y, z, ref, k0 = _pickle(scan)
-    form = _parity_form(real_data["setups"][scan]["form"], real_data["project"] / "d1-science.nexus",
-                        (None, None, (float(z[k0]), float(z[k0 + 199]))))
-    result = run_rsm_operation_v2(prepare_rsm_tool_v2(form).request)  # parent: refuses fourc
-    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
-    mine = np.asarray(result.payload.intensity)
+    result = _page_parity_run(real_data, qapp, scan, "d1-science", (None, None, (float(z[k0]), float(z[k0 + 199]))))
+    _assert_saved_axes(result, x, y, z[k0:k0 + 200])
+    mine = np.asarray(result.intensity)
     i, j, k = np.unravel_index(np.argmax(ref[:, :, k0:k0 + 200]), (200, 200, 200))
     assert np.unravel_index(np.nanargmax(mine[:, :, 1:199]), (200, 200, 198)) == (i, j, k - 1)
     line = np.nansum(mine[i - 3:i + 4, j - 3:j + 4, 1:199], axis=(0, 1))
@@ -260,15 +301,12 @@ def test_d1_scan_67_as_he_runs_it_keeps_his_peak_and_lineout(real_data):
     assert float(np.max(np.abs(line - theirs)) / np.max(np.abs(theirs))) <= 1e-4
 
 
-def test_d2_scan_4_matches_his_pickle_voxel_for_voxel(real_data):
+def test_d2_scan_4_matches_his_pickle_voxel_for_voxel(real_data, qapp):
     scan = 4
     x, y, z, ref, k0 = _pickle(scan)
-    form = _parity_form(real_data["setups"][scan]["form"], real_data["project"] / "d2.nexus", (None, None, (float(z[k0]), float(z[k0 + 199]))))
-    request = prepare_rsm_tool_v2(form).request  # parent: refuses fourc
-    assert request.plan.effective_geometry.roi == SETUPS[scan]["rect"]
-    result = run_rsm_operation_v2(request)
-    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
-    _assert_voxel_parity(result, x, y, z, ref, k0)
+    result = _page_parity_run(real_data, qapp, scan, "d2", (None, None, (float(z[k0]), float(z[k0 + 199]))))
+    assert "rows 300–499, columns 50–979" in real_data["page"].preview_text.toPlainText()
+    _assert_voxel_parity(result, x, y, z, ref, k0, finite_voxels=758_096)
 
 
 @pytest.mark.parametrize("scan", [67, 4])
@@ -308,7 +346,7 @@ def test_d4_preview_names_fourc_its_ub_check_and_the_crop(real_data, qapp):
     ub = re.search(r"#G3; recomputed from \(0 0 1\) and \(-1 -1 22\) in fourc's directions it agrees to "
                    r"([0-9.eE+-]+)", text)
     assert ub is not None and float(ub.group(1)) <= 1e-6, text
-    assert ("Detector crop: rows 570–749, columns 50–979 of the stored image (167,400 of 1,094,856 pixels), from "
+    assert ("Detector crop: rows 570–749, columns 50–979 of the stored image (167,400 of 1,094,856 mapped pixels), from "
             "the Mask File") in text, text
     assert page._value("adv_angle_mapping") == "th=th, chi=chi, phi=phi, tth=tth"
     tips = [widget.toolTip() for widget in (page._rows["adv_angle_mapping"],
@@ -333,12 +371,13 @@ def test_d5_the_notebook_export_replays_the_same_map(real_data):
 
 
 def test_d6_scan_29_normalized_by_i0_is_admitted(real_data, qapp):
-    """Science by Monitor with i0 (4 s counts), on the analyzer calibration and mask: admitted, named in the plan,
-    and finite exactly where the same map without normalization is."""
+    """Monitor i0 (4 s counts) rescales the analyzer map without changing its finite support."""
     page = real_data["page"]
     page.set_field("scan", "29")
     page.set_field("geometry_path", str(real_data["setups"][67]["calibration"]))
     page.set_field("mask_path", str(real_data["setups"][67]["mask"]))
+    page.set_field("solid_angle", "Off")
+    page.set_field("polarization", "")
     page.set_field("normalization", normalization.MONITOR)
     page.set_field("monitor", "i0")
     page.resolve_source()
@@ -353,7 +392,9 @@ def test_d6_scan_29_normalized_by_i0_is_admitted(real_data, qapp):
     scaled = run_rsm_operation_v2(scaled_request)
     raw = run_rsm_operation_v2(prepare_rsm_tool_v2(raw_form).request)
     assert scaled.terminal.disposition is raw.terminal.disposition is ModuleDisposition.COMMITTED
-    assert np.array_equal(np.isfinite(scaled.payload.intensity), np.isfinite(raw.payload.intensity))
+    finite = np.isfinite(raw.payload.intensity)
+    assert np.array_equal(np.isfinite(scaled.payload.intensity), finite)
+    assert np.any(scaled.payload.intensity[finite] != raw.payload.intensity[finite])
 
 
 def test_d7_his_folder_is_untouched(real_data):

@@ -113,9 +113,9 @@ def test_a_malformed_keep_only_is_refused_before_anything_runs(tmp_path, monkeyp
         prepare_mask_request(source, keep_only=keep, draw=False)
 
 
-def _dialog(tmp_path: Path, monkeypatch):
+def _dialog(tmp_path: Path, monkeypatch, *, drawmask_available=True):
     from xdart.gui.tabs.calibration.mask import MaskDialog
-    _binary(tmp_path, monkeypatch)
+    (_binary if drawmask_available else _no_binary)(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir()
     dialog = MaskDialog(project)
@@ -152,11 +152,12 @@ def test_the_mask_window_offers_keep_only_with_a_tooltip_and_save_mask(qapp, tmp
         dialog.deleteLater()
 
 
-def test_save_mask_publishes_the_rectangle_and_hands_it_back(qapp, tmp_path, monkeypatch):
+@pytest.mark.parametrize("drawmask_available", [True, False], ids=["installed", "absent"])
+def test_save_mask_publishes_the_rectangle_and_hands_it_back(qapp, tmp_path, monkeypatch, drawmask_available):
     """M2 (window): Keep only "10, 50, 5, -5", then Save mask: the window stages the frame as it does for the editor,
     publishes the rectangle mask beside it and emits maskSaved with its path; the editor never runs."""
     calls = _install_process(monkeypatch, np.ones(SHAPE, dtype=bool))
-    dialog = _dialog(tmp_path, monkeypatch)
+    dialog = _dialog(tmp_path, monkeypatch, drawmask_available=drawmask_available)
     saved = []
     dialog.maskSaved.connect(saved.append)
     try:
