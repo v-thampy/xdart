@@ -27,7 +27,8 @@ import numpy as np
 
 from xrd_tools.help_topics import GUIDE_DIR
 
-__all__ = ["GUIDE_CSS", "FIGURES", "gi_depth", "gi_field", "gi_pose", "render_guide", "strain_fit",
+__all__ = ["GUIDE_CSS", "FIGURES", "correlation_length", "gi_depth", "gi_field", "gi_pose", "region_profiles",
+           "region_widths", "region_xi", "render_guide", "signal_background", "strain_fit",
            "strain_scatter", "template_fit", "williamson_hall", "write_guides"]
 
 #: the stylesheet every guide carries (one source, so the guides never drift apart): xdart's plot colours, light and
@@ -1163,6 +1164,314 @@ def gi_cut() -> GICutFigure:
                        round(float(footprint), 1), svg.render())
 
 
+# ---- S/B and the correlation length (NEXT-1212-RSM-FITTING: Peak Fit and the region fit windows) -------------------
+
+def _sig(value: float, digits: int = 4) -> float:
+    """A fitted value rounded to ``digits`` significant figures before drawing (as ``_settled`` does for lmfit)."""
+    return float(f"{float(value):.{digits}g}")
+
+
+def _displayed_fit(x, y, settings: dict, *, name: str = "q", unit: str = "A^-1", scale: float | None = None):
+    """One trace fitted by the Peak Fitter's own analyzer (S/B, and ξ when the trace carries an axis scale)."""
+    from xrd_tools.analysis.fit_snapshot import FitAxis, FitInputKey, FitInputSnapshot
+    from xrd_tools.analysis.runner import DisplayedPeakFitAnalyzer
+    column = None if scale is None else np.array([[0.0], [0.0], [float(scale)]])
+    snapshot = FitInputSnapshot(FitInputKey("guide", "guide", "guide", 1), (FitAxis(name, unit, x),), y,
+                                reciprocal_transform=column)
+    outcome = DisplayedPeakFitAnalyzer(settings).analyze(snapshot)
+    if not outcome.ok:
+        raise RuntimeError(outcome.message)
+    return outcome
+
+
+def _displayed_curve(model: str, params: dict, x) -> tuple[np.ndarray, float]:
+    """The fitted peak plus its constant background, from the settled parameters, and that background."""
+    from xrd_tools.analysis.fitting.fit import get_peak_model
+    background = _sig(params["bg_c"])
+    peak = get_peak_model(model).eval(x=np.asarray(x, dtype=float), amplitude=_sig(params["amplitude_0"]),
+                                      center=_sig(params["center_0"]), sigma=_sig(params["sigma_0"]))
+    return background + np.asarray(peak, dtype=float), background
+
+
+@dataclass(frozen=True)
+class SignalBackground:
+    """The S/B figure's two fits: the same reflection over a high background and with the background suppressed."""
+
+    ratios: tuple[float, float]
+    svg: str
+
+
+def signal_background() -> SignalBackground:
+    """S/B = fitted height over the fitted background at the peak's centre, from the Peak Fitter's own analyzer."""
+    xs = np.linspace(1.7, 2.3, 121)
+    cases = (("a high background", 260.0, 500.0, 51, 900.0), ("background suppressed (an analyzer)", 6.0, 160.0, 52,
+                                                              220.0))
+    svg = _Svg(680, 290, "The same reflection fitted over a high background and with the background suppressed: S/B "
+                         "is the fitted height over the fitted background at the peak's centre")
+    head = svg.arrow_marker("ga-sb")
+    ratios = []
+    for index, (title, level, height, seed, top) in enumerate(cases):
+        truth = level + height * np.exp(-0.5 * ((xs - 2.0) / 0.03) ** 2)
+        ys = truth + np.sqrt(truth) * _noise(seed, xs.size)
+        outcome = _displayed_fit(xs, ys, {"model": "gaussian", "background": "constant", "sigma_init": 0.03})
+        params = outcome.params
+        ratios.append(_sig(params["sb_0"], 3))
+        x0 = 64 + index * 330
+        frame = _frame(svg, (x0, 30, 266, 200), (1.7, 2.3), (0, top), nx=6, ny=4, xlabel="q (Å⁻¹)",
+                       ylabel="Intensity" if index == 0 else "")
+        fine = np.linspace(1.7, 2.3, 121)
+        curve, background = _displayed_curve("gaussian", params, fine)
+        svg.path(frame.d(fine, np.full_like(fine, background)), "bgc")
+        _dots(svg, frame, xs, ys, r=1.6)
+        svg.path(frame.d(fine, curve), "fit")
+        centre = _sig(params["center_0"])
+        peak_top = background + _sig(params["height_0"])
+        svg.path(f"M{_f(frame.X(centre))} {_f(frame.Y(background))} L{_f(frame.X(centre))} {_f(frame.Y(peak_top))}",
+                 "ann", **{"marker-start": head, "marker-end": head})
+        svg.path(f"M{_f(frame.X(2.2))} {_f(frame.Y(0))} L{_f(frame.X(2.2))} {_f(frame.Y(background))}", "ann",
+                 **{"marker-start": head, "marker-end": head})
+        svg.text(frame.X(centre) + 7, (frame.Y(background) + frame.Y(peak_top)) / 2, "h", "lab")
+        short = frame.Y(0) - frame.Y(background) < 30  # a low background: label above the line, clear of the data
+        svg.text(frame.X(2.2) + 6, frame.Y(background) - 22 if short else (frame.Y(0) + frame.Y(background)) / 2 + 4,
+                 "B(q₀)", "lab")
+        svg.text(x0 + 133, 22, title, "bt", "middle")
+        svg.text(x0 + 8, 48, f"S/B = h / B(q₀) = {ratios[-1]:g}", "note strong")
+    return SignalBackground((ratios[0], ratios[1]), svg.render())
+
+
+@dataclass(frozen=True)
+class CorrelationLength:
+    """The 1-D correlation-length figure: two lineouts along L, each ξ = 1/HWHM in Å from the analyzer."""
+
+    xi: tuple[float, float]
+    svg: str
+
+
+#: the lineouts' axis scale: L in r.l.u. of a lattice with c = 20 Å, so 1 r.l.u. = 2π/c Å⁻¹
+_GUIDE_C = 20.0
+
+
+def correlation_length() -> CorrelationLength:
+    """A sharp and a broad Lorentzian along L, fitted by the analyzer with the lineout's axis scale (its metric)."""
+    scale = 2.0 * np.pi / _GUIDE_C
+    cases = (("long-range order", 0.006, 0.1, 61), ("short-range correlations", 0.08, 0.5, 62))
+    svg = _Svg(680, 290, "A sharp and a broad peak along L: each half width at half maximum, converted to inverse "
+                         "angstroms by the lineout's metric, gives the correlation length xi = 1/HWHM")
+    head = svg.arrow_marker("ga-xi1")
+    values = []
+    for index, (title, hwhm, span, seed) in enumerate(cases):
+        xs = np.linspace(-span, span, 161)
+        truth = 20.0 + 400.0 / (1.0 + (xs / hwhm) ** 2)
+        ys = truth + np.sqrt(truth) * _noise(seed, xs.size)
+        outcome = _displayed_fit(xs, ys, {"model": "lorentzian", "background": "constant"}, name="L",
+                                 unit="r.l.u.", scale=scale)
+        params = outcome.params
+        x0 = 64 + index * 330
+        frame = _frame(svg, (x0, 30, 266, 200), (-span, span), (0, 560), nx=4, ny=4, xlabel="L − L₀ (r.l.u.)",
+                       ylabel="Intensity" if index == 0 else "")
+        fine = np.linspace(-span, span, 161)
+        curve, background = _displayed_curve("lorentzian", params, fine)
+        svg.path(frame.d(fine, np.full_like(fine, background)), "bgc")
+        _dots(svg, frame, xs, ys, r=1.6)
+        svg.path(frame.d(fine, curve), "fit")
+        centre, half = _sig(params["center_0"]), _sig(params["fwhm_0"]) / 2.0
+        level = background + _sig(params["height_0"]) / 2.0
+        svg.path(f"M{_f(frame.X(centre))} {_f(frame.Y(level))} L{_f(frame.X(centre + half))} {_f(frame.Y(level))}",
+                 "ann", **{"marker-end": head})
+        hwhm_q, xi = _sig(params["hwhm_q_0"], 3), _sig(params["xi_0"], 3)
+        values.append(xi)
+        svg.text(x0 + 133, 22, title, "bt", "middle")
+        svg.text(x0 + 8, 48, f"HWHM = {hwhm_q:g} Å⁻¹", "note")
+        svg.text(x0 + 8, 64, f"ξ = 1/HWHM = {xi:.0f} Å", "note strong")
+    return CorrelationLength((values[0], values[1]), svg.render())
+
+
+def _region_shape(outcome, index: int = 0):
+    """A region component's settled height, centre, native covariance and pseudo-Voigt fraction, and the settled
+    background as a function of the native coordinates."""
+    component = outcome.components[index]
+    centre = np.array([_sig(e.value) for e in component.center])
+    covariance = np.vectorize(_sig)(np.asarray(component.covariance, dtype=float))
+    fraction = None if component.fraction is None else _sig(component.fraction.value)
+    background = outcome.background
+    offset = _sig(background.offset.value)
+    slopes = [_sig(e.value) for e in background.slopes]
+    reference = np.asarray(background.reference, dtype=float)
+
+    def base(*coordinates):
+        return offset + sum(s * (np.asarray(c, dtype=float) - r) for s, c, r in zip(slopes, coordinates, reference))
+
+    return _sig(component.height.value), centre, covariance, fraction, base
+
+
+def _region_curve(outcome, *coordinates, index: int = 0) -> np.ndarray:
+    """The settled region model at native coordinates, through region.py's own profile."""
+    from xrd_tools.analysis.fitting.region import _profile
+    height, centre, covariance, fraction, base = _region_shape(outcome, index)
+    z = np.stack([np.asarray(c, dtype=float) - m for c, m in zip(coordinates, centre)], axis=-1)
+    r2 = np.einsum("...i,ij,...j->...", z, np.linalg.inv(covariance), z)
+    return base(*coordinates) + height * _profile(outcome.profile, r2, fraction)[0]
+
+
+def region_profiles() -> str:
+    """The region fit's three profiles from region.py's ``_profile``, each scaled to its own half height at one HWHM:
+    linear near the centre, and logarithmic to show the tails."""
+    from xrd_tools.analysis.fitting.region import _HALF_HEIGHT_RADIUS, _profile
+    specs = (("gaussian", None, "c2"), ("lorentzian2", None, "c1"), ("pseudovoigt", 0.5, "fit"))
+    svg = _Svg(680, 290, "The region fit's three profiles, Gaussian, squared Lorentzian and pseudo-Voigt, with the "
+                         "same half width at half maximum, on a linear and a logarithmic scale")
+    linear = _frame(svg, (64, 16, 266, 214), (0, 3), (0, 1.05), nx=6, ny=4, xlabel="distance from the centre (HWHM)",
+                    ylabel="height, scaled to 1")
+    svg.line(64, linear.Y(0.5), 330, linear.Y(0.5), "half")
+    svg.text(324, linear.Y(0.5) - 6, "half maximum", "note", "end")
+    log = _frame(svg, (394, 16, 266, 214), (0, 8), (-4, 0), nx=8, ny=4, xlabel="distance from the centre (HWHM)",
+                 ylabels=False)
+    for exponent in range(-4, 1):
+        svg.text(388, log.Y(exponent) + 4, "1" if exponent == 0 else f"10{'⁻' + '⁰¹²³⁴'[-exponent]}", anchor="end")
+    for name, fraction, cls in specs:
+        r_half = _HALF_HEIGHT_RADIUS[name]
+        near = np.linspace(0.0, 3.0, 121)
+        svg.path(linear.d(near, _profile(name, (near * r_half) ** 2, fraction)[0]), cls)
+        far = np.linspace(0.0, 8.0, 161)
+        values = np.log10(np.maximum(_profile(name, (far * r_half) ** 2, fraction)[0], 1e-4))
+        keep = values > -4.0
+        svg.path(log.d(far[keep], values[keep]), cls)
+    return svg.render()
+
+
+@dataclass(frozen=True)
+class RegionWidths:
+    """The 2-D fit figure's numbers: principal FWHM (r.l.u.), HWHM (Å⁻¹), ξ (Å) and S/B, from region.py."""
+
+    fwhm: tuple[float, float]
+    hwhm_q: tuple[float, float]
+    xi: tuple[float, float]
+    signal_to_background: float
+    svg: str
+
+
+#: the region figures' plane: h and k in r.l.u. of a square lattice with a = 5.5 Å (1 r.l.u. = 2π/a Å⁻¹)
+_GUIDE_A = 5.5
+
+
+def _guide_plane(seed: int, truth_of):
+    from xrd_tools.analysis.fitting.region import RegionAxis
+    axis = np.linspace(-0.08, 0.08, 33)
+    h, k = np.meshgrid(axis, axis, indexing="ij")
+    truth = truth_of(h, k)
+    data = truth + np.sqrt(truth) * _noise(seed, truth.size).reshape(truth.shape)
+    scale = 2.0 * np.pi / _GUIDE_A
+    transform = np.array([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
+    return axis, data, (RegionAxis("h", axis, "r.l.u."), RegionAxis("k", axis, "r.l.u.")), transform
+
+
+def region_widths() -> RegionWidths:
+    """A tilted Gaussian on a sloped background, fitted by ``fit_2d_region`` with the plane's metric: the half-height
+    contour, its principal axes, a cut through the centre and S/B."""
+    from xrd_tools.analysis.fitting.region import _HALF_HEIGHT_RADIUS, fit_2d_region
+    angle = np.radians(30.0)
+    rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    inverse = np.linalg.inv(rotation @ np.diag([0.022 ** 2, 0.009 ** 2]) @ rotation.T)
+
+    def truth(h, k):
+        z = np.stack([h, k], axis=-1)
+        return 40.0 + 60.0 * h + 400.0 * np.exp(-0.5 * np.einsum("...i,ij,...j->...", z, inverse, z))
+
+    axis, data, axes, transform = _guide_plane(41, truth)
+    outcome = fit_2d_region(data, *axes, profile="gaussian", background="linear", reciprocal_transform=transform)
+    component = outcome.components[0]
+    height, centre, covariance, _fraction, base = _region_shape(outcome)
+    fwhm = tuple(_sig(e.value, 3) for e in component.principal_fwhm)
+    hwhm_q = tuple(_sig(e.value, 3) for e in component.physical.principal_hwhm)
+    xi = tuple(_sig(e.value, 3) for e in component.physical.correlation_length)
+    ratio = _sig(component.signal_to_background.value, 3)
+    svg = _Svg(680, 356, "A tilted 2-D peak fitted by the region fit: the data, the fitted half-height contour and its "
+                         "principal axes, and a cut through the centre with the background and S/B")
+    head = svg.arrow_marker("ga-region")
+    plane = _frame(svg, (64, 16, 250, 250), (-0.08, 0.08), (-0.08, 0.08), nx=4, ny=4, xlabel="h (r.l.u.)",
+                   ylabel="k (r.l.u.)")
+    signal = np.maximum(data - base(*np.meshgrid(axis, axis, indexing="ij")), 0.0)
+    for i in range(0, axis.size, 2):
+        for j in range(0, axis.size, 2):
+            radius = 0.6 + 4.4 * np.sqrt(signal[i, j] / signal.max())
+            svg.add("circle", {"cx": _f(plane.X(axis[i])), "cy": _f(plane.Y(axis[j])), "r": _f(radius),
+                               "class": "pt"})
+    r_half = _HALF_HEIGHT_RADIUS["gaussian"]
+    turn = np.linspace(0.0, 2.0 * np.pi, 121)
+    contour = centre[:, None] + r_half * np.linalg.cholesky(covariance) @ np.stack([np.cos(turn), np.sin(turn)])
+    svg.path(plane.d(contour[0], contour[1]) + " Z", "fit")
+    eigenvalues, vectors = np.linalg.eigh(covariance)
+    for number, column in ((1, 1), (2, 0)):
+        tip = centre + r_half * np.sqrt(eigenvalues[column]) * vectors[:, column]
+        svg.path(f"M{_f(plane.X(centre[0]))} {_f(plane.Y(centre[1]))} L{_f(plane.X(tip[0]))} {_f(plane.Y(tip[1]))}",
+                 "ann", **{"marker-end": head})
+        svg.text(plane.X(tip[0]) + 4, plane.Y(tip[1]) - 4, str(number), "lab")
+    row = int(np.argmin(np.abs(axis - centre[1])))
+    cut = _frame(svg, (394, 16, 266, 250), (-0.08, 0.08), (0, 520), nx=4, ny=4, xlabel=f"h at k = {axis[row]:.2f}")
+    fine = np.linspace(-0.08, 0.08, 121)
+    level = base(fine, np.full_like(fine, axis[row]))
+    svg.path(cut.d(fine, level), "bgc")
+    _dots(svg, cut, axis, data[:, row], r=2.2)
+    svg.path(cut.d(fine, _region_curve(outcome, fine, np.full_like(fine, axis[row]))), "fit")
+    under = float(base(centre[0], centre[1]))
+    svg.path(f"M{_f(cut.X(centre[0]))} {_f(cut.Y(under))} L{_f(cut.X(centre[0]))} {_f(cut.Y(under + height))}", "ann",
+             **{"marker-start": head, "marker-end": head})
+    svg.text(cut.X(centre[0]) + 7, cut.Y(under + height / 2), "h", "lab")
+    svg.text(402, 34, f"S/B = {ratio:g}", "note strong")
+    svg.text(64, 330, f"principal FWHM {fwhm[0]:g} and {fwhm[1]:g} r.l.u.; through the metric, HWHM {hwhm_q[0]:g} and "
+                      f"{hwhm_q[1]:g} Å⁻¹", "lab")
+    svg.text(64, 348, f"ξ₁ = {xi[0]:.1f} Å along axis 1, ξ₂ = {xi[1]:.1f} Å along axis 2 (ξ = 1/HWHM for a Gaussian)",
+             "lab")
+    return RegionWidths(fwhm, hwhm_q, xi, ratio, svg.render())
+
+
+@dataclass(frozen=True)
+class RegionXi:
+    """One squared-Lorentzian peak fitted with each profile: ξ₁ (Å) per profile, and the peak's own 1/κ."""
+
+    xi: dict
+    true_xi: float
+    svg: str
+
+
+def region_xi() -> RegionXi:
+    """A squared-Lorentzian peak (exponential correlations) fitted by ``fit_2d_region`` with each of the three
+    profiles: the cut through the centre, and each fit's ξ₁ against the peak's own 1/κ."""
+    from xrd_tools.analysis.fitting.region import fit_2d_region
+    kappa = 0.012  # r.l.u.
+
+    def truth(h, k):
+        return 30.0 + 500.0 / (1.0 + (h / kappa) ** 2 + (k / kappa) ** 2) ** 2
+
+    axis, data, axes, transform = _guide_plane(43, truth)
+    scale = 2.0 * np.pi / _GUIDE_A
+    true_xi = _sig(1.0 / (kappa * scale), 3)
+    specs = (("gaussian", "Gaussian", "1/HWHM", "c2"), ("lorentzian2", "Lorentzian²", "1/κ", "c1"),
+             ("pseudovoigt", "pseudo-Voigt", "1/HWHM", "fit"))
+    svg = _Svg(680, 290, "One squared-Lorentzian peak fitted with each region profile: a cut through the centre, and "
+                         "the correlation length each fit reports beside the peak's own 1/kappa")
+    row = int(np.argmin(np.abs(axis)))
+    cut = _frame(svg, (64, 16, 266, 214), (-0.08 * scale, 0.08 * scale), (0, 560), nx=4, ny=4, xlabel="Q (Å⁻¹)",
+                 ylabel="Intensity")
+    _dots(svg, cut, axis * scale, data[:, row], r=2.2)
+    fine = np.linspace(-0.08, 0.08, 121)
+    values = {}
+    for name, label, rule, cls in specs:
+        outcome = fit_2d_region(data, *axes, profile=name, background="constant", reciprocal_transform=transform)
+        values[label] = (_sig(outcome.components[0].physical.correlation_length[0].value, 3), rule, cls)
+        svg.path(cut.d(fine * scale, _region_curve(outcome, fine, np.zeros_like(fine))), cls)
+    bars = _frame(svg, (470, 16, 190, 214), (0, 140), (0, 3), nx=4, ny=3, xlabel="ξ₁ (Å)", ylabels=False)
+    for place, (label, (xi, rule, cls)) in enumerate(values.items()):
+        y = bars.Y(2.5 - place)
+        svg.line(bars.X(0), y, bars.X(xi), y, cls, style="stroke-width: 9")  # inline: the class sets 1.5
+        svg.text(464, y - 2, label, "lab", "end")
+        svg.text(464, y + 13, f"ξ = {rule}", "note", "end")
+        svg.text(bars.X(xi) + 5, y + 4, f"{xi:.0f}")
+    svg.line(bars.X(true_xi), 16, bars.X(true_xi), 230, "marker")
+    svg.text(bars.X(true_xi) + 4, 28, f"1/κ = {true_xi:.0f} Å", "note")
+    return RegionXi({label: value[0] for label, value in values.items()}, true_xi, svg.render())
+
+
 #: each figure's builder, by the name its marker carries
 FIGURES = {
     "gi-depth": lambda: gi_depth().svg, "gi-field": gi_field, "gi-pose": gi_pose,
@@ -1173,6 +1482,9 @@ FIGURES = {
     "profiles": _profiles, "template": lambda: template_fit().svg, "weights": _weights,
     "pattern": _pattern, "widths": _widths, "texture": _texture, "mixture": _mixture,
     "sin2psi": lambda: strain_fit().svg, "scatter": lambda: strain_scatter().svg,
+    "signal-background": lambda: signal_background().svg, "correlation-length": lambda: correlation_length().svg,
+    "region-profiles": region_profiles, "region-widths": lambda: region_widths().svg,
+    "region-xi": lambda: region_xi().svg,
 }
 
 _FIGURE = re.compile(r"(<!-- figure:([a-z0-9-]+) -->)(.*?)(<!-- /figure -->)", re.S)

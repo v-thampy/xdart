@@ -1174,6 +1174,300 @@ xdart/gui/tools/gi_correction_values.py — the rows, their states and readouts.
 xrd_tools/corrections/grazing.py — the footprint, the film field factor and
 the refraction kernel.
 """),
+    # NEXT-1212-RSM-FITTING H1 (his "'?' option help"): the 2-D and 3-D region fit windows, one topic per group of options
+    HelpTopic("region-fit.start", "Region fit: where the fit starts", """Purpose
+Choose where the box and the first peak's seed start: at the result's brightest
+spot, or at the RSM page's main view.
+
+Required inputs
+A recorded RSM result shown on the RSM page.
+
+Steps
+1. Start at: Brightest spot (the default) centres the box on the brightest spot,
+   the voxel whose 3×3×3 neighbourhood has the highest mean, and seeds p1 there.
+2. Start at: Main view takes the page's displayed ranges and slice indices, and
+   follows the page while it is chosen; p1 sits at the brightest spot in that box.
+3. A change re-centres the box and clears the shown fit; held Fit all rows stay.
+
+Units and conventions
+Coordinates are the result's native axes (h, k, l in r.l.u., or Q in Å⁻¹). A 2-D
+fit keeps the last axis as the plane normal and puts its slice through the spot.
+
+Assumptions
+The brightest spot is the reflection of interest, not a hot pixel or a neighbour.
+
+Expected observations
+A 3-D box is the largest cube within 100,000 points (46³) around the spot; a
+2-D box is the whole plane, clipped to the same limit.
+
+Diagnostics
+FIT_INPUT_EMPTY: the result has no finite voxel. FIT_REGION_POINT_LIMIT: a Main
+view box over the limit is shrunk about its centre, and the status says so.
+
+Common mistakes and corrective actions
+A brighter neighbour wins the spot: use Main view, or type the box and a seed.
+
+Worked example
+A scan with one reflection: open the 3-D region fit and Fit; the box and seed are
+already on the peak.
+
+References
+xrd_tools/analysis/fit_sources.py — brightest_spot, the one owner of the spot.
+xdart/gui/analysis/region_fit_window.py — the Start row.
+"""),
+    HelpTopic("region-fit.box", "Region fit: box and plane", """Purpose
+Choose the voxels the fit uses: a range along each native axis, and for a 2-D
+fit the plane normal and slice index.
+
+Required inputs
+A recorded RSM result; for 2-D, a slice through the reflection.
+
+Steps
+1. Type each axis's low and high, or drag the box on the plot; Fit uses exactly the
+   bins inside it.
+2. 2-D: Plane normal picks the axis held fixed, and Slice index the plane.
+3. Fit. The comparison panels show data, model and residual in the box.
+
+Units and conventions
+Bounds are bin centres on the native axes, shown to six significant figures; the
+fit reads the exact values, not the rounded text.
+
+Assumptions
+The box holds the whole peak and enough background around it to fit the plane.
+
+Expected observations
+A box that cuts the peak's tails biases the widths and S/B; one far larger than
+the peak only costs time.
+
+Diagnostics
+FIT_REGION_POINT_LIMIT: more than 100,000 points. FIT_REGION_EMPTY: fewer than
+two bins along an axis. FIT_SLICE_INDEX_INVALID: the slice is outside the axis.
+
+Common mistakes and corrective actions
+A centre on the box edge means the peak is not inside: move or widen the box.
+
+Worked example
+A reflection near h = 0.6: set h from 0.5 to 0.7, keep k and l around the
+spot, Fit.
+
+References
+xrd_tools/analysis/fit_sources.py — rsm_region_snapshot.
+xdart/gui/widgets/controls_panel.py — the range rows.
+"""),
+    HelpTopic("region-fit.components", "Region fit: components and seeds", """Purpose
+Fit one to three peaks in the box, each from a seed.
+
+Required inputs
+A box holding the peaks; optional seeds under Advanced.
+
+Steps
+1. Components: 1 to 3.
+2. Advanced…: per component, a native centre, an initial FWHM and an initial
+   height. A typed seed replaces the default seed at the brightest spot.
+3. Fit, then read each component's rows (p1, p2, p3) in the table.
+
+Units and conventions
+Seeds are in native axis units, in the axes' order. Without an initial FWHM the
+fit measures the half width at the seed.
+
+Assumptions
+Each component is one peak with its own centre, height and shape matrix.
+
+Expected observations
+Overlapping peaks need seeds near each centre; components with the same centre
+are not told apart.
+
+Diagnostics
+SEED_OUTSIDE_REGION: a seed centre lies outside the box. TOO_MANY_COMPONENTS and
+TOO_MANY_PARAMETERS: at most 3 components and 34 parameters.
+
+Common mistakes and corrective actions
+A second component on noise takes a tiny height with large errors: fit one fewer.
+
+Worked example
+A split reflection: Components 2, seed p1 and p2 at the two maxima, Fit.
+
+References
+xrd_tools/analysis/fitting/region.py — PeakSeed and fit_3d_region.
+"""),
+    HelpTopic("region-fit.profile", "Region fit: profile", """Purpose
+Choose the peak shape: Gaussian, Lorentzian² or pseudo-Voigt, each a function
+of one quadratic form, so every contour is an ellipse or ellipsoid.
+
+Required inputs
+A box holding the peak.
+
+Steps
+1. Profile: Gaussian (the default), Lorentzian² (a squared Lorentzian) or
+   pseudo-Voigt (Gaussian and Lorentzian² sharing one half width, mixed by a
+   fitted fraction).
+2. Fit, then compare the residual panels between profiles.
+
+Units and conventions
+The shape matrix Σ is in native units; through the result's UB matrix it gives
+principal widths in Å⁻¹. ξ = 1/κ for Lorentzian² and 1/HWHM for the others.
+
+Assumptions
+One profile describes every component in the box.
+
+Expected observations
+Lorentzian² is the shape of exponentially decaying correlations in 3-D, and has
+heavier tails than a Gaussian at the same half width.
+
+Diagnostics
+A profile whose residual keeps the peak's shape does not describe the peak.
+
+Common mistakes and corrective actions
+Compare ξ only between fits with the same profile: at the same half width,
+Lorentzian²'s 1/κ is 0.64 of the others' 1/HWHM.
+
+Worked example
+Diffuse scattering above an ordering temperature: Lorentzian², then read ξ.
+
+References
+xrd_tools/analysis/fitting/region.py — the profiles and their half-height radii.
+"""),
+    HelpTopic("region-fit.background", "Region fit: background", """Purpose
+Model the intensity under the peaks as a plane (linear), a constant, or none.
+
+Required inputs
+A box with background around the peak.
+
+Steps
+1. Background: linear (the default), constant or none.
+2. Fit, then read bg.offset and bg.slope_* in the table.
+
+Units and conventions
+The offset is at the box centre, in intensity units; slopes are per native unit.
+
+Assumptions
+The background varies at most linearly across the box.
+
+Expected observations
+S/B, each peak's height over the background at its centre, needs a background
+that is positive there; with none, S/B is not reported.
+
+Diagnostics
+FIT_EVALUATION_LIMIT: a background the data cannot fix can stop the solver; a
+simpler background often converges.
+
+Common mistakes and corrective actions
+A box with no background around the peak leaves the plane undetermined: widen it.
+
+Worked example
+A peak on a fluorescence slope: linear, Fit, then read the peak's S/B.
+
+References
+xrd_tools/analysis/fitting/region.py — the background and S/B.
+"""),
+    HelpTopic("region-fit.weighting", "Region fit: weighting", """Purpose
+Choose whether voxels are weighted by their admitted uncertainties.
+
+Required inputs
+A result that carries uncertainties σ; otherwise the option has no effect.
+
+Steps
+1. Use admitted uncertainties weights each voxel by 1/σ.
+2. Leave it off for an unweighted least-squares fit.
+
+Units and conventions
+σ is in intensity units; no σ is inferred from the counts.
+
+Assumptions
+The σ are correct and independent between voxels.
+
+Expected observations
+A weighted fit follows the low-noise voxels more closely, and its errors scale
+with σ.
+
+Diagnostics
+WEIGHTS_UNUSABLE: a σ in the box is not finite and positive.
+
+Common mistakes and corrective actions
+An assumed σ makes the weights and the errors meaningless; weight only with
+measured or propagated σ.
+
+Worked example
+A result processed with error propagation: weighted on, Fit, compare the errors.
+
+References
+xrd_tools/analysis/fitting/region_analyzers.py — weight admission.
+"""),
+    HelpTopic("region-fit.batch", "Region fit: Fit all and the trend", """Purpose
+Fit every listed RSM result with the shown fit's settings, and follow a value
+against a scan column or a typed value, such as temperature.
+
+Required inputs
+A shown fit, and the RSM page's results.
+
+Steps
+1. Fit current, then Fit all: each result is fitted with the same box and plane by
+   coordinate, seeded from the shown fit. Pause, Resume and Stop control the run.
+2. Trend column: a scan column, or Typed values; Edit typed values… sets one x per
+   result and its label, such as Temperature (K).
+3. Read the trend; CSV and the notebook export the run as it was admitted.
+
+Units and conventions
+Typed values are saved with the RSM page's settings, by result.
+
+Assumptions
+Every result holds the same reflection inside the same box.
+
+Expected observations
+The rows and the export stay with the run until Fit current, Reload or the next
+Fit all; option edits change neither. A result whose box misses its data is
+refused and the run goes on.
+
+Diagnostics
+Fit all with Typed values refuses to start while a result has no value, and names it.
+
+Common mistakes and corrective actions
+A reflection that moves out of the box between results: widen the box first.
+
+Worked example
+One reflection at five temperatures, with and without the analyzer: type the
+temperatures, Fit all, then plot S/B and ξ against temperature.
+
+References
+xdart/gui/analysis/snapshot_fit_host.py — Fit all, the trend and Export.
+"""),
+    HelpTopic("region-fit.results", "Region fit: results, S/B and ξ", """Purpose
+Read each component's centre, widths, S/B and correlation lengths, and export the
+fit to CSV or a notebook.
+
+Required inputs
+A finished fit; for widths in Å⁻¹ and ξ, the result's UB matrix.
+
+Steps
+1. Read the table: p1.center_*, p1.fwhm_major and p1.fwhm_minor (2-D), p1.angle_deg,
+   p1.q_fwhm_i and p1.q_hwhm_i (Å⁻¹), p1.xi_i (Å), p1.signal_to_background.
+2. Compare data, model and residual in the panels.
+3. Export: CSV of the rows, or a Jupyter and marimo notebook that replays the fit.
+
+Units and conventions
+Principal values are in descending width order. ξ is 1/κ for Lorentzian² and
+1/HWHM for the others, with no resolution correction. S/B is unitless.
+
+Assumptions
+Widths well above the instrument's resolution; near it, ξ is a lower bound.
+
+Expected observations
+A plane gives two principal widths and no Q centre; a volume gives three, its Q
+centre and its integral.
+
+Diagnostics
+RECIPROCAL_TRANSFORM_REQUIRED: no UB matrix, so no Q widths or ξ; the native fit
+still ran. RECIPROCAL_TRANSFORM_INVALID: the recorded UB is not usable.
+
+Common mistakes and corrective actions
+Reading ξ from a width at the resolution limit: compare with a sharp reference.
+
+Worked example
+A reflection with and without the analyzer: compare p1.signal_to_background.
+
+References
+xrd_tools/analysis/fitting/region.py — physical widths, ξ and S/B.
+"""),
 )
 
 
@@ -1192,7 +1486,9 @@ _FIGURES = {
 #: xrd_tools.guide_figures from xdart's own models.
 _GUIDES = {"peak-fit": "peak-fit.html", "phase-analysis": "phase-analysis.html", "strain": "strain.html",
            # GI-CORRECTIONS-1222: the grazing-incidence corrections (optics, depth, intensity, footprint, refraction)
-           "gi_corrections": "gi_corrections.html"}
+           "gi_corrections": "gi_corrections.html",
+           # NEXT-1212-RSM-FITTING: the RSM 2-D and 3-D region fit windows
+           "region-fit": "region-fit.html"}
 #: The family of the topics the fit windows share (the Source card's "fit.source"): no one tool owns them, so they name
 #: no guide, and the Help window offers the guide of the tool window it was opened from (NEXT-129-SOURCE-GUIDE).
 SHARED_FAMILY = "fit"
@@ -1257,6 +1553,14 @@ _GUIDANCE = {
     "ROI_RAW_UNAVAILABLE_ALL": "Every completed raw frame was unavailable in the completed result.\nNext action: check raw access before recomputing; absent points are not covered zeros.",
     "ROI_INVALID_MASK_IGNORED": "Static-mask resolution was attempted and failed; that mask was not applied.\nNext action: supply a mask resolving to detector shape and recompute through the path that accepts it.",
     "ROI_RESULT_LIMIT_EXCEEDED": "The result exceeds the existing 64 MiB canonical admission cap.\nNext action: reduce requested frames or signal count; the cap is not a pixel-dimension limit.",
+    # NEXT-1212-RSM-FITTING item 9: the region fit windows' refusals, each with its next step
+    "PEAK_UNDERSAMPLED": "The peak is narrower than the fit can resolve: under a quarter of a bin along an axis.\nNext action: use finer measured sampling or a finer RSM grid, down to the instrument's resolution floor; or seed a FWHM under Advanced, which may change the solution.",
+    "FIT_REGION_POINT_LIMIT": "A region fit takes at most 100,000 points.\nNext action: narrow the box along its longest axis, or fit a 2-D slice.",
+    "FIT_REGION_EMPTY": "The box holds fewer than two bins along an axis, or no finite data.\nNext action: widen the box so that each axis spans at least two bins of recorded data.",
+    "FIT_SLICE_INDEX_INVALID": "The slice index or coordinate lies outside the recorded axis.\nNext action: choose a slice index within the axis, or Start at Brightest spot.",
+    "RECIPROCAL_TRANSFORM_REQUIRED": "Widths in inverse angstroms, the correlation length and the Q centre need the result's UB matrix; the native fit still ran.\nNext action: process the RSM with its UB matrix, or in Q, then fit again for xi and the widths in inverse angstroms.",
+    "RECIPROCAL_TRANSFORM_INVALID": "The recorded UB matrix is not a usable reciprocal metric; the native fit still ran.\nNext action: check the lattice and orientation recorded with the RSM, reprocess it, then fit again.",
+    "FIT_EVALUATION_LIMIT": "The solver stopped at its evaluation limit before converging; the values shown are its last estimate.\nNext action: seed the centre and FWHM under Advanced, narrow the box, or choose a simpler background, then fit again.",
 }
 
 
@@ -1264,6 +1568,12 @@ def diagnostic_words(code: str) -> str:
     """A known diagnostic code as its sentence and next action, for a status line; any other text unchanged
     (NEXT-1217-EIGER-SOURCES: the ROI Statistics window showed bare codes)."""
     return _GUIDANCE.get(code, code)
+
+
+def next_step(code: str) -> str:
+    """A known code's "Next action: ..." line, for a status that leads with the code (NEXT-1212-RSM-FITTING item 9);
+    "" for any other code."""
+    return next((line for line in _GUIDANCE.get(code, "").splitlines() if line.startswith("Next action:")), "")
 
 
 def diagnostic_text(code: str, details: tuple[str, ...] = ()) -> str:

@@ -39,6 +39,14 @@ EXPECTED = {
     'ROI_RAW_UNAVAILABLE_ALL': 'Every completed raw frame was unavailable in the completed result.\nNext action: check raw access before recomputing; absent points are not covered zeros.',
     'ROI_INVALID_MASK_IGNORED': 'Static-mask resolution was attempted and failed; that mask was not applied.\nNext action: supply a mask resolving to detector shape and recompute through the path that accepts it.',
     'ROI_RESULT_LIMIT_EXCEEDED': 'The result exceeds the existing 64 MiB canonical admission cap.\nNext action: reduce requested frames or signal count; the cap is not a pixel-dimension limit.',
+    # NEXT-1212-RSM-FITTING item 9 (2026-12-04): the region fit windows' refusals, appended
+    'PEAK_UNDERSAMPLED': "The peak is narrower than the fit can resolve: under a quarter of a bin along an axis.\nNext action: use finer measured sampling or a finer RSM grid, down to the instrument's resolution floor; or seed a FWHM under Advanced, which may change the solution.",
+    'FIT_REGION_POINT_LIMIT': 'A region fit takes at most 100,000 points.\nNext action: narrow the box along its longest axis, or fit a 2-D slice.',
+    'FIT_REGION_EMPTY': 'The box holds fewer than two bins along an axis, or no finite data.\nNext action: widen the box so that each axis spans at least two bins of recorded data.',
+    'FIT_SLICE_INDEX_INVALID': 'The slice index or coordinate lies outside the recorded axis.\nNext action: choose a slice index within the axis, or Start at Brightest spot.',
+    'RECIPROCAL_TRANSFORM_REQUIRED': "Widths in inverse angstroms, the correlation length and the Q centre need the result's UB matrix; the native fit still ran.\nNext action: process the RSM with its UB matrix, or in Q, then fit again for xi and the widths in inverse angstroms.",
+    'RECIPROCAL_TRANSFORM_INVALID': 'The recorded UB matrix is not a usable reciprocal metric; the native fit still ran.\nNext action: check the lattice and orientation recorded with the RSM, reprocess it, then fit again.',
+    'FIT_EVALUATION_LIMIT': 'The solver stopped at its evaluation limit before converging; the values shown are its last estimate.\nNext action: seed the centre and FWHM under Advanced, narrow the box, or choose a simpler background, then fit again.',
 }
 
 
@@ -46,7 +54,7 @@ def test_f1_guidance_preserves_every_literal_and_exact_key():
     details = ('literal β\nline 2', 'SOURCE_NOT_FOUND')
     assert 'Next action: check the source and member paths' in diagnostic_text('SOURCE_NOT_FOUND', details)
     from xrd_tools.help_topics import _GUIDANCE
-    assert _GUIDANCE == EXPECTED and len(EXPECTED) == 37
+    assert _GUIDANCE == EXPECTED and len(EXPECTED) == 44
     for code, text in EXPECTED.items():
         assert diagnostic_text(code, ('detail', code)) == f'{code}\ndetail\n{code}\n\nGuidance\n{code}\n{text}'
         assert diagnostic_text('unknown', (code,)) == f'unknown\n{code}\n\nGuidance\n{code}\n{text}'

@@ -19,6 +19,9 @@ IDS = (
     # GI-CORRECTIONS-1222 (2026-11-28): the grazing-incidence optics and depth topics (stage 1), then the
     # corrections group's topic (2c), appended.
     "gi_corrections.optics", "gi_corrections.depth", "gi_corrections.factors",
+    # NEXT-1212-RSM-FITTING H1 (2026-12-04): one topic per group of region fit options, appended.
+    "region-fit.start", "region-fit.box", "region-fit.components", "region-fit.profile", "region-fit.background",
+    "region-fit.weighting", "region-fit.batch", "region-fit.results",
 )
 CODES = (
     "ROI_RAW_UNAVAILABLE", "ROI_RAW_SHAPE_INVALID", "ROI_PREVIEW_LIMIT_EXCEEDED",
@@ -56,6 +59,16 @@ def test_six_immutable_topics_cover_the_frozen_scientific_questions():
         ("1/e", "normal", "evanescent", "λ/(4παc)", "estimate", "substrate", "tilt"),
         # GI-CORRECTIONS-1222 2c: the corrections group's topic
         ("footprint", "Fresnel", "Absorption", "substrate", "horizon", "Background", "OK", "1/sin αi"),
+        # NEXT-1212-RSM-FITTING H1: the region fit windows' topics
+        ("Brightest spot", "Main view", "3×3×3", "46³", "100,000", "FIT_INPUT_EMPTY"),
+        ("bin centres", "six significant", "Plane normal", "Slice index", "FIT_REGION_EMPTY", "box edge"),
+        ("Advanced", "seed", "initial FWHM", "SEED_OUTSIDE_REGION", "34 parameters"),
+        ("Gaussian", "Lorentzian²", "pseudo-Voigt", "ellipsoid", "1/κ", "1/HWHM", "0.64"),
+        ("linear", "constant", "none", "bg.offset", "S/B", "FIT_EVALUATION_LIMIT"),
+        ("Use admitted uncertainties", "1/σ", "WEIGHTS_UNUSABLE", "unweighted"),
+        ("Fit all", "Typed values", "Temperature (K)", "Pause", "Reload", "refused"),
+        ("p1.xi_i", "p1.signal_to_background", "RECIPROCAL_TRANSFORM_REQUIRED", "resolution", "notebook",
+         "lower bound"),
     )
     for topic, words in zip(TOPICS, concepts, strict=True):
         assert get_topic(topic.identifier) is topic
