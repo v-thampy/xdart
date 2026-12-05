@@ -1,7 +1,7 @@
 """HOT-PIXEL-MASK-1229, Stitch: each scan's hot and dead pixels (``xrd_tools.corrections.hot_pixels``, the owner RSM
 and the direct-beam check share) are found once from its first Unchanged frames and left out of a native Stitch on
-both backends exactly as an invalid pixel is. The saved result names them on each frame record, and a saved frame's
-one-frame view leaves them out too. Mask hot pixels is the form's ``hot_pixel_cutoff``, Mask dead pixels its
+both backends exactly as an invalid pixel is. The saved result names each scan's once, and a saved frame's one-frame
+view leaves them out too. Mask hot pixels is the form's ``hot_pixel_cutoff``, Mask dead pixels its
 ``dead_pixels`` and Unchanged frames its ``unchanged_frames``; off keeps the identity a form and its plan had before."""
 from dataclasses import replace
 import json
@@ -46,6 +46,18 @@ def _edited_form(root, backend, edit=_stuck, *, scans="1", extra=0, **changes):
     return replace(form, **changes)
 
 
+def _frame_pixels(result):
+    """Each saved frame's hot and dead pixels as the result's readers take them (None: none)."""
+    from xrd_tools.analysis.stitch_operation import _recorded_bad_pixels
+    return [_recorded_bad_pixels(result.payload, row["identity"]["frame_index"],
+                                 row["key"].split("/")[0][5:] if "/" in row["key"] else None)
+            for row in result.payload.contributing_frames]
+
+
+def _saved_frames(result):
+    return json.loads(result.payload.inspection.frame_manifest_json)
+
+
 def _stitched(form):
     request, = prepare_stitch_tool(form).requests
     result = run_stitch_operation(request)
@@ -67,8 +79,11 @@ def test_a_stuck_pixel_is_left_out_of_stitch_as_an_invalid_pixel_is(tmp_path, ba
                                   "unchanged_frames": 10}
     assert "bad_pixels" not in plain.request.provenance["plan"]
     assert masked.request.module.plan_fingerprint != plain.request.module.plan_fingerprint
-    assert [row.get("bad_pixels") for row in masked.payload.contributing_frames] == [[list(_STUCK)]] * 2
-    assert all("bad_pixels" not in row for row in invalid.payload.contributing_frames)
+    assert _frame_pixels(masked) == [[list(_STUCK)]] * 2 and _frame_pixels(invalid) == [None] * 2
+    for result in (invalid, plain):  # with both masks off a result's frames are saved as before 1.2.29
+        manifest = _saved_frames(result)
+        assert set(manifest) == {"source_base", "records"}
+        assert not any("bad_pixels" in row for row in manifest["records"])
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
@@ -108,7 +123,7 @@ def test_a_scans_pixels_are_found_from_its_first_unchanged_frames_only(tmp_path)
 
     found = _stitched(_edited_form(tmp_path / "five", "multigeometry", first_five, extra=4,
                                    hot_pixel_cutoff=100., unchanged_frames=5))
-    assert [row.get("bad_pixels") for row in found.payload.contributing_frames] == [[list(_STUCK)]] * 6
+    assert _frame_pixels(found) == [[list(_STUCK)]] * 6
     kept = _stitched(_edited_form(tmp_path / "six", "multigeometry", first_five, extra=4,
                                   hot_pixel_cutoff=100., unchanged_frames=6))
     assert len(kept.payload.contributing_frames) == 6 and kept.bad_pixels == ()
@@ -158,7 +173,7 @@ def test_a_grouped_scan_is_masked_named_and_viewed_as_its_frames_are(tmp_path, b
 
     plain, grouped = stitched("plain", False), stitched("grouped", True)
     for result in (plain, grouped):
-        assert [row.get("bad_pixels") for row in result.payload.contributing_frames] == [[pixel]] * 2
+        assert _frame_pixels(result) == [[pixel]] * 2
     np.testing.assert_allclose(grouped.payload.intensity, plain.payload.intensity, rtol=1e-12, equal_nan=True)
     for row in plain.payload.contributing_frames:
         scan, frame = row["key"].split("/")
@@ -287,8 +302,8 @@ def _three_stuck(frame, index):
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrating(tmp_path, backend, monkeypatch):
-    """Codex review 1, finding 3: a saved frame record holds at most 65,536 hot or dead pixels, so a scan with more is
-    refused before any frame is integrated, not when the result is saved after all of them. 337 columns off
+    """Codex review 1, finding 3: a saved result holds at most 65,536 hot or dead pixels for one scan, so a scan with
+    more is refused before any frame is integrated, not when the result is saved after all of them. 337 columns off
     MultiGeometry's synthetic ring (65,715 pixels) read 500 in every frame: unchanged above the cutoff, each is hot."""
     columns = np.r_[0:169, 319:487] if backend == "multigeometry" else np.r_[0:337]
 
@@ -310,46 +325,77 @@ def test_a_scan_with_more_pixels_than_a_record_holds_is_refused_before_integrati
     assert max(expanded, default=0) <= 65_536
 
 
-def test_records_listing_more_pixels_than_a_result_holds_are_refused_before_integrating(tmp_path, monkeypatch):
-    """Codex review 1, finding 3: each frame record lists its scan's hot and dead pixels, and reading a saved result
-    back makes each record's list again (602 MiB for four million, probe/manifest_cost.py), so a result holds at most
-    ``_MAX_BAD_PIXEL_ENTRIES`` across its records and a Run that would pass it is refused before integrating. Three
-    stuck pixels on each of five frames are 15: with the limit at 14 the Run is refused, at 15 it saves them, and the
-    writer refuses those same records at 14."""
+def test_a_scans_pixels_are_saved_once_however_many_frames_it_has(tmp_path, monkeypatch):
+    """The maintainer, 2026-12-04 ("it removes the cap and its refusal"): a result saves each scan's hot and dead
+    pixels once, so no count across its frames refuses a Run. Three stuck pixels on each of five frames are 15 entries,
+    which the 1.2.29 candidate refused with its cap set to 14 (``_MAX_BAD_PIXEL_ENTRIES``, set here as it had it;
+    nothing reads it now): the Run is saved, with the three pixels once."""
     from xrd_tools.io import analysis_stitch_auxiliary as auxiliary
 
-    form = _edited_form(tmp_path / "three", "multigeometry", _three_stuck, extra=3, hot_pixel_cutoff=100.,
-                        unchanged_frames=5)
     monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 14, raising=False)
-    result, integrated = _run(form)
-    assert (result.terminal.code, integrated) == ("BAD_PIXELS_TOO_MANY", False)
-    assert "15 hot or dead pixels" in result.terminal.diagnostic and "14" in result.terminal.diagnostic
+    result, integrated = _run(_edited_form(tmp_path / "three", "multigeometry", _three_stuck, extra=3,
+                                           hot_pixel_cutoff=100., unchanged_frames=5))
+    assert (result.terminal.disposition, integrated) == (ModuleDisposition.COMMITTED, True), result.terminal
+    three = [[20, 40], list(_STUCK), [170, 450]]
+    assert list(_saved_frames(result).get("bad_pixels", {}).values()) == [three]
+    assert _frame_pixels(result) == [three] * 5
+
+
+def test_the_writer_refuses_a_scans_records_that_carry_different_pixels(tmp_path, monkeypatch):
+    """A result saves a scan's hot and dead pixels once, so its writer refuses frame records of one scan (one source)
+    that carry a different list, or none, rather than save one list for all of them."""
+    from xrd_tools.io import analysis_stitch_auxiliary as auxiliary
+
     writer, saved = auxiliary.analysis_contributing_frames_manifest, []
     monkeypatch.setattr(auxiliary, "analysis_contributing_frames_manifest",
                         lambda records, **options: saved.append((records, options)) or writer(records, **options))
-    monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 15)
-    rows = _stitched(form).payload.contributing_frames
-    assert [row["bad_pixels"] for row in rows] == [[[20, 40], list(_STUCK), [170, 450]]] * 5
+    _stitched(_edited_form(tmp_path / "one", "multigeometry", hot_pixel_cutoff=100.))
     (records, options), = saved
-    monkeypatch.setattr(auxiliary, "_MAX_BAD_PIXEL_ENTRIES", 14)
-    with pytest.raises(ValueError, match="hot or dead pixels"):
-        writer(records, **options)
+    *first, last = [dict(record) for record in records]
+    assert last["bad_pixels"] == [list(_STUCK)]
+    for edited in ({**last, "bad_pixels": [[1, 2]]}, {k: v for k, v in last.items() if k != "bad_pixels"}):
+        with pytest.raises(ValueError, match="different hot or dead pixels"):
+            writer([*first, edited], **options)
 
 
-def test_a_result_lists_at_most_four_million_hot_or_dead_pixels(tmp_path):
-    """The maintainer's pick (2026-12-04): a saved result lists at most 4,000,000 hot or dead pixels across its frame
-    records. A scan of 1,000 pixels on 4,000 frames fits; on 4,001 frames its Run is refused, the limit in words."""
-    from xrd_tools.io.analysis_stitch_auxiliary import frame_records_bound
+@pytest.mark.parametrize("mutation", ("on-each-frame", "no-such-scan", "empty", "not-pairs"))
+def test_a_saved_result_lists_each_scans_pixels_once_or_is_refused(tmp_path, mutation):
+    """A saved result lists a scan's hot and dead pixels once, by the source of its frames. The reader refuses them
+    listed on each frame record (the 1.2.29 candidate's layout, which never shipped), listed for no scan of the result,
+    an empty list of scans, and a list that is not [row, column] pairs."""
+    import h5py
 
-    pairs = [[row, column] for row in range(10) for column in range(100)]
-    assert frame_records_bound([], iter([(pairs, 4000)]), source_base=tmp_path) > 0
-    with pytest.raises(ValueError, match="4,001,000 hot or dead pixels in all .* more than the 4,000,000 "):
-        frame_records_bound([], iter([(pairs, 4001)]), source_base=tmp_path)
+    from xrd_tools.io.analysis_artifact import AnalysisArtifactInvalid, read_analysis_artifact
+    from xrd_tools.io.analysis_stitch_auxiliary import canonical_frame_manifest
+
+    result = _stitched(_edited_form(tmp_path / "one", "multigeometry", hot_pixel_cutoff=100.))
+    path = result.payload.inspection.path
+    read_analysis_artifact(path)  # as saved
+    with h5py.File(path, "r+") as handle:
+        found = []
+        handle.visit(lambda name: found.append(name) if name.endswith("/contributing_frames_json") else None)
+        name, = found
+        manifest = json.loads(bytes(handle[name][()]))
+        source = manifest["records"][0]["identity"]["source_id"]
+        if mutation == "on-each-frame":
+            pixels = manifest.pop("bad_pixels", None) or {source: [list(_STUCK)]}
+            for row in manifest["records"]:
+                row["bad_pixels"] = pixels[row["identity"]["source_id"]]
+        elif mutation == "no-such-scan":
+            manifest["bad_pixels"] = {"0" * 64: [list(_STUCK)]}
+        elif mutation == "empty":
+            manifest["bad_pixels"] = {}
+        else:
+            manifest["bad_pixels"] = {source: [[_STUCK[0], -1]]}
+        del handle[name]
+        handle.create_dataset(name, data=np.bytes_(canonical_frame_manifest(manifest).encode()))
+    with pytest.raises(AnalysisArtifactInvalid, match="contributing"):
+        read_analysis_artifact(path)
 
 
 def test_records_past_the_saved_manifests_bound_are_refused_before_integrating(tmp_path, monkeypatch):
-    """Codex review 1, finding 3: a result's frame records are one saved manifest of at most 64 MiB, which the hot and
-    dead pixels on every record can pass, so a Run that could pass it is refused before integrating. Before the
+    """Codex review 1, finding 3: a result's frame records are one saved manifest of at most 64 MiB, with each scan's
+    hot and dead pixels once, so a Run that could pass it is refused before integrating. Before the
     science read each record's thumbnail and screen verdict count at their longest: with the bound one byte under the
     manifest this Run saves, it is refused; with 400 bytes a record over, it saves the same manifest. The three
     projects' paths are as long, so their manifests are too."""
@@ -369,9 +415,9 @@ def test_records_past_the_saved_manifests_bound_are_refused_before_integrating(t
 
 
 def test_a_scans_records_share_one_list_of_its_pixels():
-    """Codex review 1, finding 3: a scan's frame records share one list of its hot and dead pixels, and the Run's
-    summary unites each scan's pixels once, so neither grows with its frames. Two scans of 100 frames each, 2,000
-    pixels a scan (Eiger 4M coordinates), 1,000 of them in both."""
+    """Codex review 1, finding 3: a scan's frame records share one list of its hot and dead pixels, which the writer
+    saves once, and the Run's summary unites each scan's pixels once, so neither grows with its frames. Two scans of
+    100 frames each, 2,000 pixels a scan (Eiger 4M coordinates), 1,000 of them in both."""
     import tracemalloc
 
     from xrd_tools.analysis.stitch_operation import _record_bad_pixels
@@ -407,10 +453,17 @@ def test_a_saved_plan_names_a_masking_rule_the_owner_takes():
 
 
 def test_each_scan_masks_its_own_hot_pixels(tmp_path):
-    """Scan 2 is scan 1's frames without the stuck pixel: only scan 1's frames are masked."""
+    """Scan 2 is scan 1's frames without the stuck pixel: only scan 1's frames are masked. The result saves scan 1's
+    pixels once, by its source, and none for scan 2; no frame record lists any (the maintainer, 2026-12-04: "Changing
+    now means only one layout ever ships")."""
     result = _stitched(_edited_form(tmp_path / "group", "multigeometry", scans="[1,2]", hot_pixel_cutoff=100.))
-    assert [(row["key"].split("/")[0], row.get("bad_pixels")) for row in result.payload.contributing_frames] == [
+    rows = result.payload.contributing_frames
+    assert [(row["key"].split("/")[0], pixels) for row, pixels in zip(rows, _frame_pixels(result))] == [
         ("scan_1-1.1", [list(_STUCK)]), ("scan_1-1.1", [list(_STUCK)]), ("scan_2-2.1", None), ("scan_2-2.1", None)]
+    manifest = _saved_frames(result)
+    assert manifest.get("bad_pixels") == {rows[0]["identity"]["source_id"]: [list(_STUCK)]}
+    assert rows[0]["identity"]["source_id"] != rows[2]["identity"]["source_id"]
+    assert not any("bad_pixels" in row for row in manifest["records"])
 
 
 def test_a_notebook_keeps_the_masking_settings_and_an_older_one_restores_none(tmp_path):
