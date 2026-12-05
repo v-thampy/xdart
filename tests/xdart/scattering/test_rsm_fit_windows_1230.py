@@ -42,11 +42,19 @@ def _volume(axes, centre, widths=(0.3, 0.4, 0.35), height=200.0, base=3.0, hot=N
 
 
 def _spot(data):
-    """The test's own brightest-spot rule (D1 pins the shared owner): the brightest clipped 3^n neighbourhood mean."""
+    """The test's own copy of the brightest-spot rule (D1 pins the shared owner): the highest NaN-mean of a clipped
+    3^n neighbourhood, over finite voxels with at least half their neighbourhood finite; else the brightest finite
+    voxel; ties to the lowest flat index."""
     from scipy.ndimage import uniform_filter
     data = np.asarray(data, dtype=float)
-    mean = uniform_filter(data, 3, mode="constant") / uniform_filter(np.ones_like(data), 3, mode="constant")
-    return tuple(int(i) for i in np.unravel_index(int(np.argmax(mean)), data.shape))
+    finite = np.isfinite(data)
+    sums = uniform_filter(np.where(finite, data, 0.0), 3, mode="constant")
+    counts = uniform_filter(finite.astype(float), 3, mode="constant")
+    sizes = uniform_filter(np.ones_like(data), 3, mode="constant")
+    score = np.where(finite & (counts >= sizes / 2 - 1e-9), sums / np.where(counts > 0, counts, 1.0), -np.inf)
+    if not np.isfinite(score).any():
+        score = np.where(finite, data, -np.inf)
+    return tuple(int(i) for i in np.unravel_index(int(np.argmax(score)), data.shape))
 
 
 def settle(qapp, window, limit=60):
@@ -117,7 +125,8 @@ def test_d2_g3_lineout_opens_at_the_brightest_spot_with_three_bin_widths_on_an_e
         outcome = window.host.outcomes[0]
         assert outcome.ok, window.fit_dialog.status.text()
         assert outcome.params["center_0"] == pytest.approx(0.45, abs=steps[0])
-        assert "sb_0" in outcome.params  # S2 through the RSM lineout
+        assert "sb_0" in outcome.params  # S2 through the RSM lineout: its params, trend and CSV columns
+        assert "sb_0" in window.fit_dialog.trend.table()[2]
         assert (window.width(), window.height()) == _opening(window)  # G3: the shared tool-window opening size
     finally:
         close(qapp, window)
@@ -154,7 +163,7 @@ def test_d3_a_2d_window_opens_on_the_brightest_spots_plane_with_a_seed_there(qap
 def test_d4_a_3d_window_opens_unrefused_on_the_largest_cube_within_the_cap(qapp, tmp_path, centre):
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     axes = _axes((47, 49, 51))  # 117,453 voxels: over the cap
-    payload = rsm_payload(tmp_path, axes, _volume(axes, centre, hot=(40, 2, 3)))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, centre, hot=(40, 20, 25)))  # inside the cube either way
     window = RegionFitWindow(ndim=3)
     try:
         window.show_result(payload.inspection.path, payload)
@@ -491,8 +500,12 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
         assert len(window.trend.rows()) == 2
         csv = tmp_path / "batch.csv"
         window.export_csv(csv)
-        text = csv.read_text("utf-8")
-        assert "one_rsm.nexus" in text and "two_rsm.nexus" in text and "p1.center_h" in text  # B4
+        import csv as csv_module
+        rows = list(csv_module.DictReader(csv.read_text("utf-8").splitlines()))  # long: input, component, parameter
+        values = {(row["input"], row["parameter"]): float(row["value"]) for row in rows
+                  if row["component"] == "p1" and row["status"] == "ok"}
+        for outcome in outcomes[:2]:  # B4: each fitted result's rows, with the trend's values
+            assert values[(outcome.label, "center_h")] == pytest.approx(outcome.params["p1.center_h"], rel=1e-9)
         destination = tmp_path / "batch.ipynb"
         window.export_to(destination)
         settle(qapp, window)
