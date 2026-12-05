@@ -87,16 +87,24 @@ def test_replaced_or_changed_scope_cannot_adopt_completed_fit():
     host.shutdown()
 
 
-def _lineout_receipt(tmp_path, *, second_exists=True, typed=False):
+def _lineout_receipt(tmp_path, *, second_exists=True, typed=False, first_replaced=False):
     from tests.core.test_fit_sources_1230 import UB, rsm_payload
     from tests.xdart.scattering.test_rsm_fit_windows_1230 import _axes, _volume, settle
     from xdart.gui.tabs.rsm.fit_windows import RSMLineoutWindow
     from xrd_tools.analysis.fit_sources import rsm_lineout_snapshot
     from xrd_tools.io.analysis_artifact import read_analysis_artifact
+    from xrd_tools.notebooks.inputs import SourceReference
 
     axes = _axes((30, 32, 34))
     data = _volume(axes, (0.6, -0.7, 0.9))
     first = rsm_payload(tmp_path, axes, data, name="first_rsm.nexus", ub=UB)
+    first_path = str(tmp_path / "first_rsm.nexus")
+    if first_replaced:
+        # An already opened result can still supply its recorded UB after the file on disk changes.
+        (tmp_path / "first_rsm.nexus").unlink()
+        replacement = rsm_payload(tmp_path, axes, data, name="first_rsm.nexus", ub=2 * UB)
+        assert replacement.result_fingerprint == first.result_fingerprint
+        assert replacement.inspection.request_fingerprint == first.inspection.request_fingerprint
     late = tmp_path / "second_rsm.nexus"
     if second_exists:
         second = rsm_payload(tmp_path, axes, data, name=late.name, ub=UB)
@@ -108,13 +116,16 @@ def _lineout_receipt(tmp_path, *, second_exists=True, typed=False):
         chosen = dict(selection)
 
         def load(path):
-            payload = read_analysis_artifact(path)
+            payload = first if first_replaced and path == first_path else read_analysis_artifact(path)
             key = FitInputKey(path, path, payload.result_fingerprint, 1, selection=selection)
             return rsm_lineout_snapshot(payload, key, axis=chosen["axis"], centre=chosen["centre"],
                                         width=chosen["width"])
 
-        return tuple(FitTarget(path, lambda path=path: load(path))
-                     for path in (first.inspection.path, str(late)))
+        reference = (SourceReference(first_path, "rsm_lineout", first_path, first.result_fingerprint,
+                                     first.inspection.request_fingerprint, selection[:3], original_path=first_path)
+                     if first_replaced else None)
+        return (FitTarget(first_path, lambda: load(first_path), reference=reference),
+                FitTarget(str(late), lambda: load(str(late))))
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     window = RSMLineoutWindow()
@@ -215,5 +226,27 @@ def test_held_csv_keeps_a_failed_targets_admitted_typed_value(tmp_path):
         failed = [row for row in rows if row["status"] == "failed"]
         assert [(row["input"], row["x"], row["x_label"]) for row in failed] == [
             (str(late), "140.0", "Temperature (K)")]
+    finally:
+        close(app, window)
+
+
+def test_held_source_reference_replay_refuses_a_replaced_resident_metric(tmp_path):
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close
+
+    app, window, _late, _axes, _data, _fingerprint = _lineout_receipt(tmp_path, first_replaced=True)
+    try:
+        assert [outcome.ok for outcome in window.host.outcomes] == [True, True]
+        assert window.host.outcomes[0].params["xi_0"] > 0
+        destination = tmp_path / "held_metric.ipynb"
+        window.host.export_to(destination)
+        config = json.loads(destination.read_text("utf-8"))["cells"][1]["source"]
+        namespace = {}
+        exec(config, namespace)
+        recipe = namespace["recipe"]
+        assert recipe.input.label.endswith("second_rsm.nexus")  # check the non-primary source reference too
+        replayed = namespace["run_recipe_batch"](recipe, bundle_root=namespace["BUNDLE_ROOT"],
+                                                  data_root=namespace["DATA_ROOT"])
+        assert [item.ok for item in replayed] == [False, True]
+        assert "INPUT_CHANGED:" in replayed[0].message and "reciprocal metric" in replayed[0].message
     finally:
         close(app, window)

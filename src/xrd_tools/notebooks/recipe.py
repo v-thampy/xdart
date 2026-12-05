@@ -63,7 +63,12 @@ class FitNotebookRecipe:
 def recipe_to_json(recipe: FitNotebookRecipe) -> str:
     def reference(item):
         from dataclasses import asdict
-        return {"kind": "source" if type(item) is SourceReference else "snapshot", **asdict(item)}
+        values = asdict(item)
+        if type(item) is SourceReference:
+            if not item.metric_sha256:
+                del values["metric_sha256"]
+            return {"kind": "source", **values}
+        return {"kind": "snapshot", **values}
     value = {"schema": "fit-notebook-recipe-v1", "tool": recipe.tool, "input": reference(recipe.input),
              "settings": dict(recipe.settings), "batch": [reference(item) for item in recipe.batch],
              "title": recipe.title, "reciprocal_transform": recipe.reciprocal_transform,

@@ -20,7 +20,7 @@ from xdart.gui.pages.values import PageCleanup
 from xrd_tools.analysis.fit_snapshot import FitInputKey, FitInputSnapshot
 from xrd_tools.analysis.fit_sources import phase_fit_snapshot
 from xrd_tools.analysis.runner import DisplayedPeakFitAnalyzer, DisplayedPhaseFitAnalyzer, run_batch
-from xrd_tools.notebooks.inputs import SourceReference, load_snapshot
+from xrd_tools.notebooks.inputs import SourceReference, load_snapshot, snapshot_metric_digest
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ class _AxisUnit:
 @dataclass(frozen=True)
 class _BoundInput:
     key: FitInputKey
-    metric: tuple
+    metric_sha256: str
     reference: SourceReference | None
     axes: tuple[_AxisUnit, ...]
 
@@ -182,29 +182,26 @@ def _snapshot(target, settings):
     return replace(snapshot, key=replace(snapshot.key, settings=plain_settings(dict(settings))))
 
 
-def _input_metric(snapshot):
-    # An HKL artifact's array fingerprint does not include its persisted UB.
-    transform = snapshot.reciprocal_transform
-    return (snapshot.wavelength_angstrom, snapshot.reciprocal_reason,
-            None if transform is None else tuple(map(tuple, transform)))
-
-
 def _bind_input(target, snapshot):
+    metric = snapshot_metric_digest(snapshot)
     try:
         reference = _reference(target)
     except (OSError, ValueError):  # the admitted, detached fit remains usable
         reference = None
     if not isinstance(reference, SourceReference) or reference.result_fingerprint != snapshot.key.fingerprint:
         reference = None  # a later sidecar must still match the input the run read
-    elif reference.file_facts is None:
-        try:
-            facts = Path(reference.original_path or snapshot.key.path).stat()
-        except OSError:
-            pass
-        else:
-            reference = replace(reference, file_facts=(facts.st_size, facts.st_mtime_ns))
+    else:
+        file_facts = reference.file_facts
+        if file_facts is None:
+            try:
+                facts = Path(reference.original_path or snapshot.key.path).stat()
+            except OSError:
+                pass
+            else:
+                file_facts = facts.st_size, facts.st_mtime_ns
+        reference = replace(reference, file_facts=file_facts, metric_sha256=metric)
     axes = tuple(_AxisUnit(axis.name, axis.unit) for axis in snapshot.axes)
-    return _BoundInput(snapshot.key, _input_metric(snapshot), reference, axes)
+    return _BoundInput(snapshot.key, metric, reference, axes)
 
 
 def _job(request, cancel, progress):
@@ -301,7 +298,7 @@ def _write_export(request, cancel):
         if request.held:
             binding = request.bound[index]
             if (replace(loaded.key, settings=binding.key.settings) != binding.key
-                    or _input_metric(loaded) != binding.metric):
+                    or snapshot_metric_digest(loaded) != binding.metric_sha256):
                 raise _changed(binding.key)
         return loaded
 
@@ -309,9 +306,6 @@ def _write_export(request, cancel):
     primary_reference = reference(0, primary) if request.held else None
     if primary_reference is not None:
         current = load_snapshot(primary_reference, bundle_root=request.destination.parent, data_root=request.data_root)
-        binding = request.bound[0]
-        if binding is not None and _input_metric(current) != binding.metric:
-            raise _changed(binding.key)
     else:
         current = snapshot(0, primary)
     if cancel.is_set():

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from xrd_tools.analysis.canonical_fingerprint import _digest
 from xrd_tools.analysis.fit_snapshot import FitAxis, FitInputKey, FitInputSnapshot
 
 _MAX_BYTES = 32 * 1024 * 1024
@@ -58,13 +59,18 @@ class SourceReference:
     file_facts: tuple[int, int] | None = None
     original_path: str = ""
     background: str = "none"
+    # The fitted metric may live in provenance outside the artifact's result fingerprint.
+    metric_sha256: str = ""
 
     def __post_init__(self):
         if self.reader not in {"stitch", "rsm_lineout", "rsm_region", "int_1d"}:
             raise ValueError("source reader is stitch, rsm_lineout, rsm_region or int_1d")
         if any(type(item) is not str for item in (self.path, self.label, self.result_fingerprint,
-                                                  self.request_fingerprint, self.original_path)):
+                                                  self.request_fingerprint, self.original_path, self.metric_sha256)):
             raise TypeError("source reference identity fields are text")
+        if self.metric_sha256 and (len(self.metric_sha256) != 64
+                                   or any(c not in "0123456789abcdef" for c in self.metric_sha256)):
+            raise ValueError("a source metric receipt is a sha256 of its fitted metric")
         # FitInputKey is the shared primitive selection/background validator; no new metadata schema parser.
         key = FitInputKey(self.label, self.path, self.result_fingerprint, 0, self.selection, self.background)
         if key.background != "none":
@@ -82,6 +88,11 @@ class CapturedInput:
 
 def _tuples(value):
     return tuple(_tuples(item) for item in value) if isinstance(value, list) else value
+
+
+def snapshot_metric_digest(snapshot: FitInputSnapshot) -> str:
+    """The wavelength and reciprocal metric from one admitted fit input, including an absent metric."""
+    return _digest((snapshot.wavelength_angstrom, snapshot.reciprocal_reason, snapshot.reciprocal_transform))
 
 
 def capture_snapshot(snapshot: FitInputSnapshot, path: str) -> CapturedInput:
@@ -127,7 +138,11 @@ def load_snapshot(reference: SnapshotReference | SourceReference, *, bundle_root
                   data_root: str | Path | None = None) -> FitInputSnapshot:
     """Read the exact captured input using an explicit bundle root (independent of the kernel's cwd)."""
     if type(reference) is SourceReference:
-        return _load_source(reference, data_root=bundle_root if data_root is None else data_root)
+        snapshot = _load_source(reference, data_root=bundle_root if data_root is None else data_root)
+        if reference.metric_sha256 and snapshot_metric_digest(snapshot) != reference.metric_sha256:
+            raise NotebookInputError(f"INPUT_CHANGED: {snapshot.key.path}; reciprocal metric or wavelength differs "
+                                     "from the fitted input")
+        return snapshot
     path = Path(bundle_root) / reference.path
     try:
         if path.stat().st_size > _MAX_BYTES:
