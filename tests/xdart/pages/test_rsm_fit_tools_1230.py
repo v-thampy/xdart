@@ -167,11 +167,13 @@ def test_t2_typed_values_are_checked_before_any_field_applies_and_held_by_absolu
             with pytest.raises(ValueError, match="Typed values"):
                 page.apply_settings({**before, 'fields': fields, 'fit_typed_values': bad})
             assert page.settings() == before  # refused before any field applied
-        blank = {**before, 'fields': {**before['fields'], 'project_root': ''},
-                 'fit_typed_values': {"label": "T", "values": {"one_rsm.nexus": 1.0}}}
-        with pytest.raises(ValueError, match="Project"):  # a relative key needs the document's Project
-            page.apply_settings(blank)
-        assert page.settings() == before
+        without_project = {key: value for key, value in before['fields'].items() if key != 'project_root'}
+        for fields in ({**without_project, 'project_root': ''}, without_project):
+            without_root = {**before, 'fields': fields,
+                            'fit_typed_values': {"label": "T", "values": {"one_rsm.nexus": 1.0}}}
+            with pytest.raises(ValueError, match="Project"):  # a relative key needs the document's Project
+                page.apply_settings(without_root)
+            assert page.settings() == before
         page._rows['project_root'].editor.setText("")
         settle(page, qapp)
         saved = page.settings()

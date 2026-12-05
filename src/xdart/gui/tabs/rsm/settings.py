@@ -75,7 +75,7 @@ def _typed_values_document(page) -> dict[str, Any]:
     return {"label": label, "values": saved}
 
 
-def _typed_values(page, document) -> tuple[str, dict[str, float]] | None:
+def _typed_values(document) -> tuple[str, dict[str, float]] | None:
     """A document's typed values keyed by absolute path, checked before any field applies; None without the section
     (an older document keeps the page's). A relative key resolves against the document's own Project."""
     from xdart.gui.analysis.snapshot_fit_host import check_typed_values
@@ -87,7 +87,7 @@ def _typed_values(page, document) -> tuple[str, dict[str, float]] | None:
     values = section.get("values", {})
     if not isinstance(values, dict):
         raise ValueError("Typed values: the values map each result to a number")
-    root = str(document.get("fields", {}).get("project_root", page._value("project_root")) or "").strip()
+    root = str(document.get("fields", {}).get("project_root") or "").strip()
     resolved = {}
     for key, value in values.items():
         if type(key) is not str or not key:
@@ -107,7 +107,7 @@ def _typed_values(page, document) -> tuple[str, dict[str, float]] | None:
 def apply_page_settings(page, document: Any) -> None:
     """Restore a settings document onto the page (see the module docstring)."""
     document = RSM_SETTINGS.validate(document)
-    typed = _typed_values(page, document)  # refused before any field applies
+    typed = _typed_values(document)  # refused before any field applies
     before = tuple(page._value(key) for key in ("project_root", "geometry_path"))
     binding = document.get("calibration_setup", {})
     if (not isinstance(binding.get("identity"), (list, type(None)))
