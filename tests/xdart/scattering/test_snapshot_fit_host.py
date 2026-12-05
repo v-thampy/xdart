@@ -87,7 +87,7 @@ def test_replaced_or_changed_scope_cannot_adopt_completed_fit():
     host.shutdown()
 
 
-def _lineout_receipt(tmp_path, *, second_exists=True):
+def _lineout_receipt(tmp_path, *, second_exists=True, typed=False):
     from tests.core.test_fit_sources_1230 import UB, rsm_payload
     from tests.xdart.scattering.test_rsm_fit_windows_1230 import _axes, _volume, settle
     from xdart.gui.tabs.rsm.fit_windows import RSMLineoutWindow
@@ -121,6 +121,9 @@ def _lineout_receipt(tmp_path, *, second_exists=True):
     window.configure_batch(targets, source_root=tmp_path)
     window.show_result(first.inspection.path, first)
     settle(app, window)
+    if typed:
+        window.host.column_row.editor.setCurrentText("Typed values")
+        window.host.set_typed_values("Temperature (K)", {first.inspection.path: 108, str(late): 140})
     window.fit_dialog.auto_check.setChecked(False)
     window.fit_dialog.model_combo.setCurrentIndex(0)
     window.fit_dialog.batch_btn.click()
@@ -171,5 +174,46 @@ def test_held_export_does_not_rebind_an_unopened_result(tmp_path, second_exists)
         with pytest.raises(ValueError, match=r"INPUT_(CHANGED|UNBOUND): .*second_rsm"):
             window.host.export_to(destination)
         assert not destination.exists()
+    finally:
+        close(app, window)
+
+
+def test_held_csv_keeps_the_run_coordinate_units_after_an_invalid_edit(tmp_path):
+    import csv
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+
+    app, window, _late, _axes, _data, _fingerprint = _lineout_receipt(tmp_path)
+    try:
+        assert all(outcome.ok for outcome in window.host.outcomes)
+        destination = tmp_path / "held.csv"
+        window.host.export_csv(destination)
+        held = destination.read_bytes()
+        width = window.rows["width_k"].editor
+        width.setText("-1")
+        width.editingFinished.emit()
+        settle(app, window)
+        assert window.host.holds_batch and window.host.snapshot is None
+
+        window.host.export_csv(destination)
+        assert destination.read_bytes() == held
+        rows = list(csv.DictReader(held.decode("utf-8").splitlines()))
+        assert {tuple(map(tuple, json.loads(row["coordinate_units"]))) for row in rows} == {(("h", "r.l.u."),)}
+    finally:
+        close(app, window)
+
+
+def test_held_csv_keeps_a_failed_targets_admitted_typed_value(tmp_path):
+    import csv
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close
+
+    app, window, late, _axes, _data, _fingerprint = _lineout_receipt(tmp_path, second_exists=False, typed=True)
+    try:
+        assert [outcome.ok for outcome in window.host.outcomes] == [True, False]
+        destination = tmp_path / "failed.csv"
+        window.host.export_csv(destination)
+        rows = list(csv.DictReader(destination.read_text("utf-8").splitlines()))
+        failed = [row for row in rows if row["status"] == "failed"]
+        assert [(row["input"], row["x"], row["x_label"]) for row in failed] == [
+            (str(late), "140.0", "Temperature (K)")]
     finally:
         close(app, window)

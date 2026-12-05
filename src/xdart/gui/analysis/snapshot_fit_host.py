@@ -76,10 +76,17 @@ class _Request:
 
 
 @dataclass(frozen=True)
+class _AxisUnit:
+    name: str
+    unit: str
+
+
+@dataclass(frozen=True)
 class _BoundInput:
     key: FitInputKey
     metric: tuple
     reference: SourceReference | None
+    axes: tuple[_AxisUnit, ...]
 
 
 @dataclass(frozen=True)
@@ -196,7 +203,8 @@ def _bind_input(target, snapshot):
             pass
         else:
             reference = replace(reference, file_facts=(facts.st_size, facts.st_mtime_ns))
-    return _BoundInput(snapshot.key, _input_metric(snapshot), reference)
+    axes = tuple(_AxisUnit(axis.name, axis.unit) for axis in snapshot.axes)
+    return _BoundInput(snapshot.key, _input_metric(snapshot), reference, axes)
 
 
 def _job(request, cancel, progress):
@@ -223,6 +231,9 @@ def _job(request, cancel, progress):
     def load(index, target):
         if stream is not None:
             reached[index] = None
+        if typed is not None and isinstance(target, FitTarget):
+            # A refused load still owns its admitted coordinate in the CSV.
+            xs[target.label] = typed.get(target.label)
         snapshot = _snapshot(target, request.settings)
         if stream is not None:
             reached[index] = _bind_input(target, snapshot)
@@ -1304,8 +1315,14 @@ class SnapshotFitHost(QtCore.QObject):
 
     def export_csv(self, path):
         from xrd_tools.analysis.fit_table import outcomes_table, table_csv
-        unit = '' if self.snapshot is None else self.snapshot.axes[0].unit
-        table = outcomes_table(self.outcomes, axis_unit=unit, contexts=self._keys,
+        receipt = self.held_receipt
+        if receipt is None:
+            unit = '' if self.snapshot is None else self.snapshot.axes[0].unit
+            contexts = self._keys
+        else:
+            unit = ''
+            contexts = {item.key.result_identity: item for _index, item in receipt.bound if item is not None}
+        table = outcomes_table(self.outcomes, axis_unit=unit, contexts=contexts,
                               model=self.kind, settings=dict(self._last_settings), xs=self._csv_xs,
                               x_label=self._x_label)
         Path(path).write_text(table_csv(table), encoding='utf-8')
