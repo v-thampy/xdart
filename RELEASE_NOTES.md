@@ -75,10 +75,10 @@
   as a 3-D surface with the model as a wire mesh on it: drag to rotate,
   scroll to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan.
 - **Fit plots follow the data:** Peak Fit's plot in Int, Stitch and the
-  RSM lineout, and the region fits' panels, span the data's finite range
-  rather than the whole axis, and their tick labels are no longer scaled
-  by 1000. In Fit all, Full fits each result over its own finite range,
-  not the shown result's.
+  RSM lineout spans the data's finite range rather than the whole axis,
+  and on an axis whose values lie between -1 and 1 its tick labels are no
+  longer multiplied by 1000. In Fit all, Full fits each result over its
+  own finite range, not the shown result's.
 - **Fit window layout:** the RSM lineout's rows sit at the top of the
   options column, so the plots take the window's full height. Peak Fit's
   Trend column has its own Fit all card, and it and the lineout's rows
@@ -104,6 +104,9 @@
 - **Region fits on a coarse last axis:** the resolution floor measures
   each axis in its own bins, so a resolved peak on a coarse l grid is no
   longer refused as undersampled.
+- **Fit all in Int's Peak Fit before the trace loads:** on a file source,
+  a Fit all clicked before the shown trace had loaded ended with
+  FIT_INPUT_CHANGED and fitted nothing; it now fits every frame.
 - **Hot pixels in the calibration window:** the automatic refinement and
   the Stitch calibrant preview now leave out the calibrant scan's hot and
   dead pixels, found from its first 10 frames as Stitch finds them. The

@@ -1,5 +1,5 @@
-"""RSM-FIT-WINDOWS-UI-1229: rows added after the freeze for defects found in self-review (not part of the frozen
-oracle; HANDOFF.md in the task folder records each one).
+"""RSM-FIT-WINDOWS-UI-1229: rows added after the acceptance rows were frozen, each for a defect found in self-review
+(not part of the frozen set).
 """
 import numpy as np
 
