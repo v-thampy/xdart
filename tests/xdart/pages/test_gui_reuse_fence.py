@@ -36,6 +36,8 @@ _OWNER_MODULES = frozenset({
     "tabs/scattering/scientific_plot_options.py",
     "tabs/scattering/scientific_view.py",
     "tabs/scattering/shell_widgets.py",
+    # RSM-FIT-WINDOWS-UI-1229 (the maintainer's surf-plot toggle): the one surface owner, beside the 3D Viewer's
+    "tabs/scattering/surface_view.py",
     "tabs/scattering/trend_view.py",
     "tabs/scattering/volume_view.py",
 })
@@ -63,7 +65,8 @@ _CALLS: dict[str, str] = {
             "PlotWidget", "PlotItem", "ImageView", "ImageItem", "GraphicsLayoutWidget", "GraphicsView",
             "HistogramLUTWidget", "HistogramLUTItem", "ColorBarItem", "PlotDataItem", "PlotCurveItem",
             "ScatterPlotItem", "InfiniteLine", "LinearRegionItem", "LegendItem", "TextItem",
-            "GLViewWidget", "GLVolumeItem", "ScientificImagePane", "ImageWidget", "PlotCursorReadout",
+            "GLViewWidget", "GLVolumeItem", "GLSurfacePlotItem", "GLLinePlotItem", "ScientificImagePane",
+            "ImageWidget", "PlotCursorReadout",
             "IntensityControls", "getFromMatplotlib",
         ),
         _DISPLAY_OWNER,

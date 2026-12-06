@@ -163,6 +163,9 @@ def test_d3_a_2d_window_opens_on_the_brightest_spots_plane_with_a_seed_there(qap
     payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9), hot=(2, 3, 4)))
     window = RegionFitWindow(ndim=2)
     try:
+        # RSM-FIT-WINDOWS-UI-1229 (superseded default): a 2-D window opens on Main view now (his "Fit main
+        # view's map now"); this row pins the Brightest spot path
+        window.rows["start"].editor.setCurrentText("Brightest spot")
         window.show_result(payload.inspection.path, payload)
         settle(qapp, window)
         spot = _spot(payload.intensity)
@@ -395,6 +398,9 @@ def test_m2_native_solver_refusals_lead_with_the_code_and_next_step(qapp, tmp_pa
                 code = None
     window = RegionFitWindow(ndim=2)
     try:
+        # RSM-FIT-WINDOWS-UI-1229 (superseded default): a 2-D window opens on Main view now (his "Fit main
+        # view's map now"); this row pins the Brightest spot path
+        window.rows["start"].editor.setCurrentText("Brightest spot")
         window.show_result(narrow.inspection.path, narrow)
         settle(qapp, window)
         window.fit()
@@ -422,6 +428,9 @@ def test_m2_an_invalid_slice_leads_with_the_code_and_next_step(qapp, tmp_path):
     payload = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)))
     window = RegionFitWindow(ndim=2)
     try:
+        # RSM-FIT-WINDOWS-UI-1229 (superseded default): a 2-D window opens on Main view now (his "Fit main
+        # view's map now"); this row pins the Brightest spot path
+        window.rows["start"].editor.setCurrentText("Brightest spot")
         window.show_result(payload.inspection.path, payload)
         settle(qapp, window)
         window.rows["index"].editor.setText("999")
@@ -605,9 +614,12 @@ def _provider(payloads):
             reference = SourceReference(path, "rsm_region", path, payload.result_fingerprint,
                                         payload.inspection.request_fingerprint, selection=selection,
                                         original_path=path)
-            targets.append(FitTarget(path, lambda payload=payload, key=key: rsm_region_snapshot(
-                payload, key, bounds=chosen["bounds"], plane=chosen.get("plane"), coordinate=chosen.get("coordinate")),
-                reference=reference))
+            # RSM-FIT-WINDOWS-UI-1229: a 2-D window on Main view sends the page's mean map (his "Fit main view's map
+            # now"); a selection without it is a plane, as before
+            mean = {"mean": True} if chosen.get("mean") else {}
+            targets.append(FitTarget(path, lambda payload=payload, key=key, mean=mean: rsm_region_snapshot(
+                payload, key, bounds=chosen["bounds"], plane=chosen.get("plane"), coordinate=chosen.get("coordinate"),
+                **mean), reference=reference))
         return tuple(targets)
     return provider
 
@@ -619,6 +631,9 @@ def test_b1_b4_fit_all_fits_each_result_at_the_same_box_from_the_shown_fit(qapp,
     window = RegionFitWindow(ndim=ndim)
     try:
         first = payloads[0][0]
+        # RSM-FIT-WINDOWS-UI-1229 (superseded default): a 2-D window opens on Main view now (his "Fit main
+        # view's map now"); this row pins the Brightest spot path
+        window.rows["start"].editor.setCurrentText("Brightest spot")
         window.configure_batch(_provider(payloads), source_root=tmp_path)
         window.show_result(first.inspection.path, first)
         settle(qapp, window)
@@ -1007,6 +1022,9 @@ def test_r1_real_result_opens_in_3d_at_the_bright_reflection_and_fits_a_slice(qa
         settle(qapp, volume, limit=120)
         assert volume.outcome is not None, volume.status.text()
         np.testing.assert_allclose([item.value for item in volume.outcome.components[0].center], centre, atol=0.002)
+        # RSM-FIT-WINDOWS-UI-1229 (superseded default): a 2-D window opens on Main view now (his "Fit main
+        # view's map now"); this row pins the Brightest spot path
+        plane.rows["start"].editor.setCurrentText("Brightest spot")
         plane.show_result(path, payload)
         settle(qapp, plane)
         plane.rows["index"].editor.setText(str(index))
