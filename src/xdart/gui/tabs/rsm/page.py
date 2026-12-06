@@ -3985,14 +3985,16 @@ class RSMPage(QtWidgets.QWidget):
 
     def _send_main_view(self, window, path, values, snapshot):
         """A region window's Main view (NEXT-1212-RSM-FITTING item 5): the box this draw shows, as its bin centres
-        (the whole axis when uncropped), and its three slice indices, bound to the result drawn."""
+        (the whole axis when uncropped), its three slice indices and its map mode, the drawn state's (Mean over range,
+        or a plane, as a slice step draws one; RSM-FIT-WINDOWS-UI-1229 E2), bound to the result drawn."""
         if not path:
             return
         ranges = snapshot.state.ranges or tuple((0, len(axis)) for _name, axis in values.axes)
         box = tuple((name, (float(axis[first]), float(axis[stop - 1])))
                     for (name, axis), (first, stop) in zip(values.axes, ranges, strict=True))
         try:
-            window.set_main_view(box, indices=tuple(int(index) for index in snapshot.state.axis_indices), result=path)
+            window.set_main_view(box, indices=tuple(int(index) for index in snapshot.state.axis_indices), result=path,
+                                 mean=bool(snapshot.state.projection))
         except Exception as error:  # the page's own six stay drawn
             _LOG.exception("RSM region window Main view failed")
             self._notice(f"RSM_TOOL_PRESENTATION_FAILED: {error}")
@@ -4207,11 +4209,13 @@ class RSMPage(QtWidgets.QWidget):
 
     def _region_targets(self, selection):
         """Cheap native region descriptors for a region window's Fit all (NEXT-1212-RSM-FITTING item 10): each listed
-        result at the window's box, a plane by its normal's coordinate (each grid takes its own nearest plane)."""
+        result at the window's box, a plane by its normal's coordinate (each grid takes its own nearest plane), a mean
+        map over the same normal range by coordinate (RSM-FIT-WINDOWS-UI-1229 E6)."""
         from xrd_tools.analysis.fit_sources import rsm_region_snapshot
         selected = dict(selection)
         return self._result_targets(selection, "rsm_region", selection, lambda payload, key: rsm_region_snapshot(
-            payload, key, bounds=selected["bounds"], plane=selected.get("plane"), coordinate=selected.get("coordinate")))
+            payload, key, bounds=selected["bounds"], plane=selected.get("plane"), coordinate=selected.get("coordinate"),
+            mean=bool(selected.get("mean"))))
 
     def _result_targets(self, selection, reader, referenced, snapshot):
         """The selected (else listed) results as cheap ``FitTarget``s: ``snapshot(payload, key)`` reads one on the fit

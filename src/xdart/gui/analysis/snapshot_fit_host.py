@@ -383,6 +383,11 @@ class FitKind:
         """A failed request's status line from its message (a kind may add the code's next step)."""
         return message
 
+    def input_note(self, host):
+        """What the status keeps saying of the shown input after a fit or a Fit all ('' : nothing), appended to its
+        line: a region window's mean map names its normal and interval (RSM-FIT-WINDOWS-UI-1229 E8)."""
+        return ''
+
     def batch_export(self, host, settings):
         """A Fit all's notebook settings as admitted with its fit ``settings`` (R1-F1): the export form of the
         options now, unless the kind runs from settings of its own (a region run's seeds from the shown fit)."""
@@ -1094,12 +1099,15 @@ class SnapshotFitHost(QtCore.QObject):
             self._kind.show_details(self, displayed.result)
         else:
             self._kind.clear_failed_comparison(self)
+        status = None
         if request.action == 'batch':  # where the run stands at its end (item 14), a stopped one's frames kept
             fitted = sum(1 for each in self.outcomes if each.ok)
-            self.dialog.status.setText((_STOPPED if stopped else _DONE).format(fitted=fitted,
-                                                                                total=len(request.inputs)))
+            status = (_STOPPED if stopped else _DONE).format(fitted=fitted, total=len(request.inputs))
         elif self._kind.says_outcome(outcome):
-            self.dialog.status.setText(self._kind.outcome_status(outcome))
+            status = self._kind.outcome_status(outcome)
+        if status is not None:
+            note = self._kind.input_note(self)
+            self.dialog.status.setText(f'{status}\n{note}' if note else status)
         if kept:
             self.note_batch_kept()
         self.note_other_result()  # a run that finished after Int moved on keeps its rows, and says so
