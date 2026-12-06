@@ -113,3 +113,31 @@ def test_e7_read_and_fit_reuse_the_worker_built_mean(qapp, tmp_path, monkeypatch
             assert len(mean_calls) == expected_calls and gui_thread not in mean_calls
     finally:
         dispose(page, qapp)
+
+
+def test_e3_single_plane_follows_a_one_bin_main_view(qapp, tmp_path):
+    from tests.xdart.pages.test_rsm_fit_tools_ui_1229 import _drawn_hk, _page, _RANGES, _wait, dispose
+
+    page, axes, results = _page(tmp_path)
+    try:
+        bound = float(axes[2][21])
+        page._display_ranges_changed((*_RANGES[:2], (bound, bound)))
+        page.tools.page_tool('fit2d').click()
+        window = page._tool_windows['fit2d']
+        _wait(qapp, page, window)
+        assert dict(window.selection())['mean'] is True
+
+        page.view._show_plot_options()
+        page._map_choice.setCurrentText('Single plane')
+        page.view.plot_options_dialog.accept_button.click()
+        _wait(qapp, page, window)
+        values = page._viewers[results[-1].inspection.path][1]
+        assert not window.range_rows['l'].isEnabled() and window.rows['index'].isEnabled()
+        assert window.host.snapshot is not None, window.status.text()
+        assert dict(window.host.snapshot.key.selection)['coordinate'] == bound
+        np.testing.assert_allclose(window.host.snapshot.values, _drawn_hk(page, values).image.T, equal_nan=True)
+        window.fit_button.click()
+        _wait(qapp, page, window)
+        assert window.outcome is not None, window.status.text()
+    finally:
+        dispose(page, qapp)

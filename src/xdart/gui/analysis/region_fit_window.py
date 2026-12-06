@@ -690,37 +690,37 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """The box (every axis's native bounds) and, for a plane, its normal and the normal's coordinate at Slice index:
         a recipe replays the plane by that coordinate, so another result's grid takes its own nearest plane. A mean map
         gives its normal and ``('mean', True)`` instead: the normal's bounds are the range averaged, by coordinate, and
-        may be one bin (E3)."""
+        may be one bin (E3). A cut plane ignores those bounds and uses its selected normal coordinate."""
         if self._payload is None:
             raise ValueError('FIT_INPUT_UNAVAILABLE: select an RSM result')
         if not self._ready:
             raise ValueError('FIT_INPUT_LOADING: finding the brightest spot')
         mean = self._mean_map()
+        normal = self._plane() if self.ndim == 2 else None
         bounds = []
         for name, row in self.range_rows.items():
             try:
                 low, high = (float(text) for text in row.values())
             except ValueError:
                 low = high = math.nan
-            one_bin = mean and name == self._plane()  # the page sends an exact one-bin range as equal ends
+            one_bin = name == normal  # the page's one-bin normal can be averaged or cut by coordinate
             if not (math.isfinite(low) and math.isfinite(high) and (low <= high if one_bin else low < high)):
                 raise ValueError(f'FIT_REGION_BOUNDS_INVALID: enter two increasing finite {name} bounds')
             bounds.append((name, (low, high)))
         selection = (('bounds', tuple(bounds)),)
         if mean:
-            selection += (('plane', self._plane()), ('mean', True))
-        elif self.ndim == 2:
-            plane = self._plane()
-            axis = dict(self._payload.axes)[plane]
+            selection += (('plane', normal), ('mean', True))
+        elif normal is not None:
+            axis = dict(self._payload.axes)[normal]
             text = self.rows['index'].editor.text().strip()
             try:
                 index = int(text)
             except ValueError:
                 index = -1
             if not 0 <= index < len(axis):
-                raise ValueError(f'FIT_SLICE_INDEX_INVALID: {plane} has bins 0 to {len(axis) - 1}, not {text or "none"}.'
+                raise ValueError(f'FIT_SLICE_INDEX_INVALID: {normal} has bins 0 to {len(axis) - 1}, not {text or "none"}.'
                                  f'\n{next_step("FIT_SLICE_INDEX_INVALID")}')
-            selection += (('plane', plane), ('coordinate', float(axis[index])))
+            selection += (('plane', normal), ('coordinate', float(axis[index])))
         return selection
 
     def _admission(self, selection):
