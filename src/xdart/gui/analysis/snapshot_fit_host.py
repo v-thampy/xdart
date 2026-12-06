@@ -442,6 +442,8 @@ class _PeakKind(FitKind):
     def show_fitted_input(self, host, snapshot):
         from .peak_fit_dialog import show_fitted_trace
         show_fitted_trace(host.dialog, snapshot.trace_input())
+        if self.per_target_full:
+            host.dialog.sync_display_range()
 
     def draw(self, host, outcome):
         """The shown fit over the pattern (a phase fit's x back in a 2θ result's own axis); a peak fit's own peaks

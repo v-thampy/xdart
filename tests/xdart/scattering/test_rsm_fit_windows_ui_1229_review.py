@@ -4,8 +4,45 @@
 import numpy as np
 
 from tests.xdart.scattering.test_rsm_fit_windows_1230 import (  # noqa: F401
-    _batch_payloads, _provider, _type_bounds, close, qapp, settle,
+    _axes, _batch_payloads, _provider, _type_bounds, _volume, close, qapp, settle,
 )
+
+
+def test_b1_a_typed_lineout_batch_range_keeps_its_coordinates_across_sparse_results(qapp, tmp_path):
+    from tests.core.test_fit_sources_1230 import rsm_payload
+    from tests.xdart.pages.test_rsm_fit_host import catalog, dispose
+    from tests.xdart.pages.test_rsm_page import _Status
+    from xdart.gui.pages.services import empty_host_services
+    from xdart.gui.tabs.rsm.page import RSMPage
+
+    axes = _axes((100, 16, 18))
+    page = RSMPage(empty_host_services(_Status()))
+    try:
+        page.set_field("project_root", str(tmp_path))
+        for number, centre in enumerate((-1.0, 1.0)):
+            data = _volume(axes, (centre, -0.6, 0.3), widths=(0.14, 0.4, 0.35))
+            data[np.abs(axes[0] - centre) > 0.65] = np.nan
+            payload = rsm_payload(tmp_path, axes, data, name=f"sparse{number}_rsm.nexus")
+            page._add_result(payload.inspection.path, payload, show=(number == 0))
+        catalog(page, qapp)
+        page.browser.clear_result_selection()
+        page.tools.page_tool("lineout").click()
+        window = page._tool_windows["lineout"]
+        settle(qapp, window)
+        dialog = window.fit_dialog
+        dialog.full_btn.click()
+        _type_bounds(dialog.range_row, (-1.5, 1.5))
+        dialog.batch_btn.click()
+        settle(qapp, window)
+        receipt = window.host.held_receipt
+        assert receipt is not None, dialog.status.text()
+        assert [row.ok for row in window.host.outcomes] == [True, True]
+        np.testing.assert_allclose([row.params["center_0"] for row in window.host.outcomes], (-1, 1), atol=0.04)
+        assert dict(receipt.request.settings)["fit_bounds"] == (-1.5, 1.5)
+        assert dict(receipt.request.export_settings)["fit_bounds"] == (-1.5, 1.5)
+        assert [row.text() for row in dialog.range_row.editors] == ["-1.5", "1.5"]
+    finally:
+        dispose(page, qapp)
 
 
 def test_d1_the_3d_viewer_reads_a_result_again_after_showing_another(qapp, tmp_path):

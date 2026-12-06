@@ -527,14 +527,20 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """The shown trace's extent over its points with a finite x and y (RSM-FIT-WINDOWS-UI-1229 B1, his pick "Int's
         and Stitch's Peak Fit get the same Full rule for traces with empty ends"): the displayed Full range, the range
         hints and the drag limits. A trace with no such point falls back to its finite x, else (0, 1)."""
-        if self._x is None or self._x.size == 0:
+        return self._extent(self._x, self._y)
+
+    @staticmethod
+    def _extent(axis, intensity=None):
+        if axis is None or axis.size == 0:
             return (0.0, 1.0)
-        finite = np.isfinite(self._x)
-        if self._y is not None and np.shape(self._y) == np.shape(self._x) and (finite & np.isfinite(self._y)).any():
-            finite &= np.isfinite(self._y)
+        finite = np.isfinite(axis)
+        if intensity is not None and intensity.shape == axis.shape:
+            covered = finite & np.isfinite(intensity)
+            if covered.any():
+                finite = covered
         if not finite.any():
             return (0.0, 1.0)
-        return (float(np.min(self._x[finite])), float(np.max(self._x[finite])))
+        return (float(np.min(axis[finite])), float(np.max(axis[finite])))
 
     def whole_trace(self):
         """Whether the whole trace is chosen: Full, or both bounds blank (a blank bound is the trace's end)."""
@@ -584,20 +590,35 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                  else ("full", "full"))
         self.range_row.set_placeholders(*hints)
 
+    def sync_display_range(self):
+        """Keep the visible range and hints on the shown trace without editing the requested bounds."""
+        self.fit_view.set_fit_range(self._fit_range(), limits=self._data_extent())
+        self._sync_range_hints()
+
     def batch_x_range(self):
         """The (lo, hi) x-window to clip each frame to in a batch run — for the
         Peak Fitter this is the chosen fit range (the shared batch contract; the
         Phase Fitter returns the full extent)."""
         return self._fit_range()
 
-    def _fit_range(self):
-        """The (lo, hi) fit window, clamped to the current data extent."""
-        lo_ext, hi_ext = self._data_extent()
+    def _fit_range(self, extent=None):
+        """The (lo, hi) fit window, clamped to the supplied extent or the visible data by default."""
+        lo_ext, hi_ext = self._data_extent() if extent is None else extent
         lo = lo_ext if self._fit_lo is None else max(lo_ext, self._fit_lo)
         hi = hi_ext if self._fit_hi is None else min(hi_ext, self._fit_hi)
         if hi <= lo:
             lo, hi = lo_ext, hi_ext
         return lo, hi
+
+    def _request_range(self, per_target=False):
+        """A typed range is in native coordinates. A batch still uses the input trace that was shown at admission;
+        streaming updates the plot's trace, while the captured trace and requested settings stay put."""
+        if per_target:
+            trace = self._export_trace
+            return None if trace is None else self._fit_range(self._extent(trace.axis))
+        if self._x is None:
+            return None
+        return self._fit_range(None if self.whole_trace() else self._extent(self._x))
 
     # ---- data + fit -----------------------------------------------------
     def refresh_pattern(self):
@@ -698,11 +719,10 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.fit_view.reconcile(FitProjection(self._pattern_panel(), lower))
         if clear_fit:
             self.table.clear_rows()
-        self.fit_view.set_fit_range(self._fit_range(), limits=self._data_extent())
-        self._sync_range_hints()
+        self.sync_display_range()
         if not self.full_btn.isChecked():
-            # a typed or dragged bound is kept, clamped to this trace and shown so; a blank one stays blank
-            lo, hi = self.fit_view.fit_range
+            # A typed or dragged bound is clamped to the native grid. The visible plot range uses finite data.
+            lo, hi = self._fit_range(self._extent(self._x))
             if self._fit_lo is not None:
                 self._fit_lo = lo
                 self.range_lo.setText(f"{lo:.4g}")
@@ -881,7 +901,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         (a hosted Fit all, RSM-FIT-WINDOWS-UI-1229 B1) gives None instead, which the analyzer resolves on each target,
         so every result is fitted over its own data and the run's settings do not depend on the trace shown when it
         started. A typed range keeps its coordinates either way."""
-        bounds = self._fit_range() if self._x is not None else None
+        bounds = self._request_range(per_target)
         centers = tuple(self._manual_centers(*bounds) or ()) if bounds else ()
         smin, smax = self._line_float(self.adv_sigma_min), self._line_float(self.adv_sigma_max)
         fraction = self._line_float(self.adv_fraction)
@@ -1010,7 +1030,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return snapshot_from_trace(self._export_trace, settings=plain_settings(self.vnext_fit_values()))
 
     def set_vnext_result(self, result):
-        lo, hi = self._fit_range()
+        lo, hi = self._request_range()
         mask = np.isfinite(self._x) & np.isfinite(self._y) & (self._x >= lo) & (self._x <= hi)
         self._fitted = (self._x[mask], result)
         self._draw_fitted()
