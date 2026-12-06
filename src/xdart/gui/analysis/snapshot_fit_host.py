@@ -410,12 +410,25 @@ class _PeakKind(FitKind):
         # a peak fit's own peaks are evaluated only while Components is on
         host.dialog.fit_view.components_toggle.toggled.connect(lambda _on: host._draw_outcome(host._shown_outcome))
 
+    #: a Fit all of the whole trace fits each target over its own finite extent (RSM-FIT-WINDOWS-UI-1229 B1): its
+    #: settings, its notebook's and the terminal comparison carry ``fit_bounds`` None, never the shown trace's extent
+    per_target_full = True
+
     def settings(self, host, action):
         # Frozen phase entries feed the analyzer unchanged; only FitInputKey
         # uses their detached plain identity. Notebook requests use CIF paths.
-        values = (host.dialog.export_actions.settings() if action == 'export'
-                  else host.dialog.vnext_fit_values())
+        if action == 'batch' and self.per_target_full:
+            values = host.dialog.vnext_fit_values(per_target=True)
+        else:
+            values = (host.dialog.export_actions.settings() if action == 'export'
+                      else host.dialog.vnext_fit_values())
         return tuple(sorted(values.items()))
+
+    def batch_export(self, host, settings):
+        """A Fit all's notebook settings as admitted (R1-F1), its whole-trace range per input as the run's (B1)."""
+        if not self.per_target_full:
+            return super().batch_export(host, settings)
+        return tuple(sorted(host.dialog.export_fit_values(per_target=True).items()))
 
     def show_trace(self, host):
         options = {'wavelength': host.snapshot.wavelength_angstrom} if host.kind == 'phase' else {}
@@ -467,6 +480,8 @@ class _PeakKind(FitKind):
 
 class _PhaseKind(_PeakKind):
     """Phase Analysis: today's code, moved (its input in Å⁻¹; its Batch may run sequentially)."""
+
+    per_target_full = False  # its range is its own (``fit_range``), unchanged
 
     def analyzer(self, settings, cancel, sequential):
         return DisplayedPhaseFitAnalyzer(settings=settings, cancel_token=cancel, sequential=sequential)

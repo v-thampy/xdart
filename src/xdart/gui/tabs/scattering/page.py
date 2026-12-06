@@ -1707,6 +1707,9 @@ class ScatteringWorkspace(QtWidgets.QWidget):
                     host.invalidate()
                     dialog.set_batch_running(False)
                 self._refresh_fit_trace(kind)  # the window shows the trace it fits: the one Int shows now
+                # its settings derived again on that trace (RSM-FIT-WINDOWS-UI-1229 B1): Full's range is this
+                # trace's finite extent, not the one shown when Fit was clicked
+                values = dialog.vnext_fit_values()
             return handler(action, values)
         if action == "capture_template":
             return self._capture_source_template(kind)

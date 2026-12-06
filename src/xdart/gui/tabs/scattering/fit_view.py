@@ -146,6 +146,14 @@ def draw_series(plot, series: FitSeries, *, group_count: int = 1, color=None):
     elif colour == "group":
         colour = trace_colors("Default", max(group_count, series.group + 1))[series.group]
     x, y = np.asarray(series.x, dtype=float), np.asarray(series.y, dtype=float)
+    # over its finite span (RSM-FIT-WINDOWS-UI-1229 B2, his "it should be dictated by the actual x data range"):
+    # leading and trailing points without a finite x and y are left out, so the auto range follows the data; an
+    # interior gap stays a gap; a series with no finite point draws nothing (None)
+    if x.shape == y.shape and x.ndim == 1:
+        finite = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+        if not finite.size:
+            return None
+        x, y = x[finite[0]:finite[-1] + 1], y[finite[0]:finite[-1] + 1]
     if kind == "o":
         item = plot.plot(x, y, pen=None, symbol="o", symbolSize=size, symbolBrush=colour,
                          symbolPen=None, name=series.name)
@@ -205,8 +213,11 @@ def _draw_panel(plot: pg.PlotWidget, panel: FitPanel, *, colors=None) -> None:
         if side == "bottom" and panel.x_unit:
             from .shell_widgets import _axis_presentation
             label, unit = _axis_presentation(panel.x_label, panel.x_unit)
-            axis.enableAutoSIPrefix(False)  # as Int's axes: a unit is never rescaled
-            axis.setLabel(label, units=unit)
+            # as Int's axes, a unit is never rescaled (RSM-FIT-WINDOWS-UI-1229 B3): pyqtgraph 0.14 computes the tick
+            # scale from the current range even when disabling it, and ``setLabel`` resets only the prefix, so a
+            # redraw over |x| < 1 kept ×1000 ticks; no prefix range, set first on every draw, keeps the scale at 1
+            axis.setLabel(label, units=unit, siPrefixEnableRanges=())
+            axis.enableAutoSIPrefix(False)
         else:
             axis.setLabel(label, units="")
         axis.showLabel(bool(label))  # an unlabelled axis keeps no empty label row
@@ -296,7 +307,7 @@ class FitView(QtWidgets.QWidget):
         self._region.setZValue(-10)
         self._region.hide()
         self._region.sigRegionChanged.connect(self._region_moved)
-        self.plot.addItem(self._region)
+        self.plot.addItem(self._region, ignoreBounds=True)  # an overlay: the data alone drive the auto range (B2)
 
     @property
     def projection(self) -> FitProjection:
@@ -338,7 +349,7 @@ class FitView(QtWidgets.QWidget):
             y_label = scaled_intensity_label(panel.y_label, "Log")
         from dataclasses import replace
         _draw_panel(self.plot, replace(panel, series=series, y_label=y_label), colors=colors)
-        self.plot.addItem(self._region)  # the fit range, shown or not, outlives the redraw
+        self.plot.addItem(self._region, ignoreBounds=True)  # the fit range, shown or not, outlives the redraw
 
     @property
     def fit_range(self) -> tuple[float, float] | None:

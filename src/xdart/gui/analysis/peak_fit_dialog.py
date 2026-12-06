@@ -499,9 +499,21 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     # ---- range sync -----------------------------------------------------
     def _data_extent(self):
+        """The shown trace's extent over its points with a finite x and y (RSM-FIT-WINDOWS-UI-1229 B1, his pick "Int's
+        and Stitch's Peak Fit get the same Full rule for traces with empty ends"): the displayed Full range, the range
+        hints and the drag limits. A trace with no such point falls back to its finite x, else (0, 1)."""
         if self._x is None or self._x.size == 0:
             return (0.0, 1.0)
-        return (float(np.nanmin(self._x)), float(np.nanmax(self._x)))
+        finite = np.isfinite(self._x)
+        if self._y is not None and np.shape(self._y) == np.shape(self._x) and (finite & np.isfinite(self._y)).any():
+            finite &= np.isfinite(self._y)
+        if not finite.any():
+            return (0.0, 1.0)
+        return (float(np.min(self._x[finite])), float(np.max(self._x[finite])))
+
+    def whole_trace(self):
+        """Whether the whole trace is chosen: Full, or both bounds blank (a blank bound is the trace's end)."""
+        return self._fit_lo is None and self._fit_hi is None
 
     def _region_to_fields(self, lo, hi):
         """The fit range dragged on the plot: no longer Full, kept, and written into the Range row."""
@@ -839,7 +851,11 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             out["fit_kwargs"] = {"max_nfev": int(nfev)}
         return out
 
-    def vnext_fit_values(self):
+    def vnext_fit_values(self, *, per_target=False):
+        """The fit's settings. With the whole trace chosen, ``fit_bounds`` is the shown trace's extent; ``per_target``
+        (a hosted Fit all, RSM-FIT-WINDOWS-UI-1229 B1) gives None instead, which the analyzer resolves on each target,
+        so every result is fitted over its own data and the run's settings do not depend on the trace shown when it
+        started. A typed range keeps its coordinates either way."""
         bounds = self._fit_range() if self._x is not None else None
         centers = tuple(self._manual_centers(*bounds) or ()) if bounds else ()
         smin, smax = self._line_float(self.adv_sigma_min), self._line_float(self.adv_sigma_max)
@@ -850,7 +866,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             "n_peaks": len(centers) or int(self.npeaks_spin.value()),
             "model": _MODELS[self.model_combo.currentIndex()][1],
             "background": self._background(),
-            "fit_bounds": bounds, "manual_centers": centers,
+            "fit_bounds": None if per_target and self.whole_trace() else bounds, "manual_centers": centers,
             "sigma_init": self._line_float(self.adv_sigma_init),
             "sigma_bounds": ((smin, smax) if smin is not None and smax is not None else None),
             "center_bounds_delta": self._line_float(self.adv_center_delta),
@@ -863,11 +879,12 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             values.update(self.background_template_row.values())
         return values
 
-    def export_fit_values(self):
+    def export_fit_values(self, *, per_target=False):
         """The settings a notebook carries: a template background's file and its recorded identity, never a captured
         trace; refused (ValueError) with the row's reason when the template cannot be exported, or the background's
-        degree as its box refuses it (a notebook must fit what the window would)."""
-        values = dict(self.vnext_fit_values())
+        degree as its box refuses it (a notebook must fit what the window would). ``per_target``: a Fit all's, its
+        whole-trace range resolved on each input (``vnext_fit_values``)."""
+        values = dict(self.vnext_fit_values(per_target=per_target))
         if self.background_degree.refusal():
             raise ValueError(self.background_degree.refusal())
         if values["background"].startswith("template"):
