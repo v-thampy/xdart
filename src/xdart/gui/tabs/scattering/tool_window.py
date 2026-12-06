@@ -72,10 +72,12 @@ class ToolWindowSplit(QtWidgets.QSplitter):
         self.setStretchFactor(1, 5)
         self.handle(1).setToolTip(_WIDTH_TIP)
 
-    def add_card(self, widget: QtWidgets.QWidget, *, locks: bool = True) -> None:
-        """A card (or row) at the end of the options column, above its closing stretch. ``locks=False``: a results
-        display (a region fit window's table and trend), which ``set_options_locked`` leaves usable mid-run."""
-        self._cards.insertWidget(self._cards.count() - 1, widget)
+    def add_card(self, widget: QtWidgets.QWidget, *, locks: bool = True, at: int | None = None) -> None:
+        """A card (or row) at the end of the options column, above its closing stretch, or at position ``at`` among
+        the cards (0: the top; RSM-FIT-WINDOWS-UI-1229 A1, a window's own card above the tool's). ``locks=False``: a
+        results display (a region fit window's table and trend), which ``set_options_locked`` leaves usable mid-run."""
+        end = self._cards.count() - 1
+        self._cards.insertWidget(end if at is None else max(0, min(int(at), end)), widget)
         if locks:
             self._card_widgets.append(widget)
         self.align_labels()

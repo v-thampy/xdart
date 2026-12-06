@@ -22,6 +22,8 @@ IDS = (
     # NEXT-1212-RSM-FITTING H1 (2026-12-04): one topic per group of region fit options, appended.
     "region-fit.start", "region-fit.box", "region-fit.components", "region-fit.profile", "region-fit.background",
     "region-fit.weighting", "region-fit.batch", "region-fit.results",
+    # RSM-FIT-WINDOWS-UI-1229 A3 (2026-12-06): Peak Fit's Fit all card, appended.
+    "peak-fit.batch",
 )
 CODES = (
     "ROI_RAW_UNAVAILABLE", "ROI_RAW_SHAPE_INVALID", "ROI_PREVIEW_LIMIT_EXCEEDED",
@@ -69,6 +71,8 @@ def test_six_immutable_topics_cover_the_frozen_scientific_questions():
         ("Fit all", "Typed values", "Temperature (K)", "Pause", "Reload", "refused"),
         ("p1.xi_i", "p1.signal_to_background", "RECIPROCAL_TRANSFORM_REQUIRED", "resolution", "notebook",
          "lower bound"),
+        # RSM-FIT-WINDOWS-UI-1229 A3: Peak Fit's Fit all card, Full per result
+        ("Fit all", "Trend column", "Typed values", "Full", "own finite extent", "INVALID_PEAK_PLAN"),
     )
     for topic, words in zip(TOPICS, concepts, strict=True):
         assert get_topic(topic.identifier) is topic

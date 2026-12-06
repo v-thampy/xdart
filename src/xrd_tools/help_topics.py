@@ -1468,6 +1468,50 @@ A reflection with and without the analyzer: compare p1.signal_to_background.
 References
 xrd_tools/analysis/fitting/region.py — physical widths, ξ and S/B.
 """),
+    # RSM-FIT-WINDOWS-UI-1229 A3 (2026-12-06): Peak Fit's Fit all card (Stitch and the RSM lineout), appended.
+    HelpTopic("peak-fit.batch", "Peak Fitter: Fit all and the trend", """Purpose
+Fit every listed result with the shown fit's settings, and follow a fitted value
+against a scan column or a typed value, such as temperature.
+
+Required inputs
+A shown fit, in a window whose page lists results (Stitch's Peak Fit or the RSM
+lineout's).
+
+Steps
+1. Fit current, then Fit all: each result is fitted with the same settings. Pause,
+   Resume and Stop control the run, and the options are locked until it ends.
+2. Trend column: Result order, a scan column, or Typed values; Edit typed values…
+   sets one x per result and its label, such as Temperature (K).
+3. Read the trend; CSV and the notebook export the run as it was admitted.
+
+Units and conventions
+With Full on, each result is fitted over its own finite extent: the span of its
+points with a finite x and intensity, as a single fit is. A typed or dragged range
+is used as typed for every result.
+
+Assumptions
+Every result holds the same peaks inside the fitted range.
+
+Expected observations
+The rows and the export stay with the run until Fit current, Reload or the next
+Fit all. A result that cannot be fitted is refused and the run goes on.
+
+Diagnostics
+Fit all with Typed values refuses to start while a result has no value, and names
+it. INVALID_PEAK_PLAN (invalid fit bounds): a typed range reaches past a result's
+finite extent.
+
+Common mistakes and corrective actions
+A typed range that misses a later result's peak: use Full, or widen the range.
+
+Worked example
+One reflection at five temperatures: type the temperatures, Fit all, then plot the
+center and FWHM against temperature.
+
+References
+xdart/gui/analysis/snapshot_fit_host.py — Fit all, the trend and Export.
+xdart/gui/analysis/peak_fit_dialog.py — the Fit all card and Full.
+"""),
 )
 
 

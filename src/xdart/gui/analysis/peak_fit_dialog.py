@@ -82,7 +82,7 @@ _BACKGROUNDS = [
 ]
 #: each group of options' help topic (``xrd_tools.help_topics``)
 TOPICS = {"model": "peak-fit.model", "background": "peak-fit.background", "peaks": "peak-fit.peaks",
-          "range": "peak-fit.range", "weighting": "peak-fit.weighting"}
+          "range": "peak-fit.range", "weighting": "peak-fit.weighting", "batch": "peak-fit.batch"}
 #: the Source card's help, shared with Phase Analysis (NEXT-128-WINDOW-POLISH item 11)
 SOURCE_TOPIC = "fit.source"
 SOURCE_TIP = ("What Fit current, Fit all and Reload read: the trace Int shows (the default) or a file you choose, a "
@@ -338,6 +338,15 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             card.add_row(row)
         self.split.add_card(card)
         self._build_advanced()
+        # a host's Fit all rows (the Trend column of Stitch's Peak Fit and of the RSM lineout; RSM-FIT-WINDOWS-UI-1229
+        # A3), in their own card at the end of the options column, as Phase's Batch card and the region windows' Fit
+        # all card; shown while a row in it is (no Fit all: no card), locked with the others during a run
+        self.batch_card = SectionCard("Fit all", collapsible=False)
+        self.batch_card.set_purpose_tooltip("What Fit all plots each fitted result against in the trend.")
+        self.batch_card.set_help_topic(TOPICS["batch"])
+        self.batch_card.hide()
+        self.split.add_card(self.batch_card)
+        self._batch_rows = []
 
         # Data and fit above (the fit range dragged on it), the residual below: the shared fit display.
         self.fit_view = FitView(self.split.displays, name="peakFitView", summary=False, stretch=(3, 1),
@@ -406,6 +415,22 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.auto_check.toggled.connect(lambda on: self.npeaks_spin.setEnabled(not on))
         self.fit_view.rangeChanged.connect(self._region_to_fields)
         self.range_row.valueChanged.connect(self._range_value_changed)
+
+    def add_batch_row(self, row):
+        """A host's own Fit all row (the Trend column), in the Fit all card, which follows its rows' visibility."""
+        self.batch_card.add_row(row)
+        self._batch_rows.append(row)
+        row.installEventFilter(self)
+        self._sync_batch_card()
+
+    def _sync_batch_card(self):
+        self.batch_card.setVisible(any(not row.isHidden() for row in self._batch_rows))
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QtCore.QEvent.Type.ShowToParent, QtCore.QEvent.Type.HideToParent) and any(
+                watched is row for row in getattr(self, "_batch_rows", ())):
+            self._sync_batch_card()
+        return super().eventFilter(watched, event)
 
     def _build_advanced(self):
         """The rarely changed fit values, in the Peak parameters card under the fit's (NEXT-128-WINDOW-POLISH: the

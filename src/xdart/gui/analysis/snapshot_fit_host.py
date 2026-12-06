@@ -648,10 +648,9 @@ class SnapshotFitHost(QtCore.QObject):
         self.dialog._export_snapshot_provider = self.current
         self._build_column_row()
         self.dialog.busy_probe = lambda: self.computing  # Load settings waits for a fit (both tools)
-        if kind == 'phase':  # Phase Analysis keeps it in its Batch card
-            self.dialog.add_batch_row(self.column_row)
-        else:
-            self.dialog.layout().insertWidget(0, self.column_row)
+        # Phase Analysis keeps it in its Batch card, Peak Fit in its Fit all card (RSM-FIT-WINDOWS-UI-1229 A3: no row
+        # above the options and plots), which shows only with a Fit all
+        self.dialog.add_batch_row(self.column_row)
         self.column_row.setVisible(batch is not None)
         self._kind.mount(self)
 

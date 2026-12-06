@@ -28,9 +28,13 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self.setObjectName('rsmLineoutWindow')
         self.setWindowTitle('RSM Lineout Fit')
         self._layout = QtWidgets.QVBoxLayout(self)
-        self.card = SectionCard('Recorded volume — native lineout, voxel mean over ± full width / 2', collapsible=False)
-        self.card.setToolTip('Uses the recorded linear volume; the RSM main view\'s Set BG is not applied.')
-        self._layout.addWidget(self.card)
+        # the lineout's rows head the fit's options column once the fit is mounted (RSM-FIT-WINDOWS-UI-1229 A2, his
+        # "doesn't have to span the full width … the plots should take up the full height"), so the window holds
+        # only the fit; a short title, so the column keeps its width, and the rest in its tooltip
+        self.card = SectionCard('Recorded volume', self, collapsible=False)
+        self.card.set_purpose_tooltip('A native lineout of the recorded linear volume: the voxel mean over ± full '
+                                      "width / 2 across the other axes. The RSM main view's Set BG is not applied.")
+        self.card.hide()  # until the fit's options column takes it
         self.rows = {}
         self._payload, self._name, self._generation = None, '', 0
         #: the shown result's brightest spot (native coordinates), found on the fit worker; None until then
@@ -68,6 +72,9 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self.fit_dialog.setWindowFlags(QtCore.Qt.WindowType.Widget)
         self.fit_dialog.finished.connect(self.close)
         self._layout.addWidget(self.fit_dialog, 1)
+        # the first card of the options column; it locks with the others while a Fit all runs (A2)
+        self.fit_dialog.split.add_card(self.card, at=0)
+        self.card.show()
         self.fit_dialog.split.open(self)  # the shared tool-window opening size (G3)
 
     def use_typed_store(self, store):
