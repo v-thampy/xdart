@@ -1,10 +1,13 @@
-"""RSM-FIT-WINDOWS-UI-1229: rows added after the acceptance rows were frozen, each for a defect found in self-review
+"""RSM-FIT-WINDOWS-UI-1229: rows added after the acceptance rows were frozen, each for a defect found in review
 (not part of the frozen set).
 """
+from pathlib import Path
 import threading
+import time
 
 import numpy as np
 
+from tests.core.test_fit_sources_1230 import rsm_payload
 from tests.xdart.scattering.test_rsm_fit_windows_1230 import (  # noqa: F401
     _axes, _batch_payloads, _provider, _type_bounds, _volume, close, qapp, settle,
 )
@@ -45,6 +48,13 @@ def test_b1_a_typed_lineout_batch_range_keeps_its_coordinates_across_sparse_resu
         assert [row.text() for row in dialog.range_row.editors] == ["-1.5", "1.5"]
     finally:
         dispose(page, qapp)
+
+
+def _set_display_bounds(view, bounds):
+    for editor, bound in zip(view.axis_ranges[0].editors, bounds, strict=True):
+        editor.selectAll()
+        editor.insert(str(bound))
+        editor.editingFinished.emit()
 
 
 def test_d1_the_3d_viewer_reads_a_result_again_after_showing_another(qapp, tmp_path):
@@ -141,3 +151,138 @@ def test_e3_single_plane_follows_a_one_bin_main_view(qapp, tmp_path):
         assert window.outcome is not None, window.status.text()
     finally:
         dispose(page, qapp)
+
+
+def test_d1_both_sides_drop_stale_draws_when_the_fitted_source_changes(qapp, tmp_path, monkeypatch):
+    from tests.xdart.scattering.test_volume_view import _held
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+
+    axes = _axes((20, 22, 24))
+    centre = (0.15, -0.2, 0.1)
+    first_dir, second_dir = tmp_path / 'a', tmp_path / 'b'
+    first_dir.mkdir()
+    second_dir.mkdir()
+    # The two results deliberately have the same title and grid.
+    first = rsm_payload(first_dir, axes, _volume(axes, centre))
+    second = rsm_payload(second_dir, axes, _volume(axes, centre, height=100.0))
+    admitted = {second.inspection.path: second}
+    window = RegionFitWindow(ndim=3)
+    held = None
+    try:
+        window.use_payloads(admitted.get)
+        window.configure_batch(_provider(((first, centre), (second, centre))), source_root=tmp_path)
+        window.show_result(first.inspection.path, first)
+        window.show()
+        settle(qapp, window)
+        window.view.page_tool('volume').click()
+        window.fit_button.click()
+        settle(qapp, window)
+        data_view, fit_view = window.volume_window.views
+        assert all(view.rgba is not None for view in (data_view, fit_view))
+        for view in (data_view, fit_view):
+            _set_display_bounds(view, (0, 1))
+            view.intensity.set_absolute_limits(5, 20)
+        settle(qapp, window)
+        old_data, old_fit = data_view.projection, fit_view.projection
+
+        held = _held(monkeypatch)
+        window.batch_btn.click()
+        deadline = time.monotonic() + 20
+        while data_view.projection is old_data and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert window.host.snapshot.key.result_identity == second.inspection.path
+        assert np.shares_memory(data_view.projection.values, second.intensity)
+        assert fit_view.projection is not old_fit
+        assert data_view.computing and fit_view.computing
+        assert data_view.rgba is None and fit_view.rgba is None
+        for view in (data_view, fit_view):
+            assert not any(editor.text() for editor in view.axis_ranges[0].editors)
+        held.release.set()
+        settle(qapp, window)
+        for view in (data_view, fit_view):
+            assert view.rgba is not None and view.intensity.autoscale.isChecked()
+    finally:
+        if held is not None:
+            held.release.set()
+        close(qapp, window)
+
+
+def test_d1_refitting_the_same_grid_keeps_the_fit_display_controls(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    from xrd_tools.rsm.volume_render import volume_rgba
+
+    axes = _axes((20, 22, 24))
+    payload = rsm_payload(tmp_path, axes, _volume(axes, (0.15, -0.2, 0.1)))
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.show_result(payload.inspection.path, payload)
+        window.show()
+        settle(qapp, window)
+        window.view.page_tool('volume').click()
+        window.fit_button.click()
+        settle(qapp, window)
+        data_view, fit_view = window.volume_window.views
+        first_fit = fit_view.projection
+        first_data = data_view.projection
+        assert first_fit is not None, window.status.text()
+        h = first_fit.axes[0]
+        low, high = h[3], h[-4]
+        bounds = tuple(map(str, (low, high)))
+        _set_display_bounds(fit_view, bounds)
+        fit_view.intensity.set_absolute_limits(5, 20)
+        settle(qapp, window)
+        assert tuple(editor.text() for editor in fit_view.axis_ranges[0].editors) == bounds
+        assert fit_view.intensity.values() == (5, 20) and not fit_view.intensity.autoscale.isChecked()
+        np.testing.assert_array_equal(fit_view.rgba, volume_rgba(first_fit.values[3:-3], levels=(5, 20)))
+
+        window.fit_button.click()
+        settle(qapp, window)
+        assert fit_view.projection is not first_fit and data_view.projection is first_data
+        np.testing.assert_array_equal(fit_view.projection.axes[0], h)
+        assert tuple(editor.text() for editor in fit_view.axis_ranges[0].editors) == bounds
+        assert fit_view.intensity.values() == (5, 20) and not fit_view.intensity.autoscale.isChecked()
+        np.testing.assert_array_equal(fit_view.rgba,
+                                      volume_rgba(fit_view.projection.values[3:-3], levels=(5, 20)))
+    finally:
+        close(qapp, window)
+
+
+def test_d1_a_failed_source_is_read_again_after_showing_a_resident_result(qapp, tmp_path):
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+
+    payloads = _batch_payloads(tmp_path)
+    first, second = (payload for payload, _centre in payloads[:2])
+    source = Path(second.inspection.path)
+    moved = source.with_suffix('.moved')
+    window = RegionFitWindow(ndim=3)
+    try:
+        window.configure_batch(_provider(payloads), source_root=tmp_path)
+        window.show_result(first.inspection.path, first)
+        window.show()
+        settle(qapp, window)
+        for name, centre in zip('hkl', payloads[0][1]):
+            _type_bounds(window.range_rows[name], (centre - 0.8, centre + 0.8))
+        settle(qapp, window)
+        window.view.page_tool('volume').click()
+        data_view, fit_view = window.volume_window.views
+        source.rename(moved)
+        window.batch_btn.click()
+        settle(qapp, window, limit=120)
+        assert window.host.snapshot.key.result_identity == second.inspection.path
+        assert 'VOLUME_SOURCE_UNAVAILABLE' in data_view.notice.text()
+        assert all(view.projection is None and view.rgba is None for view in (data_view, fit_view))
+
+        window.fit_button.click()
+        settle(qapp, window)
+        assert data_view.projection is not None and fit_view.rgba is not None
+        moved.rename(source)
+        window.batch_btn.click()
+        settle(qapp, window, limit=120)
+        assert window.host.snapshot.key.result_identity == second.inspection.path
+        assert data_view.projection is not None, data_view.notice.text()
+        np.testing.assert_allclose(data_view.projection.values, second.intensity)
+    finally:
+        if moved.exists():
+            moved.rename(source)
+        close(qapp, window)

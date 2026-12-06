@@ -323,12 +323,22 @@ class VolumeView(QtWidgets.QFrame):
         """``(identity, request)`` of the draw on the worker (the shared owner's), or None."""
         return self._requests.running
 
-    def reconcile(self, projection: VolumeProjection) -> None:
-        """Show ``projection``'s volume at full resolution (a 2× view asked for an earlier volume is dropped)."""
+    def reconcile(self, projection: VolumeProjection, *, clear_previous_draw: bool = False,
+                  preserve_controls: bool = False) -> None:
+        """Show ``projection`` at full resolution. A comparison can clear the old draw while the new one computes,
+        and can keep display ranges and intensity settings when the axes still describe the same grid."""
         if type(projection) is not VolumeProjection:
             raise TypeError("a volume view draws a VolumeProjection")
+        previous = self._projection
+        keep_controls = (preserve_controls and previous is not None and previous.labels == projection.labels
+                         and all(np.array_equal(old, new)
+                                 for old, new in zip(previous.axes, projection.axes, strict=True)))
+        if clear_previous_draw:
+            self._clear_draw()
+            self._display = None
+        if not keep_controls:
+            self._range_settings.clear()
         self._projection, self._half = projection, None
-        self._range_settings.clear()
         self._crop_key = None
         self.range_card.setEnabled(True)
         for label, axis, row in zip(projection.labels, projection.axes, self.axis_ranges, strict=True):
@@ -337,10 +347,11 @@ class VolumeView(QtWidgets.QFrame):
             for widget in (row, row.label, row._low, row._high):
                 widget.setToolTip(tip)
             for editor, bound in ((row._low, np.min(axis)), (row._high, np.max(axis))):
-                editor.setText("")
+                if not keep_controls:
+                    editor.setText("")
                 editor.setPlaceholderText(f"Auto · {float(bound):.6g}")
         self.title.setText(projection.title)
-        self._apply_ranges(reset_levels=True)
+        self._apply_ranges(reset_levels=not keep_controls)
 
     def _range_edited(self, path, value) -> None:
         text = str(value).strip()
@@ -406,14 +417,13 @@ class VolumeView(QtWidgets.QFrame):
         """Let go of the volume, its RGBA and its index (the window closing); a draw still computing is dropped,
         and its buffers freed, when it returns."""
         self._requests.release()
-        self._projection = self._half = self.rgba = None
+        self._projection = self._half = None
         self._display = self._crop_key = None
         self._range_refusal = False
         self._range_settings.clear()
         self.range_card.setEnabled(False)
-        self._forget_index()
         self.title.setText("")
-        self._clear_items()
+        self._clear_draw()
         self._show_notice("", offer_half=False)
         self.intensity.sync(None, None, reset=True)
 
@@ -444,9 +454,7 @@ class VolumeView(QtWidgets.QFrame):
             check_render_size(values.shape, self.max_voxels)
         except VolumeRenderRefused as refused:
             self._ask(None)
-            self.rgba = None
-            self._forget_index()
-            self._clear_items()
+            self._clear_draw()
             self._show_notice(str(refused), offer_half=self._half is None)
             return
         wanted = self._requests.wanted
@@ -500,9 +508,7 @@ class VolumeView(QtWidgets.QFrame):
         """Show a draw (the GUI thread's part: the intensity controls, then the GL upload) or its refusal; whether
         it is drawn."""
         if isinstance(drawn, VolumeRenderRefused):
-            self.rgba = None
-            self._forget_index()
-            self._clear_items()
+            self._clear_draw()
             self._show_notice(str(drawn), offer_half=False)
             return False
         if drawn.domain is not None:  # a full draw: the controls take its domain and automatic levels
@@ -519,6 +525,11 @@ class VolumeView(QtWidgets.QFrame):
         self._show_notice("", offer_half=False)
         self._draw_items(request.axes)
         return True
+
+    def _clear_draw(self) -> None:
+        self.rgba = None
+        self._forget_index()
+        self._clear_items()
 
     def _forget_index(self) -> None:
         self._requests.forget()  # no image shown: no draw is the image shown

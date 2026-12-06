@@ -1256,24 +1256,26 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             shown, source = None, (self._name, self._name, self._payload.result_fingerprint)
         else:
             self._volume_data = self._volume_projection = None
-            window.show_comparison('', 'Select a recorded RSM result to fit.', _NO_FIT)
+            window.show_comparison('', 'Select a recorded RSM result to fit.', _NO_FIT, source=None)
             return
         name = Path(source[0]).name
         fit = _NO_FIT if shown is None else self._model_projection(shown, snapshot, name)
         payload = self._volume_payload(source)
         if payload is not None:
-            window.show_comparison(name, self._data_projection(source, payload, name), fit)
-        elif self._volume_failed is not None and self._volume_failed[0] == source:
-            window.show_comparison(name, f'VOLUME_SOURCE_UNAVAILABLE: {name} could not be read and verified '
-                                         f'({self._volume_failed[1]}).',
-                                   "No comparison: the fitted result's volume is unavailable.")
-        else:  # the old volume goes before the new one is read
-            window.show_comparison(name, f'Reading {name}…', fit)
+            data = self._data_projection(source, payload, name)
+        elif self._volume_failed is not None:
+            data = f'VOLUME_SOURCE_UNAVAILABLE: {name} could not be read and verified ({self._volume_failed[1]}).'
+            fit = "No comparison: the fitted result's volume is unavailable."
+        else:
+            data = f'Reading {name}…'
+        window.show_comparison(name, data, fit, source=source)
 
     def _volume_payload(self, source):
         """The admitted payload of ``source`` (identity, path, fingerprint): this window's, the one read for it, or the
-        page's; else None, with a read asked for (latest only) unless one for it failed. At most this one is kept."""
+        page's; else None, with a read asked for (latest only). A refusal holds while its source stays selected."""
         identity, path, fingerprint = source
+        if self._volume_failed is not None and self._volume_failed[0] != source:
+            self._volume_failed = None
         held = None
         if self._payload is not None and identity == self._name and self._payload.result_fingerprint == fingerprint:
             held = self._payload
@@ -1286,10 +1288,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if held is not None:
             if self._volume_reader is not None:
                 self._volume_reader.ask(None)
-            self._volume_data = (source, held)
+            self._volume_data, self._volume_failed = (source, held), None
             return held
         self._volume_data = self._volume_projection = None
-        if self._volume_failed is None or self._volume_failed[0] != source:
+        if self._volume_failed is None:
             if self._volume_reader is None:  # asked only for a payload it does not hold, so every ask reads: a
                 # source read before and let go since is read again, never taken as shown
                 self._volume_reader = LatestRequestOwner(lambda request, cancel, progress: _read_volume(

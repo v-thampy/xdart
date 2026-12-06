@@ -53,6 +53,7 @@ class RSMVolumeWindow(QtWidgets.QDialog):
         self.setObjectName("rsmVolumeWindow")
         self.setModal(False)
         self._title = "RSM 3D Viewer — data and fit" if compare else "RSM 3D Viewer"
+        self._comparison_source = None
         self.setWindowTitle(self._title)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -78,16 +79,17 @@ class RSMVolumeWindow(QtWidgets.QDialog):
         self.view.reconcile(VolumeProjection(values.intensity, axes, tuple(values.coordinate_frame.axis_labels),
                                              name))
 
-    def show_comparison(self, name: str, data, fit) -> None:
-        """``data`` beside ``fit`` (``compare``), each a ``VolumeProjection`` (drawn; the one a view shows already is
-        kept, with its display controls) or a notice (the view shows no volume and says why)."""
-        self.setWindowTitle(f"{self._title} — {name}" if name else self._title)
+    def show_comparison(self, name: str, data, fit, *, source) -> None:
+        """Draw each comparison side or show its notice. The full ``source`` key governs control retention."""
+        same_source = source == self._comparison_source
         for view, side in zip(self.views, (data, fit), strict=True):
             if isinstance(side, str):
                 if view.projection is not None or view.notice.text() != side:
                     view.clear(side)
-            elif side is not view.projection:
-                view.reconcile(side)
+            elif side is not view.projection or not same_source:
+                view.reconcile(side, clear_previous_draw=True, preserve_controls=same_source)
+        self._comparison_source = source
+        self.setWindowTitle(f"{self._title} — {name}" if name else self._title)
 
     @property
     def computing(self) -> bool:
@@ -97,6 +99,7 @@ class RSMVolumeWindow(QtWidgets.QDialog):
     def release(self) -> None:
         for view in self.views:
             view.release()
+        self._comparison_source = None
         self.setWindowTitle(self._title)
 
     def shutdown(self):
