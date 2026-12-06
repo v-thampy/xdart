@@ -86,9 +86,9 @@ def calibration_fit_text(fit, kind='fit'):
 def bad_pixel_text(record):
     """``(n): x …, y …`` for a ``bad_pixels`` record's [row, column] pixels, named (x, y) as Stitch's page names them,
     or '' when it lists none (CALIBRATION-HOT-PIXELS-1229)."""
-    from xdart.gui.tools.correction_values import hot_pixel_text
+    from xdart.gui.tools.correction_values import row_column_pixel_text
     pixels = (record or {}).get('pixels') or ()
-    return hot_pixel_text(sorted((int(column), int(row)) for row, column in pixels)) if pixels else ''
+    return row_column_pixel_text(pixels) if pixels else ''
 
 
 class FitWindow(QtWidgets.QDialog):

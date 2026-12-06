@@ -539,6 +539,9 @@ def calibration_session_bytes(frames, *, arm=None, fit_policy=None, resume=None)
     session fits with its own choices and circles (combined Stitch review F1, F3).
     With calibration-only ``conditioning`` it is version 6; older policies retain their version.
     ``resume`` retains canonical setup and current results in version 7, including Quick without staged frames.
+    A retained direct beam makes it version 8: its hot pixels, and the window's record of them, are oriented
+    [row, column], the order Stitch's table keeps. A version 7 beam opens with them converted: dev's kept (x, y),
+    and 1.2.28's kept none.
     Return validated, compact JSON bytes without creating or changing a file."""
     payload = {'schema': 'xdart.stitch_calibration_session', 'version': 2,
                'frames': [_session_row(frame) for frame in frames]}
@@ -554,7 +557,8 @@ def calibration_session_bytes(frames, *, arm=None, fit_policy=None, resume=None)
         record = _session_resume_record(resume)
         if not 0 <= len(payload['frames']) <= 32:
             raise ValueError('invalid calibration frame count')
-        payload.update(version=7, arm=payload.get('arm'), fit_policy=payload.get('fit_policy'), resume=record)
+        payload.update(version=7 if record['direct_beam'] is None else 8, arm=payload.get('arm'),
+                       fit_policy=payload.get('fit_policy'), resume=record)
     raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode('utf-8')
     if len(raw) > CALIBRATION_SESSION_MAX_BYTES:
         raise ValueError(f'calibration session exceeds the size limit ({len(raw)} bytes; '
@@ -624,16 +628,17 @@ def load_calibration_session(path, *, with_arm=False, with_policy=False, with_re
     version = value.get('version')
     keys = ({'schema', 'version', 'frames'} | ({'arm'} if version in (3, 4, 5, 6) else set())
             | ({'fit_policy'} if version in (4, 5, 6) else set()))
-    if version == 7:
+    if version in (7, 8):
         keys |= {'arm', 'fit_policy', 'resume'}
-    if set(value) != keys or value['schema'] != 'xdart.stitch_calibration_session' or version not in (1, 2, 3, 4, 5, 6, 7):
+    if (set(value) != keys or value['schema'] != 'xdart.stitch_calibration_session'
+            or version not in (1, 2, 3, 4, 5, 6, 7, 8)):
         raise ValueError('unsupported calibration session')
     policy = (_session_policy(value['fit_policy']) if version in (4, 5, 6)
-              or version == 7 and value['fit_policy'] is not None else None)
-    if version != 7 and policy is not None and (('refine_energy' in policy) != (version in (5, 6))
+              or version in (7, 8) and value['fit_policy'] is not None else None)
+    if version not in (7, 8) and policy is not None and (('refine_energy' in policy) != (version in (5, 6))
                                or ('conditioning' in policy) != (version == 6)):
         raise ValueError('unsupported calibration session fit policy')
-    if not (0 if version == 7 else 1) <= len(value['frames']) <= 32:
+    if not (0 if version in (7, 8) else 1) <= len(value['frames']) <= 32:
         raise ValueError('invalid calibration frame count')
     frames = tuple(CalibrationFrame(**{**row, 'shape': tuple(row['shape'])}) for row in value['frames'])
     for frame in frames:
@@ -641,10 +646,10 @@ def load_calibration_session(path, *, with_arm=False, with_policy=False, with_re
         # they are incomplete until the user recalibrates or explicitly imports.
         validate_frame_files(frame, require_points=frame.complete)
     arm = (_session_arm(value, frames) if version in (3, 4, 5, 6)
-           or version == 7 and value['arm'] is not None else None)
-    if version == 7 and policy is not None and arm is None:
+           or version in (7, 8) and value['arm'] is not None else None)
+    if version in (7, 8) and policy is not None and arm is None:
         raise ValueError('a session records its fit policy with its arm')
-    resume = _session_resume_from_record(value['resume']) if version == 7 else None
+    resume = _session_resume_from_record(value['resume'], version) if version in (7, 8) else None
     if with_resume:
         return frames, arm, policy, resume
     if with_policy:
@@ -783,14 +788,22 @@ def _session_resume_record(resume):
         'fit': None if resume.fit is None else asdict(resume.fit),
         'fit_source': _session_source_record(source),
         'direct_beam': beam, 'direct_beam_context': resume.direct_beam_context})
-    _session_resume_from_record(value)
+    _session_resume_from_record(value, 7 if beam is None else 8)
     return value
 
 
 _BEAM_FLOAT_ARRAYS = ('angles_deg', 'centres_px', 'centre_std_px', 'predictions_px', 'residuals_px')
 
 
-def _session_resume_from_record(value):
+def _session_pixels(pixels):
+    """A retained direct beam's hot pixels as integer pairs."""
+    if type(pixels) not in (list, tuple) or any(type(pixel) not in (list, tuple) or len(pixel) != 2
+                                                or any(type(v) is not int for v in pixel) for pixel in pixels):
+        raise ValueError('invalid calibration resume direct beam hot pixels')
+    return tuple((pixel[0], pixel[1]) for pixel in pixels)
+
+
+def _session_resume_from_record(value, version=8):
     from dataclasses import fields
     from xrd_tools.integrate.direct_beam import DirectBeamResult
     if (type(value) is not dict or set(value) != {field.name for field in fields(CalibrationSessionResume)}
@@ -798,7 +811,15 @@ def _session_resume_from_record(value):
             and type(value['direct_beam_context']) is not dict):
         raise ValueError('unsupported calibration resume')
     _session_json(value)
-    fit, source, beam = value['fit'], value['fit_source'], value['direct_beam']
+    fit, source, beam, context = value['fit'], value['fit_source'], value['direct_beam'], value['direct_beam_context']
+    if version == 7 and type(beam) is dict:
+        # dev's version 7 kept the hot pixels as oriented (x, y), in the beam and in the window's record of it;
+        # 1.2.28's kept none. Both open as [row, column], Stitch's order (version 8).
+        beam = {**beam, 'hot_pixels': [pixel[::-1] for pixel in _session_pixels(beam.get('hot_pixels', []))]}
+        provenance = (context or {}).get('provenance')
+        if type(provenance) is dict and 'hot_pixels' in provenance:
+            context = {**context, 'provenance': {**provenance, 'hot_pixels': [
+                list(pixel[::-1]) for pixel in _session_pixels(provenance['hot_pixels'])]}}
     if (fit is None) != (source is None):
         raise ValueError('calibration resume fit and source must be paired')
     if source is not None:
@@ -864,8 +885,9 @@ def _session_resume_from_record(value):
         for key in ('rejection_reasons', 'image_shape'):
             beam[key] = tuple(beam[key])
         beam['beam_pixel'] = None if beam['beam_pixel'] is None else tuple(beam['beam_pixel'])
+        beam['hot_pixels'] = _session_pixels(beam['hot_pixels'])
         beam = DirectBeamResult(**beam)
-    return CalibrationSessionResume(value['setup'], fit, source, beam, value['direct_beam_context'])
+    return CalibrationSessionResume(value['setup'], fit, source, beam, context)
 
 
 def stitch_calibrant_preview(fit: CalibrationFit, spec: SourceSpec, *, mask=None, conditioning=None,

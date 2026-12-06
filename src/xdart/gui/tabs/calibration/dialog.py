@@ -4265,7 +4265,7 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             regression_std_m=result.distance_std_m, angle_zero_deg=result.angle_zero_deg,
             pixel_pitch_m=result.pixel_pitch_m, image_shape=list(result.image_shape),
             beam_pixel=list(result.beam_pixel), zero_beam_pixel=list(result.zero_beam_pixel),
-            hot_pixels=[list(pixel) for pixel in result.hot_pixels],
+            hot_pixels=[list(pixel) for pixel in result.hot_pixels],  # oriented [row, column], Stitch's order
             model=result.model, frame_ids=[str(v) for v in result.frame_ids],
             point_ids=[tuple(str(value) if isinstance(value, Path) else value for value in point)
                        if isinstance(point, tuple) else point for point in result.point_ids],
@@ -4815,8 +4815,8 @@ class CalibrationDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                             f'(strips placed at {result.beam_pixel[0]:.1f}, {result.beam_pixel[1]:.1f}'
                             + (')' if self._text('beam_pixel') else ', found on the frame nearest the zero)')]
                     if result.hot_pixels:  # HOT-PIXEL-MASK-1229's rule, never silent
-                        from xdart.gui.tools.correction_values import hot_pixel_text
-                        rows.append(f'Hot pixels masked in every frame {hot_pixel_text(result.hot_pixels)}')
+                        from xdart.gui.tools.correction_values import row_column_pixel_text
+                        rows.append(f'Hot pixels masked in every frame {row_column_pixel_text(result.hot_pixels)}')
                     rows += ['Frame · angle (°) · centre (px) · residual (px) · status']
                     rows += [f'{result.point_ids[i]} · {result.angles_deg[i]:.6g} · {result.centres_px[i]:.5g} · {result.residuals_px[i]:.4g} · {"used" if result.used[i] else result.rejection_reasons[i]}' for i in range(len(result.angles_deg))]
                     self.beam_summary.setPlainText('\n'.join(rows))

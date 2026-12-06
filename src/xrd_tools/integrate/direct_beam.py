@@ -57,7 +57,8 @@ class DirectBeamResult:
     beam_pixel: tuple[float, float] | None = None
     #: The direction the spot moves ('horizontal': along x, 'vertical': along y).
     motion: str | None = None
-    #: The scan's hot pixels, masked in every frame, as oriented (x, y) (``xrd_tools.corrections.hot_pixels``).
+    #: The scan's hot pixels, masked in every frame, as oriented [row, column], the order Stitch's table keeps
+    #: (``xrd_tools.corrections.hot_pixels``); windows name them x, y.
     hot_pixels: tuple[tuple[int, int], ...] = ()
 
     @property
@@ -368,7 +369,7 @@ def _with_hot_pixels(mask, hot):
 
 
 def _hot_pixel_list(hot):
-    return () if hot is None else tuple((int(col), int(row)) for row, col in np.argwhere(hot))
+    return () if hot is None else tuple((int(row), int(column)) for row, column in np.argwhere(hot))
 
 
 def infer_direct_beam_motion(images: Sequence, *, detector, detector_config=None,
@@ -504,7 +505,7 @@ def calibrate_direct_beam(
 
     The scan's hot pixels (``xrd_tools.corrections.hot_pixels``: above ``hot_pixel_cutoff`` and
     ten times every neighbour in 90 % of readable frames) are
-    masked in every frame and listed in the result's ``hot_pixels``; finding them reads each
+    masked in every frame and listed in the result's ``hot_pixels`` as [row, column]; finding them reads each
     frame once more first. ``'auto'`` uses the default cutoff and keeps an explicit-beam fit on
     a one-shot iterator streaming. ``None`` disables the scan-wide hot-pixel pass.
 

@@ -122,7 +122,13 @@ def hot_pixel_text(pixels) -> str:
     return f"({len(pixels)}): {shown}" + (" …" if len(pixels) > 5 else "")
 
 
+def row_column_pixel_text(pixels) -> str:
+    """``hot_pixel_text`` for [row, column] pairs, the order the saved records and Stitch's table keep: named x, y
+    and sorted, as Stitch's page names them."""
+    return hot_pixel_text(sorted((int(column), int(row)) for row, column in pixels))
+
+
 __all__ = [
     "CHOICES", "CORRECTION_KEYS", "CorrectionRow", "DEFAULTS", "IMAGE_KEYS", "LABELS", "SOLID_ANGLE_CHOICES", "TIPS",
-    "bad_pixel_values", "correction_rows", "hot_pixel_cutoff", "hot_pixel_text",
+    "bad_pixel_values", "correction_rows", "hot_pixel_cutoff", "hot_pixel_text", "row_column_pixel_text",
 ]
