@@ -1176,61 +1176,81 @@ the refraction kernel.
 """),
     # NEXT-1212-RSM-FITTING H1 (his "'?' option help"): the 2-D and 3-D region fit windows, one topic per group of options
     HelpTopic("region-fit.start", "Region fit: where the fit starts", """Purpose
-Choose where the box and the first peak's seed start: at the result's brightest
-spot, or at the RSM page's main view.
+Choose where the box and the first peak's seed start: at the RSM page's main
+view, or at the result's brightest spot.
 
 Required inputs
 A recorded RSM result shown on the RSM page.
 
 Steps
-1. Start at: Brightest spot (the default) centres the box on the brightest spot,
-   the voxel whose 3×3×3 neighbourhood has the highest mean, and seeds p1 there.
-2. Start at: Main view takes the page's displayed ranges and slice indices, and
-   follows the page while it is chosen; p1 sits at the brightest spot in that box.
-3. A change re-centres the box and clears the shown fit; held Fit all rows stay.
+1. Start at: Main view (the 2-D default) fits the map the RSM page draws. In the
+   page's default Mean over range, that is the mean of the finite voxels along the
+   plane normal over the page's range on it; with the page's RSM maps option on
+   Single plane, the plane at the page's slice index. It takes the page's
+   displayed ranges and follows the page while it is chosen, and p1 sits at the
+   brightest spot of that map. Before the page has drawn a view, it fits the mean
+   over the whole normal and says so.
+2. Start at: Brightest spot (the 3-D default) centres the box on the brightest
+   spot, the voxel whose 3×3×3 neighbourhood has the highest mean, and seeds p1
+   there; a 2-D fit takes the plane through it.
+3. Either start trims the box to the data: a side whose outer bin holds no data
+   moves in to the last bin centre that does; a side whose outer bin holds data
+   stays exactly where it was, and the normal's range stays as set.
+4. A change re-centres the box and clears the shown fit; held Fit all rows stay.
 
 Units and conventions
 Coordinates are the result's native axes (h, k, l in r.l.u., or Q in Å⁻¹). A 2-D
-fit keeps the last axis as the plane normal and puts its slice through the spot.
+fit's plane normal is the axis averaged (a mean) or held fixed (a plane); on
+Brightest spot it is the last axis, with its slice through the spot.
 
 Assumptions
-The brightest spot is the reflection of interest, not a hot pixel or a neighbour.
+The page's view, or the brightest spot, is on the reflection of interest, not a
+hot pixel or a neighbour.
 
 Expected observations
 A 3-D box is the largest cube within 100,000 points (46³) around the spot; a
-2-D box is the whole plane, clipped to the same limit.
+2-D box on Brightest spot is the whole plane, clipped to the same limit. A mean's
+status names it: the mean over l [a, b].
 
 Diagnostics
-FIT_INPUT_EMPTY: the result has no finite voxel. FIT_REGION_POINT_LIMIT: a Main
-view box over the limit is shrunk about its centre, and the status says so.
+FIT_INPUT_EMPTY: the result, or the box, has no finite voxel.
+FIT_REGION_POINT_LIMIT: a Main view box over the limit is shrunk about its
+centre, and the status says so. FIT_REGION_EMPTY: no bin of the normal lies in
+the range averaged.
 
 Common mistakes and corrective actions
-A brighter neighbour wins the spot: use Main view, or type the box and a seed.
+Fitting the mean when one plane was meant: set the RSM page's RSM maps option to
+Single plane, or choose Brightest spot. A brighter neighbour wins the spot: use
+Main view, or type the box and a seed.
 
 Worked example
-A scan with one reflection: open the 3-D region fit and Fit; the box and seed are
-already on the peak.
+A scan with one reflection: show its hk map on the RSM page, open the 2-D region
+fit and Fit; the box and seed are on the map the page draws.
 
 References
-xrd_tools/analysis/fit_sources.py — brightest_spot, the one owner of the spot.
+xrd_tools/analysis/fit_sources.py — brightest_spot, and rsm_region_snapshot's
+mean map, which is the RSM viewer's own.
 xdart/gui/analysis/region_fit_window.py — the Start row.
 """),
     HelpTopic("region-fit.box", "Region fit: box and plane", """Purpose
 Choose the voxels the fit uses: a range along each native axis, and for a 2-D
-fit the plane normal and slice index.
+fit the plane normal and, for a plane, the slice index.
 
 Required inputs
-A recorded RSM result; for 2-D, a slice through the reflection.
+A recorded RSM result; for 2-D, a mean or a slice through the reflection.
 
 Steps
 1. Type each axis's low and high, or drag the box on the plot; Fit uses exactly the
    bins inside it.
-2. 2-D: Plane normal picks the axis held fixed, and Slice index the plane.
+2. 2-D: Plane normal picks the axis averaged or held fixed. In a mean (Main view
+   on the page's Mean over range) its range is the range averaged: the bins whose
+   centres lie in it, at least one. In a plane, Slice index picks the plane.
 3. Fit. The comparison panels show data, model and residual in the box.
 
 Units and conventions
 Bounds are bin centres on the native axes, shown to six significant figures; the
-fit reads the exact values, not the rounded text.
+fit reads the exact values, not the rounded text. Fit all applies this one box
+by coordinate to every result, so another result's data outside it is left out.
 
 Assumptions
 The box holds the whole peak and enough background around it to fit the plane.
@@ -1241,7 +1261,8 @@ the peak only costs time.
 
 Diagnostics
 FIT_REGION_POINT_LIMIT: more than 100,000 points. FIT_REGION_EMPTY: fewer than
-two bins along an axis. FIT_SLICE_INDEX_INVALID: the slice is outside the axis.
+two bins along a fitted axis, or no bin of the normal in a mean's range.
+FIT_SLICE_INDEX_INVALID: the slice is outside the axis.
 
 Common mistakes and corrective actions
 A centre on the box edge means the peak is not inside: move or widen the box.
@@ -1401,8 +1422,9 @@ Required inputs
 A shown fit, and the RSM page's results.
 
 Steps
-1. Fit current, then Fit all: each result is fitted with the same box and plane by
-   coordinate, seeded from the shown fit. Pause, Resume and Stop control the run.
+1. Fit current, then Fit all: each result is fitted with the same box, and the
+   same plane or mean, by coordinate, seeded from the shown fit; a result's data
+   outside the box is left out. Pause, Resume and Stop control the run.
 2. Trend column: a scan column, or Typed values; Edit typed values… sets one x per
    result and its label, such as Temperature (K).
 3. Read the trend; CSV and the notebook export the run as it was admitted.
@@ -1432,8 +1454,8 @@ References
 xdart/gui/analysis/snapshot_fit_host.py — Fit all, the trend and Export.
 """),
     HelpTopic("region-fit.results", "Region fit: results, S/B and ξ", """Purpose
-Read each component's centre, widths, S/B and correlation lengths, and export the
-fit to CSV or a notebook.
+Read each component's centre, widths, S/B and correlation lengths, compare the
+model with the data, and export the fit to CSV or a notebook.
 
 Required inputs
 A finished fit; for widths in Å⁻¹ and ξ, the result's UB matrix.
@@ -1441,19 +1463,29 @@ A finished fit; for widths in Å⁻¹ and ξ, the result's UB matrix.
 Steps
 1. Read the table: p1.center_*, p1.fwhm_major and p1.fwhm_minor (2-D), p1.angle_deg,
    p1.q_fwhm_i and p1.q_hwhm_i (Å⁻¹), p1.xi_i (Å), p1.signal_to_background.
-2. Compare data, model and residual in the panels.
+2. Compare data, model and residual in the panels. Surface, in the top bar, draws
+   the data as a 3-D surface coloured as the 3D Viewer colours it, the model as a
+   wire mesh on the same heights: left-drag to rotate, the mouse wheel to zoom,
+   ⌘-drag (Ctrl+drag) or middle-drag to pan. It steps a 3-D fit's slice as the
+   panels do; off brings the panels back. In the 3-D window, 3D Viewer shows the
+   whole recorded volume beside the fitted model on its box, following the fit.
 3. Export: CSV of the rows, or a Jupyter and marimo notebook that replays the fit.
 
 Units and conventions
 Principal values are in descending width order. ξ is 1/κ for Lorentzian² and
-1/HWHM for the others, with no resolution correction. S/B is unitless.
+1/HWHM for the others, with no resolution correction. S/B is unitless. For a
+mean map, with the normal and range the status names (here L): Widths and ξ are
+effective in-plane values fitted to the finite-bin mean over L [low, high]. A
+slice or a 3-D fit can give different widths. The normal has no fitted width or
+ξ in a mean map.
 
 Assumptions
 Widths well above the instrument's resolution; near it, ξ is a lower bound.
 
 Expected observations
-A plane gives two principal widths and no Q centre; a volume gives three, its Q
-centre and its integral.
+A plane or a mean gives two principal widths and no Q centre; a volume gives
+three, its Q centre and its integral. On Surface, the surface rises through the
+wire where the data is above the model.
 
 Diagnostics
 RECIPROCAL_TRANSFORM_REQUIRED: no UB matrix, so no Q widths or ξ; the native fit
@@ -1461,12 +1493,16 @@ still ran. RECIPROCAL_TRANSFORM_INVALID: the recorded UB is not usable.
 
 Common mistakes and corrective actions
 Reading ξ from a width at the resolution limit: compare with a sharp reference.
+Comparing a mean's widths with a slice's: the mean averages the peak along its
+normal, so fit the same kind of map for both.
 
 Worked example
 A reflection with and without the analyzer: compare p1.signal_to_background.
 
 References
 xrd_tools/analysis/fitting/region.py — physical widths, ξ and S/B.
+xdart/gui/tabs/scattering/surface_view.py — Surface.
+xdart/gui/tabs/rsm/tool_windows.py — the 3D Viewer.
 """),
     # RSM-FIT-WINDOWS-UI-1229 A3 (2026-12-06): Peak Fit's Fit all card (Stitch and the RSM lineout), appended.
     HelpTopic("peak-fit.batch", "Peak Fitter: Fit all and the trend", """Purpose

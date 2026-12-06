@@ -34,9 +34,9 @@
   ("A", lower left of a plot), stepping to the next file or frame no longer
   leaves the image in one corner of a view centred on the origin.
 - **RSM region fits reworked:** the RSM page's 2-D and 3-D region fit
-  windows open on the result's brightest spot, or on the box and slices
-  the page shows (Start at: Brightest spot or Main view). The starting
-  region is capped at 100,000 points. Each component is a
+  windows open on the box and map the page shows (Start at: Main view,
+  the 2-D default) or on the result's brightest spot (Brightest spot, the
+  3-D default). The starting region is capped at 100,000 points. Each component is a
   Gaussian, Lorentzian² or pseudo-Voigt (3-D too) over a linear or
   constant background, or none; the table gives its centre, widths, S/B
   and, when the result records its UB matrix (or is in Q), its widths in
@@ -61,6 +61,29 @@
   referenced results. Each notebook check names a changed input.
 - **Four-circle RSM:** RSM maps fourc calibrations in the vertical and
   horizontal scattering planes, with polarization correction in both.
+- **The 2-D region fit fits the map the page draws:** in the RSM page's
+  default Mean over range it fits the mean over the range of the plane
+  normal that the page shows; in Single plane, the plane at the page's
+  slice. The status names the mean. Its widths and ξ are effective
+  in-plane values, which a slice or a 3-D fit can differ from. Fit all
+  averages each result over the same range by coordinate, and the
+  notebook replays the mean. Each start trims the box to where the map
+  has data.
+- **3D Viewer and Surface in the region fits:** the 3-D window's 3D
+  Viewer shows the whole recorded volume beside the fitted model on its
+  box, following the fit shown. Surface, in both windows, draws the data
+  as a 3-D surface with the model as a wire mesh on it: drag to rotate,
+  scroll to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan.
+- **Fit plots follow the data:** Peak Fit's plot in Int, Stitch and the
+  RSM lineout, and the region fits' panels, span the data's finite range
+  rather than the whole axis, and their tick labels are no longer scaled
+  by 1000. In Fit all, Full fits each result over its own finite range,
+  not the shown result's.
+- **Fit window layout:** the RSM lineout's rows sit at the top of the
+  options column, so the plots take the window's full height. Peak Fit's
+  Trend column has its own Fit all card, and it and the lineout's rows
+  lock while Fit all runs. An RSM slice field is wide enough for its
+  coordinate.
 - **Mask File crop and Auto range in RSM:** each frame is mapped within
   the smallest rectangle around the kept pixels. Auto takes its range from
   the kept pixels. Append still skips maps made before this change when

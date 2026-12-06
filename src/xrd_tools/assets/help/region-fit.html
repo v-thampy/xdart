@@ -238,17 +238,36 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
   <section>
     <h2>Start, box and seeds</h2>
     <ul>
-      <li><b>Start at</b>: Brightest spot (the default) centres the box on the voxel whose 3×3×3 neighbourhood has
-        the highest mean, and seeds p1 there. Main view takes the RSM page's displayed ranges and slices, and
-        follows the page while it is chosen.</li>
-      <li>The box holds at most 100,000 points: a 3-D box opens as the largest cube within that (46³) around the
-        spot; a 2-D box opens as the whole plane through the spot, clipped to the same limit. Type the bounds or drag
-        the box on the plot; Fit uses exactly the bins inside it.</li>
+      <li><b>Start at</b>: Main view (the 2-D default) fits the map the RSM page draws. In the page's default
+        <b>Mean over range</b> that is the mean of the finite voxels along the plane normal over the page's range on
+        it; with the page's RSM maps option on <b>Single plane</b>, the plane at the page's slice index. It takes the
+        page's displayed ranges and follows the page while it is chosen; before the page has drawn a view, it fits the
+        mean over the whole normal and says so. Brightest spot (the 3-D default) centres the box on the voxel whose
+        3×3×3 neighbourhood has the highest mean, and seeds p1 there.</li>
+      <li>A mean map's status names its normal and range, such as the mean over l [a, b]. Widths and ξ are effective
+        in-plane values fitted to the finite-bin mean over L [low, high]. A slice or a 3-D fit can give different
+        widths, and the normal has no fitted width or ξ in a mean map.</li>
+      <li>The box holds at most 100,000 points: on Brightest spot a 3-D box opens as the largest cube within that
+        (46³) around the spot, and a 2-D box as the whole plane through the spot, clipped to the same limit; a Main
+        view box over the limit is shrunk about its centre. Either start then trims the box to the data: a side whose
+        outer bin holds no data moves in to the last bin centre that does. Type the bounds or drag the box on the
+        plot; Fit uses exactly the bins inside it, and Fit all applies the same box by coordinate to every result, so
+        another result's data outside it is left out.</li>
       <li><b>Components</b> fits one to three peaks. <b>Advanced…</b> takes each one's native centre, initial FWHM
         and initial height; without an initial FWHM the fit measures the half width at the seed.</li>
       <li><b>Background</b> is a plane (linear, the default), a constant or none; <b>Use admitted uncertainties</b>
         weights each voxel by 1/σ when the result carries σ.</li>
     </ul>
+  </section>
+
+  <section>
+    <h2>Surface and the 3D Viewer</h2>
+    <p><b>Surface</b>, in the top bar, draws the data as a 3-D surface coloured as the 3D Viewer colours it, with the
+      fitted model as a wire mesh on the same heights, so the surface rises through the wire where the data is above
+      the model. Left-drag to rotate, the mouse wheel to zoom, ⌘-drag (Ctrl+drag) or middle-drag to pan; a point
+      without data sits on the floor, transparent. It steps a 3-D fit's slice as the panels do, and off brings the
+      data, model and residual panels back. In the 3-D window, <b>3D Viewer</b> shows the whole recorded volume beside
+      the fitted model on its box, in their own window, following the fit shown.</p>
   </section>
 
   <section>
@@ -268,8 +287,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
 
   <section>
     <h2>Fit all and the trend</h2>
-    <p><b>Fit all</b> fits every result on the RSM page with the shown fit's settings: the same box, the same plane by
-      coordinate, seeded from the shown fit. <b>Trend column</b> plots any value against a scan column, or against
+    <p><b>Fit all</b> fits every result on the RSM page with the shown fit's settings: the same box, and the same
+      plane or mean, by coordinate, seeded from the shown fit; a result's data outside the box is left out. <b>Trend column</b> plots any value against a scan column, or against
       <b>Typed values</b>, one x per result such as its temperature, saved with the RSM page's settings. The rows,
       the CSV and the notebook keep the run as it was admitted until the next Fit current, Reload or Fit all, so a
       later edit cannot change what a finished run exported. Fitting one reflection at several temperatures, with and

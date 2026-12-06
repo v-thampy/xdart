@@ -29,6 +29,7 @@ from xdart.gui.tabs.scattering.shell_values import (
 from xdart.gui.tabs.scattering.tool_window import ToolWindowSplit
 from xdart.gui.tabs.scattering.trend_view import TrendView
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
+from xdart.gui.widgets.context_help import bind_topic
 from xdart.gui.widgets.latest_request import LatestRequestOwner
 from xdart.gui.widgets.retained_dialog import RetainedDialogKeyPolicy
 from xrd_tools.analysis.fit_snapshot import FitInputKey
@@ -421,8 +422,11 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.view = ScientificView()
         self.view.setObjectName(f'region{self.ndim}dFitView')
         self.view.set_hidden_tools('norm', 'background', 'raw', 'raw_pane', 'slice', 'phases')
+        # the view's Surface toggle (S) and the 3D Viewer (D) open the results topic, which says how to use them
+        bind_topic(self.view.surface_toggle, 'region-fit.results')
         if self.ndim == 3:  # D1: the whole volume beside the fitted model, in their own window
             self.view.set_page_tools(('volume', '3D Viewer', _VOLUME_TIP))
+            bind_topic(self.view.page_tool('volume'), 'region-fit.results')
         self.view.commandRequested.connect(self._view_command)
         self.view.keyedRegionChanged.connect(self._region_changed)
         self.split.add_display(self.view, 1)
