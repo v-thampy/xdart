@@ -61,9 +61,9 @@
   referenced results. Each notebook check names a changed input.
 - **Four-circle RSM:** RSM maps fourc calibrations in the vertical and
   horizontal scattering planes, with polarization correction in both.
-- **The 2-D region fit fits the map the page draws:** in the RSM page's
-  default Mean over range it fits the mean over the range of the plane
-  normal that the page shows; in Single plane, the plane at the page's
+- **The 2-D region fit follows the page's map:** Main view uses recorded
+  linear values. In Mean over range it fits the mean along the plane
+  normal over the page's range. In Single plane it fits the page's
   slice. The status names the mean. Its widths and ξ are effective
   in-plane values, which a slice or a 3-D fit can differ from. Fit all
   averages each result over the same range by coordinate, and the
@@ -104,9 +104,9 @@
 - **Region fits on a coarse last axis:** the resolution floor measures
   each axis in its own bins, so a resolved peak on a coarse l grid is no
   longer refused as undersampled.
-- **Fit all in Int's Peak Fit before the trace loads:** on a file source,
-  a Fit all clicked before the shown trace had loaded ended with
-  FIT_INPUT_CHANGED and fitted nothing; it now fits every frame.
+- **Fit all in Int's Peak Fit before the trace loads:** with Full selected,
+  a file-source Fit all can start before the displayed trace loads and each
+  frame supplies its own range.
 - **Hot pixels in the calibration window:** the automatic refinement and
   the Stitch calibrant preview now leave out the calibrant scan's hot and
   dead pixels, found from its first 10 frames as Stitch finds them. The

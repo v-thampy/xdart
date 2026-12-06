@@ -101,6 +101,23 @@ def test_search_is_ordered_casefolded_and_matches_every_term_in_id_title_or_body
                                  f"{t.identifier} {t.title} {t.text}".casefold())
 
 
+def test_region_fit_main_view_help_explains_the_recorded_source():
+    from xrd_tools.help_topics import get_topic, guide_path
+
+    topic = get_topic("region-fit.start")
+    for text in (topic.text, guide_path(topic.identifier).read_text(encoding="utf-8")):
+        assert "recorded linear" in " ".join(text.split())
+        assert "Set BG" in text
+
+
+def test_peak_fit_batch_help_names_native_axis_bounds_in_the_refusal():
+    from xrd_tools.help_topics import get_topic
+
+    diagnostics = get_topic("peak-fit.batch").text.split("Diagnostics", 1)[1].split("Common mistakes", 1)[0]
+    assert "INVALID_PEAK_PLAN" in diagnostics
+    assert "native axis" in " ".join(diagnostics.split())
+
+
 def test_import_is_headless_and_import_light():
     result = subprocess.run([sys.executable, "-c",
         "import sys; import xrd_tools.help_topics; "

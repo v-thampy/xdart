@@ -1183,8 +1183,9 @@ Required inputs
 A recorded RSM result shown on the RSM page.
 
 Steps
-1. Start at: Main view (the 2-D default) fits the map the RSM page draws. In the
-   page's default Mean over range, that is the mean of the finite voxels along the
+1. Start at: Main view (the 2-D default) fits the recorded linear data in the
+   map the RSM page draws. Display options such as Set BG and Log do not change
+   the fit input. In Mean over range, that is the mean of the finite voxels along the
    plane normal over the page's range on it; with the page's RSM maps option on
    Single plane, the plane at the page's slice index. It takes the page's
    displayed ranges and follows the page while it is chosen, and p1 sits at the
@@ -1208,9 +1209,10 @@ The page's view, or the brightest spot, is on the reflection of interest, not a
 hot pixel or a neighbour.
 
 Expected observations
-A 3-D box is the largest cube within 100,000 points (46³) around the spot; a
-2-D box on Brightest spot is the whole plane, clipped to the same limit. A mean's
-status names it: the mean over l [a, b].
+A 3-D Brightest spot box starts from a cube of up to 100,000 points (46³) before
+trimming. A 2-D fit and a 3-D Main view fit trim first, then shrink to the same
+limit if needed. A capped 3-D Main view box is trimmed again. A mean's status
+names it, for example, the mean over l [a, b].
 
 Diagnostics
 FIT_INPUT_EMPTY: the result, or the box, has no finite voxel.
@@ -1233,8 +1235,8 @@ mean map, which is the RSM viewer's own.
 xdart/gui/analysis/region_fit_window.py — the Start row.
 """),
     HelpTopic("region-fit.box", "Region fit: box and plane", """Purpose
-Choose the voxels the fit uses: a range along each native axis, and for a 2-D
-fit the plane normal and, for a plane, the slice index.
+Choose the voxels the fit uses with a range along each native axis. In 2-D,
+choose a plane normal and, for a plane, the slice index.
 
 Required inputs
 A recorded RSM result; for 2-D, a mean or a slice through the reflection.
@@ -1510,20 +1512,20 @@ Fit every listed result with the shown fit's settings, and follow a fitted value
 against a scan column or a typed value, such as temperature.
 
 Required inputs
-A shown fit, in a window whose page lists results (Stitch's Peak Fit or the RSM
-lineout's).
+A window whose page lists results (Stitch's Peak Fit or the RSM lineout).
 
 Steps
-1. Fit current, then Fit all: each result is fitted with the same settings. Pause,
-   Resume and Stop control the run, and the options are locked until it ends.
+1. Fit all runs on the selected results, or on all listed results when none
+   are selected. Pause, Resume and Stop control the run, and the options are
+   locked until it ends.
 2. Trend column: Result order, a scan column, or Typed values; Edit typed values…
    sets one x per result and its label, such as Temperature (K).
 3. Read the trend; CSV and the notebook export the run as it was admitted.
 
 Units and conventions
 With Full on, each result is fitted over its own finite extent: the span of its
-points with a finite x and intensity, as a single fit is. A typed or dragged range
-is used as typed for every result.
+points with a finite x and intensity, as a single fit is. A typed or dragged
+range is applied by coordinate to each result.
 
 Assumptions
 Every result holds the same peaks inside the fitted range.
@@ -1534,8 +1536,8 @@ Fit all. A result that cannot be fitted is refused and the run goes on.
 
 Diagnostics
 Fit all with Typed values refuses to start while a result has no value, and names
-it. INVALID_PEAK_PLAN (invalid fit bounds): a typed range reaches past a result's
-finite extent.
+it. INVALID_PEAK_PLAN (invalid fit bounds): the admitted range reaches past a
+result's native axis.
 
 Common mistakes and corrective actions
 A typed range that misses a later result's peak: use Full, or widen the range.
