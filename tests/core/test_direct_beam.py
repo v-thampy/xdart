@@ -649,7 +649,7 @@ def test_a_stuck_pixel_brighter_than_an_attenuated_scan_is_not_its_beam():
     found = calibrate_direct_beam(angles, iter(images), motion='vertical', angle_zero_deg=0., **options)
     assert found.beam_pixel == pytest.approx((origin[0], expected[25]), abs=.05)
     assert found.used.all() and found.distance_m == pytest.approx(.995, rel=1e-4)
-    assert found.hot_pixels == ((23, 44),)  # the masked pixel is recorded, as oriented (x, y)
+    assert found.hot_pixels == ((44, 23),)  # the masked pixel is recorded as oriented [row, column], Stitch's order
     with pytest.raises(ValueError, match='Ambiguous'):  # with the owner off, v1.2.27's reading of the scan
         infer_direct_beam_motion(images, hot_pixel_cutoff=None, **options)
 

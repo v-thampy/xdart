@@ -137,7 +137,7 @@ def test_complete_calibration_session_resumes_settings_fit_and_direct_beam(tmp_p
     path = save_calibration_session(tmp_path, () if quick else frames, arm=('del', 'nu'), resume=resume)
     loaded, arm, policy, restored = load_calibration_session(path, with_resume=True)
     assert len(loaded) == (0 if quick else len(frames)) and arm == ('del', 'nu') and policy is None
-    assert json.loads(path.read_text())['version'] == 7 and restored.setup == setup
+    assert json.loads(path.read_text())['version'] == 8 and restored.setup == setup
     assert restored.fit.asset == json.loads(json.dumps(fit.asset)) and restored.matches_source(source)
     assert not restored.matches_source(replace(source, entry='other'))
     assert restored.fit.rms_q == fit.rms_q and restored.fit.n_points == fit.n_points
@@ -152,6 +152,52 @@ def test_complete_calibration_session_resumes_settings_fit_and_direct_beam(tmp_p
     assert restored.direct_beam.point_ids == point_ids
     assert restored.direct_beam_context == {'energy_eV': 10000., 'held': {'nu': 0.}}
     assert b'NaN' not in path.read_bytes()
+
+
+def _stuck_pixel_session(tmp_path):
+    """A session retaining a direct-beam fit that masked one stuck pixel (row 44, column 23), and the fit."""
+    from xrd_tools.integrate.direct_beam import calibrate_direct_beam
+    from xrd_tools.integrate.stitch_calibration import CalibrationSessionResume
+    from tests.core.test_direct_beam import PILATUS_17_2, config, stuck_pixel_scan
+    angles, images, _expected, _origin = stuck_pixel_scan()
+    options = dict(detector='Detector', detector_config=config(PILATUS_17_2['shape'], PILATUS_17_2['pitches']))
+    beam = calibrate_direct_beam(angles, iter(images), motion='vertical', angle_zero_deg=0., **options)
+    context = {'detection': [1], 'provenance': {'hot_pixels': [list(pixel) for pixel in beam.hot_pixels]}}
+    resume = CalibrationSessionResume({'text': {}}, direct_beam=beam, direct_beam_context=context)
+    return beam, save_calibration_session(tmp_path, (), resume=resume)
+
+
+def test_calibration_session_keeps_direct_beam_hot_pixels_as_rows_and_columns(tmp_path):
+    """The session's direct beam and the window's retained record of it keep hot pixels as oriented [row, column],
+    Stitch's order: version 8, which must name them."""
+    beam, path = _stuck_pixel_session(tmp_path)
+    record = json.loads(path.read_text())
+    assert record['version'] == 8 and record['resume']['direct_beam']['hot_pixels'] == [[44, 23]]
+    restored = load_calibration_session(path, with_resume=True)[3]
+    assert restored.direct_beam.hot_pixels == beam.hot_pixels == ((44, 23),)
+    assert restored.direct_beam_context['provenance']['hot_pixels'] == [[44, 23]]
+    del record['resume']['direct_beam']['hot_pixels']
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='direct beam'):
+        load_calibration_session(path, with_resume=True)
+
+
+def test_an_older_calibration_session_opens_with_its_hot_pixels_as_rows_and_columns(tmp_path):
+    """Dev's version 7 (2026-12-04 and -05) kept the direct beam's hot pixels as oriented (x, y), in the beam and in
+    the window's retained record: they open converted. 1.2.28's version 7 had none: it opens with none."""
+    _beam, path = _stuck_pixel_session(tmp_path)
+    record = json.loads(path.read_text())
+    record['version'] = 7
+    record['resume']['direct_beam']['hot_pixels'] = [[23, 44]]
+    record['resume']['direct_beam_context']['provenance']['hot_pixels'] = [[23, 44]]
+    path.write_text(json.dumps(record))
+    restored = load_calibration_session(path, with_resume=True)[3]
+    assert restored.direct_beam.hot_pixels == ((44, 23),)
+    assert restored.direct_beam_context['provenance']['hot_pixels'] == [[44, 23]]
+    del record['resume']['direct_beam']['hot_pixels'], record['resume']['direct_beam_context']['provenance']['hot_pixels']
+    path.write_text(json.dumps(record))
+    restored = load_calibration_session(path, with_resume=True)[3]
+    assert restored.direct_beam.hot_pixels == () and 'hot_pixels' not in restored.direct_beam_context['provenance']
 
 
 @pytest.mark.parametrize('count', (15883, 30000))
@@ -192,7 +238,7 @@ def test_complete_calibration_session_rejects_invalid_resume_and_preserves_size_
     resume = CalibrationSessionResume({'text': {}}, fit, source)
     path = save_calibration_session(tmp_path, (), resume=resume)
     original = path.read_bytes()
-    path.write_text(json.dumps(json.loads(original), indent=2))  # existing pretty-printed version 7 remains readable
+    path.write_text(json.dumps(json.loads(original), indent=2))  # a pretty-printed session remains readable
     assert load_calibration_session(path, with_resume=True)[3].matches_source(source)
     original = path.read_bytes()
     for bad in (replace(resume, fit_source=None), replace(resume, setup={'large': 'x' * (2 << 20)}),

@@ -600,7 +600,8 @@ def test_direct_beam_window_handoff_uses_actual_api_and_seed_not_bounds(tmp_path
         assert dialog._distance_provenance['regression_std_m'] >= 0
         assert 'residuals_px' in dialog._distance_provenance
         assert len(result.hot_pixels) == 1
-        assert dialog._distance_provenance['hot_pixels'] == [list(result.hot_pixels[0])]
+        assert result.hot_pixels == ((10, 20),)  # the stuck pixel's oriented [row, column], Stitch's order
+        assert dialog._distance_provenance['hot_pixels'] == [[10, 20]]  # and the saved record keeps them so
         dialog.close()
     finally:
         _dispose(dialog)
@@ -733,7 +734,8 @@ def test_a_direct_beam_fit_shows_its_distance_and_the_scan_supplies_the_waveleng
         (row, column), _ = _direct_beam_hit(seed, del_motor='del', nu_motor='nu', readings={'del': 0., 'nu': 1.5})
         assert abs(column - x) > 10
         assert dialog.beam_summary.toPlainText().splitlines()[1].startswith('Distance: ')
-        assert dialog.beam_summary.toPlainText().splitlines()[3].startswith('Hot pixels masked in every frame (1): x ')
+        assert result.hot_pixels == ((59, 86),)  # oriented [row, column]: the summary names the pixel x, y
+        assert dialog.beam_summary.toPlainText().splitlines()[3] == 'Hot pixels masked in every frame (1): x 86, y 59'
         window = dialog._direct_beam_fit_window
         assert window is not None and window.isVisible() and dialog.show_fit_button.isEnabled()
         assert window.summary.text().splitlines()[1].startswith(f'Direct-beam distance: {result.distance_mm:.6g} mm')
