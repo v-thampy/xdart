@@ -367,6 +367,28 @@ SIGNED_COLOR_MAP = "RdBu_r"
 _REGION_PEN = (240, 200, 90)
 
 
+def _show_slice_navigation(widgets, panel: KeyedImageProjection) -> None:
+    """A keyed panel's frame navigation (its ``previous``, ``selector``, ``next`` and ``_captions``) for ``panel``:
+    hidden for a plane with no index to step; else its captions (measured again when they change), its index chosen
+    without a signal, and its steps enabled where there is a slice to step to. The keyed image and surface panels'."""
+    for widget in (widgets.previous, widgets.selector, widgets.next):  # a plane with no index to step has none
+        widget.setVisible(panel.navigation)
+    if not panel.navigation:
+        return
+    blocker = QtCore.QSignalBlocker(widgets.selector)
+    if panel.index_captions != widgets._captions:
+        widgets.selector.clear()
+        for caption in panel.index_captions:
+            QtWidgets.QComboBox.addItem(widgets.selector, caption)
+        widgets._captions = panel.index_captions
+        widgets.selector.fit_items()  # measured again for these captions
+    widgets.selector.setCurrentIndex(panel.index)
+    del blocker
+    widgets.selector.setEnabled(True)
+    widgets.previous.setEnabled(panel.index > 0)
+    widgets.next.setEnabled(panel.index < len(panel.index_captions) - 1)
+
+
 class _KeyedImagePanel:
     """A keyed layout's image panel: Int's image pane, titled, over the frame navigation's own widgets, which
     step its slice along its normal (``SET_PANEL_INDEX``); a rectangle region on it (``set_region``)."""
@@ -458,22 +480,7 @@ class _KeyedImagePanel:
         self.axes = axes
         self.pane.plot.setTitle(panel.title)
         self.pane.setToolTip(f"{panel.title}. Drag to zoom into this map; right-click for plot controls.")
-        for widget in (self.previous, self.selector, self.next):  # a plane with no index to step has none
-            widget.setVisible(panel.navigation)
-        if not panel.navigation:
-            return
-        blocker = QtCore.QSignalBlocker(self.selector)
-        if panel.index_captions != self._captions:
-            self.selector.clear()
-            for caption in panel.index_captions:
-                QtWidgets.QComboBox.addItem(self.selector, caption)
-            self._captions = panel.index_captions
-            self.selector.fit_items()  # measured again for these captions
-        self.selector.setCurrentIndex(panel.index)
-        del blocker
-        self.selector.setEnabled(True)
-        self.previous.setEnabled(panel.index > 0)
-        self.next.setEnabled(panel.index < len(panel.index_captions) - 1)
+        _show_slice_navigation(self, panel)
 
     def set_region(self, region: RectRegion | None, moved) -> None:
         """Show ``region`` as a rectangle the user can move and resize (None: none), ``moved()`` called when they
@@ -539,6 +546,62 @@ class _KeyedImagePanel:
         self.pane.plot.setTitle("")
         #: the slice's own (range, automatic levels) as last drawn, in what the pane draws (log10 with Log)
         self.levels: tuple[tuple[float, float], tuple[float, float]] | None = None
+        blocker = QtCore.QSignalBlocker(self.selector)
+        self.selector.clear()
+        del blocker
+        self._captions = ()
+        for widget in (self.previous, self.selector, self.next):
+            widget.setEnabled(False)
+
+
+#: the top bar's Surface toggle (RSM-FIT-WINDOWS-UI-1229 S2)
+SURFACE_TOOLTIP = ("Show the data as a 3-D surface you can turn, coloured as the 3D Viewer colours it, with the fitted "
+                   "model as a wire mesh on it; off, the data, model and residual maps again. The surface's own tip "
+                   "says how to rotate, zoom and pan it.")
+
+
+class _KeyedSurfacePanel:
+    """A keyed layout's surface panel (RSM-FIT-WINDOWS-UI-1229 S2): the shared surface owner (``surface_view``)
+    drawing one keyed image panel's map, coloured, and a second's as its wire mesh, over the frame navigation's own
+    widgets, which step the slice as that image panel's own do (``SET_PANEL_INDEX`` with its instance)."""
+
+    def __init__(self, view: "ScientificView") -> None:
+        from .surface_view import SurfaceView  # lazy: a view that never shows a surface never loads it
+        self.key: PanelKey | None = None
+        self.container = QtWidgets.QWidget()
+        self.container.setObjectName("e7KeyedSurface")
+        layout = QtWidgets.QVBoxLayout(self.container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        self.view = SurfaceView()
+        layout.addWidget(self.view, 1)
+        navigation = QtWidgets.QHBoxLayout()
+        navigation.setContentsMargins(0, 0, 0, 0)
+        self.navigator = FrameNavigator(**SLICE_TIPS)
+        self.previous, self.selector, self.next = self.navigator.widgets
+        self.selector.fit_items()  # its captions are coordinates (C1)
+        navigation.addStretch(1)
+        navigation.addWidget(self.navigator)
+        navigation.addStretch(1)
+        layout.addLayout(navigation)
+        self._captions: tuple[str, ...] = ()
+        self.selector.currentIndexChanged.connect(
+            lambda index: index >= 0 and self.key is not None and view._emit_panel_index(self.key, index))
+        self.clear()
+
+    def draw(self, key: PanelKey, panel: KeyedImageProjection, mesh: KeyedImageProjection | None,
+             color_map: str, log_scale: bool) -> None:
+        """``panel``'s map as the surface and ``mesh``'s (None: none) as its wire, under the colour map and Log, with
+        ``panel``'s navigation; ``key`` names ``panel``, whose slice the steps move."""
+        from .surface_view import SurfaceProjection
+        self.key = key
+        self.view.reconcile(SurfaceProjection(panel.image, panel.x_axis, panel.y_axis,
+                                              mesh=None if mesh is None else mesh.image, color_map=color_map,
+                                              log_scale=log_scale, title=panel.title))
+        _show_slice_navigation(self, panel)
+
+    def clear(self) -> None:
+        self.view.release()
         blocker = QtCore.QSignalBlocker(self.selector)
         self.selector.clear()
         del blocker
@@ -734,6 +797,10 @@ class ScientificView(QtWidgets.QFrame):
         self._keyed_layout: tuple[tuple[PanelKey, ...], ...] = ()
         self._keyed_panels: dict[PanelKey, _KeyedImagePanel | _KeyedTracePanel] = {}
         self._keyed_shown: KeyedPanelsProjection | None = None
+        #: the keyed surface panel (RSM-FIT-WINDOWS-UI-1229 S2), made when a projection first turns its surface on, and
+        #: whether it is shown now in place of the keyed panels
+        self.keyed_surface: _KeyedSurfacePanel | None = None
+        self._surface_on = False
         self._keyed_hidden: tuple[QtWidgets.QWidget, ...] = ()
         #: where Int's plot-mode combo and Clear came from (layout, index, shown) and the modes the combo offered,
         #: while a keyed projection that names its modes has them on the keyed row (``_show_keyed_plot_modes``)
@@ -1319,6 +1386,13 @@ class ScientificView(QtWidgets.QFrame):
         self.color_map = color_map_combo()  # Int's list, shared with the 3D Viewer (shell_widgets)
         self._color_map_choices = color_map_choices()
         self.log_scale = log_toggle()
+        #: the keyed surface's switch (S2): shown only for a keyed projection naming its ``surface_panels``, and set from
+        #: its ``surface`` on each draw
+        self.surface_toggle = QtWidgets.QPushButton("Surface")
+        self.surface_toggle.setObjectName("e7SurfaceToggle")
+        self.surface_toggle.setCheckable(True)
+        self.surface_toggle.setToolTip(SURFACE_TOOLTIP)
+        self.surface_toggle.setVisible(False)
         self.raw_popup_button = QtWidgets.QPushButton("Raw")
         row.addWidget(self.norm)
         row.addWidget(self.background)
@@ -1329,6 +1403,7 @@ class ScientificView(QtWidgets.QFrame):
         row.addWidget(self.title, 1)
         row.addWidget(self.color_map)
         row.addWidget(self.log_scale)
+        row.addWidget(self.surface_toggle)
         self.norm.currentTextChanged.connect(
             lambda value: self._emit(
                 ShellCommandKind.SET_NORM_CHANNEL, value
@@ -1347,6 +1422,7 @@ class ScientificView(QtWidgets.QFrame):
                 ShellCommandKind.SET_LOG_SCALE, bool(value)
             )
         )
+        self.surface_toggle.toggled.connect(lambda value: self._emit(ShellCommandKind.SET_SURFACE, bool(value)))
         self.raw_popup_button.clicked.connect(self._open_raw_popup)
         return row
 
@@ -4685,9 +4761,11 @@ class ScientificView(QtWidgets.QFrame):
         return widgets.regions.get(str(name)) if name else widgets.region
 
     def clear_keyed(self, detail: str = "") -> None:
-        """Empty every keyed panel, keeping the layout."""
+        """Empty every keyed panel, keeping the layout (and the surface panel, shown or not)."""
         for widgets in self._keyed_panels.values():
             widgets.clear()
+        if self.keyed_surface is not None:
+            self.keyed_surface.clear()
         if self._layout_mode == "keyed":
             self.title.setText("")
             self._set_status_text(str(detail))
@@ -4730,6 +4808,7 @@ class ScientificView(QtWidgets.QFrame):
         self._set_share_link(state.share_axis)
         self._sync_share_axis_options()
         self._refresh_keyed_intensity()
+        self._show_keyed_surface(state)  # before the figure chrome: a figure layout hides what it hides after it
 
         if all(type(panel) is KeyedFigureProjection for panel in state.panels):
             if not self._figure_hidden:
@@ -4740,6 +4819,42 @@ class ScientificView(QtWidgets.QFrame):
         else:
             self._restore_figure_chrome()
         self._apply_hidden_tools()
+
+    def _show_keyed_surface(self, state: KeyedPanelsProjection) -> None:
+        """The keyed surface (S2): the top bar's Surface toggle offered for a projection naming its ``surface_panels``,
+        set from its ``surface``; on, the surface panel drawn from those panels in place of the keyed panels and the
+        controls below them, which set the panels' levels and links (the surface takes the 3D Viewer's levels), its
+        camera set back each time it is switched on. The keyed panels are drawn all the same, so off shows them."""
+        blocker = QtCore.QSignalBlocker(self.surface_toggle)
+        self.surface_toggle.setChecked(state.surface)
+        del blocker
+        self.surface_toggle.setVisible(state.surface_panels is not None)
+        if not state.surface:
+            self._hide_keyed_surface()
+            return
+        if self.keyed_surface is None:
+            self.keyed_surface = _KeyedSurfacePanel(self)
+            self._main_layout.insertWidget(self._main_layout.indexOf(self._keyed_area) + 1,
+                                           self.keyed_surface.container, 1)
+        surface_key, mesh_key = state.surface_panels
+        if not self._surface_on:
+            self.keyed_surface.view.reset_camera()
+        self.keyed_surface.draw(surface_key, state.panel(surface_key),
+                                None if mesh_key is None else state.panel(mesh_key), state.color_map, state.log_scale)
+        self._keyed_area.setVisible(False)
+        self.viewer_intensity_row.setVisible(False)
+        self.keyed_surface.container.setVisible(True)
+        self._surface_on = True
+
+    def _hide_keyed_surface(self) -> None:
+        """The keyed surface switched off: it lets go of its map, and the keyed panels and their controls are back."""
+        if self.keyed_surface is not None:
+            self.keyed_surface.container.setVisible(False)
+            self.keyed_surface.clear()
+        if self._surface_on:
+            self._keyed_area.setVisible(True)
+            self.viewer_intensity_row.setVisible(True)  # a host's hidden tools hide it again (``_apply_hidden_tools``)
+        self._surface_on = False
 
     def _keyed_axes(self, state: KeyedPanelsProjection) -> dict[tuple[str, str], tuple[tuple[pg.ViewBox, int], ...]]:
         """The keyed panels' axes (view box, 0 for x or 1 for y) by the coordinate each draws, its label and unit,
@@ -4957,6 +5072,8 @@ class ScientificView(QtWidgets.QFrame):
     def _leave_keyed_layout(self) -> None:
         self._restore_figure_chrome()
         self._restore_keyed_plot_modes()
+        self._hide_keyed_surface()
+        self.surface_toggle.setVisible(False)
         self._link_keyed_axes(False)
         if self._keyed_area is not None:
             self._keyed_area.setVisible(False)

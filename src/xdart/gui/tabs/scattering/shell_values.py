@@ -84,6 +84,8 @@ class ShellCommandKind(str, Enum):
     SET_PANEL_INDEX = "set_panel_index"
     #: a host page's own tool button pressed (``ScientificView.set_page_tools``): its value the tool's name
     PAGE_TOOL = "page_tool"
+    #: the top bar's Surface toggle switched (a keyed layout naming its ``surface_panels``): its value on or off
+    SET_SURFACE = "set_surface"
 
 
 class FrameSelectionIntent(str, Enum):
@@ -525,6 +527,12 @@ class KeyedPanelsProjection:
     #: Empty (every other keyed host): neither shows.
     plot_modes: tuple[str, ...] = ()
     plot_mode: str = "Single"
+    #: The keyed image panels a surface is drawn from (RSM-FIT-WINDOWS-UI-1229 S2; an explicit opt-in): (the panel
+    #: whose map is the surface, the panel whose map is its wire mesh, or None), the mesh on the surface's grid. Named,
+    #: the top bar offers its Surface toggle; ``surface`` on, those panels' maps are drawn as one surface in place of
+    #: the keyed panels. None (every other keyed host): no toggle, and ``surface`` stays off.
+    surface_panels: tuple[PanelKey, PanelKey | None] | None = None
+    surface: bool = False
 
     def __post_init__(self) -> None:
         if type(self.share_axis) is not bool:
@@ -541,9 +549,34 @@ class KeyedPanelsProjection:
                 or sorted(map(repr, keys)) != sorted(repr(panel.key) for panel in self.panels)
                 or len(self.panels) != len(keys)):
             raise TypeError("a keyed layout draws each of its keys from exactly one panel")
+        if type(self.surface) is not bool:
+            raise TypeError("a keyed layout's surface is a bool")
+        if self.surface_panels is None:
+            if self.surface:
+                raise TypeError("a keyed layout draws a surface only from the surface_panels it names")
+        elif not _surface_panels_fit(self.surface_panels, self.panels):
+            raise TypeError("a keyed layout's surface_panels are (an image panel, None or an image panel on its grid)")
 
     def panel(self, key: PanelKey) -> KeyedImageProjection | KeyedTraceProjection | KeyedFigureProjection:
         return next(panel for panel in self.panels if panel.key == key)
+
+
+def _surface_panels_fit(named, panels) -> bool:
+    """Whether ``named`` is (surface key, mesh key or None), keys of ``panels``' image panels, the mesh's map on the
+    surface's grid: the same shape and axes (label, unit and values)."""
+    if type(named) is not tuple or len(named) != 2:
+        return False
+    images = {panel.key: panel for panel in panels if type(panel) is KeyedImageProjection}
+    surface_key, mesh_key = named
+    surface = images.get(surface_key) if type(surface_key) is PanelKey else None
+    if surface is None:
+        return False
+    if mesh_key is None:
+        return True
+    mesh = images.get(mesh_key) if type(mesh_key) is PanelKey and mesh_key != surface_key else None
+    return (mesh is not None and mesh.image.shape == surface.image.shape
+            and all(one.label == other.label and one.unit == other.unit and np.array_equal(one.values, other.values)
+                    for one, other in ((mesh.x_axis, surface.x_axis), (mesh.y_axis, surface.y_axis))))
 
 
 @dataclass(frozen=True, slots=True)

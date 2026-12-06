@@ -268,6 +268,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._note = ''
         self._display_index = -1
         self._log_scale, self._color_map = False, 'Default'
+        #: the Surface toggle (S3, his pick "Toggle, in this lane"): the data as a surface, the model as its wire
+        self._surface = False
         self._running = False
         #: a Fit all's seeds, frozen from the shown fit when it started (his "From the current fit")
         self._run_seeds = None
@@ -1032,6 +1034,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self._log_scale = bool(command.value)
         elif command.kind is ShellCommandKind.SET_COLOR_MAP:
             self._color_map = str(command.value)
+        elif command.kind is ShellCommandKind.SET_SURFACE:
+            self._surface = bool(command.value)
         else:
             return
         self._repaint()
@@ -1161,7 +1165,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             for key, image in zip(_KEYS, images))
         self.view.reconcile_keyed(KeyedPanelsProjection(_LAYOUT, panels,
             title=Path(snapshot.key.result_identity).name, log_scale=self._log_scale, color_map=self._color_map,
-            share_axis=True))
+            share_axis=True, surface_panels=(_KEYS[0], _KEYS[1]), surface=self._surface))
         if self.ndim == 2:
             x, y = snapshot.axes
             bounds = dict(dict(snapshot.key.selection).get('bounds', ()))
