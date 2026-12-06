@@ -250,5 +250,5 @@ def _load_source(reference: SourceReference, *, data_root):
     function = {"stitch": fit_sources.stitch_fit_snapshot, "rsm_lineout": fit_sources.rsm_lineout_snapshot,
                 "rsm_region": fit_sources.rsm_region_snapshot}[reference.reader]
     fields = {"stitch": ("coordinate", "diagnostic", "phase"), "rsm_lineout": ("axis", "centre", "width"),
-              "rsm_region": ("bounds", "plane", "index", "coordinate")}[reference.reader]
+              "rsm_region": ("bounds", "plane", "index", "coordinate", "mean")}[reference.reader]
     return function(payload, key, **{name: selection[name] for name in fields if name in selection})

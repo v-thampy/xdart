@@ -832,6 +832,15 @@ def _projection_values(
     return _freeze_float32(projected)
 
 
+def finite_mean_map(intensity: np.ndarray, normal: int) -> np.ndarray:
+    """The viewer's Mean over range of a 3-D ``intensity`` along axis ``normal``: the mean of the finite voxels along it,
+    NaN where none is, the other two axes in native order, float32 (RSM-FIT-WINDOWS-UI-1229 E4: a 2-D region fit of
+    the map the RSM page draws uses this owner, its work budget included). ``RSMViewerRefused`` over that budget."""
+    if type(normal) is not int or normal not in (0, 1, 2) or np.ndim(intensity) != 3:
+        raise RSMViewerRefused("RSM_VIEW_STATE_INVALID")
+    return _projection_values(intensity, retained_axis=tuple(axis for axis in range(3) if axis != normal))
+
+
 def _build_rsm_viewer_product(
     panel_key: PanelKey,
     state: RSMViewerState,
@@ -1317,6 +1326,7 @@ __all__ = [
     "RSMViewerSnapshot",
     "RSMViewerState",
     "RSMViewerValues",
+    "finite_mean_map",
     "make_rsm_viewer_state",
     "make_rsm_viewer_values",
     "rsm_axis_bounds",

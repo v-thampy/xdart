@@ -89,10 +89,17 @@ def _plane_index(values, coordinate) -> int:
     return int(np.argmin(np.abs(values - coordinate)))
 
 
-def rsm_region_snapshot(payload, key, *, bounds, plane=None, index=None, coordinate=None):
+def rsm_region_snapshot(payload, key, *, bounds, plane=None, index=None, coordinate=None, mean=False):
     """A native box, or a native axis plane cropped by the same box, with its axes' metric columns. No volume copy.
     The plane is ``index`` on ``plane``, or the bin nearest ``coordinate`` (a recipe replays the plane it fitted by
-    its coordinate, so another result's grid takes its own nearest plane)."""
+    its coordinate, so another result's grid takes its own nearest plane). With ``mean``, the map is instead the
+    finite mean along ``plane`` over its bins within ``bounds`` (RSM-FIT-WINDOWS-UI-1229 E4: the RSM page's Mean over
+    range, by coordinate, so each grid averages its own bins in that range); a mean takes no index or coordinate."""
+    if mean:
+        if plane is None or index is not None or coordinate is not None:
+            raise ValueError('FIT_SLICE_INDEX_INVALID: a mean map names its plane normal and takes no slice index or '
+                             'coordinate')
+        return _rsm_mean_snapshot(payload, key, bounds, plane)
     names = tuple(n for n, _ in payload.axes)
     units = dict(payload.inspection.axis_units)
     values = payload.intensity
@@ -125,6 +132,40 @@ def rsm_region_snapshot(payload, key, *, bounds, plane=None, index=None, coordin
         raise ValueError('FIT_REGION_POINT_LIMIT: narrow the native ranges')
     matrix, reason = rsm_reciprocal_metric(payload)
     return FitInputSnapshot(key, tuple(selected), values[tuple(selectors)],
+                            reciprocal_transform=None if matrix is None else matrix[:, kept],
+                            reciprocal_reason=reason)
+
+
+def _rsm_mean_snapshot(payload, key, bounds, plane):
+    """``rsm_region_snapshot``'s mean map: the box cropped by coordinate (the normal's range may be one bin, as the RSM
+    page sends an exact one-bin range), its output sized before reducing, then the viewer's own finite mean
+    (``finite_mean_map``, with its work budget), the in-plane axes in native order."""
+    from xrd_tools.session.rsm_viewer_model import RSMViewerRefused, finite_mean_map
+    names = tuple(n for n, _ in payload.axes)
+    units = dict(payload.inspection.axis_units)
+    normal = names.index(plane)
+    limits = dict(bounds)
+    selectors, selected, kept = [], [], []
+    for position, (name, coords) in enumerate(payload.axes):
+        low, high = limits[name]
+        found = np.flatnonzero((coords >= low) & (coords <= high))
+        if position == normal and not found.size:
+            raise ValueError(f'FIT_REGION_EMPTY: no {name} bin lies in the averaged {name} range')
+        if position != normal and found.size < 2:
+            raise ValueError(f'FIT_REGION_EMPTY: {name} needs at least two bins')
+        selectors.append(slice(int(found[0]), int(found[-1]) + 1))
+        if position != normal:
+            selected.append(FitAxis(name, units[name] or 'r.l.u.', coords[selectors[-1]]))
+            kept.append(position)
+    if np.prod(tuple(axis.values.size for axis in selected)) > 1_000_000:
+        raise ValueError('FIT_REGION_POINT_LIMIT: narrow the native ranges')
+    try:
+        values = finite_mean_map(payload.intensity[tuple(selectors)], normal)
+    except RSMViewerRefused as refused:
+        raise ValueError(f'FIT_REGION_POINT_LIMIT: the mean over this box needs more memory than the RSM viewer allows '
+                         f'({refused}); narrow the native ranges') from refused
+    matrix, reason = rsm_reciprocal_metric(payload)
+    return FitInputSnapshot(key, tuple(selected), values,
                             reciprocal_transform=None if matrix is None else matrix[:, kept],
                             reciprocal_reason=reason)
 
