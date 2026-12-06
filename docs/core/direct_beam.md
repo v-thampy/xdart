@@ -48,7 +48,8 @@ above `hot_pixel_cutoff` (default 100, in the prepared frame's units) and more t
 times each valid neighbour in at least 90 % of the readable frames is masked in every
 frame unless it reaches the native or configured saturation limit. The mask applies to the
 spot search, the 11×11 centroid and the strips. The result's `hot_pixels` lists the masked
-pixels as oriented `(x, y)`. The unchanged and dead tests RSM and Stitch
+pixels as oriented `[row, column]`, the order Stitch's table keeps; windows name them x, y.
+The unchanged and dead tests RSM and Stitch
 add, from each scan's first Unchanged frames, are not used here: a stationary beam is
 unchanged too, and every readable frame counts. Finding them reads each frame once
 more. Lazy references (paths and `ScanFrame`s) decode one frame at a time. The default
