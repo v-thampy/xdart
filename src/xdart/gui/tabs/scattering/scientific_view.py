@@ -389,6 +389,7 @@ class _KeyedImagePanel:
         # Int's frame navigation, the one shared owner (NEXT-128-WINDOW-POLISH item 14): it steps its slices
         self.navigator = FrameNavigator(**SLICE_TIPS)
         self.previous, self.selector, self.next = self.navigator.widgets
+        self.selector.fit_items()  # its captions are coordinates, wider than five glyphs (RSM-FIT-WINDOWS-UI-1229 C1)
         navigation.addStretch(1)
         navigation.addWidget(self.navigator)
         navigation.addStretch(1)
@@ -467,6 +468,7 @@ class _KeyedImagePanel:
             for caption in panel.index_captions:
                 QtWidgets.QComboBox.addItem(self.selector, caption)
             self._captions = panel.index_captions
+            self.selector.fit_items()  # measured again for these captions
         self.selector.setCurrentIndex(panel.index)
         del blocker
         self.selector.setEnabled(True)

@@ -655,6 +655,15 @@ class CompactFrameSelector(QtWidgets.QComboBox):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._exact_frames: list[DisplayFrameKey] = []
+        self._fits_items = False
+        self._apply_metric_width()
+
+    def fit_items(self) -> None:
+        """Size the field for its items from now on (RSM-FIT-WINDOWS-UI-1229 C1, his "the value of the slice range to
+        choose ... is clipped"): its edit field holds the wider of five glyphs and its widest item, inside the style's
+        frame and arrow, measured now and again on a font or style change; a host that changes the items calls it
+        again. Int's footer and the fit windows' Source card never call it and keep five glyphs."""
+        self._fits_items = True
         self._apply_metric_width()
 
     def add_frame(
@@ -743,16 +752,27 @@ class CompactFrameSelector(QtWidgets.QComboBox):
     def _apply_metric_width(self) -> None:
         option = QtWidgets.QStyleOptionComboBox()
         self.initStyleOption(option)
-        content = QtCore.QSize(
-            self.fontMetrics().horizontalAdvance("00000"),
-            self.fontMetrics().height(),
-        )
+        metrics = self.fontMetrics()
+        fits = getattr(self, "_fits_items", False)
+        text = metrics.horizontalAdvance("00000")
+        if fits:
+            text = max([text, *(metrics.horizontalAdvance(self.itemText(index)) for index in range(self.count()))])
+        content = QtCore.QSize(text, metrics.height())
         width = self.style().sizeFromContents(
             QtWidgets.QStyle.ContentsType.CT_ComboBox,
             option,
             content,
             self,
         ).width()
+        if fits:  # the edit field the style leaves inside that width holds the widest text, whatever its insets
+            option.rect = QtCore.QRect(0, 0, width, max(self.height(), content.height()))
+            field = self.style().subControlRect(
+                QtWidgets.QStyle.ComplexControl.CC_ComboBox,
+                option,
+                QtWidgets.QStyle.SubControl.SC_ComboBoxEditField,
+                self,
+            ).width()
+            width += max(0, text - field)
         self.setFixedWidth(width)
 
 
