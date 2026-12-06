@@ -187,6 +187,39 @@ def test_s3_batch_fits_every_frame_of_a_nexus_source_and_shows_the_last(qapp, tm
 
 # ---- S4 Int's display's Batch ------------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("explicit", ["range", "seed"])
+def test_an_early_file_source_batch_waits_for_the_trace_if_settings_depend_on_it(qapp, tmp_path, explicit):
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _type_bounds
+
+    first = _result(tmp_path / "first_int1d.nexus")
+    second = _result(tmp_path / "second_int1d.nexus")
+    page = _page()
+    try:
+        dialog, host = _window(page, "peak")
+        _choose_nexus(dialog, first, 1)
+        _drain(qapp, host)
+        if explicit == "range":
+            dialog.full_btn.click()
+            _type_bounds(dialog.range_row, (1.5, 3.0))
+        else:
+            dialog.adv_centers.setText("2.2")
+        _choose_nexus(dialog, second, 1)
+        assert host.computing and dialog._export_trace is None
+        dialog.batch_btn.click()
+        assert dialog.status.text().startswith("FIT_INPUT_LOADING"), dialog.status.text()
+        _drain(qapp, host)
+        dialog.batch_btn.click()
+        _drain(qapp, host)
+        receipt = host.held_receipt
+        assert receipt is not None, dialog.status.text()
+        assert len(host.outcomes) == 5 and all(row.ok for row in host.outcomes)
+        key, value = ("fit_bounds", (1.5, 3.0)) if explicit == "range" else ("manual_centers", (2.2,))
+        assert dict(receipt.request.settings)[key] == value
+        assert dict(receipt.request.export_settings)[key] == value
+    finally:
+        _close_page(page, qapp)
+
+
 def test_s4_ints_display_batch_fits_the_displayed_files_frames_in_the_displayed_unit(qapp, tmp_path, monkeypatch):
     """With no norm channel, Set BG or χ slice, each frame's input is Int's displayed trace of that frame: here a 2θ
     view of q rows, converted with Int's function at the file's wavelength."""

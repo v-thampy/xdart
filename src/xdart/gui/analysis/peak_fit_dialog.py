@@ -506,9 +506,13 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return ""
 
     def fit_refusal(self):
-        """Why Fit or Batch cannot start with these options ("" when they can), as Phase Analysis names its own: the
-        host checks it before a Batch (NEXT-128-WINDOW-POLISH item 14: a refused degree refused once, up front)."""
-        return self._refusal()
+        """Why the host cannot start Fit all with these options ("" when it can)."""
+        refusal = self._refusal()
+        if refusal:
+            return refusal
+        if self._export_trace is None and (not self.whole_trace() or self.adv_centers.text().strip()):
+            return "FIT_INPUT_LOADING: load the trace before starting Fit all with a typed range or peak seed."
+        return ""
 
     def _background(self):
         """The background the fit takes: the choice with its degree when it takes one, "polynomial1" (the core's own
