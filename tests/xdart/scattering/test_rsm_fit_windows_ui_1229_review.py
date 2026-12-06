@@ -1,6 +1,8 @@
 """RSM-FIT-WINDOWS-UI-1229: rows added after the acceptance rows were frozen, each for a defect found in self-review
 (not part of the frozen set).
 """
+import threading
+
 import numpy as np
 
 from tests.xdart.scattering.test_rsm_fit_windows_1230 import (  # noqa: F401
@@ -79,3 +81,35 @@ def test_d1_the_3d_viewer_reads_a_result_again_after_showing_another(qapp, tmp_p
             np.testing.assert_allclose(data_view.projection.values, expected.intensity)
     finally:
         close(qapp, window)
+
+
+def test_e7_read_and_fit_reuse_the_worker_built_mean(qapp, tmp_path, monkeypatch):
+    from tests.xdart.pages.test_rsm_fit_tools_ui_1229 import _page, _wait, dispose
+    from xrd_tools.session import rsm_viewer_model
+
+    mean_calls = []
+    real_mean = rsm_viewer_model.finite_mean_map
+
+    def observe_mean(intensity, normal):
+        mean_calls.append(threading.get_ident())
+        return real_mean(intensity, normal)
+
+    monkeypatch.setattr(rsm_viewer_model, 'finite_mean_map', observe_mean)
+    gui_thread = threading.get_ident()
+    page, axes, _results = _page(tmp_path)
+    try:
+        page.tools.page_tool('fit2d').click()
+        window = page._tool_windows['fit2d']
+        h, k, l = axes
+        narrowed = ((float(h[0]), float(h[-1])), (float(k[0]), float(k[-1])), (float(l[3]), float(l[-4])))
+        for expected_calls, bounds in enumerate((None, narrowed), start=1):
+            if bounds is not None:
+                page._display_ranges_changed(bounds)
+            _wait(qapp, page, window)
+            assert len(mean_calls) == expected_calls and gui_thread not in mean_calls
+            window.fit_button.click()
+            _wait(qapp, page, window)
+            assert window.outcome is not None, window.status.text()
+            assert len(mean_calls) == expected_calls and gui_thread not in mean_calls
+    finally:
+        dispose(page, qapp)

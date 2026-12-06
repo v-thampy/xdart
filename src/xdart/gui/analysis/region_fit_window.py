@@ -8,6 +8,7 @@ Only admitted RSM payloads enter it, every fit and every brightest-spot search o
 worker, and display Log never enters a request.
 """
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -275,6 +276,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         #: a Fit all's seeds, frozen from the shown fit when it started (his "From the current fit")
         self._run_seeds = None
         self._crop_spot_cache = (None, None)
+        #: the worker-built mean of this result and box, also used for the seed if Fit all shows another result
+        self._mean_input = None
         #: the 3D Viewer beside a 3-D fit (D), made when first asked for; its source reads; what it shows (the data's
         #: source and payload, the data's projection, the model's (outcome, projection), a read that failed); whether
         #: an update is due; and the page's admitted results by path (``use_payloads``), reused before any read
@@ -775,17 +778,13 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return spot
 
     def _mean_spot(self, selection):
-        """The brightest spot of the admitted mean map (E7), in native coordinates: the host's read of it when it is
-        this selection's, else read once here through the same owner (the viewer's finite mean, with its budget)."""
-        snapshot = self.host.snapshot
-        if (snapshot is None or snapshot.key.selection != selection or snapshot.key.generation != self._generation
-                or snapshot.key.result_identity != self._name):
-            chosen = dict(selection)
-            key = FitInputKey(self._name, self._name, self._payload.result_fingerprint, self._generation,
-                              selection=selection)
-            snapshot = rsm_region_snapshot(self._payload, key, bounds=chosen['bounds'], plane=chosen['plane'],
-                                           mean=True)
-        index = brightest_spot(np.asarray(snapshot.values, dtype=float))
+        """The brightest spot of the admitted mean map (E7), in native coordinates."""
+        snapshot = self._cached_mean(self._input_key(selection))
+        if snapshot is None:
+            if self.host.computing:
+                raise ValueError('FIT_INPUT_LOADING: wait for the mean map to load.')
+            raise ValueError('FIT_INPUT_UNAVAILABLE: choose a valid box to load the mean map.')
+        index = brightest_spot(snapshot.values)
         return tuple(float(axis.values[position]) for axis, position in zip(snapshot.axes, index))
 
     # ---- settings ----
@@ -863,14 +862,26 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """The host's settings for ``action`` (its ``FitKind.settings``): the options and the seeds, a running Fit all's
         those it started from."""
         settings = self.fit_settings()
-        seeds = self._run_seeds if action == 'batch' and self._run_seeds is not None else self._seeds()
-        settings['seeds'] = tuple(seeds)
+        if action != 'reload' or not self._mean_map():  # a mean's read supplies the data for its automatic seed
+            seeds = self._run_seeds if action == 'batch' and self._run_seeds is not None else self._seeds()
+            settings['seeds'] = tuple(seeds)
         return tuple(sorted(settings.items()))
 
     def export_settings(self):
         return dict(self.run_settings('export'))
 
     # ---- the host's input ----
+
+    def _input_key(self, selection):
+        payload = self._payload
+        path = self._name if Path(self._name).is_absolute() else payload.inspection.path
+        return FitInputKey(self._name, path, payload.result_fingerprint, self._generation, selection=selection)
+
+    def _cached_mean(self, key):
+        snapshot = self._mean_input
+        if snapshot is not None and replace(snapshot.key, settings=()) == key:
+            return snapshot
+        return None
 
     def current(self):
         if self._payload is None:
@@ -880,10 +891,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if refusal:
             raise ValueError(refusal)
         payload = self._payload
-        path = self._name if Path(self._name).is_absolute() else payload.inspection.path
-        key = FitInputKey(self._name, path, payload.result_fingerprint, self._generation, selection=selection)
-        reference = SourceReference(path, 'rsm_region', self._name, payload.result_fingerprint,
-                                    payload.inspection.request_fingerprint, selection=selection, original_path=path)
+        key = self._input_key(selection)
+        reference = SourceReference(key.path, 'rsm_region', self._name, payload.result_fingerprint,
+                                    payload.inspection.request_fingerprint, selection=selection, original_path=key.path)
+        cached = self._cached_mean(key)
+        if cached is not None:
+            return FitTarget(self._name, lambda: cached, reference=reference)
         chosen = dict(selection)
         return FitTarget(self._name, lambda: rsm_region_snapshot(payload, key, bounds=chosen['bounds'],
                          plane=chosen.get('plane'), coordinate=chosen.get('coordinate'),
@@ -936,6 +949,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.host.forget_input()  # another result: a held Fit all keeps its rows (R2-F3)
         self._payload, self._name = payload, str(name)
         self._generation += 1
+        self._mean_input = None
         self._spot, self._ready, self._note, self._display_index = None, False, '', -1
         self.setWindowTitle(f'{self.ndim}-D Region Fit — {Path(str(name)).name}')
         self._build_axes(payload)
@@ -1049,7 +1063,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _batch_clicked(self):
         if not self._running:  # Fit all starts from the shown fit (his "From the current fit"), else these seeds
             self._run_seeds = self._shown_seeds()
-        self.host._batch()
+        try:
+            self.host._batch()
+        except ValueError as error:
+            self.status.setText(_explained(error))
 
     def _sync_batch_button(self):
         if self._running:
@@ -1121,6 +1138,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.fit_button.setEnabled(not self._running)
         if snapshot is None:
             return
+        key = replace(snapshot.key, settings=())
+        if dict(key.selection).get('mean') and key == self._input_key(key.selection):
+            self._mean_input = snapshot
         self.paint(None)
         shape = ' × '.join(str(axis.values.size) for axis in snapshot.axes)
         text = self._note or f'{Path(snapshot.key.result_identity).name}: {shape} bins in the box. Fit current fits them.'
@@ -1333,6 +1353,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def release(self):
         self._pending.clear()
         self._payload, self._spot, self._ready = None, None, False
+        self._mean_input = None
         self._generation += 1
         self.advanced.hide()
         if self.volume_window is not None:  # D3: the 3D Viewer closes with the window, its read and draws dropped
