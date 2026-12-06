@@ -1270,9 +1270,11 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             return held
         self._volume_data = self._volume_projection = None
         if self._volume_failed is None or self._volume_failed[0] != source:
-            if self._volume_reader is None:
+            if self._volume_reader is None:  # asked only for a payload it does not hold, so every ask reads: a
+                # source read before and let go since is read again, never taken as shown
                 self._volume_reader = LatestRequestOwner(lambda request, cancel, progress: _read_volume(
-                    request, cancel, progress), self._volume_read, same=lambda one, other: one == other, parent=self)
+                    request, cancel, progress), self._volume_read, same=lambda one, other: one == other,
+                    unchanged=lambda _request, _shown: False, parent=self)
             self._volume_reader.ask(source)
         return None
 
