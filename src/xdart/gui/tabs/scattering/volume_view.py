@@ -417,6 +417,12 @@ class VolumeView(QtWidgets.QFrame):
         self._show_notice("", offer_half=False)
         self.intensity.sync(None, None, reset=True)
 
+    def clear(self, notice: str = "") -> None:
+        """Show no volume, saying why (``notice``: a host's own, such as no fit shown or a volume being read), as
+        ``release`` lets it go (RSM-FIT-WINDOWS-UI-1229 D: a comparison side with nothing to draw)."""
+        self.release()
+        self._show_notice(notice, offer_half=False)
+
     def shutdown(self):
         """Close the view's worker (its host closing), as the page's owners close: CLEAN, or PENDING while a draw
         still runs (the host asks again); nothing is drawn after it."""

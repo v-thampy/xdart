@@ -4170,6 +4170,8 @@ class RSMPage(QtWidgets.QWidget):
             window = self._tool_windows[name] = factory(self)
             if name in {"lineout", "fit2d", "fit3d"}:
                 window.use_typed_store(self._typed_store)
+            if name == "fit3d":  # its 3D Viewer shows a fitted result the page holds from that buffer (D)
+                window.use_payloads(self._results.get)
         if name == "lineout":
             window.configure_batch(self._fit_targets, source_root=self._value("project_root"))
         elif name in {"fit2d", "fit3d"}:

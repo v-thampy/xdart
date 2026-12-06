@@ -18,6 +18,8 @@ from xdart.gui.analysis.peak_fit_dialog import (
     FIT_ALL, FIT_CURRENT, STOP_TIP, pause_button, show_run, show_run_paused, show_run_stopping,
 )
 from xdart.gui.analysis.snapshot_fit_host import FitKind, FitTarget, SnapshotFitHost
+from xdart.gui.pages.operation_owner import OperationCancelled
+from xdart.gui.pages.values import PageCleanup
 from xdart.gui.tabs.scattering.advanced_editor import AdvancedDialog
 from xdart.gui.tabs.scattering.results_table import ResultsTable
 from xdart.gui.tabs.scattering.scientific_view import ScientificView
@@ -27,12 +29,13 @@ from xdart.gui.tabs.scattering.shell_values import (
 from xdart.gui.tabs.scattering.tool_window import ToolWindowSplit
 from xdart.gui.tabs.scattering.trend_view import TrendView
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
+from xdart.gui.widgets.latest_request import LatestRequestOwner
 from xdart.gui.widgets.retained_dialog import RetainedDialogKeyPolicy
 from xrd_tools.analysis.fit_snapshot import FitInputKey
 from xrd_tools.analysis.fit_sources import brightest_spot, rsm_brightest_spot, rsm_region_snapshot
 from xrd_tools.analysis.fitting.region import CENTRE_AT_BOX_EDGE, MAX_POINTS
 from xrd_tools.help_topics import diagnostic_words, next_step
-from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload
+from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload, read_analysis_artifact
 from xrd_tools.notebooks.inputs import SourceReference
 from xrd_tools.notebooks.recipe import region_analyzer, region_fit_input
 from xrd_tools.session.display_logic import PanelKey, PanelRole
@@ -53,6 +56,10 @@ _BATCH_TIP = ("Fit every result the RSM page lists at this box, each starting fr
               "left out. The trend plots each result against its place or its typed value.")
 _BATCH_WAITS = "Fit all fits the RSM page's listed results: open this window from the RSM page to list them."
 _STATUS_TIP = "Region fit status: the box loaded, a refusal with its next step, and the fit's result."
+#: the 3D Viewer's fit side with no fit shown (D1)
+_NO_FIT = "No fit shown: Fit current draws the fitted model on its box here."
+_VOLUME_TIP = ("The whole recorded volume in 3-D beside the fitted model on its box, in their own window; it follows "
+               "the fit shown")
 
 
 def _inside(values, low, high):
@@ -79,6 +86,29 @@ def _finite_spans(crop):
     if not occupied[0].any():
         return None
     return tuple((int(np.flatnonzero(each)[0]), int(np.flatnonzero(each)[-1])) for each in occupied)
+
+
+def _volume_labels(names):
+    """The 3D Viewer's axis labels for a result's native axis names, as the RSM page's viewer labels its frame."""
+    from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
+    for frame in RSMCoordinateFrame:
+        if tuple(names) == frame.axis_names:
+            return frame.axis_labels
+    return tuple(str(name) for name in names)
+
+
+def _read_volume(request, cancel, _progress):
+    """A fitted result's whole volume for the 3D Viewer (D, event 1), read and admitted on the viewer's own worker:
+    ``request`` is its (identity, path, fingerprint), and a file whose result fingerprint differs is refused."""
+    _identity, path, fingerprint = request
+    if cancel.is_set():
+        raise OperationCancelled()
+    payload = read_analysis_artifact(path, expected_kind=AnalysisArtifactKind.RSM)
+    if cancel.is_set():
+        raise OperationCancelled()
+    if payload.result_fingerprint != fingerprint:
+        raise ValueError(f'{Path(path).name} no longer holds the result fitted: its fingerprint differs')
+    return payload
 
 
 def _mean_note(selection):
@@ -242,6 +272,13 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         #: a Fit all's seeds, frozen from the shown fit when it started (his "From the current fit")
         self._run_seeds = None
         self._crop_spot_cache = (None, None)
+        #: the 3D Viewer beside a 3-D fit (D), made when first asked for; its source reads; what it shows (the data's
+        #: source and payload, the data's projection, the model's (outcome, projection), a read that failed); whether
+        #: an update is due; and the page's admitted results by path (``use_payloads``), reused before any read
+        self.volume_window = self._volume_reader = None
+        self._volume_data = self._volume_projection = self._volume_model = self._volume_failed = None
+        self._volume_due = False
+        self._payloads = None
         self._batch_provider = None
         #: the host's Source card: a region window has none
         self.source_row = None
@@ -382,6 +419,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.view = ScientificView()
         self.view.setObjectName(f'region{self.ndim}dFitView')
         self.view.set_hidden_tools('norm', 'background', 'raw', 'raw_pane', 'slice', 'phases')
+        if self.ndim == 3:  # D1: the whole volume beside the fitted model, in their own window
+            self.view.set_page_tools(('volume', '3D Viewer', _VOLUME_TIP))
         self.view.commandRequested.connect(self._view_command)
         self.view.keyedRegionChanged.connect(self._region_changed)
         self.split.add_display(self.view, 1)
@@ -911,7 +950,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return self.host.computing
 
     def active(self):
-        return self.host.computing or self.host.owner.running is not None or self._taking
+        return (self.host.computing or self.host.owner.running is not None or self._taking or self._volume_due
+                or self._volume_busy())
 
     def fit(self):
         self.host._action('fit', None)
@@ -982,6 +1022,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._input_changed()
 
     def _view_command(self, command):
+        if command.kind is ShellCommandKind.PAGE_TOOL:
+            if command.value == 'volume':
+                self.show_volume()
+            return
         if command.kind is ShellCommandKind.SET_PANEL_INDEX and self.ndim == 3:
             self._display_index = int(command.value)
         elif command.kind is ShellCommandKind.SET_LOG_SCALE:
@@ -1059,6 +1103,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.view.clear_keyed()
         self.table.clear_rows()
         self._display_index = -1
+        self._schedule_volume()  # the fit shown went: the 3D Viewer's model goes with it
 
     # ---- display ----
 
@@ -1123,6 +1168,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             if x.name in bounds and y.name in bounds:
                 self.view.set_keyed_region(_KEYS[0], RectRegion(tuple(bounds[x.name]), tuple(bounds[y.name]),
                                                                (x.name, x.unit), (y.name, y.unit)))
+        self._schedule_volume()
 
     def _repaint(self):
         if self.host.snapshot is not None:
@@ -1138,6 +1184,140 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.table.show_rows(_HEADERS, tuple((name, value, values.get(f'{name}_err'), units.get(name, ''))
                                              for name, value in values.items() if not name.endswith('_err')))
 
+    # ---- the 3D Viewer (D) ----
+
+    def show_volume(self):
+        """The 3D Viewer (D1, his "a button on top that shows the full 3d data volume as well as the 3d fit using the
+        same 3d viewer like that in the main window", his pick "Data and fit side by side"): the whole volume beside
+        the fitted model on its box, in their own window, which follows the fit shown."""
+        if self.volume_window is None:
+            from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow  # region windows are RSM's tools (D3)
+            self.volume_window = RSMVolumeWindow(self, compare=True)
+            self.volume_window.closed.connect(self._volume_closed)
+        self.volume_window.show()
+        self.volume_window.raise_()
+        self.volume_window.activateWindow()
+        self._update_volume()
+
+    def use_payloads(self, payloads):
+        """The page's admitted results, ``payloads(path)`` (one, or None), so the 3D Viewer shows a fitted result from
+        the buffer the page holds rather than reading it again."""
+        self._payloads = payloads
+
+    def _schedule_volume(self):
+        """Bring the 3D Viewer up to date once the event in hand is done (a run's end shows its input, then its fit:
+        one update for both); the window is active until then. A hidden viewer starts no work."""
+        if self._volume_due or self.volume_window is None or not self.volume_window.isVisible():
+            return
+        self._volume_due = True
+        QtCore.QTimer.singleShot(0, self, self._update_volume)
+
+    def _update_volume(self):
+        """Keep the 3D Viewer on the fit shown (D, event 1): the whole volume of the result that fit was made on (its
+        identity and fingerprint: a Fit all may end on another result than this window's) beside the model on the
+        fitted box; with no fit shown, this window's result beside no model."""
+        self._volume_due = False
+        window = self.volume_window
+        if window is None or not window.isVisible():
+            return
+        shown, snapshot = self.outcome, self.host.snapshot
+        if shown is not None and snapshot is not None:
+            key = snapshot.key
+            source = (key.result_identity, key.path, key.fingerprint)
+        elif self._payload is not None:
+            shown, source = None, (self._name, self._name, self._payload.result_fingerprint)
+        else:
+            self._volume_data = self._volume_projection = None
+            window.show_comparison('', 'Select a recorded RSM result to fit.', _NO_FIT)
+            return
+        name = Path(source[0]).name
+        fit = _NO_FIT if shown is None else self._model_projection(shown, snapshot, name)
+        payload = self._volume_payload(source)
+        if payload is not None:
+            window.show_comparison(name, self._data_projection(source, payload, name), fit)
+        elif self._volume_failed is not None and self._volume_failed[0] == source:
+            window.show_comparison(name, f'VOLUME_SOURCE_UNAVAILABLE: {name} could not be read and verified '
+                                         f'({self._volume_failed[1]}).',
+                                   "No comparison: the fitted result's volume is unavailable.")
+        else:  # the old volume goes before the new one is read
+            window.show_comparison(name, f'Reading {name}…', fit)
+
+    def _volume_payload(self, source):
+        """The admitted payload of ``source`` (identity, path, fingerprint): this window's, the one read for it, or the
+        page's; else None, with a read asked for (latest only) unless one for it failed. At most this one is kept."""
+        identity, path, fingerprint = source
+        held = None
+        if self._payload is not None and identity == self._name and self._payload.result_fingerprint == fingerprint:
+            held = self._payload
+        elif self._volume_data is not None and self._volume_data[0] == source:
+            held = self._volume_data[1]
+        elif self._payloads is not None:
+            supplied = self._payloads(path)
+            if supplied is not None and supplied.result_fingerprint == fingerprint:
+                held = supplied
+        if held is not None:
+            if self._volume_reader is not None:
+                self._volume_reader.ask(None)
+            self._volume_data = (source, held)
+            return held
+        self._volume_data = self._volume_projection = None
+        if self._volume_failed is None or self._volume_failed[0] != source:
+            if self._volume_reader is None:
+                self._volume_reader = LatestRequestOwner(lambda request, cancel, progress: _read_volume(
+                    request, cancel, progress), self._volume_read, same=lambda one, other: one == other, parent=self)
+            self._volume_reader.ask(source)
+        return None
+
+    def _volume_read(self, request, terminal):
+        """A source read returned (the reader's ``done``): kept and shown, or its failure named; whether shown."""
+        from xdart.gui.pages.operation_owner import OperationTerminalStatus
+        payload = terminal.payload if terminal.status is OperationTerminalStatus.RETURNED else None
+        if (type(payload) is not AnalysisArtifactPayload or payload.kind is not AnalysisArtifactKind.RSM
+                or payload.result_fingerprint != request[2]):
+            self._volume_failed = (request, terminal.failure_message or 'not an admitted RSM result')
+        else:
+            self._volume_data, self._volume_failed = (request, payload), None
+        self._update_volume()
+        return payload is not None and self._volume_failed is None
+
+    def _data_projection(self, source, payload, name):
+        """The data side's projection of ``payload`` (its recorded buffer, not copied), made once per payload."""
+        from xdart.gui.tabs.scattering.volume_view import VolumeProjection
+        if self._volume_projection is not None and self._volume_projection[:2] == (source, payload):
+            return self._volume_projection[2]
+        names = tuple(name for name, _values in payload.axes)
+        projection = VolumeProjection(np.asarray(payload.intensity),
+                                      tuple(np.asarray(values, dtype=float) for _name, values in payload.axes),
+                                      _volume_labels(names), f'Data: whole volume — {name}')
+        self._volume_projection = (source, payload, projection)
+        return projection
+
+    def _model_projection(self, shown, snapshot, name):
+        """The fit side's projection: ``shown``'s model on the fitted box (float32, under the point cap), computed once
+        per shown fit."""
+        from xdart.gui.tabs.scattering.volume_view import VolumeProjection
+        if self._volume_model is not None and self._volume_model[0] is shown:
+            return self._volume_model[1]
+        projection = VolumeProjection(np.ascontiguousarray(shown.model(), dtype=np.float32),
+                                      tuple(np.asarray(axis.values, dtype=float) for axis in snapshot.axes),
+                                      _volume_labels(tuple(axis.name for axis in snapshot.axes)),
+                                      f'Fit: model on the fitted box — {name}')
+        self._volume_model = (shown, projection)
+        return projection
+
+    def _volume_busy(self):
+        """Whether the 3D Viewer reads a source or draws a side."""
+        reader = self._volume_reader
+        return ((reader is not None and (reader.computing or reader.running is not None))
+                or (self.volume_window is not None and self.volume_window.computing))
+
+    def _volume_closed(self):
+        """The 3D Viewer closed: its views let go already; its read and what it holds go too."""
+        if self._volume_reader is not None:
+            self._volume_reader.release()
+        self._volume_data = self._volume_projection = self._volume_model = self._volume_failed = None
+        self._volume_due = False
+
     # ---- lifetime ----
 
     def release(self):
@@ -1145,11 +1325,22 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._payload, self._spot, self._ready = None, None, False
         self._generation += 1
         self.advanced.hide()
+        if self.volume_window is not None:  # D3: the 3D Viewer closes with the window, its read and draws dropped
+            self.volume_window.release()
+            self.volume_window.hide()
+        self._volume_closed()
         self.host.invalidate()
 
     def shutdown(self):
+        """The host's worker and the 3D Viewer's (its read and both draws) closed: every owner asked on each visit,
+        the first receipt not CLEAN returned, else CLEAN."""
         self.release()
-        return self.host.shutdown()
+        receipts = [self.host.shutdown()]
+        if self.volume_window is not None:
+            receipts.append(self.volume_window.shutdown())
+        if self._volume_reader is not None:
+            receipts.append(self._volume_reader.shutdown())
+        return next((receipt for receipt in receipts if receipt.status is not PageCleanup.CLEAN), receipts[0])
 
     def hideEvent(self, event):
         if not event.spontaneous():

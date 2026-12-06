@@ -20,6 +20,7 @@ import numpy as np
 from pyqtgraph.Qt import QtCore, QtWidgets
 
 from xdart.gui.pages.operation_owner import OperationCancelled, OperationTerminalStatus
+from xdart.gui.pages.values import PageCleanup
 from xdart.gui.tabs.scattering.scientific_view import ScientificView
 from xdart.gui.tabs.scattering.shell_values import (
     AxisProjection, KeyedImageProjection, KeyedPanelsProjection, KeyedTraceProjection, ShellCommandKind,
@@ -38,18 +39,38 @@ _LOG = logging.getLogger(__name__)
 
 class RSMVolumeWindow(QtWidgets.QDialog):
     """The 3D Viewer: the whole RSM volume on the shared ``VolumeView``, titled after its result. The volume is
-    the viewer values' own buffer (not copied); the view's RGBA is 4 bytes a voxel (32 MB at Full 200³)."""
+    the viewer values' own buffer (not copied); the view's RGBA is 4 bytes a voxel (32 MB at Full 200³).
 
-    def __init__(self, parent=None):
+    With ``compare`` (a 3-D region fit's; RSM-FIT-WINDOWS-UI-1229 D2, his "a button on top that shows the full 3d data
+    volume as well as the 3d fit using the same 3d viewer", his pick "Data and fit side by side"): a second view
+    beside the first, the data's whole volume beside the fitted model on its box (``show_comparison``)."""
+
+    #: closed (not minimised): the views have let their volumes go, and a host lets go of what it read for them
+    closed = QtCore.Signal()
+
+    def __init__(self, parent=None, *, compare: bool = False):
         super().__init__(parent)
         self.setObjectName("rsmVolumeWindow")
         self.setModal(False)
-        self.setWindowTitle("RSM 3D Viewer")
+        self._title = "RSM 3D Viewer — data and fit" if compare else "RSM 3D Viewer"
+        self.setWindowTitle(self._title)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.view = VolumeView()
-        layout.addWidget(self.view)
-        self.resize(900, 720)
+        #: the views, the data's first (one, or the data and the fit with ``compare``)
+        self.views = (self.view,)
+        if compare:
+            self.fit_view = VolumeView()
+            self.views = (self.view, self.fit_view)
+            split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal, self)
+            split.setChildrenCollapsible(False)
+            for view in self.views:
+                split.addWidget(view)
+            layout.addWidget(split)
+            self.resize(1500, 720)
+        else:
+            layout.addWidget(self.view)
+            self.resize(900, 720)
 
     def show_result(self, name: str, values) -> None:
         self.setWindowTitle(f"RSM 3D Viewer — {name}")
@@ -57,22 +78,37 @@ class RSMVolumeWindow(QtWidgets.QDialog):
         self.view.reconcile(VolumeProjection(values.intensity, axes, tuple(values.coordinate_frame.axis_labels),
                                              name))
 
+    def show_comparison(self, name: str, data, fit) -> None:
+        """``data`` beside ``fit`` (``compare``), each a ``VolumeProjection`` (drawn; the one a view shows already is
+        kept, with its display controls) or a notice (the view shows no volume and says why)."""
+        self.setWindowTitle(f"{self._title} — {name}" if name else self._title)
+        for view, side in zip(self.views, (data, fit), strict=True):
+            if isinstance(side, str):
+                if view.projection is not None or view.notice.text() != side:
+                    view.clear(side)
+            elif side is not view.projection:
+                view.reconcile(side)
+
     @property
     def computing(self) -> bool:
-        """Whether a draw asked for is still being computed (``VolumeView.computing``)."""
-        return self.view.computing
+        """Whether a draw asked for is still being computed in a view (``VolumeView.computing``)."""
+        return any(view.computing for view in self.views)
 
     def release(self) -> None:
-        self.view.release()
-        self.setWindowTitle("RSM 3D Viewer")
+        for view in self.views:
+            view.release()
+        self.setWindowTitle(self._title)
 
     def shutdown(self):
-        """The view's worker closed with the page (``VolumeView.shutdown``)."""
-        return self.view.shutdown()
+        """The views' workers closed with the host (``VolumeView.shutdown``), every view asked on each visit, so a
+        busy draw in one never holds up the other's: the first not CLEAN, else CLEAN."""
+        receipts = [view.shutdown() for view in self.views]
+        return next((receipt for receipt in receipts if receipt.status is not PageCleanup.CLEAN), receipts[0])
 
     def hideEvent(self, event) -> None:
         if not event.spontaneous():  # closed (not minimised): the volume and its RGBA go until it is shown again
             self.release()
+            self.closed.emit()
         super().hideEvent(event)
 
 
