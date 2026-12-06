@@ -156,7 +156,10 @@ def test_e3_ui4_scientific_controls_have_exact_local_and_global_order(
             shell.scientific.title,
             shell.scientific.color_map,
             shell.scientific.log_scale,
+            # RSM-FIT-WINDOWS-UI-1229 successor edit (S2): the keyed Surface toggle ends the bar, hidden in Int's shell
+            shell.scientific.surface_toggle,
         )
+        assert shell.scientific.surface_toggle.isHidden()
         assert shell.scientific.raw.color_scale.isVisible()
         assert shell.scientific.raw.layout().count() == 1
         assert shell.scientific.cake.color_scale.isVisible()
