@@ -10,7 +10,9 @@ to the data" (View all), "Keep for every box edit", "A as shown" (placement), "N
 Gestures are real Qt events sent into the views' viewports: wheel notches back to back (no timer fires between two
 of them), mouse presses, moves and releases, the menu's own View All action, and the plot's "A" button signal.
 """
+import re
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -119,7 +121,6 @@ def _close(qapp, widget):
 
 def _offered_keyed_view(qapp, *, share=False):
     """A keyed view drawn and shown, its host having offered Follow view; the settled reports it emits."""
-    from dataclasses import replace
     from xdart.gui.tabs.scattering.scientific_view import ScientificView
     view = ScientificView()
     view.resize(1200, 800)
@@ -175,10 +176,17 @@ def test_g1_follow_view_is_offered_only_by_its_hosts_with_its_tip_and_topic(qapp
 def test_g2_three_wheel_steps_are_one_settled_view_and_a_held_drag_settles_after_release(qapp):
     view, reports = _offered_keyed_view(qapp)
     try:
+        from xdart.gui.gui_utils import FOLLOW_SETTLE_MS
+
         widget, box = _image_parts(view, _HK)
         manual = []
         box.sigRangeChangedManually.connect(lambda *_args: manual.append(1))
-        _notches(widget, _point(widget, box), count=3)
+        for step in range(3):
+            _notches(widget, _point(widget, box))
+            if step < 2:
+                _quiet(qapp, 0.65 * FOLLOW_SETTLE_MS / 1000)
+                assert not reports, "the next step can arrive within the settle interval"
+        assert not reports, "the timer starts again, even after the first step's deadline"
         assert len(manual) == 3, "three wheel steps zoomed three times"
         shown = box.viewRange()
         assert not reports, "nothing is reported per step"
@@ -212,10 +220,18 @@ def test_g3_program_changes_report_nothing_nor_does_a_switched_off_or_locked_vie
         box.setRange(xRange=(1.2, 2.2), yRange=(12.0, 18.0), padding=0)
         box.autoRange()
         box.enableAutoRange()
-        view.reconcile_keyed(_keyed_state(color_map="magma"))  # a redraw
+        view.reconcile_keyed(replace(_keyed_state(color_map="magma"), share_axis=True))
+        curve_box = view.keyed_panel(_H).plot.getViewBox()
+        editor = box.menu.ctrl[0].minText
+        editor.setText(str(box.viewRange()[0][0] - 0.3))
+        old_x = box.viewRange()[0]
+        editor.editingFinished.emit()
+        assert not np.allclose(box.viewRange()[0], old_x), "the menu's typed range moved the view"
         _quiet(qapp)
         assert not reports, "a program's range change is no gesture"
+        old_x = tuple(curve_box.viewRange()[0])
         _notches(widget, _point(widget, box), count=2)  # Share Axis moves the other panels by program
+        assert not np.allclose(curve_box.viewRange()[0], old_x), "the linked H panel actually moved"
         assert _until(qapp, lambda: reports)
         _quiet(qapp)
         assert [key for key, _spans in reports] == [_HK], "only the panel the user zoomed reports"
@@ -241,13 +257,11 @@ def test_g4_middle_click_view_all_and_the_a_button_each_report_view_all_once(qap
     try:
         widget, box = _image_parts(view, _HK)
         _notches(widget, _point(widget, box), count=2)
-        assert _until(qapp, lambda: reports)
-        _quiet(qapp)
-        reports.clear()
+        assert not reports, "the zoom is still pending"
         _click(widget, _point(widget, box))
         assert _until(qapp, lambda: reports)
         _quiet(qapp)
-        assert reports == [(_HK, None)], "middle-click: View all"
+        assert reports == [(_HK, None)], "middle-click supersedes the pending zoom with View all"
         reports.clear()
         box.menu.viewAll.trigger()
         assert _until(qapp, lambda: reports)
@@ -265,6 +279,28 @@ def test_g4_middle_click_view_all_and_the_a_button_each_report_view_all_once(qap
         assert _until(qapp, lambda: reports)
         _quiet(qapp)
         assert reports == [(_H, None)], "a curve panel's A button"
+    finally:
+        _close(qapp, view)
+
+
+def test_ignored_right_drag_cannot_block_the_next_wheel_gesture(qapp):
+    view, reports = _offered_keyed_view(qapp)
+    try:
+        widget, box = _image_parts(view, _HK)
+        start = _point(widget, box)
+        before = np.array(box.viewRange())
+        right = QtCore.Qt.MouseButton.RightButton
+        _press(widget, start, right)
+        for distance in (15, 30, 45):
+            _move(widget, start + QtCore.QPoint(distance, 0), right)
+        _release(widget, start + QtCore.QPoint(45, 0), right)
+        _quiet(qapp)
+        np.testing.assert_allclose(box.viewRange(), before)
+        assert not reports, "the ignored drag moved no data range"
+        _notches(widget, _point(widget, box), count=2)
+        assert not np.allclose(box.viewRange(), before)
+        assert _until(qapp, lambda: reports), "the next accepted gesture still settles"
+        assert [key for key, _spans in reports] == [_HK]
     finally:
         _close(qapp, view)
 
@@ -579,8 +615,12 @@ def test_r9_a_kept_fit_of_another_box_does_not_seed_fit_all(qapp, tmp_path):
         after = _bounds(window)
         assert not after["h"][0] <= 0.6 <= after["h"][1], after
         assert window.outcome is outcome, "the fit stays until Fit current"
+        admitted_seed = dict(window.run_settings("fit"))["seeds"][0][1]
         window.batch_btn.click()
         settle(qapp, window, limit=120)
+        batch_seed = dict(window.host.held_receipt.request.settings)["seeds"][0][1]
+        assert batch_seed == pytest.approx(admitted_seed)
+        assert after["h"][0] <= batch_seed[0] <= after["h"][1], batch_seed
         outcomes = window.host.outcomes
         assert len(outcomes) == 2 and all(each.ok for each in outcomes), [each.message for each in outcomes]
         for each in outcomes:  # a Fit all keeps each fit's parameters, not its numerical result (compact)
@@ -651,12 +691,15 @@ def test_l2_a_settled_zoom_sets_the_range_zooming_out_turns_full_on_and_a_y_zoom
         shown = box.viewRange()[0]
         assert _until(qapp, lambda: not dialog.full_btn.isChecked())
         _quiet(qapp)
-        assert (dialog.range_lo.text(), dialog.range_hi.text()) == (f"{shown[0]:.4g}", f"{shown[1]:.4g}")
+        assert (float(dialog.range_lo.text()), float(dialog.range_hi.text())) == pytest.approx(shown, rel=1e-3)
         texts = (dialog.range_lo.text(), dialog.range_hi.text())
         axis = dialog.fit_view.plot.getPlotItem().getAxis("left")
         # on the axis strip itself: with grid lines on, the axis's bounding rect covers the plot area, and a wheel
         # there zooms both axes
+        old_y = tuple(box.viewRange()[1])
         _notches(widget, widget.mapFromScene(axis.mapRectToScene(axis.rect()).center()), count=2)
+        assert not np.allclose(box.viewRange()[1], old_y), "the vertical wheel actually zoomed"
+        np.testing.assert_allclose(box.viewRange()[0], shown)
         _quiet(qapp)
         assert (dialog.range_lo.text(), dialog.range_hi.text()) == texts, "a y-only zoom changes no range"
         _notches(widget, _point(widget, box), count=8, sign=-1)
@@ -770,12 +813,13 @@ def test_l6_a_1d_zoom_keeps_the_fit_with_the_next_fit_note_until_fit(qapp, tmp_p
         close(qapp, window)
 
 
-def test_l7_a_long_title_shortens_and_the_bars_last_control_stays_inside(qapp):
+@pytest.mark.parametrize("offer_follow", [False, True], ids=["bare", "with-follow-view"])
+def test_l7_a_long_title_shortens_and_the_bars_last_control_stays_inside(qapp, offer_follow):
     from xdart.gui.tabs.scattering.fit_view import FitView
     holder = QtWidgets.QWidget()
     holder.setFixedWidth(480)
     layout = QtWidgets.QVBoxLayout(holder)
-    view = FitView(top_bar=True)
+    view = FitView(top_bar=True, follow_view=False) if offer_follow else FitView(top_bar=True)
     layout.addWidget(view)
     try:
         long = "a trace title far longer than the bar can show " * 6
@@ -785,7 +829,9 @@ def test_l7_a_long_title_shortens_and_the_bars_last_control_stays_inside(qapp):
         assert _until(qapp, view.isVisible)
         _quiet(qapp, 0.2)
         assert view.minimumSizeHint().width() <= 480, "the title does not set the fit plot's width"
-        right = view.log_scale.mapTo(holder, QtCore.QPoint(view.log_scale.width(), 0)).x()
+        last = view.follow_view if offer_follow else view.log_scale
+        assert last.isVisible()
+        right = last.mapTo(holder, QtCore.QPoint(last.width(), 0)).x()
         assert right <= holder.width(), "the bar's last control stays inside"
         assert long.strip() in view.title.toolTip(), "the whole title in its tooltip"
     finally:
@@ -924,36 +970,35 @@ def _strip_beside_a_peak(axes):
 
 
 def test_e1_an_evaluation_limit_names_where_the_automatic_seed_landed_and_a_box_without_the_strip_converges(
-        qapp, tmp_path):
-    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _spot, close, settle
-    from xrd_tools.analysis.fitting.region import PeakSeed, RegionAxis, RegionFitRefused, fit_2d_region
+        qapp, tmp_path, monkeypatch):
+    from scipy import optimize
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
     from xrd_tools.help_topics import next_step
-    window, axes, payload = _region_window(qapp, tmp_path, 2, start="Brightest spot", data=_strip_beside_a_peak,
-                                           name="strip_rsm.nexus")
+    window, axes, _payload = _region_window(qapp, tmp_path, 2, start="Brightest spot", data=_strip_beside_a_peak,
+                                            name="strip_rsm.nexus")
     try:
-        plane = int(np.argmin(np.abs(axes[2] - dict(window.selection())["coordinate"])))
-        data = np.asarray(payload.intensity, dtype=float)[:, :, plane]
-        spot = _spot(data)
-        seed = (float(axes[0][spot[0]]), float(axes[1][spot[1]]))
-        assert abs(spot[1] - 26) <= 1 and 10 <= spot[0] < 18, "the automatic seed's neighbourhood is the strip"
+        seed = dict(window.run_settings("fit"))["seeds"][0][1]
+        h, k = (int(np.argmin(np.abs(axis - centre))) for axis, centre in zip(axes[:2], seed))
+        assert abs(k - 26) <= 1 and 10 <= h < 18, "the automatic seed's neighbourhood is the strip"
+        least_squares = optimize.least_squares
+
+        def short_fit(*args, **kwargs):
+            # Keep the real fit and classification, but ensure SciPy reaches its evaluation limit on every platform.
+            kwargs["max_nfev"] = 4
+            return least_squares(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(optimize, "least_squares", short_fit)
+            window.fit()
+            settle(qapp, window)
+
         code = "FIT_EVALUATION_LIMIT"
-        try:  # as M2: ask the region fitter about the same plane; another platform's search can end otherwise
-            direct = fit_2d_region(data, RegionAxis("h", axes[0]), RegionAxis("k", axes[1]), background="linear",
-                                   seeds=(PeakSeed("p1", seed),))
-        except RegionFitRefused as refusal:
-            code = refusal.code
-        else:
-            if "maximum number of function evaluations" not in str(direct.diagnostics.message):
-                code = None
-        window.fit()
-        settle(qapp, window)
         status = window.status.text()
-        if code == "FIT_EVALUATION_LIMIT":
-            assert status.startswith(code) and next_step(code) in status, status
-            assert f"The automatic seed is the brightest spot in the box, at h {seed[0]:.6g}, k {seed[1]:.6g}." \
-                in status, status
-        elif code is not None:
-            assert status.startswith(code), status
+        assert status.startswith(code) and next_step(code) in status, status
+        number = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+        location = re.search(rf"The automatic seed is the brightest spot in the box, at h {number}, k {number}", status)
+        assert location is not None, status
+        assert tuple(map(float, location.groups())) == pytest.approx(seed, rel=1e-5, abs=1e-8)
         _type_bounds(window.range_rows["k"], (float(axes[1][0]), float(axes[1][24])))
         settle(qapp, window)
         window.fit()

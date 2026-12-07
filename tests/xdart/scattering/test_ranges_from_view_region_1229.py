@@ -127,3 +127,20 @@ def test_main_view_box_push_keeps_mean_fit_but_mode_and_plane_index_changes_clea
         assert dict(window.host.snapshot.key.selection)["coordinate"] == 1.0
     finally:
         close(qapp, window)
+
+
+def test_follow_view_help_offers_the_region_fit_guide(qapp, tmp_path):
+    from xdart.gui.widgets.context_help import owner_for
+
+    for ndim in (2, 3):
+        window, _axes, _payload = _region_window(qapp, tmp_path, ndim, name=f"guide_{ndim}.nexus")
+        try:
+            owner = owner_for(window)
+            owner.show_topic("fit.follow-view")
+            assert owner.window.topic_id == "fit.follow-view", "Follow view has its shared help topic"
+            assert not owner.window.guide_button.isHidden(), "the region window offers its illustrated guide"
+            assert owner.window._guide_topic == "region-fit.box"
+        finally:
+            owner_for(window).shutdown()
+            close(qapp, window)
+

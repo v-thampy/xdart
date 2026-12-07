@@ -208,6 +208,49 @@ def test_p8_a_page_zoom_moves_a_main_view_windows_box_and_its_fit_stays_with_the
         dispose(page, qapp)
 
 
+def test_follow_zoom_preserves_the_single_plane_the_page_actually_drew(qapp, tmp_path, monkeypatch):
+    page, _axes, values, model, _redraws = _shown_page(qapp, tmp_path, monkeypatch)
+    try:
+        key = _key(values, 2)
+        index = model.current_snapshot.state.axis_indices[2]
+        page._step_slice(key.instance, index)
+        settle(page, qapp)
+        assert not model.current_snapshot.state.projection
+        before = _ranges(model, values)
+        widget, box = _image_parts(page.view, key)
+        previous_x = tuple(box.viewRange()[0])
+        _notches(widget, _point(widget, box), count=3)
+        assert not np.allclose(previous_x, box.viewRange()[0]), "the wheel moved the drawn plane"
+        assert _until(qapp, lambda: _ranges(model, values) != before), "Follow commits the visible range"
+        assert not model.current_snapshot.state.projection, "zooming a drawn plane does not average it"
+        assert model.current_snapshot.state.axis_indices[2] == index
+    finally:
+        dispose(page, qapp)
+
+
+def test_pending_follow_zoom_is_discarded_when_another_result_is_drawn(qapp, tmp_path, monkeypatch):
+    page, _axes, values, _model, redraws = _shown_page(qapp, tmp_path, monkeypatch)
+    try:
+        key = _key(values, 2)
+        widget, box = _image_parts(page.view, key)
+        before = tuple(box.viewRange()[0])
+        _notches(widget, _point(widget, box), count=3)
+        assert not np.allclose(before, box.viewRange()[0])
+        path = next(path for path in page._results if path != page._shown_path)
+        page._show(path, page._results[path])
+        settle(page, qapp)
+        _payload, new_values, new_model = page._viewers[path]
+        ranges = _ranges(new_model, new_values)
+        count = len(redraws)
+        _quiet(qapp)
+        assert len(redraws) == count and _ranges(new_model, new_values) == ranges, "the old zoom never redraws the new result"
+        widget, box = _image_parts(page.view, _key(new_values, 2))
+        _notches(widget, _point(widget, box), count=3)
+        assert _until(qapp, lambda: _ranges(new_model, new_values) != ranges), "the new result still follows its own zoom"
+    finally:
+        dispose(page, qapp)
+
+
 def test_p9_guard_int_and_stitch_main_pages_show_no_switch_and_a_zoom_reports_nothing(qapp, tmp_path):
     from tests.xdart.scattering.test_fit_tools_preservation import _close_page, _page as _int_page
     from tests.xdart.scattering.test_phase_reference_overlays import _stitch
