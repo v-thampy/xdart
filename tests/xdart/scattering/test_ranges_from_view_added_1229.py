@@ -6,7 +6,9 @@ work at an input or axis-frame change, replacement range edit, tool hide, Follow
 Design E: "Fit all: `show_run` (peak_fit_dialog.py:148) locks the range (`set_fit_range_locked`), which now locks
 Follow view", for Peak Fit and Phase Fit alike; L11 runs Peak Fit's (A2: Phase Fit's).
 Design C: a bounds edit keeps "the fit's status" and adds the note; a refused box says why, and once a box is admitted
-again the status is the fit's, not that refusal (A3).
+again the status is the fit's, not that refusal (A3). Review 1 C: "Only adopt a comparison from the currently admitted
+fit request": a held Fit all shows its last frame, maybe another listed result's, and a bounds edit drops that fit with
+its rows kept, as on the parent (A4, a guard there).
 """
 from dataclasses import replace
 from threading import Event
@@ -125,5 +127,41 @@ def test_a3_a_kept_fit_shows_its_own_status_again_once_a_refused_box_is_narrowed
         assert window.outcome is outcome
         assert "FIT_REGION_POINT_LIMIT" not in status, "the refusal goes once a box is admitted"
         assert status.split("\nNext fit:")[0] == fitted_status and "\nNext fit:" in status, status
+    finally:
+        close(qapp, window)
+
+
+def test_a4_a_bounds_edit_after_fit_all_drops_another_results_fit_and_keeps_the_rows(qapp, tmp_path):
+    from tests.core.test_fit_sources_1230 import rsm_payload
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _axes, _provider, _volume, close, settle
+    from xdart.gui.analysis.region_fit_window import RegionFitWindow
+    axes = _axes((30, 32, 34))
+    one = rsm_payload(tmp_path, axes, _volume(axes, (0.6, -0.7, 0.9)), name="one_rsm.nexus")
+    two = rsm_payload(tmp_path, axes, _volume(axes, (0.45, -0.55, 0.9), height=900.0), name="two_rsm.nexus")
+    window = RegionFitWindow(ndim=2)
+    try:
+        window.rows["start"].editor.setCurrentText("Brightest spot")
+        window.configure_batch(_provider([(one, None), (two, None)]), source_root=tmp_path)
+        window.resize(1400, 1000)
+        window.show()
+        window.show_result(one.inspection.path, one)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        window.batch_btn.click()
+        settle(qapp, window, limit=120)
+        host = window.host
+        assert host.holds_batch and window.outcome is not None, window.status.text()
+        assert host.snapshot.key.result_identity == two.inspection.path, "Fit all ends on the last listed result"
+        fitted = dict(dict(window.selection())["bounds"])["h"]
+
+        _type_bounds(window.range_rows["h"], (fitted[0], fitted[1] - 0.3))
+        settle(qapp, window)
+        assert window.outcome is None, "another result's fit goes with a bounds edit"
+        assert host.holds_batch and len(host.outcomes) == 2, "the run's rows stay"
+        _type_bounds(window.range_rows["h"], fitted)
+        settle(qapp, window)
+        assert window.outcome is None, "back at the fitted box, no other result's model over this result's data"
+        assert host.snapshot.key.result_identity == one.inspection.path
     finally:
         close(qapp, window)

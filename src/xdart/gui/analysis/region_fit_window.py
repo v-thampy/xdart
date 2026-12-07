@@ -1145,15 +1145,27 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         box row, the rectangle, or a Main view push changing only the box. A read or fit still computing is dropped and
         the new box read; the fit shown stays, with its table, trend and status, until Fit current, the status adding
         the "Next fit" note. What is fitted still clears it (``_input_changed``). With no fit shown there is nothing to
-        keep: it is any input change, which first drops a read still computing, also when the new box is refused."""
+        keep: it is any input change, which first drops a read still computing, also when the new box is refused. So is
+        a fit of another result (``_keeps_shown_fit``)."""
         if self._payload is None or not self._ready:
             return
-        if self.host.shown_outcome is None:
+        if not self._keeps_shown_fit():
             self._input_changed()
             return
         self.host.follow_input(keep_shown=True)
         if self.outcome is not None:
             self._sync_next_fit_note()
+
+    def _keeps_shown_fit(self):
+        """Whether a bounds edit keeps the fit shown: one is shown and it is of the result this window reads (review 1
+        C admits only a comparison of the input read). A held Fit all shows its last frame, which may be another listed
+        result's: a bounds edit drops that fit, as before, and its rows stay (R2-F3)."""
+        shown = self.host.shown_snapshot
+        if self.host.shown_outcome is None or shown is None or self._payload is None:
+            return False
+        own = self._input_key(shown.key.selection)
+        return ((shown.key.result_identity, shown.key.path, shown.key.fingerprint, shown.key.generation)
+                == (own.result_identity, own.path, own.fingerprint, own.generation))
 
     def _box_row_edited(self):
         """A typed box row: a bounds edit, the box no longer the one a start or Follow view set (its note goes)."""
