@@ -5,6 +5,8 @@ Review 1 (binding): "Track accepted drag starts and ends, and end pending drag s
 work at an input or axis-frame change, replacement range edit, tool hide, Follow off, or Fit all lock." (A1)
 Design E: "Fit all: `show_run` (peak_fit_dialog.py:148) locks the range (`set_fit_range_locked`), which now locks
 Follow view", for Peak Fit and Phase Fit alike; L11 runs Peak Fit's (A2: Phase Fit's).
+Design C: a bounds edit keeps "the fit's status" and adds the note; a refused box says why, and once a box is admitted
+again the status is the fit's, not that refusal (A3).
 """
 from dataclasses import replace
 from threading import Event
@@ -12,7 +14,8 @@ from threading import Event
 from pyqtgraph.Qt import QtCore
 
 from tests.xdart.scattering.test_ranges_from_view_1229 import (
-    _HK, _close, _image_parts, _move, _notches, _offered_keyed_view, _plot_parts, _point, _press, _quiet, _until, qapp)
+    _HK, _close, _image_parts, _move, _notches, _offered_keyed_view, _plot_parts, _point, _press, _quiet, _region_window,
+    _type_bounds, _until, qapp)
 from tests.xdart.scattering.test_ranges_from_view_host_1229 import _phase_pattern
 from tests.xdart.test_fit_source_gui import _drain
 
@@ -95,3 +98,32 @@ def test_a2_phase_fit_all_locks_follow_view_until_the_run_finishes(qapp, monkeyp
         host.dialog.close()
         _drain(qapp, host)
         host.shutdown()
+
+
+def test_a3_a_kept_fit_shows_its_own_status_again_once_a_refused_box_is_narrowed(qapp, tmp_path):
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+    window, axes, _payload = _region_window(qapp, tmp_path, 3, start="Brightest spot", shape=(47, 49, 51))
+    try:
+        small = {"h": (0.0, 1.2), "k": (-1.4, 0.0), "l": (0.2, 1.6)}  # about the peak, a quick fit
+        for name, bounds in small.items():
+            _type_bounds(window.range_rows[name], bounds)
+        settle(qapp, window)
+        window.fit()
+        settle(qapp, window)
+        outcome, fitted_status = window.outcome, window.status.text()
+        assert outcome is not None and "Next fit:" not in fitted_status, fitted_status
+
+        for name, axis in zip("hkl", axes):  # the whole volume, over the 100,000 points a region fit takes
+            _type_bounds(window.range_rows[name], (float(axis[0]), float(axis[-1])))
+        settle(qapp, window)
+        assert window.outcome is outcome, "a refused box keeps the fit shown"
+        assert window.status.text().startswith("FIT_REGION_POINT_LIMIT"), window.status.text()
+
+        _type_bounds(window.range_rows["l"], small["l"])  # admitted again
+        settle(qapp, window)
+        status = window.status.text()
+        assert window.outcome is outcome
+        assert "FIT_REGION_POINT_LIMIT" not in status, "the refusal goes once a box is admitted"
+        assert status.split("\nNext fit:")[0] == fitted_status and "\nNext fit:" in status, status
+    finally:
+        close(qapp, window)

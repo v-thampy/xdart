@@ -639,6 +639,8 @@ class SnapshotFitHost(QtCore.QObject):
         #: the fit shown's input and, for a single fit, its admitted request: a bounds edit reads the next box into
         #: ``snapshot`` while they stay (``follow_input(keep_shown=True)``, RSM-RANGES-FROM-VIEW-1229, review 1 C and D)
         self.shown_snapshot = self._shown_request = None
+        #: the status shown with that fit, which a bounds edit's admitted read shows again (after a refused box)
+        self._shown_status = None
         #: the adopted fits' trend rows (a cancelled or refused Batch's streamed rows give way to them again); a running
         #: Batch's rows taken but not yet drawn, its request, and when the trend last drew them
         self._trend_rows, self._trend_phases = [], ()
@@ -927,6 +929,7 @@ class SnapshotFitHost(QtCore.QObject):
         self.snapshot = snapshot
         self._kind.show_fitted_input(self, snapshot)
         self._shown_outcome, self.shown_snapshot, self._shown_request = outcome, snapshot, None
+        self._shown_status = None  # a running Fit all's progress, not a fit's status; its end sets one
         self._draw_outcome(outcome)
         self._kind.show_rows(self, outcome.result)
 
@@ -1123,7 +1126,7 @@ class SnapshotFitHost(QtCore.QObject):
             return False
         outcome = outcomes[-1]
         displayed = outcome if latest is None else latest[0]
-        self._shown_outcome = self.shown_snapshot = self._shown_request = None
+        self._shown_outcome = self.shown_snapshot = self._shown_request = self._shown_status = None
         if self._kind.drawable(displayed) and self.snapshot is not None:
             self._show_trace()
             self._shown_outcome, self.shown_snapshot = displayed, self.snapshot
@@ -1146,6 +1149,8 @@ class SnapshotFitHost(QtCore.QObject):
         if kept:
             self.note_batch_kept()
         self.note_other_result()  # a run that finished after Int moved on keeps its rows, and says so
+        if self._shown_outcome is not None:
+            self._shown_status = self.dialog.status.text()
         source = getattr(self.dialog, 'source_row', None)
         if source is not None and 'FIT_SOURCE_' in (outcome.message or ''):
             source.report_problem(outcome.message)
@@ -1244,6 +1249,8 @@ class SnapshotFitHost(QtCore.QObject):
                 target = self.current()
                 if target is None:
                     raise ValueError('FIT_INPUT_REQUIRED: select a result')
+                if self._shown_status is not None:  # an admitted box: the fit's own status again, not a refusal's
+                    self.dialog.status.setText(self._shown_status)
                 self._request('reload', (target,), quiet=True)
             except Exception as error:
                 self.dialog.status.setText(str(error))
@@ -1300,6 +1307,7 @@ class SnapshotFitHost(QtCore.QObject):
         self._batching = False
         self._end_stream()
         self.snapshot = self._shown_outcome = self.shown_snapshot = self._shown_request = None
+        self._shown_status = None
         self.outcomes, self._keys, self._trend_rows, self._trend_phases = (), {}, [], ()
         self._batch_held = False
         self._batch_scope = self._noted_scope = None
@@ -1322,6 +1330,7 @@ class SnapshotFitHost(QtCore.QObject):
         self._batching = False
         self._end_stream()
         self.snapshot = self._shown_outcome = self.shown_snapshot = self._shown_request = None
+        self._shown_status = None
         if self.dialog is not None:
             if running:  # a dropped run's Stop, Pause and locks go with it
                 self.dialog.set_batch_running(False)

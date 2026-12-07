@@ -1144,8 +1144,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """A bounds edit (RSM-RANGES-FROM-VIEW-1229, his pick "Keep for every box edit"): a Follow view zoom, a typed
         box row, the rectangle, or a Main view push changing only the box. A read or fit still computing is dropped and
         the new box read; the fit shown stays, with its table, trend and status, until Fit current, the status adding
-        the "Next fit" note. What is fitted still clears it (``_input_changed``)."""
+        the "Next fit" note. What is fitted still clears it (``_input_changed``). With no fit shown there is nothing to
+        keep: it is any input change, which first drops a read still computing, also when the new box is refused."""
         if self._payload is None or not self._ready:
+            return
+        if self.host.shown_outcome is None:
+            self._input_changed()
             return
         self.host.follow_input(keep_shown=True)
         if self.outcome is not None:
