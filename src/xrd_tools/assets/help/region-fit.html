@@ -251,8 +251,19 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       <li>The box holds at most 100,000 points. A 3-D Brightest spot box starts from a cube within that limit
         (46³) before trimming. A 2-D fit and a 3-D Main view fit trim first, then shrink to the limit if needed.
         A capped 3-D Main view box is trimmed again. Trimming moves a side with no data in its outer bin to the
-        nearest occupied bin centre. Type the bounds or drag the box on the plot. Fit uses exactly the bins inside
-        it, and Fit all applies the same box by coordinate to every result, so data outside it is left out.</li>
+        nearest occupied bin centre. Type the bounds; with <b>Follow view</b> on, zoom or pan the plot; with it off,
+        drag the rectangle, the 2-D window's box editor. Fit uses exactly the bins inside the box, and Fit all applies
+        the same box by coordinate to every result, so data outside it is left out.</li>
+      <li><b>Follow view</b>, in the panels' controls row, is on by default in both windows and is not saved. When a
+        zoom or pan settles, the two axes the panel draws take the bins whose centres it shows (a 3-D slice's two;
+        the plane normal keeps its row), trimmed to the bins holding data and capped at 100,000 points about the
+        centre, as Main view's box is. View all ("A", a middle-click or right-click ▸ View All) takes the whole axes.
+        The rectangle is hidden while it is on. A box edit, from the view, a typed bound, the rectangle or a Main view
+        push that changes only the box, keeps the fit shown until the next Fit current: its table stays, the model and
+        residual stay on the fitted box (in 3-D at the fitted plane nearest the data's slice, blank outside it),
+        Surface drops the old model's wire, and the status adds "Next fit: …; the fit shown used …". Export records
+        the box and seeds of the fit shown. Changing what is fitted (the plane, the map mode, a setting or a seed)
+        clears it.</li>
       <li><b>Components</b> fits one to three peaks. <b>Advanced…</b> takes each one's native centre, initial FWHM
         and initial height; without an initial FWHM the fit measures the half width at the seed.</li>
       <li><b>Background</b> is a plane (linear, the default), a constant or none; <b>Use admitted uncertainties</b>
@@ -278,8 +289,10 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
         sampling or a finer grid, down to the instrument's resolution floor; or seed a FWHM, which may change the
         solution.</li>
       <li><b>FIT_REGION_POINT_LIMIT</b> and <b>FIT_REGION_EMPTY</b>: the box is too large or too small.</li>
-      <li><b>FIT_EVALUATION_LIMIT</b>: the solver stopped before converging. Seed the centre and FWHM, narrow the
-        box, or choose a simpler background.</li>
+      <li><b>FIT_EVALUATION_LIMIT</b>: the solver stopped before converging, often at a bright feature beside the
+        peak. First narrow the box about the peak, leaving out bright features beside it: with no centre under
+        Advanced the fit starts at the brightest spot in the box, and the status says where. Else seed the centre
+        and FWHM, or choose a simpler background.</li>
       <li><b>FIT_CENTRE_AT_BOX_EDGE</b>: a fitted centre on the box's edge means the peak is not inside the box:
         move the box onto the peak or widen it.</li>
     </ul>
@@ -289,7 +302,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
     <h2>Fit all and the trend</h2>
     <p><b>Fit all</b> fits the selected results, or all listed results when none are selected. It applies the same
       box and the same plane or mean by coordinate. Data outside the box is left out. The shown fit supplies the
-      starting values when available. <b>Trend column</b> plots any value against a scan column, or against
+      starting values when it is of the current box; one kept over a box edit does not, and the box's own seeds are
+      used. While it runs the box is locked: a zoom changes only the view. <b>Trend column</b> plots any value against a scan column, or against
       <b>Typed values</b>, one x per result such as its temperature, saved with the RSM page's settings. The rows,
       the CSV and the notebook keep the run as it was admitted until the next Fit current, Reload or Fit all, so a
       later edit cannot change what a finished run exported. Fitting one reflection at several temperatures, with and

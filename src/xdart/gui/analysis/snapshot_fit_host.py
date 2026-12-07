@@ -73,6 +73,9 @@ class _Request:
     held: bool = False
     #: a 'prepare' step's GUI-thread continuation, given its worker computation's value
     then: object = field(default=None, compare=False)
+    #: what the kind recorded of a single fit at admission beyond its settings (``FitKind.admission``: a region fit's
+    #: automatic first seed, which its evaluation-limit status names)
+    admitted: tuple = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -375,12 +378,23 @@ class FitKind:
         """A single fit adopted and drawn (``host.snapshot`` its input): the window binds it as admitted, for its
         export and its "Next fit" note (RSM-RANGES-FROM-VIEW-1229, review 1 D and E)."""
 
+    def shown_export(self, host, request):
+        """What an export records for the single fit shown, admitted as ``request``: (its input, its settings, the Fit
+        all targets), or None for the current ones (Peak Fit and Phase Fit carry the shown range in their settings)."""
+        return None
+
     def says_outcome(self, outcome):
         """Whether a single fit's status is its outcome's message (else the details already show it)."""
         return True
 
-    def outcome_status(self, outcome):
-        """A single fit's status line (``says_outcome``): its message, else whether it completed."""
+    def admission(self, host, settings):
+        """What a single fit's status needs of its request as admitted beyond ``settings``, as (name, value) pairs
+        (a region fit's automatic first seed, RSM-RANGES-FROM-VIEW-1229 review 1 F); none by default."""
+        return ()
+
+    def outcome_status(self, outcome, request=None):
+        """A single fit's status line (``says_outcome``) for ``request``'s outcome: its message, else whether it
+        completed."""
         return outcome.message or ('Fit complete' if outcome.ok else 'Fit refused')
 
     def explain(self, message):
@@ -622,6 +636,9 @@ class SnapshotFitHost(QtCore.QObject):
         self.owner = LatestRequestOwner(_job, self._done, same=lambda a, b: a is b, progress=self._progress,
                                         parent=self)
         self._shown_outcome = None
+        #: the fit shown's input and, for a single fit, its admitted request: a bounds edit reads the next box into
+        #: ``snapshot`` while they stay (``follow_input(keep_shown=True)``, RSM-RANGES-FROM-VIEW-1229, review 1 C and D)
+        self.shown_snapshot = self._shown_request = None
         #: the adopted fits' trend rows (a cancelled or refused Batch's streamed rows give way to them again); a running
         #: Batch's rows taken but not yet drawn, its request, and when the trend last drew them
         self._trend_rows, self._trend_phases = [], ()
@@ -805,7 +822,9 @@ class SnapshotFitHost(QtCore.QObject):
         return (f'TYPED_VALUES_MISSING: no typed value for {names}; type one for each listed result under Edit typed '
                 'values…')
 
-    def _request(self, action, inputs, destination=None):
+    def _request(self, action, inputs, destination=None, *, settings=None, quiet=False):
+        """Ask the worker for ``action`` on ``inputs`` with the kind's settings for it (``settings``: an export's
+        chosen ones); ``quiet`` keeps the status (a bounds edit's read under a fit kept on screen)."""
         source = getattr(self.dialog, 'source_row', None)
         reason = '' if source is None else source.input_refusal()
         if reason:
@@ -815,10 +834,11 @@ class SnapshotFitHost(QtCore.QObject):
         if self._batching and action != 'batch':  # Fit all owns the worker until it ends (an export would replace it)
             self.dialog.status.setText(_RUN_WAITS)
             return
-        settings = self._request_settings(action)
+        settings = self._request_settings(action) if settings is None else settings
         self.owner.forget()
-        self.dialog.status.setText({'reload': 'Loading…', 'export': 'Exporting…',
-                                    'capture': 'Capturing the substrate…'}.get(action, 'Fitting…'))
+        if not quiet:
+            self.dialog.status.setText({'reload': 'Loading…', 'export': 'Exporting…',
+                                        'capture': 'Capturing the substrate…'}.get(action, 'Fitting…'))
         self._batching = action == 'batch'
         self._end_stream()
         if action == 'batch':
@@ -846,7 +866,8 @@ class SnapshotFitHost(QtCore.QObject):
                                 sequential=sequential, stream=_BatchRun() if action == 'batch' else None,
                                 adapter=self._kind, typed=typed if action in {'batch', 'export'} else None,
                                 export_settings=export_settings, export_refusal=export_refusal, xs=xs,
-                                x_label='' if typed is None or not xs else typed[0]))
+                                x_label='' if typed is None or not xs else typed[0],
+                                admitted=self._kind.admission(self, settings) if action == 'fit' else ()))
 
     def _trend_axis(self, typed):
         """The trend's x label for rows of a request in typed mode (its label), else the trend's own."""
@@ -905,7 +926,7 @@ class SnapshotFitHost(QtCore.QObject):
         shows its last frame through the full read."""
         self.snapshot = snapshot
         self._kind.show_fitted_input(self, snapshot)
-        self._shown_outcome = outcome
+        self._shown_outcome, self.shown_snapshot, self._shown_request = outcome, snapshot, None
         self._draw_outcome(outcome)
         self._kind.show_rows(self, outcome.result)
 
@@ -1030,8 +1051,9 @@ class SnapshotFitHost(QtCore.QObject):
                 # A substrate compares by trace identity. Fit all compares only what its scope is tied to.
                 scoped = (self._pin(request.scope) == self._pin(self.scope()) if request.action == 'batch'
                           else request.scope == self.scope())
-                unchanged = (scoped and plain_settings(dict(request.settings))
-                             == plain_settings(dict(self._request_settings(request.action))))
+                shown = self._shown_export() if request.action == 'export' else None
+                expected = shown[1] if shown is not None else self._request_settings(request.action)
+                unchanged = scoped and plain_settings(dict(request.settings)) == plain_settings(dict(expected))
             except (ValueError, KeyError, OSError):
                 unchanged = False
         if not unchanged:
@@ -1101,10 +1123,11 @@ class SnapshotFitHost(QtCore.QObject):
             return False
         outcome = outcomes[-1]
         displayed = outcome if latest is None else latest[0]
-        self._shown_outcome = None
+        self._shown_outcome = self.shown_snapshot = self._shown_request = None
         if self._kind.drawable(displayed) and self.snapshot is not None:
             self._show_trace()
-            self._shown_outcome = displayed
+            self._shown_outcome, self.shown_snapshot = displayed, self.snapshot
+            self._shown_request = request if request.action == 'fit' else None
             self._draw_outcome(displayed)
             self._kind.show_details(self, displayed.result)
             if request.action == 'fit':  # a single fit: shown as admitted (its export and "Next fit" note)
@@ -1116,7 +1139,7 @@ class SnapshotFitHost(QtCore.QObject):
             fitted = sum(1 for each in self.outcomes if each.ok)
             status = (_STOPPED if stopped else _DONE).format(fitted=fitted, total=len(request.inputs))
         elif self._kind.says_outcome(outcome):
-            status = self._kind.outcome_status(outcome)
+            status = self._kind.outcome_status(outcome, request)
         if status is not None:
             note = self._kind.input_note(self)
             self.dialog.status.setText(f'{status}\n{note}' if note else status)
@@ -1210,8 +1233,21 @@ class SnapshotFitHost(QtCore.QObject):
         else:
             self.invalidate()
 
-    def follow_input(self):
-        """``forget_input``, then read the current input."""
+    def follow_input(self, keep_shown=False):
+        """``forget_input``, then read the current input. ``keep_shown`` (a bounds edit, RSM-RANGES-FROM-VIEW-1229, his
+        pick "Keep for every box edit"): a fit shown stays with its input (``shown_snapshot``), its rows, the trend and
+        the status; only a read or fit still computing is dropped, and the next input is read into ``snapshot``."""
+        if keep_shown and self._shown_outcome is not None and not self._batching:
+            self.owner.release()
+            self._end_stream()
+            try:
+                target = self.current()
+                if target is None:
+                    raise ValueError('FIT_INPUT_REQUIRED: select a result')
+                self._request('reload', (target,), quiet=True)
+            except Exception as error:
+                self.dialog.status.setText(str(error))
+            return
         if self._batch_held:
             self.read_frame()
         else:
@@ -1263,7 +1299,7 @@ class SnapshotFitHost(QtCore.QObject):
         self.owner.release()
         self._batching = False
         self._end_stream()
-        self.snapshot = self._shown_outcome = None
+        self.snapshot = self._shown_outcome = self.shown_snapshot = self._shown_request = None
         self.outcomes, self._keys, self._trend_rows, self._trend_phases = (), {}, [], ()
         self._batch_held = False
         self._batch_scope = self._noted_scope = None
@@ -1285,7 +1321,7 @@ class SnapshotFitHost(QtCore.QObject):
         self.owner.release()
         self._batching = False
         self._end_stream()
-        self.snapshot = self._shown_outcome = None
+        self.snapshot = self._shown_outcome = self.shown_snapshot = self._shown_request = None
         if self.dialog is not None:
             if running:  # a dropped run's Stop, Pause and locks go with it
                 self.dialog.set_batch_running(False)
@@ -1323,22 +1359,32 @@ class SnapshotFitHost(QtCore.QObject):
                 self._end_stream()
                 self.owner.ask(request)
                 return
-            current = self.current()
-            targets = () if self.batch is None else tuple(self.batch())
-            self._request('export', (current, *targets), Path(path))
+            current, settings, targets = self._export_inputs()
+            self._request('export', (current, *targets), Path(path), settings=settings)
         except Exception as error:
             self.dialog.status.setText(str(error))
+
+    def _export_inputs(self):
+        """What an export records with no Fit all held (review 1 D): the single fit shown's input, settings and Fit all
+        targets as its kind keeps them (a region fit's admitted box and seeds), else the current ones."""
+        shown = self._shown_export()
+        if shown is not None:
+            return shown
+        return self.current(), self._request_settings('export'), () if self.batch is None else tuple(self.batch())
+
+    def _shown_export(self):
+        """The single fit shown's (input, settings, Fit all targets) as its kind exports them, or None."""
+        return None if self._shown_request is None else self._kind.shown_export(self, self._shown_request)
 
     def export_to(self, path):
         """Direct publication interface, also used by scripts/tests; GUI uses the worker path. A held Fit all run's
         notebook (R2-F1), else the current request's."""
         if self.held_receipt is not None:
             return _write_export(self._held_export_request(path), threading.Event())
-        inputs = () if self.batch is None else tuple(self.batch())
-        current = self.current()
+        current, settings, inputs = self._export_inputs()
         typed = self._typed_admission()
         xs = () if typed is None else tuple(dict(typed[1]).get(getattr(item, 'label', None)) for item in inputs)
-        return _write_export(_Request('export', self.kind, None, self._request_settings('export'), (current, *inputs),
+        return _write_export(_Request('export', self.kind, None, settings, (current, *inputs),
                                       self.trend_column, Path(path),
                                       self.source_root() if callable(self.source_root) else self.source_root,
                                       adapter=self._kind, xs=xs, x_label='' if not xs else typed[0]),

@@ -1242,8 +1242,11 @@ Required inputs
 A recorded RSM result; for 2-D, a mean or a slice through the reflection.
 
 Steps
-1. Type each axis's low and high, or drag the box on the plot; Fit uses exactly the
-   bins inside it.
+1. Type each axis's low and high; or, with Follow view on (the default), zoom or
+   pan a panel, which sets the two axes it draws. With Follow view off the 2-D
+   window's rectangle edits the box: drag it on the data. Fit uses exactly the
+   bins inside the box. A box edit keeps the fit shown until Fit current, and the
+   status adds "Next fit: ..." until then.
 2. 2-D: Plane normal picks the axis averaged or held fixed. In a mean (Main view
    on the page's Mean over range) its range is the range averaged: the bins whose
    centres lie in it, at least one. In a plane, Slice index picks the plane.
@@ -1371,8 +1374,11 @@ S/B, each peak's height over the background at its centre, needs a background
 that is positive there; with none, S/B is not reported.
 
 Diagnostics
-FIT_EVALUATION_LIMIT: a background the data cannot fix can stop the solver; a
-simpler background often converges.
+FIT_EVALUATION_LIMIT: bright features beside the peak, or a background the data
+cannot fix, can stop the solver: narrow the box about the peak, leaving out
+bright features beside it. With no centre under Advanced the fit starts at the
+brightest spot in the box, and the status says where that is. A simpler
+background often converges.
 
 Common mistakes and corrective actions
 A box with no background around the peak leaves the plane undetermined: widen it.
@@ -1425,8 +1431,10 @@ A shown fit, and the RSM page's results.
 
 Steps
 1. Fit current, then Fit all: each result is fitted with the same box, and the
-   same plane or mean, by coordinate, seeded from the shown fit; a result's data
-   outside the box is left out. Pause, Resume and Stop control the run.
+   same plane or mean, by coordinate, seeded from the shown fit when it is of
+   that box (a fit kept over a box edit seeds nothing, and the box's own seeds
+   are used); a result's data outside the box is left out. Pause, Resume and
+   Stop control the run; while it runs, a zoom changes only the view.
 2. Trend column: a scan column, or Typed values; Edit typed values… sets one x per
    result and its label, such as Temperature (K).
 3. Read the trend; CSV and the notebook export the run as it was admitted.
@@ -1707,7 +1715,8 @@ _GUIDANCE = {
     "FIT_SLICE_INDEX_INVALID": "The slice index or coordinate lies outside the recorded axis.\nNext action: choose a slice index within the axis, or Start at Brightest spot.",
     "RECIPROCAL_TRANSFORM_REQUIRED": "The native fit ran. Widths in inverse angstroms and correlation lengths require a reciprocal metric.\nNext action: process the RSM with its UB matrix, or in Q, then fit again for xi and the widths in inverse angstroms.",
     "RECIPROCAL_TRANSFORM_INVALID": "The recorded UB matrix is not a usable reciprocal metric; the native fit still ran.\nNext action: check the lattice and orientation recorded with the RSM, reprocess it, then fit again.",
-    "FIT_EVALUATION_LIMIT": "The solver stopped at its evaluation limit before converging. No fitted values were adopted.\nNext action: seed the centre and FWHM under Advanced, narrow the box, or choose a simpler background, then fit again.",
+    # RSM-RANGES-FROM-VIEW-1229: a bright feature beside the peak is the usual cause, so the step leads with the box
+    "FIT_EVALUATION_LIMIT": "The solver stopped at its evaluation limit before converging. No fitted values were adopted.\nNext action: narrow the box about the peak, leaving out bright features beside it; or seed the centre and FWHM under Advanced, or choose a simpler background, then fit again.",
     "FIT_CENTRE_AT_BOX_EDGE": "A component's fitted centre rests on the edge of the box, so the peak is not inside it and that component's values are not reliable.\nNext action: move the box onto the peak or widen it, then fit again.",
 }
 

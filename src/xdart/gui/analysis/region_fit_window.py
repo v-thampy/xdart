@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 from pyqtgraph.Qt import QtCore, QtWidgets
 
-from xdart.gui.analysis.fit_export import FitExportActions
+from xdart.gui.analysis.fit_export import FitExportActions, next_fit_note, strip_next_fit_note
 from xdart.gui.analysis.peak_fit_dialog import (
     FIT_ALL, FIT_CURRENT, STOP_TIP, pause_button, show_run, show_run_paused, show_run_stopping,
 )
@@ -88,6 +88,14 @@ def _finite_spans(crop):
     if not occupied[0].any():
         return None
     return tuple((int(np.flatnonzero(each)[0]), int(np.flatnonzero(each)[-1])) for each in occupied)
+
+
+def _nearest_plane(values, value):
+    """The bin of ``values`` nearest ``value``, or None when ``value`` lies outside them by more than half a bin."""
+    values = np.asarray(values, dtype=float)
+    nearest = int(np.argmin(np.abs(values - value)))
+    half = float(np.min(np.abs(np.diff(values)))) / 2 if values.size > 1 else 0.0
+    return nearest if abs(float(values[nearest]) - value) <= half * (1 + 1e-9) + 1e-12 else None
 
 
 def _volume_labels(names):
@@ -208,20 +216,39 @@ class _RegionKind(FitKind):
         if host.snapshot is not None:
             self.show_trace(host)
 
+    def shown_export(self, host, request):
+        """The single fit shown's admitted box, settings and seeds, with the listed results at its box (review 1 D: a
+        bounds edit keeps the fit of another box on screen, and the export records that fit)."""
+        shown = host.shown_snapshot
+        if shown is None or not request.inputs:
+            return None
+        return request.inputs[0], request.settings, host.dialog.batch_at(shown.key.selection)
+
     def input_note(self, host):
         """A mean map's normal and interval, kept in the status after a fit or a Fit all (E8), from the shown input."""
         return '' if host.snapshot is None else _mean_note(host.snapshot.key.selection)
 
-    def outcome_status(self, outcome):
+    def admission(self, host, settings):
+        """A fit whose first centre was found, not typed (review 1 F): where its automatic seed, the brightest spot in
+        the box, was admitted, by fitted axis."""
+        return host.dialog.seed_admission(settings)
+
+    def outcome_status(self, outcome, request=None):
         """A fit's status (item 9): a refusal or an unconverged solve leads with its code and next step; a fit without
-        the result's metric says which values are missing and how to get them."""
+        the result's metric says which values are missing and how to get them. An evaluation limit from an automatic
+        first seed also names where that seed was admitted (``request.admitted``; review 1 F), never a later search."""
         payload = getattr(getattr(outcome, 'result', None), 'payload', None)
         if payload is None:
             return _explained(outcome.message or 'Fit refused')
         diagnostics = payload.diagnostics
         message = str(diagnostics.message or '')
         if not diagnostics.success and _EVALUATION_LIMIT in message:
-            return f'FIT_EVALUATION_LIMIT: {message}\n{next_step("FIT_EVALUATION_LIMIT")}'
+            text = f'FIT_EVALUATION_LIMIT: {message}\n{next_step("FIT_EVALUATION_LIMIT")}'
+            seed = dict(getattr(request, 'admitted', ()) or ()).get('automatic_seed')
+            if seed:
+                where = ', '.join(f'{name} {value:.6g}' for name, value in seed)
+                text += f'\nThe automatic seed is the brightest spot in the box, at {where}.'
+            return text
         uncertainty = str(diagnostics.uncertainty or '')
         if uncertainty.startswith(CENTRE_AT_BOX_EDGE):  # told apart from other parameters at a bound
             return f'{uncertainty}.\n{next_step(CENTRE_AT_BOX_EDGE)}'
@@ -240,6 +267,9 @@ class _RegionKind(FitKind):
 class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     """A 2-D (plane) or 3-D (box) region fit on the shared fit host. Its RSM page gives it the admitted result
     (``show_result``), its Main view (``set_main_view``) and its result list for Fit all (``configure_batch``)."""
+
+    #: the illustrated guide its help offers for the fit windows' shared topics (Follow view's among them; review 1 G)
+    help_guide_topic = 'region-fit.box'
 
     def __init__(self, parent=None, ndim=2):
         if ndim not in (2, 3):
@@ -269,6 +299,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         #: what the status says of the box as it is loaded (a Main view shrunk to the cap)
         self._note = ''
         self._display_index = -1
+        #: the 3-D data slice drawn: (its input's key, its normal coordinate, the normal), so another box keeps the
+        #: coordinate
+        self._display_at = None
         self._log_scale, self._color_map = False, 'Default'
         #: the Surface toggle (S3, his pick "Toggle, in this lane"): the data as a surface, the model as its wire
         self._surface = False
@@ -321,7 +354,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         status_card.set_status_text('Select a recorded RSM result to fit.', tooltip=_STATUS_TIP)
         outer.addWidget(status_card)
         self.trend.messageChanged.connect(self.status.setText)
-        self.export_actions = FitExportActions(self, tool=f'region{ndim}d', snapshot=lambda: self.host.snapshot,
+        self.export_actions = FitExportActions(self, tool=f'region{ndim}d', snapshot=self._export_snapshot,
                                                settings=self.export_settings)
         self.host = SnapshotFitHost(f'region{ndim}d', self, current=self.current, scope=self.scope, dialog=self,
                                     adapter=_RegionKind(ndim), trend_columns=True,
@@ -432,6 +465,11 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             bind_topic(self.view.page_tool('volume'), 'region-fit.results')
         self.view.commandRequested.connect(self._view_command)
         self.view.keyedRegionChanged.connect(self._region_changed)
+        # Follow view (RSM-RANGES-FROM-VIEW-1229, on by default here; not saved): a settled zoom or pan sets the box;
+        # the 2-D rectangle edits it only while Follow view is off
+        self.view.offer_follow_view(True)
+        self.view.keyedViewSettled.connect(self._view_followed)
+        self.view.follow_view.toggled.connect(self._sync_rectangle)
         self.split.add_display(self.view, 1)
         # item 8: the results table and the trend in the options column, under the card, so the panels take the
         # window's whole height (G1 at 1400 x 1000: 275 x 290 px each, against 347 x 150 under the view); a run
@@ -463,8 +501,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 row = RangeRow(label=f'{name} range', low={'path': ('region', 'box', name, 'low'), 'value': ''},
                                high={'path': ('region', 'box', name, 'high'), 'value': ''}, display_significant=6)
                 row.set_help_topic('region-fit.box', button=True)
-                row.valueChanged.connect(lambda *_args: self._input_changed())
-                row.draftChanged.connect(self._draft_changed)
+                # a bounds edit keeps the fit shown (his pick "Keep for every box edit"), so a draft clears nothing
+                row.valueChanged.connect(lambda *_args: self._box_row_edited())
                 self._box_layout.addWidget(row)
                 self.range_rows[name] = row
             self.split.align_labels()
@@ -667,12 +705,70 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return box, index
 
     def _follow_main_view(self):
-        """A window on Main view takes a changed Main view of the result it shows."""
+        """A window on Main view takes a changed Main view of the result it shows. A change of its box alone is a bounds
+        edit, which keeps the fit shown (his pick "Keep for every box edit"); another map mode, normal or Single plane
+        is what is fitted, and clears it (review 1 C: a mean ignores the page's slice indices)."""
         result = None if self._main_view is None else self._main_view[2]
+        key = self._main_key(self._main_view)
         if (self._payload is not None and self._start() == MAIN_VIEW and result in (None, self._name)
-                and self._main_key(self._main_view) != self._applied_main):
+                and key != self._applied_main):
+            bounds_only = (self.outcome is not None and key is not None and self._applied_main is not None
+                           and key[1] == self._applied_main[1])
+            index = self._display_index
             self._apply_start()
-            self._input_changed()
+            if bounds_only:
+                self._display_index = index  # the data's slice, kept by its coordinate (``paint``)
+                self._box_edited()
+            else:
+                self._input_changed()
+
+    def _view_followed(self, _key, spans):
+        """Follow view (RSM-RANGES-FROM-VIEW-1229, review 1 C): a settled zoom or pan of a panel sets the box's two
+        in-plane axes (a plane's two; a box's slice's two, its normal keeping its row) to the bins whose centres the
+        panel shows on the whole recorded grid, so zooming out recovers bins; an axis showing fewer than two keeps its
+        range, and View all (``spans`` None) takes the whole axes. Main view's pipeline follows: the bins holding data,
+        then over the point cap the two axes shrunk about their centre, said in the status. Unchanged bins change
+        nothing; else the box is a bounds edit (``_box_edited``)."""
+        if self._payload is None or not self._ready or self._running:
+            return
+        try:
+            current = dict(dict(self.selection())['bounds'])
+        except ValueError:
+            return
+        coordinates = {name: np.asarray(values, dtype=float) for name, values in self._payload.axes}
+        in_plane = [name for name in coordinates if name != self._plane()]
+        if spans is not None and len(spans) != len(in_plane):
+            return
+        bounds = dict(current)
+        for place, name in enumerate(in_plane):
+            axis = coordinates[name]
+            if spans is None:
+                bounds[name] = (float(np.min(axis)), float(np.max(axis)))
+                continue
+            inside = _inside(axis, *sorted(float(bound) for bound in spans[place]))
+            if inside.size >= 2:
+                bounds[name] = (float(axis[inside[0]]), float(axis[inside[-1]]))
+        bounds = self._trimmed(bounds, in_plane)
+        counts = {name: _inside(coordinates[name], *bounds[name]).size for name in self._fitted_names()}
+        total, note = math.prod(counts.values()), ''
+        if total > MAX_POINTS and min(counts[name] for name in in_plane) >= 2:
+            # the third axis of a box keeps its count; the two set axes share the rest of the cap
+            fixed = math.prod(count for name, count in counts.items() if name not in in_plane)
+            shrunk = _shrunk([counts[name] for name in in_plane], limit=max(4, MAX_POINTS // fixed))
+            for name, count in zip(in_plane, shrunk):
+                kept = _inside(coordinates[name], *bounds[name])
+                first, last = _about((kept[0] + kept[-1]) / 2, count, coordinates[name].size)
+                bounds[name] = tuple(sorted((float(coordinates[name][first]), float(coordinates[name][last]))))
+            bounds = self._trimmed(bounds, in_plane)
+            note = (f"Follow view: the box in view holds {total:,} points with data, over the {MAX_POINTS:,} a region "
+                    f"fit takes, so it is shrunk about its centre to {' × '.join(map(str, shrunk))} bins.")
+        if all(np.array_equal(_inside(coordinates[name], *bounds[name]), _inside(coordinates[name], *current[name]))
+               for name in in_plane):
+            return
+        for name in in_plane:
+            self.range_rows[name].set_values(*bounds[name])
+        self._note = note
+        self._box_edited()
 
     def set_main_view(self, bounds, indices=None, result=None, mean=None):
         """The RSM page's Main view: its box ``((axis, (low, high)), ...)``, its slices' ``indices`` (one per axis; a
@@ -858,6 +954,14 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                           height if math.isfinite(height) and height > 0 else None))
         return tuple(seeds)
 
+    def seed_admission(self, settings):
+        """The first seed's provenance as ``settings`` admit it: (('automatic_seed', ((axis, value), ...)),) when its
+        centre row is empty, so the fit starts at the brightest spot in the box; () for a typed centre."""
+        seeds = dict(settings).get('seeds') or ()
+        if not seeds or self.seed_rows[0][0].editor.text().strip():
+            return ()
+        return (('automatic_seed', tuple(zip(self._fitted_names(), (float(value) for value in seeds[0][1])))),)
+
     def run_settings(self, action):
         """The host's settings for ``action`` (its ``FitKind.settings``): the options and the seeds, a running Fit all's
         those it started from."""
@@ -908,7 +1012,11 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             tuple(target.label for target in self.batch()))
 
     def batch(self):
-        return () if self._batch_provider is None else tuple(self._batch_provider(self.selection()))
+        return self.batch_at(self.selection())
+
+    def batch_at(self, selection):
+        """The listed results' targets at ``selection`` (Fit all's, or an export's of the fit shown)."""
+        return () if self._batch_provider is None else tuple(self._batch_provider(selection))
 
     def use_typed_store(self, store):
         """Share the page's typed values (one store for its fit windows, item 11)."""
@@ -1032,6 +1140,22 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if self._payload is not None and self._ready:
             self.host.forget_input()
 
+    def _box_edited(self):
+        """A bounds edit (RSM-RANGES-FROM-VIEW-1229, his pick "Keep for every box edit"): a Follow view zoom, a typed
+        box row, the rectangle, or a Main view push changing only the box. A read or fit still computing is dropped and
+        the new box read; the fit shown stays, with its table, trend and status, until Fit current, the status adding
+        the "Next fit" note. What is fitted still clears it (``_input_changed``)."""
+        if self._payload is None or not self._ready:
+            return
+        self.host.follow_input(keep_shown=True)
+        if self.outcome is not None:
+            self._sync_next_fit_note()
+
+    def _box_row_edited(self):
+        """A typed box row: a bounds edit, the box no longer the one a start or Follow view set (its note goes)."""
+        self._note = ''
+        self._box_edited()
+
     def _region_changed(self, _key, region):
         """The rectangle dragged on the data panel (R2-F5): its bounds become the box rows' exact values."""
         if region is None or self.ndim != 2 or self._running or self._payload is None:
@@ -1039,7 +1163,44 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         for name, bounds in ((region.x_axis[0], region.x), (region.y_axis[0], region.y)):
             if name in self.range_rows:
                 self.range_rows[name].set_values(*bounds)
-        self._input_changed()
+        self._box_row_edited()
+
+    def _shows_current_box(self):
+        """Whether the fit shown is of the current box (a bounds edit may keep one of another, review 1 C)."""
+        shown = self.host.shown_snapshot
+        if self.outcome is None or shown is None:
+            return False
+        try:
+            return shown.key.selection == self.selection()
+        except ValueError:
+            return False
+
+    def _sync_next_fit_note(self):
+        """The status's "Next fit" note while the box differs from the fit shown's (RSM-RANGES-FROM-VIEW-1229): the axes
+        whose bounds differ, compared exactly (a mean's averaged range among them; a cut plane's normal range is not
+        used), then how the box was set; gone when they match."""
+        text = strip_next_fit_note(self.status.text())
+        shown = self.host.shown_snapshot if self.outcome is not None else None
+        note = ''
+        if shown is not None:
+            chosen = dict(shown.key.selection)
+            fitted = dict(chosen.get('bounds', ()))
+            try:
+                pending = dict(dict(self.selection())['bounds'])
+            except ValueError:
+                pending = {}
+            cut = chosen.get('plane') if 'coordinate' in chosen else None
+            note = next_fit_note(tuple((name, pending[name], fitted[name]) for name in fitted
+                                       if name != cut and name in pending))
+        if note and self._note:
+            note = f'{note} {self._note}'
+        self.status.setText(f'{text}\n{note}' if note else text)
+
+    def _export_snapshot(self):
+        """The input the export names: the fit shown's (a bounds edit may keep one of another box, review 1 D), else
+        the input read."""
+        shown = self.host.shown_snapshot
+        return shown if shown is not None and self.outcome is not None else self.host.snapshot
 
     def _view_command(self, command):
         if command.kind is ShellCommandKind.PAGE_TOOL:
@@ -1061,8 +1222,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     # ---- the run surface (FitRunSurface) ----
 
     def _batch_clicked(self):
-        if not self._running:  # Fit all starts from the shown fit (his "From the current fit"), else these seeds
-            self._run_seeds = self._shown_seeds()
+        if not self._running:  # Fit all starts from the shown fit of this box (his "From the current fit"); a fit kept
+            # of another box seeds nothing, so the box's own seeds are used (review 1 C)
+            self._run_seeds = self._shown_seeds() if self._shows_current_box() else None
         try:
             self.host._batch()
         except ValueError as error:
@@ -1141,7 +1303,11 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         key = replace(snapshot.key, settings=())
         if dict(key.selection).get('mean') and key == self._input_key(key.selection):
             self._mean_input = snapshot
-        self.paint(None)
+        shown = self.host.shown_outcome
+        self.paint(shown)
+        if shown is not None:  # a bounds edit kept the fit (his pick "Keep for every box edit"): its status stays
+            self._sync_next_fit_note()
+            return
         shape = ' × '.join(str(axis.values.size) for axis in snapshot.axes)
         text = self._note or f'{Path(snapshot.key.result_identity).name}: {shape} bins in the box. Fit current fits them.'
         note = _mean_note(snapshot.key.selection)  # what a mean map is (E8)
@@ -1159,44 +1325,88 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def paint(self, outcome):
         """The data, model and residual panels of the input shown and ``outcome`` (an ``AnalysisOutcome``; None: the
-        data alone), a box's slice along its plane normal at the navigated index; a plane's rectangle on its data."""
+        data alone), a box's slice along its plane normal at the navigated index; a plane's rectangle on its data while
+        Follow view is off. A fit kept over a bounds edit (RSM-RANGES-FROM-VIEW-1229, review 1 C) keeps its model and
+        residual on the fitted box while the data panel draws the new one, each panel at its own extent (no linked
+        axes): in 3-D at the fitted plane nearest the data slice's coordinate, blank outside the fitted interval and
+        without navigation of their own; Surface then draws the data without the old model's wire."""
         snapshot = self.host.snapshot
         if snapshot is None:
             return
         result = None if outcome is None else getattr(getattr(outcome, 'result', None), 'payload', None)
+        fitted = self.host.shown_snapshot if result is not None and self.host.shown_snapshot is not None else snapshot
+        apart = fitted.key.selection != snapshot.key.selection
         values = np.asarray(snapshot.values, dtype=float)
         if self.ndim == 3:
             names = [axis.name for axis in snapshot.axes]
             plane = self._plane() if self._plane() in names else names[-1]
             normal = names.index(plane)
+            along = np.asarray(snapshot.axes[normal].values, dtype=float)
+            drawn = self._display_at
+            if drawn is not None and drawn[0] != snapshot.key and drawn[2] == plane and self._display_index >= 0:
+                nearest = _nearest_plane(along, drawn[1])  # another box: the slice at the coordinate drawn, if held
+                self._display_index = -1 if nearest is None else nearest
             if not 0 <= self._display_index < values.shape[normal]:
                 self._display_index = self._default_slice(snapshot, normal)
             index = self._display_index
+            self._display_at = (snapshot.key, float(along[index]), plane)
             axes = tuple(axis for position, axis in enumerate(snapshot.axes) if position != normal)
             data = np.take(values, index, axis=normal)
-            comparison = None if result is None else result.comparison_slice(values, plane, index)
-            captions = tuple(f'{value:.6g}' for value in snapshot.axes[normal].values)
+            captions = tuple(f'{value:.6g}' for value in along)
         else:
-            index, captions, axes, data = 0, (), snapshot.axes, values
-            comparison = None if result is None else result.comparison(values)
+            plane, index, captions, axes, data = None, 0, (), snapshot.axes, values
         blank = np.full(data.shape, np.nan)
-        images = ((comparison.data, comparison.model, comparison.residual) if comparison is not None
-                  else (data, blank, blank))
+        model_axes = axes
+        if result is None:
+            images = (data, blank, blank)
+        elif not apart:
+            comparison = result.comparison_slice(values, plane, index) if self.ndim == 3 else result.comparison(values)
+            images = (comparison.data, comparison.model, comparison.residual)
+        else:
+            model, residual, model_axes = self._kept_comparison(
+                result, fitted, plane, None if plane is None else float(snapshot.axes[normal].values[index]))
+            images = (data, model, residual)
+        steps = (self.ndim == 3, self.ndim == 3 and not apart, self.ndim == 3 and not apart)
         panels = tuple(KeyedImageProjection(key, key.instance.title(), np.asarray(image).T,
-            AxisProjection(axes[0].values, axes[0].name, axes[0].unit),
-            AxisProjection(axes[1].values, axes[1].name, axes[1].unit), index, captions,
-            navigation=self.ndim == 3, presentation='signed' if key is _KEYS[2] else 'shared')
-            for key, image in zip(_KEYS, images))
+            AxisProjection(each[0].values, each[0].name, each[0].unit),
+            AxisProjection(each[1].values, each[1].name, each[1].unit), index if step else 0,
+            captions if step else (), navigation=step, presentation='signed' if key is _KEYS[2] else 'shared')
+            for key, image, each, step in zip(_KEYS, images, (axes, model_axes, model_axes), steps))
         self.view.reconcile_keyed(KeyedPanelsProjection(_LAYOUT, panels,
             title=Path(snapshot.key.result_identity).name, log_scale=self._log_scale, color_map=self._color_map,
-            share_axis=True, surface_panels=(_KEYS[0], _KEYS[1]), surface=self._surface))
-        if self.ndim == 2:
+            share_axis=not apart, surface_panels=(_KEYS[0], None if apart else _KEYS[1]), surface=self._surface))
+        self._sync_rectangle()
+        self._schedule_volume()
+
+    def _kept_comparison(self, result, fitted, plane, coordinate):
+        """A kept fit's model and residual on its own box, with their axes (review 1 C): a plane's whole map; a box's
+        slice at the fitted plane nearest ``coordinate``, blank outside the fitted interval."""
+        values = np.asarray(fitted.values, dtype=float)
+        if plane is None:
+            comparison = result.comparison(values)
+            return comparison.model, comparison.residual, fitted.axes
+        normal = [axis.name for axis in fitted.axes].index(plane)
+        axes = tuple(axis for position, axis in enumerate(fitted.axes) if position != normal)
+        nearest = _nearest_plane(fitted.axes[normal].values, coordinate)
+        if nearest is None:
+            blank = np.full(np.take(values, 0, axis=normal).shape, np.nan)
+            return blank, blank, axes
+        comparison = result.comparison_slice(values, plane, nearest)
+        return comparison.model, comparison.residual, axes
+
+    def _sync_rectangle(self, *_args):
+        """The 2-D box's rectangle on the data panel while Follow view is off; on, the box is the view, so none shows
+        (as a 1-D window hides its band)."""
+        snapshot = self.host.snapshot
+        if self.ndim != 2 or snapshot is None or self.view.keyed_projection is None:
+            return
+        region = None
+        if not self.view.follow_view.isChecked():
             x, y = snapshot.axes
             bounds = dict(dict(snapshot.key.selection).get('bounds', ()))
             if x.name in bounds and y.name in bounds:
-                self.view.set_keyed_region(_KEYS[0], RectRegion(tuple(bounds[x.name]), tuple(bounds[y.name]),
-                                                               (x.name, x.unit), (y.name, y.unit)))
-        self._schedule_volume()
+                region = RectRegion(tuple(bounds[x.name]), tuple(bounds[y.name]), (x.name, x.unit), (y.name, y.unit))
+        self.view.set_keyed_region(_KEYS[0], region)
 
     def _repaint(self):
         if self.host.snapshot is not None:
@@ -1248,7 +1458,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         window = self.volume_window
         if window is None or not window.isVisible():
             return
-        shown, snapshot = self.outcome, self.host.snapshot
+        shown, snapshot = self.outcome, self.host.shown_snapshot  # the fitted box, also after a bounds edit
         if shown is not None and snapshot is not None:
             key = snapshot.key
             source = (key.result_identity, key.path, key.fingerprint)
