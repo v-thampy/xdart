@@ -44,7 +44,7 @@ from xdart.gui.pages.values import (
     RSM_TOOL_KEY, SCATTERING_PAGE_KEY, STITCH_TOOL_KEY,
 )
 from xdart.gui.tabs.rsm.display import (
-    RSM_PLOT_MODES, rsm_empty_projection, rsm_keyed_projection, rsm_slice_normals,
+    RSM_PLOT_MODES, rsm_empty_projection, rsm_keyed_projection, rsm_panel_coordinates, rsm_slice_normals,
 )
 from xdart.gui.tabs.rsm.settings import RSM_SETTINGS, apply_page_settings, page_settings
 from xdart.gui.tabs.scattering.point_images_editor import PointImagesSettings
@@ -719,6 +719,10 @@ class RSMPage(QtWidgets.QWidget):
         self._map_choice.parentWidget().setToolTip(self._map_choice.toolTip())
         self.view.plotOptionsAccepted.connect(self._accept_map_choice)
         self.view.coordinateRangesChanged.connect(self._display_ranges_changed)
+        # Follow view (RSM-RANGES-FROM-VIEW-1229, his "on by default on rsm page"; not saved): a settled zoom or pan of
+        # a map or a curve sets its coordinates' ranges, View all the whole axes
+        self.view.offer_follow_view(True)
+        self.view.keyedViewSettled.connect(self._view_followed)
         # the maintainer's two extra tools, "as extra tools that pop up separate windows to keep the scientific
         # view clean for now"; their windows come with G9
         self.view.set_page_tools(
@@ -3974,6 +3978,8 @@ class RSMPage(QtWidgets.QWidget):
                 overlay_background = self._overlay_background(background_values, bounds)
         state = apply_keyed_presentation_background(state, background, name or "", overlay_background=overlay_background)
         self.view.expect_display_background(self._background.active_key)
+        if self._shown is None or self._shown[0] is not values:
+            self.view.cancel_follow()  # a zoom of the result drawn before never sets this one's ranges (review 1 A)
         self.view.reconcile_keyed(state)
         self.view.set_coordinate_ranges(axes, values.coordinate_frame.axis_symbols, bounds)
         self._shown = (values, snapshot)
@@ -4004,10 +4010,62 @@ class RSMPage(QtWidgets.QWidget):
         if viewer is None:
             return
         _, values, model = viewer
+        self.view.cancel_follow()  # a typed range or a slider replaces a pending Follow view zoom (review 1 A)
         try:
             prior = model.current_snapshot.state
             snapshot = model.snapshot(values, projection=self._mean_maps, coordinate_ranges=bounds,
                 h_index=prior.h_index, k_index=prior.k_index, l_index=prior.l_index)
+            self._draw(values, snapshot)
+        except Exception as error:
+            self._notice(f"Display range refused: {error}")
+            self._draw(values, model.current_snapshot)
+            return
+        if not self._share_axis:  # linked, the curves already follow the maps' redraw
+            self._curves_follow_ranges(values, prior, snapshot.state)
+
+    def _curves_follow_ranges(self, values, prior, state):
+        """Share Axis off, a typed range or a slider still brings its coordinate's curve to the bins it sets (review
+        1 B): that curve's x follows its data again, a program's view change that Follow view never reads."""
+        whole = tuple((0, size) for size in values.shape)
+        before, after = prior.ranges or whole, state.ranges or whole
+        for key, coordinates in rsm_panel_coordinates(values.coordinate_frame).items():
+            if key.role is PanelRole.PROJ_1D and before[coordinates[0]] != after[coordinates[0]]:
+                self.view.follow_keyed_trace_data(key)
+
+    def _view_followed(self, key, spans):
+        """Follow view (RSM-RANGES-FROM-VIEW-1229): a settled zoom or pan of a map sets its two coordinates' ranges,
+        of a curve its one, to the bins whose centres it shows (an axis showing none keeps its range); View all
+        (``spans`` None) sets them to the whole axes; the other coordinates keep theirs. It reads the result drawn,
+        keeping its Mean over range or Single plane and its indices (review 1 B; the indices clamp into the new
+        ranges as a typed range clamps them). Unchanged bins redraw nothing; else one redraw, which also moves the
+        visible region windows' Main view. A Live preview or an empty view sets nothing."""
+        viewer = self._viewers.get(self._shown_path) if self._shown_path else None
+        if self._live_volume is not None or viewer is None or self._shown is None or self._shown[0] is not viewer[1]:
+            return
+        _payload, values, model = viewer
+        state = self._shown[1].state
+        coordinates = rsm_panel_coordinates(values.coordinate_frame).get(key)
+        if coordinates is None or (spans is not None and len(spans) != len(coordinates)):
+            return
+        axes = tuple(np.asarray(axis, dtype=float) for _name, axis in values.axes)
+        drawn = tuple(state.ranges) if state.ranges else tuple((0, size) for size in values.shape)
+        ranges = list(drawn)
+        for place, normal in enumerate(coordinates):
+            axis = axes[normal]
+            if spans is None:
+                ranges[normal] = (0, axis.size)
+                continue
+            low, high = sorted(float(bound) for bound in spans[place])
+            first, stop = int(np.searchsorted(axis, low)), int(np.searchsorted(axis, high, side="right"))
+            if first < stop:
+                ranges[normal] = (first, stop)
+        if tuple(ranges) == drawn:
+            return
+        bounds = tuple((float(axis[first]), float(axis[stop - 1]))
+                       for axis, (first, stop) in zip(axes, ranges, strict=True))
+        try:
+            snapshot = model.snapshot(values, projection=state.projection, coordinate_ranges=bounds,
+                h_index=state.h_index, k_index=state.k_index, l_index=state.l_index)
             self._draw(values, snapshot)
         except Exception as error:
             self._notice(f"Display range refused: {error}")

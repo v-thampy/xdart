@@ -4791,6 +4791,13 @@ class ScientificView(QtWidgets.QFrame):
         self.follow_view.setVisible(self._layout_mode == "keyed")
         self._update_follow()
 
+    def follow_keyed_trace_data(self, key: PanelKey) -> None:
+        """A keyed 1-D panel's x follows its data again, as when Share Axis goes off: its host set that coordinate's
+        range from a typed bound or a slider (RSM-RANGES-FROM-VIEW-1229). A program's view change, never followed."""
+        widgets = self._keyed_panels.get(key)
+        if type(widgets) is _KeyedTracePanel:
+            widgets.plot.getViewBox().enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
+
     def cancel_follow(self) -> None:
         """Drop a pending Follow view report: the host draws another input (a result, an axis frame, a map mode)."""
         self._follow_generation += 1

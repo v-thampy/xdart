@@ -46,6 +46,13 @@ def rsm_empty_projection(coordinate_frame) -> KeyedPanelsProjection:
     return KeyedPanelsProjection(layout, tuple(panels), title="RSM", status="Open or calculate an RSM result")
 
 
+def rsm_panel_coordinates(coordinate_frame) -> dict:
+    """Each keyed panel's coordinates in its view's axis order (0 H, 1 K, 2 L; or Qx, Qy, Qz): a slice's (horizontal,
+    vertical), a projection's (its axis,). Follow view reads a panel's settled spans in this order."""
+    keys = (key for row in rsm_viewer_layout(coordinate_frame) for key in row)
+    return {key: tuple(axis for axis in axes if axis is not None) for key, axes in zip(keys, _AXES, strict=True)}
+
+
 def rsm_slice_normals(values) -> dict[str, int]:
     """Each slice panel's instance, by the axis its index steps along (0 H, 1 K, 2 L; or Qx, Qy, Qz)."""
     keys = [key for row in rsm_viewer_layout(values.coordinate_frame) for key in row]
@@ -123,4 +130,5 @@ def _cropped_bounds(axis, source):
     return float(axis[0] - half), float(axis[0] + half)
 
 
-__all__ = ["rsm_empty_projection", "rsm_keyed_projection", "rsm_slice_normals", "slice_normal"]
+__all__ = ["rsm_empty_projection", "rsm_keyed_projection", "rsm_panel_coordinates", "rsm_slice_normals",
+           "slice_normal"]
