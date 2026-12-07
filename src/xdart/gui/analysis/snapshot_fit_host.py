@@ -371,6 +371,10 @@ class FitKind:
     def clear_failed_comparison(self, host):
         """Remove a stale comparison when this kind has no displayable outcome."""
 
+    def shown(self, host, request):
+        """A single fit adopted and drawn (``host.snapshot`` its input): the window binds it as admitted, for its
+        export and its "Next fit" note (RSM-RANGES-FROM-VIEW-1229, review 1 D and E)."""
+
     def says_outcome(self, outcome):
         """Whether a single fit's status is its outcome's message (else the details already show it)."""
         return True
@@ -430,10 +434,14 @@ class _PeakKind(FitKind):
         return tuple(sorted(values.items()))
 
     def batch_export(self, host, settings):
-        """A Fit all's notebook settings as admitted (R1-F1), its whole-trace range per input as the run's (B1)."""
-        if not self.per_target_full:
-            return super().batch_export(host, settings)
-        return tuple(sorted(host.dialog.export_fit_values(per_target=True).items()))
+        """A Fit all's notebook settings as admitted (R1-F1), its whole-trace range per input as the run's (B1): the
+        options now, never the fit shown's range (review 1 E: Fit all's admission uses its pending controls)."""
+        values = (host.dialog.export_fit_values(per_target=True) if self.per_target_full
+                  else host.dialog.export_fit_values())
+        return tuple(sorted(values.items()))
+
+    def shown(self, host, request):
+        host.dialog.bind_shown_fit(host.snapshot, request.settings)
 
     def show_trace(self, host):
         options = {'wavelength': host.snapshot.wavelength_angstrom} if host.kind == 'phase' else {}
@@ -1099,6 +1107,8 @@ class SnapshotFitHost(QtCore.QObject):
             self._shown_outcome = displayed
             self._draw_outcome(displayed)
             self._kind.show_details(self, displayed.result)
+            if request.action == 'fit':  # a single fit: shown as admitted (its export and "Next fit" note)
+                self._kind.shown(self, request)
         else:
             self._kind.clear_failed_comparison(self)
         status = None

@@ -41,6 +41,7 @@ from xdart.gui.tabs.scattering.trend_view import TrendView
 from xdart.gui.tools.page_settings import PageSettings, SettingsKind, check_fields, plain, saved_fields
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
 from xdart.gui.widgets.retained_dialog import RetainedDialogKeyPolicy
+from .fit_export import ShownFitDisplay
 
 #: each section's help topic (``xrd_tools.help_topics``)
 TOPICS = {"phases": "phase-analysis.phases", "shape": "phase-analysis.peak-shape",
@@ -112,7 +113,7 @@ def _range_text(value):
     return '' if value is None else f'{round(float(value), 3):.4g}'
 
 
-class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
+class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog):
     """The Phase Analysis window; ``vnext_submit(action, values)`` is its host's ("reload", "fit", "close",
     "capture_template"), and ``allow_batch`` whether the host can fit a batch (Stitch can; Int's is held)."""
 
@@ -143,6 +144,8 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._x = self._y = None
         self._x_label, self._x_unit = "q", ""
         self._fit_bounds_unit, self._range_reason = "q_A^-1", ""
+        #: Follow view writing the range from the plot's view (the plot then stays where the user put it)
+        self._writing_view = False
         self._receipts = {}
         self._load_notice = ''
         self._closing = False
@@ -154,7 +157,7 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._build_ui()
         from .fit_export import FitExportActions
         self.export_actions = FitExportActions(self, tool='phase', snapshot=self.export_snapshot,
-                                               settings=self.export_fit_values)
+                                               settings=self.export_values)
         self._build_settings()
         self._sync_options()
         self._sync_actions()
@@ -236,7 +239,7 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         # Data and fit above (the fit range dragged on it), the residual below: the shared fit display.
         self.fit_view = FitView(self.displays, name="phaseFitView", summary=False, stretch=(3, 1),
                                 upper_min_height=220, lower_max_height=110, link_x=True, top_bar=True,
-                                components=True)
+                                components=True, follow_view=False)  # Follow view offered, off (Int, Stitch)
         self.plot, self.resid_plot = self.fit_view.plot, self.fit_view.residuals
         self.fit_view.reconcile(FitProjection(lower=FitPanel(zero_line=True)))
         # Parameters (fractions, lattice) against the result order or a scan column, on the shared trend.
@@ -295,6 +298,7 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.substrate_capture_btn.clicked.connect(lambda: self._vnext_submit("capture_template", None))
         self.background_template_row.changed.connect(self._sync_options)
         self.fit_view.rangeChanged.connect(self._region_to_fields)
+        self.fit_view.viewFollowed.connect(self._view_followed)
         self.fit_range_row.valueChanged.connect(self._range_value_changed)
         for row in (self.texture_row, self.bkg_row, self.fit_background_row, self.amorphous_row):
             row.editor.currentIndexChanged.connect(lambda _index: self._sync_options())
@@ -698,6 +702,17 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             values["sequential"] = True
         return values
 
+    def export_values(self):
+        """The export's settings (RSM-RANGES-FROM-VIEW-1229, review 1 D and E): with a fit shown, the options now with
+        the range that fit used and its unit, together; else the options now (``export_fit_values``). A Fit all's
+        admission never reads it."""
+        values = self.export_fit_values()
+        shown = self.shown_fit
+        if shown is not None:
+            admitted = dict(shown.values)
+            values.update(fit_range=admitted.get("fit_range"), fit_range_unit=admitted.get("fit_range_unit", "q_A^-1"))
+        return values
+
     # ---- actions and the host's projections -----------------------------
     def _sync_actions(self):
         """Fit and Batch say why they cannot start (the host's reason, Int's held Batch); the list stays editable."""
@@ -750,6 +765,8 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         else:
             self.trend.set_value_unit(self._x_label)
         lower = FitPanel(zero_line=True) if clear_fit else self.fit_view.projection.lower
+        if clear_fit:
+            self._clear_shown_fit()
         self.fit_view.reconcile(FitProjection(self._pattern_panel(), lower))
         if clear_fit:
             self.table.clear_rows()
@@ -783,6 +800,7 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def clear_input(self):
         """Release a detached displayed input when its host changes scope or closes."""
         self._x = self._y = self._export_trace = None
+        self._clear_shown_fit()
         self._sync_range_hints()
         self.fit_view.set_fit_range(None)
         self.fit_view.reconcile(FitProjection(FitPanel(), FitPanel(zero_line=True)))
@@ -795,6 +813,9 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self.phase_source.set_details({})
 
     def export_snapshot(self):
+        """The export's input: the fit shown's detached input (review 1 D and E), else the current one."""
+        if self.shown_fit is not None:
+            return self.shown_fit.snapshot
         if self._export_snapshot_provider is not None:
             return self._export_snapshot_provider()
         if self._export_trace is None:
@@ -870,6 +891,55 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """The fit range dragged on the plot, written into the Fit range row: a dragged range is no longer Full."""
         self.fit_range_row.set_toggle(False)
         self._set_range_fields((lo, hi))
+        self._sync_next_fit_note()
+
+    def _view_followed(self, spans):
+        """Follow view (RSM-RANGES-FROM-VIEW-1229): the plot's settled x span sets the Fit range as a drag does,
+        clamped to the trace; a span holding the whole trace, or View all (None), turns Full on. The plot stays where
+        the user put it."""
+        if self._x is None:
+            return
+        extent = self._data_extent()
+        self._writing_view = True
+        try:
+            if spans is None or (spans[0] <= extent[0] and spans[1] >= extent[1]):
+                if self.full_btn.isChecked() and self._fit_range() is None:
+                    return
+                self.fit_range_row.set_toggle(True)
+                self._on_full()
+            else:
+                low, high = max(float(spans[0]), extent[0]), min(float(spans[1]), extent[1])
+                if not low < high:  # a view beside the data holds no range
+                    return
+                self.fit_range_row.set_toggle(False)
+                self._set_range_fields((low, high))
+                self._fields_to_region()
+                self._sync_actions()
+        finally:
+            self._writing_view = False
+        self._sync_next_fit_note()
+
+    def _follow_range(self):
+        """Follow view on: the plot shows the typed range, or Full's whole trace (a program's view, never followed)."""
+        if self._writing_view or self._x is None or self._range_reason or not self.fit_view.following:
+            return
+        bounds = self._fit_range()
+        if bounds is None:
+            self.fit_view.show_whole_x()
+        else:
+            self.fit_view.show_x_range(*bounds)
+
+    def _admitted_bounds(self, values, snapshot):
+        """The range a fit used, as admitted: its ``fit_range``, or its input's extent (Full)."""
+        bounds = values.get("fit_range")
+        if bounds is None:
+            axis = np.asarray(snapshot.axes[0].values, dtype=float)
+            bounds = (float(np.nanmin(axis)), float(np.nanmax(axis)))
+        return bounds
+
+    def _pending_bounds(self):
+        """The range the next Fit current would use, or None before a trace."""
+        return None if self._x is None else (self._fit_range() or self._data_extent())
 
     def _range_value_changed(self, path, _value):
         """The Fit range row: its Full toggle, or a typed bound committed."""
@@ -919,6 +989,8 @@ class PhaseFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         extent = self._data_extent()
         bounds = self._fit_range()
         self.fit_view.set_fit_range(extent if bounds is None else bounds, limits=extent)
+        self._follow_range()
+        self._sync_next_fit_note()
 
     def _on_full(self):
         """Full on or off: either way the bounds are blank now (the row cleared them on), so the fit takes the whole

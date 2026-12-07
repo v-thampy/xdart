@@ -871,6 +871,9 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         self._roi_preview_binding = None
         self._metadata_result = self._scan_roi_result = None
         self._peak_result = self._phase_result = None
+        #: each fit window's fit still computing on this page's slot, as admitted: (identity, detached input,
+        #: settings), bound to the window when that fit is adopted (RSM-RANGES-FROM-VIEW-1229, review 1 D and E)
+        self._fit_admitted = {}
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2017,10 +2020,12 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         trace, anchor = self._capture_analysis_trace("peak")
         if trace is None: return
         from xrd_tools.analysis import DisplayedPeakFitPlan
-        from .analysis_mount import analysis_request_facts
+        from .analysis_mount import analysis_request_facts, phase_wavelength_angstrom
         plan = DisplayedPeakFitPlan(trace, **values)
-        self._begin_analysis("peak", plan, self._peak_generation, anchor=anchor,
-                             request=analysis_request_facts(plan))
+        identity = self._begin_analysis("peak", plan, self._peak_generation, anchor=anchor,
+                                        request=analysis_request_facts(plan))
+        self._admit_fit("peak", identity, trace, values, lambda: None if anchor is None else
+                        phase_wavelength_angstrom(self._context_controller, anchor.frame))
 
     def _phase_analysis_action(self, action, values):
         if action == "close":
@@ -2036,8 +2041,23 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         from xrd_tools.analysis import DisplayedPhaseFitPlan
         plan = DisplayedPhaseFitPlan(trace, wavelength_angstrom=wavelength, **values)
         from .analysis_mount import analysis_request_facts
-        self._begin_analysis("phase", plan, self._phase_generation, anchor=anchor,
-                             request=analysis_request_facts(plan))
+        identity = self._begin_analysis("phase", plan, self._phase_generation, anchor=anchor,
+                                        request=analysis_request_facts(plan))
+        self._admit_fit("phase", identity, trace, values, lambda: wavelength)
+
+    def _admit_fit(self, kind, identity, trace, values, wavelength):
+        """A fit started on this page's slot (``identity``; None: refused): its detached input, as the export would
+        detach it, and its settings, kept until that fit is adopted or replaced."""
+        if identity is None:
+            return
+        from xdart.gui.analysis.fit_export import plain_settings, snapshot_from_trace
+        snapshot = snapshot_from_trace(trace, wavelength=wavelength(), settings=plain_settings(values))
+        self._fit_admitted[kind] = (identity, snapshot, dict(values))
+
+    def _bind_admitted_fit(self, dialog, admitted, identity):
+        """The fit just adopted, bound to its window as it was admitted (its export and "Next fit" note)."""
+        if dialog is not None and admitted is not None and admitted[0] is identity:
+            dialog.bind_shown_fit(admitted[1], admitted[2])
 
     def _roi_analysis_signals(self, table, picker, signals):
         binding = self._roi_preview_binding
@@ -2215,6 +2235,8 @@ class ScatteringWorkspace(QtWidgets.QWidget):
 
         kind, target = self._analysis_kind, self._analysis_target
         request = self._analysis_request
+        identity = update.identity
+        fit_admission = self._fit_admitted.pop(kind, None) if kind in {"peak", "phase"} else None
         current = self._analysis_generation == self._analysis_generation_for(
             target,
         )
@@ -2335,9 +2357,11 @@ class ScatteringWorkspace(QtWidgets.QWidget):
         elif kind == "peak":
             self._peak_result = payload
             if self._peak_dialog is not None: self._peak_dialog.set_vnext_result(payload)
+            self._bind_admitted_fit(self._peak_dialog, fit_admission, identity)
         else:
             self._phase_result = payload
             if self._phase_dialog is not None: self._phase_dialog.set_vnext_result(payload)
+            self._bind_admitted_fit(self._phase_dialog, fit_admission, identity)
         if kind in {"peak", "phase"}:  # a single fit leaves a held batch's rows, and says so (item 14, R7 F5)
             host = (getattr(self, "_fit_hosts", None) or {}).get(kind)
             if host is not None and host.holds_batch:

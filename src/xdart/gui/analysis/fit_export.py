@@ -161,6 +161,81 @@ class FitExportActions(QtCore.QObject):
             self.parent().status.setText(str(error))
 
 
+#: the note a fit window's status adds while the next fit's range differs from the fit shown (RSM-RANGES-FROM-VIEW-1229)
+NEXT_FIT = 'Next fit: '
+
+
+def _span_text(axis, low, high):
+    """One axis's range in the note: six significant digits, an en dash between non-negative bounds, else "to"."""
+    joiner = ' to ' if low < 0 or high < 0 else '–'
+    return f'{axis} {low:.6g}{joiner}{high:.6g}'
+
+
+def next_fit_note(axes):
+    """The "Next fit" note for ``axes``, each (name, next (low, high), fitted (low, high)) in the shown fit's native
+    axis: the axes whose next range differs from the fitted one (compared exactly, not as written), or '' for none."""
+    changed = [(name, tuple(map(float, pending)), tuple(map(float, fitted))) for name, pending, fitted in axes
+               if tuple(map(float, pending)) != tuple(map(float, fitted))]
+    if not changed:
+        return ''
+    return (NEXT_FIT + ', '.join(_span_text(name, *pending) for name, pending, _fitted in changed)
+            + '; the fit shown used ' + ', '.join(_span_text(name, *fitted) for name, _pending, fitted in changed) + '.')
+
+
+def strip_next_fit_note(text):
+    """A status line without its "Next fit" note."""
+    return str(text).split('\n' + NEXT_FIT, 1)[0]
+
+
+@dataclass(frozen=True)
+class ShownFit:
+    """A 1-D fit window's fit on screen as it was admitted (RSM-RANGES-FROM-VIEW-1229, review 1 D and E): the detached
+    input it fitted, its admitted settings as (name, value) pairs, and its effective range (low, high) in that input's
+    native axis. Bound by the route that adopted the fit (the shared host, or Int's displayed analysis slot)."""
+    snapshot: FitInputSnapshot
+    values: tuple
+    bounds: tuple
+
+
+class ShownFitDisplay:
+    """The shown fit's custody in Peak Fit and Phase Fit, whichever route fitted it (review 1 D and E): a fit adopted
+    is bound (``bind_shown_fit``) and stays until the window shows another trace or fit. While it is shown, the export
+    records its input and range (``export_values``, ``export_snapshot``), and the status adds the "Next fit" note while
+    the range the next Fit current would use differs from the range it used. A dialog supplies
+    ``_admitted_bounds(values, snapshot)`` and ``_pending_bounds()``, and has ``status`` and ``_x_label``."""
+
+    _shown_fit = None
+
+    @property
+    def shown_fit(self):
+        """The fit on screen as admitted (``ShownFit``), or None."""
+        return self._shown_fit
+
+    def bind_shown_fit(self, snapshot, values):
+        """The fit just drawn, as admitted: its detached input ``snapshot`` and its settings ``values``."""
+        values = dict(values)
+        self._shown_fit = ShownFit(snapshot, tuple(sorted(values.items(), key=lambda item: item[0])),
+                                   tuple(float(value) for value in self._admitted_bounds(values, snapshot)))
+        self._sync_next_fit_note()
+
+    def _clear_shown_fit(self):
+        """The window shows another trace or fit: the shown fit's custody and its note go."""
+        if self._shown_fit is not None:
+            self._shown_fit = None
+            self._sync_next_fit_note()
+
+    def _sync_next_fit_note(self):
+        """The status line with the "Next fit" note for the range the next Fit current would use, if it differs."""
+        status = getattr(self, 'status', None)
+        if status is None:  # still being built
+            return
+        text = strip_next_fit_note(status.text())
+        shown = self._shown_fit
+        pending = None if shown is None else self._pending_bounds()
+        note = '' if pending is None else next_fit_note(((self._x_label, pending, shown.bounds),))
+        status.setText(f'{text}\n{note}' if note else text)
+
+
 def snapshot_from_trace(trace, *, wavelength=None, settings=(), meaning='radial'):
     receipt = trace.receipt
     key = FitInputKey(trace.title, str(receipt.artifact), receipt.run_fingerprint or trace.trace_fingerprint,

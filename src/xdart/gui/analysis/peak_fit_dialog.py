@@ -48,6 +48,7 @@ from xdart.gui.tabs.scattering.results_table import (
 from xdart.gui.tabs.scattering.trend_view import TrendView
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
 from xdart.gui.widgets.retained_dialog import RetainedDialogKeyPolicy
+from .fit_export import ShownFitDisplay
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,7 @@ def show_fitted_trace(dialog, trace):
     dialog._y = np.asarray(trace.intensity, dtype=float)
     dialog._x_label = trace.label or "q"
     dialog.fit_view.set_title(_frame_title(dialog, trace))
+    dialog._clear_shown_fit()  # the run's frame replaces the fit shown
 
 
 def show_run_stopping(dialog):
@@ -193,7 +195,7 @@ def _combo(label, name, choices, default=None):
                    choices=values, choice_labels={value: text for text, value in choices})
 
 
-class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
+class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog):
     """Peak-fit the active 1-D pattern.
 
     Parameters
@@ -235,6 +237,8 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         # Reload so stepping through frames keeps the chosen window.
         self._fit_lo = None
         self._fit_hi = None
+        #: Follow view writing the range from the plot's view (the plot then stays where the user put it)
+        self._writing_view = False
         #: a host's probe of a fit it runs (Load settings waits for it); None: the host runs none in the background
         self.busy_probe = None
         #: the shown fit: its fitted x and result (each peak's line is evaluated only while Components is on)
@@ -252,7 +256,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 self.batch_btn.setToolTip(self._batch_reason)
         from .fit_export import FitExportActions
         self.export_actions = FitExportActions(self, tool='peak', snapshot=self.export_snapshot,
-                                               settings=self.export_fit_values)
+                                               settings=self.export_values)
         self._build_settings()
         self._sync_export()
         # Phase Analysis's opening size and shares (the shared split); the fit first.
@@ -351,7 +355,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         # Data and fit above (the fit range dragged on it), the residual below: the shared fit display.
         self.fit_view = FitView(self.split.displays, name="peakFitView", summary=False, stretch=(3, 1),
                                 upper_min_height=240, lower_max_height=120, link_x=True, top_bar=True,
-                                components=False)
+                                components=False, follow_view=False)  # Follow view offered, off (Int, Stitch, RSM)
         self.plot, self.resid_plot = self.fit_view.plot, self.fit_view.residuals
         self.fit_view.reconcile(FitProjection(lower=FitPanel(zero_line=True)))
         # Parameters vs frame (live or batch), on the shared trend; its x is the frame, not q.
@@ -414,6 +418,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.bkg_combo.currentIndexChanged.connect(lambda _index: self._sync_export())
         self.auto_check.toggled.connect(lambda on: self.npeaks_spin.setEnabled(not on))
         self.fit_view.rangeChanged.connect(self._region_to_fields)
+        self.fit_view.viewFollowed.connect(self._view_followed)
         self.range_row.valueChanged.connect(self._range_value_changed)
 
     def add_batch_row(self, row):
@@ -554,6 +559,54 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """The fit range dragged on the plot: no longer Full, kept, and written into the Range row."""
         self.range_row.set_toggle(False)
         self._write_range(lo, hi)
+        self._sync_next_fit_note()
+
+    def _view_followed(self, spans):
+        """Follow view (RSM-RANGES-FROM-VIEW-1229): the plot's settled x span sets the range as a drag does, clamped
+        to the trace's finite extent; a span holding the whole trace, or View all (None), turns Full on. The plot stays
+        where the user put it."""
+        if self._x is None:
+            return
+        extent = self._data_extent()
+        self._writing_view = True
+        try:
+            if spans is None or (spans[0] <= extent[0] and spans[1] >= extent[1]):
+                if self.full_btn.isChecked() and self.whole_trace():
+                    return
+                self.range_row.set_toggle(True)
+                self._on_full(True)
+            else:
+                low, high = max(float(spans[0]), extent[0]), min(float(spans[1]), extent[1])
+                if not low < high:  # a view beside the data holds no range
+                    return
+                self.range_row.set_toggle(False)
+                self._write_range(low, high)
+                self.fit_view.set_fit_range(self._fit_range(), limits=extent)
+        finally:
+            self._writing_view = False
+        self._sync_next_fit_note()
+
+    def _follow_range(self):
+        """Follow view on: the plot shows the typed range, or Full's whole trace (a program's view, never followed)."""
+        if self._writing_view or self._x is None or not self.fit_view.following:
+            return
+        if self.whole_trace():
+            self.fit_view.show_whole_x()
+        else:
+            self.fit_view.show_x_range(*self._fit_range())
+
+    def _admitted_bounds(self, values, snapshot):
+        """The range a fit used, as admitted: its ``fit_bounds``, or its input's finite extent (a whole-trace range
+        resolved on the input)."""
+        bounds = values.get("fit_bounds")
+        if bounds is None:
+            bounds = self._extent(np.asarray(snapshot.axes[0].values, dtype=float),
+                                  np.asarray(snapshot.values, dtype=float))
+        return bounds
+
+    def _pending_bounds(self):
+        """The range the next Fit current would use, or None before a trace."""
+        return None if self._x is None else self._request_range()
 
     def _write_range(self, lo, hi):
         """The fit range (low, high), kept and shown in the Range row as a dragged one is."""
@@ -580,6 +633,8 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._fit_lo, self._fit_hi = typed
         if self._x is not None:
             self.fit_view.set_fit_range(self._fit_range(), limits=self._data_extent())
+        self._follow_range()
+        self._sync_next_fit_note()
 
     def _on_full(self, _full):
         """Full on: the whole trace, its ends shown greyed in the locked bounds (the row has cleared them); off: the
@@ -587,6 +642,8 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._fit_lo = self._fit_hi = None
         if self._x is not None:
             self.fit_view.set_fit_range(self._data_extent(), limits=self._data_extent())
+        self._follow_range()
+        self._sync_next_fit_note()
 
     def _sync_range_hints(self):
         """The bounds' grey hints: the shown trace's ends, or "full" before a trace."""
@@ -720,6 +777,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         lower = FitPanel(zero_line=True) if clear_fit else self.fit_view.projection.lower
         if clear_fit:
             self._fitted = None
+            self._clear_shown_fit()
         self.fit_view.reconcile(FitProjection(self._pattern_panel(), lower))
         if clear_fit:
             self.table.clear_rows()
@@ -736,6 +794,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def _clear_fit(self):
         self._fitted = None
+        self._clear_shown_fit()
         self.fit_view.reconcile(replace(self.fit_view.projection, lower=FitPanel(zero_line=True)))
         self.table.clear_rows()
 
@@ -943,6 +1002,19 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         values.pop("background_template", None)
         return values
 
+    def export_values(self):
+        """The export's settings (RSM-RANGES-FROM-VIEW-1229, review 1 D and E): with a fit shown, the options now with
+        the range that fit used, its manual centres and peak count derived against that range; else the options now
+        (``export_fit_values``). A Fit all's admission never reads it."""
+        values = self.export_fit_values()
+        shown = self.shown_fit
+        if shown is not None:
+            bounds = dict(shown.values).get("fit_bounds")
+            centers = tuple(self._manual_centers(*bounds) or ()) if bounds else ()
+            values.update(fit_bounds=bounds, manual_centers=centers,
+                          n_peaks=len(centers) or int(self.npeaks_spin.value()))
+        return values
+
     def _sync_export(self):
         """The template row waits for a template background (NEXT-128-WINDOW-POLISH: "they should only be enabled if
         template is selected"); the export buttons say why a template background cannot be exported."""
@@ -1018,6 +1090,7 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def clear_input(self):
         """Release a detached displayed input when its host changes scope or closes."""
         self._x = self._y = self._export_trace = self._fitted = None
+        self._clear_shown_fit()
         self._sync_range_hints()
         self.fit_view.reconcile(FitProjection(FitPanel(), FitPanel(zero_line=True)))
         self.table.clear_rows()
@@ -1026,6 +1099,9 @@ class PeakFitDialog(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.use_uncertainties.setEnabled(False)
 
     def export_snapshot(self):
+        """The export's input: the fit shown's detached input (review 1 D and E), else the current one."""
+        if self.shown_fit is not None:
+            return self.shown_fit.snapshot
         if self._export_snapshot_provider is not None:
             return self._export_snapshot_provider()
         if self._export_trace is None:

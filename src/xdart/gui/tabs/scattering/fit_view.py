@@ -349,12 +349,14 @@ class FitView(QtWidgets.QWidget):
         # Follow view (RSM-RANGES-FROM-VIEW-1229): the upper panel's x after a settled gesture on either panel (the
         # residuals' x is linked to it, so their zoom moves it too); locked with the fit range during Fit all
         self._range_locked = False
+        #: the fit range last set (bounds, limits): shown again when Follow view goes off
+        self._wanted_range = (None, None)
         self._follow = FollowGestures(self)
         self._follow.settled.connect(lambda _key, spans: self.viewFollowed.emit(spans))
         if self.follow_view is not None:
             for widget in (self.plot, self.residuals) if link_x else (self.plot,):
                 self._follow.watch(widget.getViewBox(), "x", self._followed_x, widget.getPlotItem(), widget)
-            self.follow_view.toggled.connect(lambda _on: self._update_follow())
+            self.follow_view.toggled.connect(self._follow_toggled)
             self._update_follow()
 
     @property
@@ -384,9 +386,17 @@ class FitView(QtWidgets.QWidget):
         low, high = self.plot.getViewBox().viewRange()[0]
         return float(low), float(high)
 
+    @property
+    def following(self) -> bool:
+        """Whether Follow view is offered and on: the plot's view is the range, and the band is hidden."""
+        return self.follow_view is not None and self.follow_view.isChecked()
+
+    def _follow_toggled(self, _on: bool) -> None:
+        self.set_fit_range(*self._wanted_range[:1], limits=self._wanted_range[1])  # the band hidden, or back
+        self._update_follow()
+
     def _update_follow(self) -> None:
-        self._follow.set_enabled(self.follow_view is not None and self.follow_view.isChecked()
-                                 and not self._range_locked)
+        self._follow.set_enabled(self.following and not self._range_locked)
 
     def cancel_follow(self) -> None:
         """Drop a pending Follow view report: its window shows another trace or input."""
@@ -432,7 +442,11 @@ class FitView(QtWidgets.QWidget):
                       limits: tuple[float, float] | None = None) -> None:
         """Show the fit range ``bounds`` (low, high) over the upper panel, draggable within ``limits`` (the data's
         extent; None: anywhere), the range clamped to them; None hides it. It stays over every redraw until it is
-        set again, and setting it does not emit ``rangeChanged``."""
+        set again, and setting it does not emit ``rangeChanged``. While Follow view is on (``following``) the band is
+        hidden, the plot's view being the range, and it comes back at the range last set when Follow view goes off."""
+        self._wanted_range = (bounds, limits)
+        if self.following:
+            bounds = None
         self._setting_range = True
         try:
             if bounds is None:
