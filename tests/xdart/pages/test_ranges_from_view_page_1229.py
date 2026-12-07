@@ -178,6 +178,32 @@ def test_p7_a_typed_range_and_a_slider_release_redraw_once_and_report_no_gesture
         dispose(page, qapp)
 
 
+def test_typing_a_page_range_moves_the_unlinked_curve_without_feedback(qapp, tmp_path, monkeypatch):
+    page, axes, values, model, _redraws = _shown_page(qapp, tmp_path, monkeypatch)
+    try:
+        page._share_axis = False
+        page._redraw()
+        settle(page, qapp)
+        curve = page.view.keyed_panel(_key(values, None)).plot.getViewBox()
+        axis = axes[0]
+        curve.setXRange(float(axis[1]), float(axis[4]), padding=0)
+        control = page.view.coordinate_ranges[0]
+        for editor, value in zip(control.editors, (axis[7], axis[20]), strict=True):
+            editor.selectAll()
+            editor.insert(f"{value:.3f}")
+            editor.editingFinished.emit()
+        settle(page, qapp)
+        first, stop = _ranges(model, values)[0]
+        assert 6 <= first <= 8 and 19 <= stop <= 22, "the range control selected a different part of the trace"
+        _quiet(qapp)
+        low, high = curve.viewRange()[0]
+        assert low <= axis[first] < axis[stop - 1] <= high, "the unlinked curve follows the same typed bins"
+        assert axis[first - 2] < low and high < axis[stop + 1], "the curve zooms to the typed part of the trace"
+        assert _ranges(model, values)[0] == (first, stop)
+    finally:
+        dispose(page, qapp)
+
+
 def test_p8_a_page_zoom_moves_a_main_view_windows_box_and_its_fit_stays_with_the_note(qapp, tmp_path, monkeypatch):
     page, axes, values, model, redraws = _shown_page(qapp, tmp_path, monkeypatch)
     try:

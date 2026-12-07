@@ -143,4 +143,3 @@ def test_follow_view_help_offers_the_region_fit_guide(qapp, tmp_path):
         finally:
             owner_for(window).shutdown()
             close(qapp, window)
-

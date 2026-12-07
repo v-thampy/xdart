@@ -448,19 +448,23 @@ def test_r3_a_3d_slice_zoom_sets_the_slices_two_axes_and_the_third_keeps_its_row
         normal = window.rows["plane"].current_value()
         in_plane = [name for name in "hkl" if name != normal]
         before = _bounds(window)
-        widget, box = _data_parts(window)
-        _notches(widget, _point(widget, box, (0.45, 0.55)), count=2)
-        zoomed = box.viewRange()
-        assert _until(qapp, lambda: _bounds(window) != before)
-        settle(qapp, window)
-        after = _bounds(window)
         lookup = dict(zip("hkl", axes))
-        for name, shown in zip(in_plane, zoomed):
-            axis = lookup[name]
-            inside = np.flatnonzero((axis >= max(shown[0], before[name][0] - 1e-9))
-                                    & (axis <= min(shown[1], before[name][1] + 1e-9)))
-            _assert_bins(axis, after[name], inside)
-        assert after[normal] == before[normal], "the slice's normal keeps its row"
+        for count, sign in ((2, 1), (4, -1)):
+            widget, box = _data_parts(window)
+            _notches(widget, _point(widget, box, (0.45, 0.55)), count=count, sign=sign)
+            zoomed = box.viewRange()
+            assert _until(qapp, lambda: _bounds(window) != before), "the slice zoom changes the fitted box"
+            settle(qapp, window)
+            after = _bounds(window)
+            for name, shown in zip(in_plane, zoomed):
+                axis = lookup[name]
+                inside = np.flatnonzero((axis >= shown[0]) & (axis <= shown[1]))
+                _assert_bins(axis, after[name], inside)
+            assert after[normal] == before[normal], "the slice's normal keeps its row"
+            if sign < 0:
+                assert any(after[name][0] < before[name][0] or after[name][1] > before[name][1] for name in in_plane), \
+                    "zooming out can recover bins outside the previous box"
+            before = after
     finally:
         close(qapp, window)
 
