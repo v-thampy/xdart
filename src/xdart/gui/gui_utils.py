@@ -60,10 +60,32 @@ class RectViewBox(pg.ViewBox):
                           custom override that intercepted right-click
                           for auto-range; restored so the user gets
                           the full pyqtgraph toolbox back.
+
+    For Follow view (RSM-RANGES-FROM-VIEW-1229, ``FollowGestures``) it also says when its user asked for View all
+    (``sigViewAll``: a middle-click or the menu's View All; the plot's "A" button is its plot item's) and when a drag
+    it accepted starts and ends (``sigDragActive``, ``drag_active``). An ignored drag (the right button's) never
+    starts one, and a drag the view loses by being hidden ends.
     """
+    #: View all asked here: a middle-click or the menu's View All (after the view's own auto-range)
+    sigViewAll = QtCore.Signal(object)
+    #: a drag this view accepted started (True) or ended (False)
+    sigDragActive = QtCore.Signal(object, bool)
+
     def __init__(self, *args, **kwds):
         pg.ViewBox.__init__(self, *args, **kwds)
         self.setMouseMode(self.RectMode)
+        self.drag_active = False
+        self._watch_menu()
+
+    def _watch_menu(self):
+        if self.menu is not None:
+            self.menu.viewAll.triggered.connect(lambda *_args: self.sigViewAll.emit(self))
+
+    def setMenuEnabled(self, enableMenu=True):
+        had = getattr(self, "menu", None)
+        pg.ViewBox.setMenuEnabled(self, enableMenu)
+        if self.menu is not had:  # a new menu: its View All reports too
+            self._watch_menu()
 
     def itemChange(self, change, value):
         result = pg.ViewBox.itemChange(self, change, value)
@@ -71,7 +93,25 @@ class RectViewBox(pg.ViewBox):
             # the scene's Export... opens the plots' shared dialog (PLOT-EXPORT-TARGET-TYPE), routed once per scene
             from xdart.gui.widgets.plot_export import attach
             attach(self.scene())
+        if (change == QtWidgets.QGraphicsItem.GraphicsItemChange.ItemVisibleHasChanged and not value) or (
+                change == QtWidgets.QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged and self.scene() is None):
+            self.end_drag()  # hidden or taken away mid-drag: its release never comes here
         return result
+
+    def end_drag(self):
+        """End the drag in progress, if any (its finish lost: the view hidden or taken from its scene)."""
+        if self.drag_active:
+            self.drag_active = False
+            self.sigDragActive.emit(self, False)
+
+    def _track_drag(self, ev):
+        if not ev.isAccepted():  # an ignored drag (the right button's) is never this view's
+            return
+        if ev.isStart() and not self.drag_active:
+            self.drag_active = True
+            self.sigDragActive.emit(self, True)
+        if ev.isFinish():
+            self.end_drag()
 
     def childrenBounds(self, frac=None, orthoRange=(None, None), items=None):
         # An image item holding no pixels has no extent (VIEWER2D-AUTOSCALE-NAV-1229). pyqtgraph counts its null
@@ -89,6 +129,7 @@ class RectViewBox(pg.ViewBox):
         if ev.button() == QtCore.Qt.MiddleButton:
             ev.accept()
             self.autoRange()
+            self.sigViewAll.emit(self)
             return
         pg.ViewBox.mouseClickEvent(self, ev)
 
@@ -132,6 +173,144 @@ class RectViewBox(pg.ViewBox):
             if x is not None or y is not None:
                 self.translateBy(x=x, y=y)
             self.sigRangeChangedManually.emit(self.state['mouseEnabled'])
+        self._track_drag(ev)
+
+
+#: how long a view rests after its user's last zoom or pan before Follow view takes it (RSM-RANGES-FROM-VIEW-1229:
+#: "we definitely don't want to update with every wheel or mouse step"); a held drag waits for its release
+FOLLOW_SETTLE_MS = 300
+#: the Follow view switch's tooltip, the same in the maps' row and the 1-D fit plots' top bar
+FOLLOW_VIEW_TIP = ("Follow view: when on, a zoom or pan sets the ranges to what the plot shows once the view "
+                   "settles, and View all sets them to the whole data. Off, zooming changes only the view.")
+
+
+class FollowGestures(QtCore.QObject):
+    """The settled zooms and pans of one owner's views, for Follow view (RSM-RANGES-FROM-VIEW-1229); no widget.
+
+    ``watch(box, key, spans, plot_item, widget)`` follows a ``RectViewBox``: its user's own zooms and pans
+    (``sigRangeChangedManually``: never a program's ``setRange``, an auto-range, a linked view or a redraw), View all
+    (``sigViewAll``, and the plot item's "A" button) and its drags. Each manual change captures ``spans(box, mask)``
+    then and there (``None``: nothing to report, such as a vertical zoom of a curve), with the owner's
+    ``identity()``, and starts one single-shot timer again; while the view's accepted drag is held the timer waits for
+    its release. When it fires, ``settled(key, spans)`` reports the last capture if the identity is still the
+    owner's. View all replaces that panel's pending report with ``None``. A gesture on another panel captures its own
+    report first, then reports the pending one, and keeps its capture only if the identity held. Disabled, nothing is
+    captured; ``cancel()`` drops what is pending (the input changed, Follow view off, Fit all's lock). The view
+    ``widget`` hidden (its tool closed or switched away) drops its pending report and ends its drag, whose release
+    then never comes."""
+
+    #: a panel's settled view: its key and spans (None: View all)
+    settled = QtCore.Signal(object, object)
+
+    def __init__(self, parent=None, *, identity=None, interval=FOLLOW_SETTLE_MS):
+        super().__init__(parent)
+        self._identity = identity if identity is not None else (lambda: None)
+        self._enabled = False
+        self._pending = None  # (box, key, spans, identity)
+        self._watched = []  # (box, key, spans, connections, widget)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(int(interval))
+        self._timer.timeout.connect(self._timeout)
+
+    @property
+    def pending(self):
+        """Whether a report waits to settle."""
+        return self._pending is not None
+
+    def watch(self, box, key, spans, plot_item=None, widget=None):
+        """Follow ``box`` as panel ``key``, drawn in ``widget``; ``spans(box, mask)`` gives a manual change's report."""
+        connections = [(box.sigRangeChangedManually, lambda mask, box=box: self._changed(box, mask))]
+        if isinstance(box, RectViewBox):
+            connections.append((box.sigViewAll, lambda _box, box=box: self._view_all(box)))
+            connections.append((box.sigDragActive, lambda _box, active, box=box: self._drag(box, active)))
+        if plot_item is not None:
+            connections.append((plot_item.autoBtn.clicked, lambda *_args, box=box: self._view_all(box)))
+        for signal, slot in connections:
+            signal.connect(slot)
+        if widget is not None:
+            widget.installEventFilter(self)
+        self._watched.append((box, key, spans, connections, widget))
+
+    def unwatch_all(self):
+        """Follow no view (its owner rebuilds them); what is pending goes."""
+        self.cancel()
+        for _box, _key, _spans, connections, widget in self._watched:
+            for signal, slot in connections:
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):  # the view is gone already
+                    pass
+            if widget is not None:
+                try:
+                    widget.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+        self._watched = []
+
+    def eventFilter(self, watched, event):
+        if event.type() == QtCore.QEvent.Type.Hide:
+            for box, _key, _spans, _connections, widget in self._watched:
+                if widget is watched:
+                    if self._pending is not None and self._pending[0] is box:
+                        self.cancel()  # its tool hidden: the gesture went with it
+                    if isinstance(box, RectViewBox):
+                        box.end_drag()
+        return False
+
+    def set_enabled(self, enabled):
+        """Capture gestures (True) or not; turned off, what is pending goes."""
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self.cancel()
+
+    def cancel(self):
+        """Drop the pending report, if any."""
+        self._pending = None
+        self._timer.stop()
+
+    def _entry(self, box):
+        return next(((key, spans) for watched, key, spans, _connections, _widget in self._watched if watched is box),
+                    None)
+
+    def _capture(self, box, key, value):
+        identity = self._identity()
+        if self._pending is not None and self._pending[1] != key:
+            self._flush()  # the other panel's view first, so neither is lost
+            if self._identity() != identity:  # that report changed what this gesture was made on
+                return
+        self._pending = (box, key, value, identity)
+        self._timer.start()
+
+    def _changed(self, box, mask):
+        entry = self._entry(box)
+        if not self._enabled or entry is None:
+            return
+        key, spans = entry
+        value = spans(box, mask)
+        if value is not None:
+            self._capture(box, key, value)
+
+    def _view_all(self, box):
+        entry = self._entry(box)
+        if self._enabled and entry is not None:
+            self._capture(box, entry[0], None)  # supersedes that panel's pending zoom
+
+    def _drag(self, box, active):
+        if not active and self._pending is not None and self._pending[0] is box:
+            self._timer.start()  # a full interval after the release
+
+    def _timeout(self):
+        if self._pending is not None and getattr(self._pending[0], "drag_active", False):
+            self._timer.start()  # a held drag never settles
+            return
+        self._flush()
+
+    def _flush(self):
+        pending, self._pending = self._pending, None
+        self._timer.stop()
+        if pending is not None and pending[3] == self._identity():
+            self.settled.emit(pending[1], pending[2])
 
 
 #: device transforms that keep a horizontal line horizontal and a pixel row a row (PySide's enums do not order)

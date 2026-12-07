@@ -27,7 +27,7 @@ from pyqtgraph.Qt import QtCore, QtWidgets
 from xdart.modules.display_context import (
     Viewer2DRendererClearReceipt, Viewer2DRendererClearRequest,
 )
-from xdart.gui.gui_utils import GridAxisItem, RectViewBox
+from xdart.gui.gui_utils import FOLLOW_VIEW_TIP, FollowGestures, GridAxisItem, RectViewBox
 from xdart.gui.themes import apply_seaborn_plot_style
 from xdart.gui.widgets.intensity_controls import IntensityControls
 from xrd_tools.session.display_logic import (
@@ -387,6 +387,31 @@ def _show_slice_navigation(widgets, panel: KeyedImageProjection) -> None:
     widgets.selector.setEnabled(True)
     widgets.previous.setEnabled(panel.index > 0)
     widgets.next.setEnabled(panel.index < len(panel.index_captions) - 1)
+
+
+def _follow_frames(state: KeyedPanelsProjection):
+    """Each keyed panel's axis frame (labels and units), what Follow view's pending report is read in."""
+    frames = []
+    for panel in state.panels:
+        if type(panel) is KeyedImageProjection:
+            frames.append((panel.key, (panel.x_axis.label, panel.x_axis.unit), (panel.y_axis.label, panel.y_axis.unit)))
+        elif hasattr(panel, "axis"):
+            frames.append((panel.key, (panel.axis.label, panel.axis.unit)))
+    return tuple(frames)
+
+
+def _follow_image_spans(box, _mask):
+    """A keyed image panel's settled view: its x and y spans, as drawn (aspect lock included)."""
+    (x_low, x_high), (y_low, y_high) = box.viewRange()
+    return (float(x_low), float(x_high)), (float(y_low), float(y_high))
+
+
+def _follow_curve_spans(box, mask):
+    """A keyed 1-D panel's settled view: its x span; a vertical-only zoom moves no coordinate (None)."""
+    if mask is not None and len(mask) and not mask[0]:
+        return None
+    x_low, x_high = box.viewRange()[0]
+    return ((float(x_low), float(x_high)),)
 
 
 class _KeyedImagePanel:
@@ -776,6 +801,9 @@ class ScientificView(QtWidgets.QFrame):
     #: A named region's live move: panel key, region identity, and typed geometry.
     keyedNamedRegionChanged = QtCore.Signal(object, str, object)
     coordinateRangesChanged = QtCore.Signal(object)
+    #: Follow view (``offer_follow_view``): a keyed panel's settled zoom or pan, its ``PanelKey`` and spans (an image
+    #: panel's ``((x_low, x_high), (y_low, y_high))``, a 1-D panel's ``((x_low, x_high),)``), or None for View all
+    keyedViewSettled = QtCore.Signal(object, object)
     #: The plot-options dialog was accepted. Emitted after the view has read its own options
     #: and before it emits their commands, so a host reads the choices it added
     #: (``plot_options_dialog.add_choice``) before any of its own redraws resets them.
@@ -1644,6 +1672,20 @@ class ScientificView(QtWidgets.QFrame):
         self.share_axis.setCheckable(True)
         self.share_axis.setMinimumWidth(90)
         self.share_axis.setToolTip(SHARE_AXIS_TOOLTIP)
+        # Follow view (RSM-RANGES-FROM-VIEW-1229): on the keyed row right after Share Axis, built hidden until a host
+        # offers it (``offer_follow_view``); its gestures are FollowGestures', bound to the keyed panels' views
+        self.follow_view = QtWidgets.QPushButton("Follow view", self)
+        self.follow_view.setObjectName("e7FollowView")
+        self.follow_view.setCheckable(True)
+        self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
+        self.follow_view.setProperty("helpTopic", "fit.follow-view")
+        self.follow_view.hide()
+        self._follow_offered = False
+        #: what a pending Follow view report was made on: a new layout, axis frame or input moves it on
+        self._follow_generation = 0
+        self._follow = FollowGestures(self, identity=lambda: self._follow_generation)
+        self._follow.settled.connect(self.keyedViewSettled)
+        self.follow_view.toggled.connect(lambda _on: self._update_follow())
         # the footer's frame navigation: the one shared owner (NEXT-128-WINDOW-POLISH item 14), which the keyed image
         # panels and the fit windows' Source card mount too; its < and > step the selector, whose choice
         # ``_frame_selected`` sends
@@ -4604,6 +4646,8 @@ class ScientificView(QtWidgets.QFrame):
         self._clear_angular_support()  # RSM's keyed panels: no strip and no option
         self.plot_options_dialog.set_angular_support_mounted(False)
         prior = self._keyed_shown
+        if prior is not None and _follow_frames(prior) != _follow_frames(state):
+            self.cancel_follow()  # another axis frame: a pending view in the old one means nothing here
         try:
             self._paint_keyed(state)
         except BaseException:
@@ -4734,6 +4778,27 @@ class ScientificView(QtWidgets.QFrame):
         for widgets in self._keyed_panels.values():
             for item in getattr(widgets, "regions", {}).values():
                 item.setEnabled(not self._regions_locked)
+        self._update_follow()  # Fit all's lock holds Follow view too: a zoom then changes only the view
+
+    def offer_follow_view(self, on: bool) -> None:
+        """Offer Follow view, the host's opt-in (as ``set_hidden_tools`` hides tools): its switch shows on the keyed
+        row right after Share Axis (hidden with that row while Surface is on), checked as ``on``. While it is
+        checked, the keyed panels drawn and not locked (``set_regions_locked``), each settled zoom or pan of a keyed
+        panel, and each View all there, emits ``keyedViewSettled`` once (``FollowGestures``); a program's view change
+        emits nothing."""
+        self._follow_offered = True
+        self.follow_view.setChecked(bool(on))
+        self.follow_view.setVisible(self._layout_mode == "keyed")
+        self._update_follow()
+
+    def cancel_follow(self) -> None:
+        """Drop a pending Follow view report: the host draws another input (a result, an axis frame, a map mode)."""
+        self._follow_generation += 1
+        self._follow.cancel()
+
+    def _update_follow(self) -> None:
+        self._follow.set_enabled(self._follow_offered and self.follow_view.isChecked() and not self.regions_locked
+                                 and self._layout_mode == "keyed" and not self._surface_on)
 
     def keyed_region(self, key: PanelKey) -> RectRegion | None:
         """The keyed image panel's rectangle where it is now, or None."""
@@ -4762,6 +4827,7 @@ class ScientificView(QtWidgets.QFrame):
 
     def clear_keyed(self, detail: str = "") -> None:
         """Empty every keyed panel, keeping the layout (and the surface panel, shown or not)."""
+        self.cancel_follow()
         for widgets in self._keyed_panels.values():
             widgets.clear()
         if self.keyed_surface is not None:
@@ -4845,6 +4911,7 @@ class ScientificView(QtWidgets.QFrame):
         self.viewer_intensity_row.setVisible(False)
         self.keyed_surface.container.setVisible(True)
         self._surface_on = True
+        self._update_follow()  # no zoom to follow on the surface
 
     def _hide_keyed_surface(self) -> None:
         """The keyed surface switched off: it lets go of its map, and the keyed panels and their controls are back."""
@@ -4855,6 +4922,7 @@ class ScientificView(QtWidgets.QFrame):
             self._keyed_area.setVisible(True)
             self.viewer_intensity_row.setVisible(True)  # a host's hidden tools hide it again (``_apply_hidden_tools``)
         self._surface_on = False
+        self._update_follow()
 
     def _keyed_axes(self, state: KeyedPanelsProjection) -> dict[tuple[str, str], tuple[tuple[pg.ViewBox, int], ...]]:
         """The keyed panels' axes (view box, 0 for x or 1 for y) by the coordinate each draws, its label and unit,
@@ -4995,6 +5063,8 @@ class ScientificView(QtWidgets.QFrame):
             self._refresh_keyed_intensity(source=bar)
 
     def _build_keyed(self, layout: tuple[tuple[PanelKey, ...], ...]) -> None:
+        self._follow.unwatch_all()
+        self.cancel_follow()
         for widgets in self._keyed_panels.values():
             widgets.container.setParent(None)
             widgets.container.deleteLater()
@@ -5023,6 +5093,10 @@ class ScientificView(QtWidgets.QFrame):
                                    else (widgets.plot, widgets.plot.getViewBox()))
                     widget.installEventFilter(self)
                     box.sigResized.connect(self._on_share_view_resized)
+                    if type(widgets) is _KeyedImagePanel:
+                        self._follow.watch(box, key, _follow_image_spans, widgets.pane.plot, widget)
+                    else:
+                        self._follow.watch(box, key, _follow_curve_spans, widgets.plot.getPlotItem(), widget)
                 across.addWidget(widgets.container, 1)
                 self._keyed_panels[key] = widgets
             self._keyed_area.addWidget(container)
@@ -5058,6 +5132,7 @@ class ScientificView(QtWidgets.QFrame):
         options_layout = self.options.parentWidget().layout()
         self._options_home = options_layout, options_layout.indexOf(self.options)
         self.viewer_intensity_row_layout.addWidget(self.share_axis)
+        self.viewer_intensity_row_layout.addWidget(self.follow_view)
         self.viewer_intensity_row_layout.addWidget(self.options)
         self.viewer_intensity_row_layout.addWidget(self.viewer_intensity)
         self.viewer_intensity.sync(None, None, reset=True)
@@ -5067,6 +5142,8 @@ class ScientificView(QtWidgets.QFrame):
             widget.setVisible(True)
         self.options.show()
         self._layout_mode = self._processing_mode = "keyed"
+        self.follow_view.setVisible(self._follow_offered)
+        self._update_follow()
         self._apply_hidden_tools()
 
     def _leave_keyed_layout(self) -> None:
@@ -5086,6 +5163,10 @@ class ScientificView(QtWidgets.QFrame):
             self.plot_bar.insertWidget(self._share_axis_home, self.share_axis)
         options_layout, options_index = self._options_home
         options_layout.insertWidget(options_index, self.options)
+        self.viewer_intensity_row_layout.removeWidget(self.follow_view)  # Int's own modes have no Follow view
+        self.follow_view.setVisible(False)
+        self.cancel_follow()
+        self._follow.set_enabled(False)  # entering keyed again decides (``_update_follow``)
         self.viewer_intensity_row.setVisible(False)
 
     def _show_keyed_plot_modes(self, state: KeyedPanelsProjection) -> None:

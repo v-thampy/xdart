@@ -28,9 +28,9 @@ from dataclasses import dataclass
 
 import numpy as np
 import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from xdart.gui.gui_utils import GridAxisItem, RectViewBox
+from xdart.gui.gui_utils import FOLLOW_VIEW_TIP, FollowGestures, GridAxisItem, RectViewBox
 from xdart.gui.themes import apply_seaborn_plot_style
 from xdart.gui.widgets.scientific_plot import PlotCursorReadout, scaled_intensity, scaled_intensity_label, trace_colors
 
@@ -229,6 +229,31 @@ def _draw_panel(plot: pg.PlotWidget, panel: FitPanel, *, colors=None) -> None:
         draw_marker(plot, position)
 
 
+class _TitleLabel(QtWidgets.QLabel):
+    """The top bar's title. Its text stays whole (``text()``, which its consumers read); it is drawn shortened with an
+    ellipsis when the bar is narrower, so it never pushes the bar's controls off the edge (RSM-RANGES-FROM-VIEW-1229,
+    his pick: "The trace title then shortens instead of pushing the bar off the edge")."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(0)
+        return hint
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        self.drawFrame(painter)
+        rect = self.contentsRect()
+        shown = self.fontMetrics().elidedText(self.text(), QtCore.Qt.TextElideMode.ElideRight, rect.width())
+        self.style().drawItemText(painter, rect, self.alignment(), self.palette(), self.isEnabled(), shown,
+                                  self.foregroundRole())
+        painter.end()
+
+
 class FitView(QtWidgets.QWidget):
     """A fit's summary, an upper panel (data and model) and a lower one (residuals), from a
     ``FitProjection``. ``plot`` and ``residuals`` are the panels' plot widgets, read by their consumers'
@@ -236,11 +261,14 @@ class FitView(QtWidgets.QWidget):
 
     #: The user moved the fit range on the upper panel: its (low, high), sorted. ``set_fit_range`` does not emit it.
     rangeChanged = QtCore.Signal(float, float)
+    #: Follow view (``follow_view``): the upper panel's x span after the user's settled zoom or pan of either panel,
+    #: (low, high), or None for View all. A program's view (``show_x_range``, ``show_whole_x``) emits nothing.
+    viewFollowed = QtCore.Signal(object)
 
     def __init__(self, parent=None, *, name: str = "fitView", summary: bool = True,
                  stretch: tuple[int, int] = (1, 1), upper_min_height: int | None = None,
                  lower_max_height: int | None = None, link_x: bool = False, top_bar: bool = False,
-                 components: bool | None = None) -> None:
+                 components: bool | None = None, follow_view: bool | None = None) -> None:
         super().__init__(parent)
         self.setObjectName(name)
         layout = QtWidgets.QVBoxLayout(self)
@@ -253,11 +281,13 @@ class FitView(QtWidgets.QWidget):
             self.summary.setTextInteractionFlags(self.summary.textInteractionFlags()
                                                  | QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addWidget(self.summary)
-        self.title = self.color_map = self.log_scale = self.components_toggle = None
+        self.title = self.color_map = self.log_scale = self.components_toggle = self.follow_view = None
+        if follow_view is not None and not top_bar:
+            raise ValueError("Follow view sits on the top bar (top_bar=True)")
         if top_bar:  # Int's display top bar (ScientificView's): a title, its colour maps and Log
             from .shell_widgets import color_map_combo, log_toggle
             bar = QtWidgets.QHBoxLayout()
-            self.title = QtWidgets.QLabel("")
+            self.title = _TitleLabel("")
             self.title.setObjectName(f"{name}Title")
             self.title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self.title.setToolTip("The trace shown and fitted.")
@@ -269,6 +299,14 @@ class FitView(QtWidgets.QWidget):
             bar.addWidget(self.title, 1)
             bar.addWidget(self.color_map)
             bar.addWidget(self.log_scale)
+            if follow_view is not None:  # offered by its window (Peak Fit, Phase Fit), checked as it says
+                self.follow_view = QtWidgets.QPushButton("Follow view")
+                self.follow_view.setObjectName(f"{name}FollowView")
+                self.follow_view.setCheckable(True)
+                self.follow_view.setChecked(bool(follow_view))
+                self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
+                self.follow_view.setProperty("helpTopic", "fit.follow-view")
+                bar.addWidget(self.follow_view)
             layout.addLayout(bar)
             self.color_map.currentTextChanged.connect(lambda _name: self._redraw_upper())
             self.log_scale.toggled.connect(lambda _on: self._redraw_upper())
@@ -308,6 +346,16 @@ class FitView(QtWidgets.QWidget):
         self._region.hide()
         self._region.sigRegionChanged.connect(self._region_moved)
         self.plot.addItem(self._region, ignoreBounds=True)  # an overlay: the data alone drive the auto range (B2)
+        # Follow view (RSM-RANGES-FROM-VIEW-1229): the upper panel's x after a settled gesture on either panel (the
+        # residuals' x is linked to it, so their zoom moves it too); locked with the fit range during Fit all
+        self._range_locked = False
+        self._follow = FollowGestures(self)
+        self._follow.settled.connect(lambda _key, spans: self.viewFollowed.emit(spans))
+        if self.follow_view is not None:
+            for widget in (self.plot, self.residuals) if link_x else (self.plot,):
+                self._follow.watch(widget.getViewBox(), "x", self._followed_x, widget.getPlotItem(), widget)
+            self.follow_view.toggled.connect(lambda _on: self._update_follow())
+            self._update_follow()
 
     @property
     def projection(self) -> FitProjection:
@@ -325,9 +373,33 @@ class FitView(QtWidgets.QWidget):
         _draw_panel(self.residuals, projection.lower)
 
     def set_title(self, text: str) -> None:
-        """The top bar's title: the trace shown."""
+        """The top bar's title: the trace shown (drawn shortened when the bar is narrow; its tooltip holds it whole)."""
         if self.title is not None:
             self.title.setText(text)
+            self.title.setToolTip(f"The trace shown and fitted: {text}" if text else "The trace shown and fitted.")
+
+    def _followed_x(self, _box, mask):
+        if mask is not None and len(mask) and not mask[0]:
+            return None  # a vertical-only zoom moves no range
+        low, high = self.plot.getViewBox().viewRange()[0]
+        return float(low), float(high)
+
+    def _update_follow(self) -> None:
+        self._follow.set_enabled(self.follow_view is not None and self.follow_view.isChecked()
+                                 and not self._range_locked)
+
+    def cancel_follow(self) -> None:
+        """Drop a pending Follow view report: its window shows another trace or input."""
+        self._follow.cancel()
+
+    def show_x_range(self, low: float, high: float) -> None:
+        """Show x from ``low`` to ``high`` on the upper panel (and the residuals linked to it): a program's view, which
+        Follow view never reports."""
+        self.plot.getViewBox().setXRange(float(low), float(high), padding=0)
+
+    def show_whole_x(self) -> None:
+        """Show the whole trace again (the panels' auto-range): a program's view, which Follow view never reports."""
+        self.plot.getViewBox().enableAutoRange()
 
     def _redraw_upper(self) -> None:
         """The upper panel as the top bar and the components toggle present it: components shown or not, coloured
@@ -376,8 +448,11 @@ class FitView(QtWidgets.QWidget):
 
     def set_fit_range_locked(self, locked: bool) -> None:
         """Whether the fit range can be dragged: not while a window's Fit all runs (NEXT-128-WINDOW-POLISH item 14,
-        the maintainer's "Lock during a run (Recommended)"), whose options stay as it started."""
+        the maintainer's "Lock during a run (Recommended)"), whose options stay as it started. Follow view is held
+        with it: a zoom then changes only the view."""
         self._region.setMovable(not locked)
+        self._range_locked = bool(locked)
+        self._update_follow()
 
     def _region_moved(self) -> None:
         if self._setting_range or self._range is None:

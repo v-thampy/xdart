@@ -1550,6 +1550,71 @@ References
 xdart/gui/analysis/snapshot_fit_host.py — Fit all, the trend and Export.
 xdart/gui/analysis/peak_fit_dialog.py — the Fit all card and Full.
 """),
+    # RSM-RANGES-FROM-VIEW-1229 (2026-12-07): the plots' Follow view switch, in the shared family, appended.
+    HelpTopic("fit.follow-view", "Follow view: ranges from the plot's view", """Purpose
+Set the ranges from what a plot shows: zoom or pan, and once the view settles the
+ranges take it, so the next fit uses the region you are looking at.
+
+Required inputs
+A plot with the Follow view switch: the RSM page's maps and lineouts and the 2-D
+and 3-D region fit windows, where it starts on, and Peak Fit and Phase Fit, where
+it starts off. Int's and Stitch's main pages have no switch.
+
+Steps
+1. Switch Follow view on.
+2. Zoom with the wheel or a zoom box, or pan with Shift+drag or the middle button.
+   Nothing changes during the gesture: when the view settles (a short pause after
+   the last wheel step, or the release of a drag), the ranges take what the plot
+   shows.
+3. View all (the plot's "A" button, a middle-click, or right-click > View All)
+   sets the ranges to the whole data: the whole axes on the RSM page and in the
+   region windows, Full in Peak Fit and Phase Fit.
+4. Fit current fits the new ranges.
+
+Units and conventions
+The ranges are in the plot's own axes. On the RSM page and in the region windows
+each axis takes the bins whose bin centres lie in the view; an axis whose view
+holds fewer than two bin centres keeps its range. A zoom of a 3-D window's slice
+sets its two axes, and the plane normal keeps its row. In Peak Fit and Phase Fit
+a view inside the trace sets Range and turns Full off, and a view of the whole
+trace turns Full on. A vertical zoom of a 1-D plot changes no range.
+
+Assumptions
+The view shows the region to fit. A region window's box from a view is trimmed to
+the bins holding data and capped at 100,000 points, as Main view's box is.
+
+Expected observations
+The fit on screen stays until the next Fit current: its table, model and residual
+keep the fitted box or range, and while the two differ the status adds
+"Next fit: …; the fit shown used …". Export records the range of the fit shown.
+While Follow view is on, the 2-D window's rectangle and the 1-D range band are
+hidden (the view is the range); off, they edit it again. While Fit all runs, a
+zoom changes only the view. A typed range, a slider or Main view moves the view,
+and that move sets nothing. Follow view is not saved: each window opens at its
+default.
+
+Diagnostics
+A view that changes no bin changes nothing. Past the 100,000-point cap the box
+shrinks about its centre, and the status says so.
+
+Common mistakes and corrective actions
+Zooming in to look closer moves the ranges: switch Follow view off first, and a
+zoom changes only the view. A bright feature beside the peak inside the view:
+zoom further in, or type the range.
+
+Worked example
+In the 2-D region fit window, zoom the data panel onto one peak and pause: the
+box rows take the bins in view. Fit current. Zoom out a little: the fit stays on
+screen with Next fit: in the status until the next Fit current.
+
+References
+xdart/gui/gui_utils.py — the settled gesture (FollowGestures).
+xdart/gui/tabs/scattering/scientific_view.py — the maps' Follow view.
+xdart/gui/tabs/scattering/fit_view.py — the 1-D fit plots' Follow view.
+xdart/gui/tabs/rsm/page.py — the RSM page's ranges.
+xdart/gui/analysis/region_fit_window.py — the region windows' box.
+xdart/gui/analysis/peak_fit_dialog.py — Peak Fit's Range and Full.
+"""),
 )
 
 
