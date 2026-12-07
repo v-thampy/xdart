@@ -123,20 +123,27 @@ def test_joint_3d_fit_navigation_preserves_outcome_and_matched_signed_comparison
         close(qapp, window)
 
 
-def test_2d_rectangle_edit_invalidates_fit_and_uses_native_coordinates(qapp, tmp_path):
+def test_2d_rectangle_edit_keeps_the_fit_and_uses_native_coordinates(qapp, tmp_path):
+    # RSM-RANGES-FROM-VIEW-1229 (superseded in the freeze; was ..._invalidates_fit_...): his pick "Keep for every box
+    # edit" keeps the fit on screen, with the next-fit note, until Fit current. The rectangle edits the box with
+    # Follow view off; on, the box is the view.
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     window = RegionFitWindow(ndim=2)
     try:
         window.show_result('plane', payload(tmp_path))
         settle(qapp, window)
+        window.view.follow_view.setChecked(False)
         window.fit()
         settle(qapp, window)
-        assert window.outcome is not None and window.outcome.ndim == 2, window.card.status.text()
+        outcome = window.outcome
+        assert outcome is not None and outcome.ndim == 2, window.card.status.text()
+        rows = window.table.rowCount()
         key = window.view.keyed_projection.panels[0].key
         roi = window.view.keyed_panel(key).region
         roi.setPos((-.9, -.8))
         settle(qapp, window)
-        assert window.outcome is None and window.table.rowCount() == 0
+        assert window.outcome is outcome and window.table.rowCount() == rows
+        assert 'Next fit:' in window.status.text(), window.status.text()
         assert dict(window.selection())['bounds'] != (('h', (-2., 2.)), ('k', (-2., 2.)), ('l', (-2., 2.)))
     finally:
         close(qapp, window)

@@ -46,7 +46,8 @@ EXPECTED = {
     'FIT_SLICE_INDEX_INVALID': 'The slice index or coordinate lies outside the recorded axis.\nNext action: choose a slice index within the axis, or Start at Brightest spot.',
     'RECIPROCAL_TRANSFORM_REQUIRED': "The native fit ran. Widths in inverse angstroms and correlation lengths require a reciprocal metric.\nNext action: process the RSM with its UB matrix, or in Q, then fit again for xi and the widths in inverse angstroms.",
     'RECIPROCAL_TRANSFORM_INVALID': 'The recorded UB matrix is not a usable reciprocal metric; the native fit still ran.\nNext action: check the lattice and orientation recorded with the RSM, reprocess it, then fit again.',
-    'FIT_EVALUATION_LIMIT': 'The solver stopped at its evaluation limit before converging. No fitted values were adopted.\nNext action: seed the centre and FWHM under Advanced, narrow the box, or choose a simpler background, then fit again.',
+    # RSM-RANGES-FROM-VIEW-1229 (superseded in the freeze): the step leads with narrowing the box
+    'FIT_EVALUATION_LIMIT': 'The solver stopped at its evaluation limit before converging. No fitted values were adopted.\nNext action: narrow the box about the peak, leaving out bright features beside it; or seed the centre and FWHM under Advanced, or choose a simpler background, then fit again.',
     # item 9's centre on the box edge (added after the freeze: the advisor's review found it unimplemented)
     'FIT_CENTRE_AT_BOX_EDGE': "A component's fitted centre rests on the edge of the box, so the peak is not inside it and that component's values are not reliable.\nNext action: move the box onto the peak or widen it, then fit again.",
 }

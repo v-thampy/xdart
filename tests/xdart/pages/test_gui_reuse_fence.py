@@ -79,7 +79,12 @@ _CALLS: dict[str, str] = {
     **dict.fromkeys(("QTableWidget", "QTableView"), _TABLE_OWNER),
     "RectROI": _REGION_OWNER,
 }
-_NAMES: dict[str, str] = {"matplotlib_colormaps": _DISPLAY_OWNER}
+#: RSM-RANGES-FROM-VIEW-1229: a settled zoom or pan read as ranges is the views' Follow view; a page that reads
+#: pyqtgraph's gesture signal or the plot's "A" button keeps its own copy of that rule
+_FOLLOW_OWNER = ("Follow view: ScientificView.offer_follow_view and keyedViewSettled, FitView(follow_view=...) and "
+                 "viewFollowed (tabs/scattering), over FollowGestures (gui_utils.py)")
+_NAMES: dict[str, str] = {"matplotlib_colormaps": _DISPLAY_OWNER,
+                          **dict.fromkeys(("sigRangeChangedManually", "autoBtn", "sigViewAll"), _FOLLOW_OWNER)}
 #: Literal markers of a copied Data Browser header and menus.
 _STRINGS: dict[str, str] = dict.fromkeys(
     ("DATA BROWSER", "fileMenuButton", "configMenuButton", "helpMenuButton"), _BROWSER_OWNER,
@@ -182,6 +187,16 @@ def test_a_copied_table_or_rectangle_is_refused_with_its_owner_named(tmp_path):
     found = _constructs(page)
     assert (found["QTableWidget"], found["QTableView"], found["RectROI"]) == (1, 1, 1)
     assert _owner("QTableWidget") == _owner("QTableView") == _TABLE_OWNER and _owner("RectROI") == _REGION_OWNER
+
+
+def test_a_page_reading_view_gestures_is_refused_with_the_follow_owner_named(tmp_path):
+    """RSM-RANGES-FROM-VIEW-1229 F1: the gesture rule (a settled zoom, View all) lives once, in the shared owners."""
+    page = tmp_path / "page.py"
+    page.write_text("def wire(box, plot):\n    box.sigRangeChangedManually.connect(print)\n"
+                    "    plot.autoBtn.clicked.connect(print)\n    box.sigViewAll.connect(print)\n", encoding="utf-8")
+    found = _constructs(page)
+    assert (found["sigRangeChangedManually"], found["autoBtn"], found["sigViewAll"]) == (1, 1, 1)
+    assert {_owner(name) for name in found} == {_FOLLOW_OWNER}
 
 
 def test_a_subclassed_editor_or_table_is_refused_like_a_constructed_one(tmp_path):

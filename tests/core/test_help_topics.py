@@ -24,6 +24,8 @@ IDS = (
     "region-fit.weighting", "region-fit.batch", "region-fit.results",
     # RSM-FIT-WINDOWS-UI-1229 A3 (2026-12-06): Peak Fit's Fit all card, appended.
     "peak-fit.batch",
+    # RSM-RANGES-FROM-VIEW-1229 (2026-12-07): the plots' Follow view switch, appended.
+    "fit.follow-view",
 )
 CODES = (
     "ROI_RAW_UNAVAILABLE", "ROI_RAW_SHAPE_INVALID", "ROI_PREVIEW_LIMIT_EXCEEDED",
@@ -73,6 +75,8 @@ def test_six_immutable_topics_cover_the_frozen_scientific_questions():
          "lower bound"),
         # RSM-FIT-WINDOWS-UI-1229 A3: Peak Fit's Fit all card, Full per result
         ("Fit all", "Trend column", "Typed values", "Full", "own finite extent", "INVALID_PEAK_PLAN"),
+        # RSM-RANGES-FROM-VIEW-1229: Follow view, its settled gestures, View all and the kept fit
+        ("Follow view", "settles", "bin centres", "View all", "Full", "Next fit", "Fit all"),
     )
     for topic, words in zip(TOPICS, concepts, strict=True):
         assert get_topic(topic.identifier) is topic

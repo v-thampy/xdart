@@ -1169,6 +1169,10 @@ def test_r2_f5_a_locked_rectangle_refuses_a_real_scene_drag_that_moves_it_unlock
         window.resize(1400, 1000)
         window.show_result(payload.inspection.path, payload)
         settle(qapp, window)
+        # RSM-RANGES-FROM-VIEW-1229 (superseded in the freeze): the rectangle edits the box only with Follow view
+        # off; on, the region windows' default, the box is the view and no rectangle shows.
+        window.view.follow_view.setChecked(False)
+        settle(qapp, window)
         roi = window.view.keyed_panel(window.view.keyed_projection.panels[0].key).region
         before, box = tuple(roi.pos()), _bounds(window)["h"]
         window.view.set_regions_locked(True)

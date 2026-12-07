@@ -317,13 +317,18 @@ def test_d1_d3_the_3d_viewer_shows_the_whole_volume_beside_the_fitted_model(qapp
         for drawn, axis in zip(fit_view.projection.axes, window.host.snapshot.axes):
             np.testing.assert_array_equal(drawn, axis.values)
         np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
+        kept = window.outcome
         _type_bounds(window.range_rows["h"], (-0.65, 0.55))
         settle(qapp, window)
-        assert fit_view.projection is None
+        # RSM-RANGES-FROM-VIEW-1229 (superseded in the freeze; it asserted the fit side cleared): his pick "Keep for
+        # every box edit" keeps the fit until Fit current, and the 3D Viewer keeps drawing its model
+        _settled(fit_view)
+        assert window.outcome is kept and fit_view.projection is not None
+        np.testing.assert_allclose(fit_view.projection.values, kept.model(), rtol=1e-6)
         window.fit()
         settle(qapp, window)
         _settled(fit_view)
-        assert window.outcome is not None, window.status.text()
+        assert window.outcome is not None and window.outcome is not kept, window.status.text()
         np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
         window.release()  # the region window closing: its volumes go with it
         _settle(qapp)
