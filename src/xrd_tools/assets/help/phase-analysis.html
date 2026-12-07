@@ -312,8 +312,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       <li><b>Follow view</b>, in the plot's top bar, is off by default and not saved. On, a zoom or pan sets the fit
         range once the view settles (Full off), and a view of the whole trace, or View all, turns Full on. The
         shaded range hides while it is on, and a typed range or Full moves the plot. The fit shown stays until the
-        next Fit current, the status adding "Next fit: …; the fit shown used …", and Export records the fit range
-        and its unit of the fit shown.</li>
+        next Fit current, the status adding "Next fit: …; the fit shown used …", and Export records the fit shown's
+        range and its unit. While Fit all runs, a zoom changes only the view.</li>
       <li>In Advanced, <b>Max iterations</b> caps the solver. <b>Use uncertainties</b> divides each residual by
         its measured σ, so its least-squares contribution is residual²/σ²; available only when the trace carries
         measured uncertainties.</li>

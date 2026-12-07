@@ -1246,7 +1246,7 @@ Steps
    pan a panel, which sets the two axes it draws. With Follow view off the 2-D
    window's rectangle edits the box: drag it on the data. Fit uses exactly the
    bins inside the box. A box edit keeps the fit shown until Fit current, and the
-   status adds "Next fit: ..." until then.
+   status adds "Next fit: …" until then.
 2. 2-D: Plane normal picks the axis averaged or held fixed. In a mean (Main view
    on the page's Mean over range) its range is the range averaged: the bins whose
    centres lie in it, at least one. In a plane, Slice index picks the plane.
@@ -1581,9 +1581,10 @@ Steps
 
 Units and conventions
 The ranges are in the plot's own axes. On the RSM page and in the region windows
-each axis takes the bins whose bin centres lie in the view; an axis whose view
-holds fewer than two bin centres keeps its range. A zoom of a 3-D window's slice
-sets its two axes, and the plane normal keeps its row. In Peak Fit and Phase Fit
+each axis takes the bins whose bin centres lie in the view. On the page an axis
+whose view holds no bin centre keeps its range; in a region window an axis whose
+view holds fewer than two keeps its row, as a fit needs two. A zoom of a 3-D
+window's slice sets its two axes, and the plane normal keeps its row. In Peak Fit and Phase Fit
 a view inside the trace sets Range and turns Full off, and a view of the whole
 trace turns Full on. A vertical zoom of a 1-D plot changes no range.
 

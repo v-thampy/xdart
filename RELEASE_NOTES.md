@@ -96,17 +96,19 @@
   are in view, and View all ("A", a middle-click or View All) takes the
   whole data. A region window's box from a view is trimmed to the data
   and capped at 100,000 points, and its 2-D rectangle shows only with
-  Follow view off. Peak Fit and Phase Fit (Int, Stitch and the RSM
-  lineout) offer it off: on, a settled zoom sets the fit range, and a
-  view of the whole trace turns Full on. Fit all locks it, and it is not
-  saved. Int's and Stitch's main pages have no switch.
+  Follow view off. Peak Fit (Int, Stitch and the RSM lineout) and Phase
+  Fit (Int and Stitch) offer it off: on, a settled zoom sets the fit
+  range, and a view of the whole trace turns Full on. A running Fit all
+  locks it, and it is not saved. Int's and Stitch's main pages have no
+  switch.
 - **The fit stays until the next Fit current:** a box or range edit (a
   Follow view zoom, a typed bound, the rectangle or the shaded range, or
-  a Main view push that changes only the box) keeps the fit shown, its
-  table and its model and residual on the fitted box, and the status adds
-  "Next fit: ...; the fit shown used ...". Export records the box or range
-  of the fit shown. Changing what is fitted still clears it, and Fit all
-  starts from a kept fit only when it is of the current box.
+  a Main view push that changes only the box) keeps the fit shown: its
+  table, and its model and residual on the fitted box or range. The
+  status adds "Next fit: …; the fit shown used …". Export records the box
+  or range of the fit shown. Changing what is fitted still clears it, and
+  a region window's Fit all starts from a kept fit only when it is of the
+  current box.
 - **Evaluation limit:** FIT_EVALUATION_LIMIT's next step leads with
   narrowing the box about the peak, leaving out bright features beside it,
   and when the first seed was found automatically the status names the
