@@ -229,31 +229,6 @@ def _draw_panel(plot: pg.PlotWidget, panel: FitPanel, *, colors=None) -> None:
         draw_marker(plot, position)
 
 
-class _TitleLabel(QtWidgets.QLabel):
-    """The top bar's title. Its text stays whole (``text()``, which its consumers read); it is drawn shortened with an
-    ellipsis when the bar is narrower, so it never pushes the bar's controls off the edge (RSM-RANGES-FROM-VIEW-1229,
-    his pick: "The trace title then shortens instead of pushing the bar off the edge")."""
-
-    def __init__(self, text="", parent=None):
-        super().__init__(text, parent)
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
-
-    def minimumSizeHint(self):
-        hint = super().minimumSizeHint()
-        hint.setWidth(0)
-        return hint
-
-    def paintEvent(self, _event):
-        painter = QtGui.QPainter(self)
-        self.drawFrame(painter)
-        rect = self.contentsRect()
-        shown = self.fontMetrics().elidedText(self.text(), QtCore.Qt.TextElideMode.ElideRight, rect.width())
-        self.style().drawItemText(painter, rect, self.alignment(), self.palette(), self.isEnabled(), shown,
-                                  self.foregroundRole())
-        painter.end()
-
-
 class FitView(QtWidgets.QWidget):
     """A fit's summary, an upper panel (data and model) and a lower one (residuals), from a
     ``FitProjection``. ``plot`` and ``residuals`` are the panels' plot widgets, read by their consumers'
@@ -285,9 +260,11 @@ class FitView(QtWidgets.QWidget):
         if follow_view is not None and not top_bar:
             raise ValueError("Follow view sits on the top bar (top_bar=True)")
         if top_bar:  # Int's display top bar (ScientificView's): a title, its colour maps and Log
-            from .shell_widgets import color_map_combo, log_toggle
+            from xdart.gui.widgets.controls_panel import fit_bold_text
+
+            from .shell_widgets import TitleLabel, color_map_combo, log_toggle
             bar = QtWidgets.QHBoxLayout()
-            self.title = _TitleLabel("")
+            self.title = TitleLabel("")
             self.title.setObjectName(f"{name}Title")
             self.title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self.title.setToolTip("The trace shown and fitted.")
@@ -306,6 +283,7 @@ class FitView(QtWidgets.QWidget):
                 self.follow_view.setChecked(bool(follow_view))
                 self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
                 self.follow_view.setProperty("helpTopic", "fit.follow-view")
+                fit_bold_text(self.follow_view)  # checked, the theme draws it bold (his "clipped a bit")
                 bar.addWidget(self.follow_view)
             layout.addLayout(bar)
             self.color_map.currentTextChanged.connect(lambda _name: self._redraw_upper())

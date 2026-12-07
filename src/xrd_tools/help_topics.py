@@ -1475,7 +1475,7 @@ Steps
    p1.q_fwhm_i and p1.q_hwhm_i (Å⁻¹), p1.xi_i (Å), p1.signal_to_background.
 2. Compare data, model and residual in the panels. Surface, in the top bar, draws
    the data as a 3-D surface coloured as the 3D Viewer colours it, the model as a
-   wire mesh on the same heights: left-drag to rotate, the mouse wheel to zoom,
+   light wire mesh just above its heights: left-drag to rotate, the mouse wheel to zoom,
    ⌘-drag (Ctrl+drag) or middle-drag to pan. It steps a 3-D fit's slice as the
    panels do; off brings the panels back. In the 3-D window, 3D Viewer shows the
    whole recorded volume beside the fitted model on its box, following the fit.

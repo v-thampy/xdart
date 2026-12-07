@@ -25,6 +25,7 @@ from xdart.gui.tabs.scattering.scientific_view import ScientificView
 from xdart.gui.tabs.scattering.shell_values import (
     AxisProjection, KeyedImageProjection, KeyedPanelsProjection, KeyedTraceProjection, ShellCommandKind,
 )
+from xdart.gui.tabs.scattering.tool_window import fit_to_screen
 from xdart.gui.tabs.scattering.volume_view import VolumeProjection, VolumeView
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
 from xdart.gui.widgets.latest_request import LatestRequestOwner
@@ -68,10 +69,10 @@ class RSMVolumeWindow(QtWidgets.QDialog):
             for view in self.views:
                 split.addWidget(view)
             layout.addWidget(split)
-            self.resize(1500, 720)
+            fit_to_screen(self, (1500, 720))  # within its screen (his "too wide and can't be contracted")
         else:
             layout.addWidget(self.view)
-            self.resize(900, 720)
+            fit_to_screen(self, (900, 720))
 
     def show_result(self, name: str, values) -> None:
         self.setWindowTitle(f"RSM 3D Viewer — {name}")

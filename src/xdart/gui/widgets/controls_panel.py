@@ -265,6 +265,30 @@ def _card_help(card, topic_id: str) -> None:
     card.help_button.set_purpose_tooltip(f"Open offline help: {topic_id}; available while editors are locked.")
 
 
+class _TextHeightLabel(QtWidgets.QLabel):
+    """A compact card's status (a region fit window's status): its minimum height is its text's height at its width,
+    so a splitter or a box layout above it leaves every line room (RSM-RANGES-FROM-VIEW-1229, his "the bottom message
+    panel is fixed and can't be expanded"). ``setText`` keeps it, as ``set_status_text`` and a signal connected to it
+    both call it."""
+
+    def setText(self, text):
+        super().setText(text)
+        self._fit_height()
+
+    def setWordWrap(self, on):
+        super().setWordWrap(on)
+        self._fit_height()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_height()
+
+    def _fit_height(self):
+        height = max(0, self.heightForWidth(self.width())) if self.wordWrap() else 0
+        if height != self.minimumHeight():
+            self.setMinimumHeight(height)
+
+
 class SectionCard(QtWidgets.QFrame):
     """Colour-coded collapsible workflow section."""
 
@@ -315,7 +339,7 @@ class SectionCard(QtWidgets.QFrame):
         self.title = QtWidgets.QLabel(title.upper())
         self.title.setObjectName("controlsSectionTitle")
         header_lay.addWidget(self.title, 1)
-        self.status = QtWidgets.QLabel("")
+        self.status = (_TextHeightLabel if self._compact else QtWidgets.QLabel)("")
         self.status.setObjectName("controlsSectionStatus")
         # Status detail uses the available header space, never the column's width floor.
         self.status.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
@@ -352,7 +376,7 @@ class SectionCard(QtWidgets.QFrame):
             for widget in (self.toggle, self.chip, self.title, self.body):
                 widget.hide()
             header_lay.setStretchFactor(self.status, 1)
-            self.status.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+            self.status.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)  # a taller card: the room below it
         self._apply_spacing(current_spacing_tokens())
 
     def set_purpose_tooltip(self, text: str) -> None:

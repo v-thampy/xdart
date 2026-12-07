@@ -71,9 +71,12 @@
   has data.
 - **3D Viewer and Surface in the region fits:** the 3-D window's 3D
   Viewer shows the whole recorded volume beside the fitted model on its
-  box, following the fit shown. Surface, in both windows, draws the data
-  as a 3-D surface with the model as a wire mesh on it: drag to rotate,
-  scroll to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan.
+  box, following the fit shown; it opens within the screen, and long
+  titles shorten. Surface, in both windows, draws the data as a 3-D
+  surface with the model as a light wire mesh just above it: drag to
+  rotate, scroll to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan.
+  The status below a region fit's buttons shows every line, and the bar
+  above it drags up to make it taller.
 - **Fit plots follow the data:** Peak Fit's plot in Int, Stitch and the
   RSM lineout spans the data's finite range rather than the whole axis,
   and on an axis whose values lie between -1 and 1 its tick labels are no

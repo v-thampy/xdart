@@ -39,6 +39,17 @@ _REALIGN = (QtCore.QEvent.Type.Show, QtCore.QEvent.Type.LayoutRequest, QtCore.QE
 _HEIGHT_TIP = "Drag to share the height between the fit, the trend and the table."
 
 
+def fit_to_screen(window: QtWidgets.QWidget, size: tuple[int, int]) -> tuple[int, int]:
+    """Resize ``window`` to ``size`` within 95 % of its screen's available area, as a tool window opens; the width and
+    height asked for."""
+    screen = window.screen() or QtGui.QGuiApplication.primaryScreen()
+    available = screen.availableGeometry() if screen is not None else QtCore.QRect(0, 0, *size)
+    width = min(size[0], int(.95 * available.width()))
+    height = min(size[1], int(.95 * available.height()))
+    window.resize(width, height)
+    return width, height
+
+
 class ToolWindowSplit(QtWidgets.QSplitter):
     """The options (``add_card``) left of the displays (``add_display``); ``open`` sizes its window. ``name`` prefixes
     the panes' object names (``{name}Controls``, ``{name}Displays``)."""
@@ -125,12 +136,7 @@ class ToolWindowSplit(QtWidgets.QSplitter):
     def open(self, window: QtWidgets.QWidget, heights: tuple[int, ...] = ()) -> None:
         """Size ``window`` to the opening size within its screen and share it: the options their width (never below
         their widest row: the column's own minimum), the displays the rest, each display its ``heights``."""
-        screen = window.screen() or QtGui.QGuiApplication.primaryScreen()
-        available = (screen.availableGeometry() if screen is not None
-                     else QtCore.QRect(0, 0, *OPENING_SIZE))
-        width = min(OPENING_SIZE[0], int(.95 * available.width()))
-        height = min(OPENING_SIZE[1], int(.95 * available.height()))
-        window.resize(width, height)
+        width, _height = fit_to_screen(window, OPENING_SIZE)
         options = max(min(OPTIONS_WIDTH, width // 2), self.controls.minimumSizeHint().width())
         self.setSizes([options, max(1, window.width() - options)])
         if heights:

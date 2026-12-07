@@ -326,7 +326,17 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.split = ToolWindowSplit(self, name=f'region{ndim}dFit')
         self._build_options()
         self._build_displays()
-        outer.addWidget(self.split, 1)
+        # the options and panels above, the actions and the status below, on a splitter whose handle gives the status
+        # more height (his "the bottom message panel is fixed and can't be expanded"); the status keeps its text's
+        # height (a compact card's), so a longer message makes room for itself
+        self.bottom_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical, self)
+        self.bottom_split.setObjectName(f'region{ndim}dFitBottom')
+        self.bottom_split.setChildrenCollapsible(False)
+        self.bottom_split.addWidget(self.split)
+        bottom = QtWidgets.QWidget()
+        bottom_layout = QtWidgets.QVBoxLayout(bottom)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.bottom_split, 1)
         actions = QtWidgets.QHBoxLayout()
         actions.setSpacing(7)
         self.advanced_btn = QtWidgets.QPushButton('Advanced…')
@@ -347,12 +357,16 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         actions.addWidget(self.fit_button)
         actions.addWidget(self.pause_btn)
         actions.addWidget(self.batch_btn)
-        outer.addLayout(actions)
+        bottom_layout.addLayout(actions)
         status_card = SectionCard('', compact=True, collapsible=False)
         self.status = status_card.status
         self.status.setWordWrap(True)
         status_card.set_status_text('Select a recorded RSM result to fit.', tooltip=_STATUS_TIP)
-        outer.addWidget(status_card)
+        bottom_layout.addWidget(status_card, 1)
+        self.bottom_split.addWidget(bottom)
+        self.bottom_split.setStretchFactor(0, 1)
+        self.bottom_split.setStretchFactor(1, 0)
+        self.bottom_split.handle(1).setToolTip('Drag up to give the status more height, down to give the panels more.')
         self.trend.messageChanged.connect(self.status.setText)
         self.export_actions = FitExportActions(self, tool=f'region{ndim}d', snapshot=self._export_snapshot,
                                                settings=self.export_settings)

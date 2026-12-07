@@ -1559,6 +1559,33 @@ def log_toggle() -> QtWidgets.QPushButton:
     return button
 
 
+class TitleLabel(QtWidgets.QLabel):
+    """A top bar's title (``FitView``'s, the 3D Viewer's ``VolumeView``'s). Its text stays whole (``text()``, which its
+    consumers read); it is drawn shortened with an ellipsis when the bar is narrower, so it never pushes the bar's
+    controls off the edge or widens its window (RSM-RANGES-FROM-VIEW-1229, his picks: "The trace title then shortens
+    instead of pushing the bar off the edge"; for the 3D Viewer, "Shorten the two long view titles when space runs
+    out")."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(0)
+        return hint
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        self.drawFrame(painter)
+        rect = self.contentsRect()
+        shown = self.fontMetrics().elidedText(self.text(), QtCore.Qt.TextElideMode.ElideRight, rect.width())
+        self.style().drawItemText(painter, rect, self.alignment(), self.palette(), self.isEnabled(), shown,
+                                  self.foregroundRole())
+        painter.end()
+
+
 __all__ = [
     "apply_section_header",
     "apply_vnext_controls_readiness",
@@ -1585,4 +1612,5 @@ __all__ = [
     "set_combo_value",
     "source_header_projection",
     "spin",
+    "TitleLabel",
 ]

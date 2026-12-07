@@ -29,6 +29,7 @@ from xdart.modules.display_context import (
 )
 from xdart.gui.gui_utils import FOLLOW_VIEW_TIP, FollowGestures, GridAxisItem, RectViewBox
 from xdart.gui.themes import apply_seaborn_plot_style
+from xdart.gui.widgets.controls_panel import fit_bold_text
 from xdart.gui.widgets.intensity_controls import IntensityControls
 from xrd_tools.session.display_logic import (
     PanelKey,
@@ -1421,6 +1422,7 @@ class ScientificView(QtWidgets.QFrame):
         self.surface_toggle.setCheckable(True)
         self.surface_toggle.setToolTip(SURFACE_TOOLTIP)
         self.surface_toggle.setVisible(False)
+        fit_bold_text(self.surface_toggle)  # checked, the theme draws it bold
         self.raw_popup_button = QtWidgets.QPushButton("Raw")
         row.addWidget(self.norm)
         row.addWidget(self.background)
@@ -1679,6 +1681,7 @@ class ScientificView(QtWidgets.QFrame):
         self.follow_view.setCheckable(True)
         self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
         self.follow_view.setProperty("helpTopic", "fit.follow-view")
+        fit_bold_text(self.follow_view)  # checked, the theme draws it bold (his "clipped a bit")
         self.follow_view.hide()
         self._follow_offered = False
         #: what a pending Follow view report was made on: a new layout, axis frame or input moves it on

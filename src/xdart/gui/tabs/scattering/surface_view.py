@@ -7,14 +7,15 @@ capability no owner had, so a new shared component beside the 3D Viewer's ``volu
 OpenGL path: pyqtgraph's ``GLSurfacePlotItem`` in its own ``GLViewWidget``, whose mouse turns, zooms and pans it.
 
 The data is the surface, in a unit box: x and y are its axes' coordinates scaled to 0–1, and z is its value scaled
-between the finite minimum and maximum of the data and the model together, so the model's wire mesh (edges only, at
-most 60 lines each way) sits on the surface's heights. Log is the 3D Viewer's (``volume_render.log_transform``, one
-shift for both, as it takes them stacked). The colours are its colour table between its levels (``volume_levels``,
+between the finite minimum and maximum of the data and the model together, so the model's wire mesh (edges only, at most
+60 lines each way) sits on the surface's heights. Log is the 3D Viewer's (``volume_render.log_transform``, one shift for
+both, as it takes them stacked). The colours are its colour table between its levels (``volume_levels``,
 ``volume_index``), opaque where the data is finite. A sample without data sits on the floor, transparent, and no
 triangle touches it: the surface draws its own triangles (``SurfaceMesh.faces``), since pyqtgraph's would cover the
-whole grid and bridge the holes. The wire breaks where the model has no value, and a model with no finite value (no
-fit yet) draws none. Three axis arrows, the 3D Viewer's (``axis_arrows``), name x, y and the intensity with the ranges
-the box spans.
+whole grid and bridge the holes. The wire breaks where the model has no value, and a model with no finite value (no fit
+yet) draws none. It is drawn light, 2 px wide, a hundredth of the box above the model's heights (``drawn_wire``), so it
+shows on the map's dark floor and where the model meets the data (RSM-RANGES-FROM-VIEW-1229). Three axis arrows, the 3D
+Viewer's (``axis_arrows``), name x, y and the intensity with the ranges the box spans.
 
 Contract, as ``VolumeView``'s: the host gives the data (``reconcile(SurfaceProjection)``), here with the colour map and
 Log its top bar sets (``ScientificView``'s keyed surface panel). There is no worker: at most a region fit's 100,000
@@ -38,13 +39,17 @@ from .volume_view import ARROW_COLOURS, arrow_head, axis_arrows, opengl_availabl
 
 #: the wire mesh's most lines each way
 MAX_WIRE_LINES = 60
-#: the model's wire: near black, as a surf plot's edges, on the light plot background and the map's bright colours
-WIRE_COLOUR = (0.08, 0.08, 0.08, 1.0)
+#: the model's wire as drawn: near white and 2 px, a hundredth of the box's height above the model's heights, so it
+#: shows on the map's dark floor and where the model meets the data (RSM-RANGES-FROM-VIEW-1229, his pick "Surface
+#: wire": "a light, slightly thicker wire just above the surface"; near black, it vanished on the dark colours)
+WIRE_COLOUR = (0.97, 0.97, 0.97, 1.0)
+WIRE_WIDTH = 2.0
+WIRE_LIFT = 0.01
 _PAN = "⌘-drag" if sys.platform == "darwin" else "Ctrl+drag"
 #: how to turn the surface with the mouse (GLViewWidget's own controls)
 MOUSE_TIP = (f"Left-drag to rotate the surface, the mouse wheel to zoom, {_PAN} or middle-drag to pan. The surface is "
-             "the data, coloured as the 3D Viewer colours it; the wire is the fitted model on the same heights; a point "
-             "without data sits on the floor, transparent.")
+             "the data, coloured as the 3D Viewer colours it; the light wire is the fitted model, drawn just above its "
+             "heights; a point without data sits on the floor, transparent.")
 _NO_FINITE = "No surface: this map has no finite value."
 
 
@@ -177,6 +182,26 @@ def wire_segments(wire) -> np.ndarray:
     return np.ascontiguousarray(np.concatenate(pieces), dtype=np.float32)
 
 
+@dataclass(frozen=True, eq=False)
+class DrawnWire:
+    """The model's wire as the GL view draws it: its segments (``wire_segments``, ``WIRE_LIFT`` above the model's
+    heights), ``WIRE_COLOUR`` and ``WIRE_WIDTH``."""
+
+    segments: np.ndarray
+    colour: tuple[float, float, float, float]
+    width: float
+
+
+def drawn_wire(mesh: SurfaceMesh) -> DrawnWire | None:
+    """``mesh``'s wire as drawn, or None when it has none (no model, or no segment with heights at both ends)."""
+    segments = wire_segments(mesh.wire)
+    if not segments.size:
+        return None
+    lifted = segments.copy()
+    lifted[:, 2] += np.float32(WIRE_LIFT)
+    return DrawnWire(lifted, WIRE_COLOUR, WIRE_WIDTH)
+
+
 _SURFACE_ITEM = None
 
 
@@ -239,6 +264,8 @@ class SurfaceView(QtWidgets.QFrame):
         self._projection: SurfaceProjection | None = None
         #: the mesh drawn now, or None (nothing shown, or a map with no finite value)
         self.mesh: SurfaceMesh | None = None
+        #: the model's wire as drawn (``drawn_wire``), also where there is no GL view; None without one
+        self.wire_drawn: DrawnWire | None = None
         self._surface = self._wire = None
         self._frame: list = []  # the box and the axis arrows
         self._frame_key = None
@@ -257,17 +284,18 @@ class SurfaceView(QtWidgets.QFrame):
         try:
             mesh = surface_mesh(projection)
         except VolumeRenderRefused as refused:
-            self.mesh = None
+            self.mesh = self.wire_drawn = None
             self._clear_items()
             self._show_notice(_NO_FINITE if refused.code == "VOLUME_EMPTY" else f"No surface: {refused}")
             return
         self.mesh = mesh
+        self.wire_drawn = drawn_wire(mesh)
         self._show_notice("")
         self._draw_items(projection, mesh)
 
     def release(self) -> None:
         """Show nothing, and let go of the map, its mesh and its GL items (the camera stays)."""
-        self._projection = self.mesh = None
+        self._projection = self.mesh = self.wire_drawn = None
         self._clear_items()
         self._show_notice("")
 
@@ -300,13 +328,13 @@ class SurfaceView(QtWidgets.QFrame):
             self.gl.addItem(self._surface)
         self._surface.draw_mesh(mesh)
         self._surface.setVisible(bool(mesh.faces.size))  # no triangle to draw: nothing (an empty buffer is not sent)
-        segments = wire_segments(mesh.wire)
-        if segments.size:
+        wire = self.wire_drawn
+        if wire is not None:
             if self._wire is None:
-                self._wire = gl.GLLinePlotItem(mode="lines", color=WIRE_COLOUR, width=1.0, antialias=True,
+                self._wire = gl.GLLinePlotItem(mode="lines", color=wire.colour, width=wire.width, antialias=True,
                                                glOptions="opaque")
                 self.gl.addItem(self._wire)
-            self._wire.setData(pos=segments)
+            self._wire.setData(pos=wire.segments)
             self._wire.setVisible(True)
         elif self._wire is not None:
             self._wire.setVisible(False)
@@ -336,5 +364,5 @@ def _axis_label(axis: AxisProjection) -> str:
     return f"{axis.label} ({axis.unit})" if axis.unit else axis.label
 
 
-__all__ = ["MAX_WIRE_LINES", "MOUSE_TIP", "SurfaceMesh", "SurfaceProjection", "SurfaceView", "surface_mesh",
-           "wire_segments"]
+__all__ = ["DrawnWire", "MAX_WIRE_LINES", "MOUSE_TIP", "SurfaceMesh", "SurfaceProjection", "SurfaceView",
+           "WIRE_COLOUR", "WIRE_LIFT", "WIRE_WIDTH", "drawn_wire", "surface_mesh", "wire_segments"]

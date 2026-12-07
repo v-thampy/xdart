@@ -274,8 +274,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
   <section>
     <h2>Surface and the 3D Viewer</h2>
     <p><b>Surface</b>, in the top bar, draws the data as a 3-D surface coloured as the 3D Viewer colours it, with the
-      fitted model as a wire mesh on the same heights, so the surface rises through the wire where the data is above
-      the model. Left-drag to rotate, the mouse wheel to zoom, ⌘-drag (Ctrl+drag) or middle-drag to pan; a point
+      fitted model as a light wire mesh drawn just above its heights, so the surface rises through the wire where the
+      data is above the model. Left-drag to rotate, the mouse wheel to zoom, ⌘-drag (Ctrl+drag) or middle-drag to pan; a point
       without data sits on the floor, transparent. It steps a 3-D fit's slice as the panels do, and off brings the
       data, model and residual panels back. In the 3-D window, <b>3D Viewer</b> shows the whole recorded volume beside
       the fitted model on its box, in their own window, following the fit shown.</p>
@@ -283,7 +283,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
 
   <section>
     <h2>When a fit is refused</h2>
-    <p>The status leads with the code and then the next step:</p>
+    <p>The status, below the buttons, leads with the code and then the next step; drag the bar above it up to make it
+      taller:</p>
     <ul>
       <li><b>PEAK_UNDERSAMPLED</b>: the peak is under a quarter of a bin wide along an axis. Use finer measured
         sampling or a finer grid, down to the instrument's resolution floor; or seed a FWHM, which may change the

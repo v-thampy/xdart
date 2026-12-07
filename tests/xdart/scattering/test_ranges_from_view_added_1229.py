@@ -21,6 +21,12 @@ compiles each once, in the first window's OpenGL context, and each window had a 
 after the 3D Viewer drew nothing; the 3D Viewer opened after Surface had no box and axes). The app now shares its
 windows' contexts, which Qt allows only before the application exists; offscreen has no OpenGL, so the row asks run()
 whether they are shared when it makes the application, and that the application starts (A7).
+His live check of this branch, folded by his clicks (PICKS.md §7; HANDOFF H): checked, a switch's text is drawn bold and
+Follow view's was clipped; it, and Surface beside it, keep the width of their bold text (A8). The 3D Viewer's long view
+titles made it wider than his screen: they shorten now, keeping their whole text, and it opens within its screen (A9).
+The region window's status could not be made taller: a handle above it does that, a longer message still shows every
+line, and neither moves the box or reports a view (A10). Surface's wire, near black, vanished on the map's dark floor:
+it is drawn light, 2 px, just above the model's heights, which stay as the frozen rows pin them (A11).
 """
 from dataclasses import replace
 from threading import Event
@@ -289,3 +295,125 @@ def test_a7_the_app_shares_its_windows_opengl_contexts_from_before_it_makes_the_
                           timeout=300)
     assert "shared True | started True" in proc.stdout, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert proc.returncode == 0, f"exit {proc.returncode}\nstderr:\n{proc.stderr}"
+
+
+def _bold_width(button):
+    """The style's width for ``button``'s text in bold, as the theme draws a checked switch."""
+    from pyqtgraph.Qt import QtGui, QtWidgets
+    font = QtGui.QFont(button.font())
+    font.setBold(True)
+    option = QtWidgets.QStyleOptionButton()
+    option.initFrom(button)
+    option.text = button.text()
+    content = QtGui.QFontMetrics(font).size(QtCore.Qt.TextFlag.TextShowMnemonic, button.text())
+    return button.style().sizeFromContents(QtWidgets.QStyle.ContentsType.CT_PushButton, option, content,
+                                           button).width()
+
+
+def test_a8_follow_view_and_surface_are_wide_enough_for_their_checked_bold_text(qapp, tmp_path):
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close
+    from xdart.gui.tabs.scattering.fit_view import FitView
+    fit = FitView(top_bar=True, follow_view=True)
+    window = None
+    try:
+        window, _axes, _payload = _region_window(qapp, tmp_path, 2)
+        view = window.view
+        switches = {"the fit view's Follow view": fit.follow_view, "Follow view": view.follow_view,
+                    "Surface": view.surface_toggle}
+        for name, button in switches.items():
+            assert button.minimumWidth() >= _bold_width(button), (name, button.minimumWidth(), _bold_width(button))
+    finally:
+        fit.deleteLater()
+        if window is not None:
+            close(qapp, window)
+
+
+def test_a9_the_3d_viewers_long_titles_widen_nothing_and_it_opens_within_its_screen(qapp):
+    import numpy as np
+    from pyqtgraph.Qt import QtGui
+
+    from tests.xdart.scattering.test_volume_view import _settled
+    from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow
+    from xdart.gui.tabs.scattering.volume_view import VolumeProjection
+    name = "a_result_named_at_some_length_" * 3 + "rsm.nexus"
+    cube = np.arange(64.0).reshape(4, 4, 4) + 1.0
+    axes = tuple(np.linspace(0.0, 1.0, 4) for _ in range(3))
+    viewer = RSMVolumeWindow(compare=True)
+    try:
+        screen = (viewer.screen() or QtGui.QGuiApplication.primaryScreen()).availableGeometry()
+        assert viewer.width() <= screen.width() and viewer.height() <= screen.height(), (viewer.size(), screen)
+        viewer.show()
+        short = VolumeProjection(cube, axes, ("H", "K", "L"), "a")
+        viewer.show_comparison("a", short, short, source=("a", "a", "f"))
+        for view in viewer.views:
+            _settled(view)
+        qapp.processEvents()
+        narrowest = [view.minimumSizeHint().width() for view in viewer.views]
+        data = VolumeProjection(cube, axes, ("H", "K", "L"), f"Data: whole volume — {name}")
+        fit = VolumeProjection(cube, axes, ("H", "K", "L"), f"Fit: model on the fitted box — {name}")
+        viewer.show_comparison(name, data, fit, source=(name, name, "g"))
+        for view in viewer.views:
+            _settled(view)
+        qapp.processEvents()
+        for view, drawn, before in zip(viewer.views, (data, fit), narrowest, strict=True):
+            assert view.title.text() == drawn.title and view.title.toolTip() == drawn.title, "the whole title is kept"
+            assert view.minimumSizeHint().width() <= before, "a long title widens nothing: it is drawn shortened"
+        assert name in viewer.windowTitle()
+    finally:
+        viewer.release()
+        viewer.deleteLater()
+        qapp.processEvents()
+
+
+def test_a10_the_status_shows_every_line_and_its_handle_makes_it_taller_without_moving_the_box(qapp, tmp_path):
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close
+    window, _axes, _payload = _region_window(qapp, tmp_path, 2)
+    try:
+        assert window.view.follow_view.isChecked()
+        reports = []
+        window.view.keyedViewSettled.connect(lambda key, spans: reports.append(key))
+
+        def box():
+            return [editor.text() for row in window.range_rows.values() for editor in row.editors]
+
+        before = box()
+        status, split = window.status, window.bottom_split
+        assert split.orientation() == QtCore.Qt.Orientation.Vertical and split.widget(0) is window.split
+        assert split.widget(1).isAncestorOf(status) and split.handle(1).toolTip()
+        lines = "\n".join(f"Line {index}: " + "a status sentence long enough to wrap " * 5 for index in range(6))
+        window.trend.messageChanged.emit(lines)  # a run's message, set on the status as the trend gives it
+        _quiet(qapp, 0.8)  # past a settled view's wait
+        assert status.height() >= status.heightForWidth(status.width()), "every line of a longer message shown"
+        shown = status.height()
+        sizes = split.sizes()
+        split.setSizes([sizes[0] - 120, sizes[1] + 120])  # the handle dragged up
+        _quiet(qapp, 0.8)
+        assert status.height() >= shown + 100, "the status takes the height dragged"
+        assert not reports and box() == before, "the panels resized: no view reported, the box kept"
+    finally:
+        close(qapp, window)
+
+
+def test_a11_surfaces_wire_is_drawn_light_thicker_and_just_above_the_models_heights(qapp):
+    import numpy as np
+
+    from tests.xdart.scattering.test_surface_view import _peak, _projection
+    from xdart.gui.tabs.scattering.surface_view import SurfaceView, surface_mesh, wire_segments
+    x, y, data, model = _peak()
+    view = SurfaceView()
+    try:
+        projection = _projection(data, x, y, mesh=model)
+        view.reconcile(projection)
+        drawn = view.wire_drawn  # what the GL view draws, also offscreen where it has no GL item
+        heights = wire_segments(surface_mesh(projection).wire)
+        np.testing.assert_array_equal(drawn.segments[:, :2], heights[:, :2])
+        lift = drawn.segments[:, 2] - heights[:, 2]
+        assert np.allclose(lift, lift[0]) and 0.005 <= lift[0] <= 0.02, "just above: about a hundredth of the box"
+        assert min(drawn.colour[:3]) >= 0.9 and drawn.colour[3] == 1.0, "light"
+        assert drawn.width >= 2.0, "slightly thicker"
+        view.reconcile(_projection(data, x, y))
+        assert view.wire_drawn is None, "no model, no wire"
+    finally:
+        view.deleteLater()
+        qapp.processEvents()
+

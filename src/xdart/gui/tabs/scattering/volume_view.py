@@ -50,7 +50,7 @@ from xrd_tools.rsm.volume_render import (
     log_transform, volume_index, volume_levels,
 )
 
-from .shell_widgets import color_map_combo, log_toggle, set_combo_value
+from .shell_widgets import TitleLabel, color_map_combo, log_toggle, set_combo_value
 
 _GL_AVAILABLE: bool | None = None
 
@@ -223,7 +223,7 @@ class VolumeView(QtWidgets.QFrame):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
         bar = QtWidgets.QHBoxLayout()
-        self.title = QtWidgets.QLabel("")
+        self.title = TitleLabel("")  # shortened when the bar is narrower, the whole title in its tooltip
         self.color_map = color_map_combo()
         self.log_scale = log_toggle()
         self.intensity = IntensityControls(self, percentiles=(0.5, 99.5))
@@ -351,6 +351,7 @@ class VolumeView(QtWidgets.QFrame):
                     editor.setText("")
                 editor.setPlaceholderText(f"Auto · {float(bound):.6g}")
         self.title.setText(projection.title)
+        self.title.setToolTip(projection.title)
         self._apply_ranges(reset_levels=not keep_controls)
 
     def _range_edited(self, path, value) -> None:
@@ -423,6 +424,7 @@ class VolumeView(QtWidgets.QFrame):
         self._range_settings.clear()
         self.range_card.setEnabled(False)
         self.title.setText("")
+        self.title.setToolTip("")
         self._clear_draw()
         self._show_notice("", offer_half=False)
         self.intensity.sync(None, None, reset=True)
