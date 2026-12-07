@@ -12,6 +12,11 @@ its rows kept, as on the parent (A4, a guard there).
 Design A: "`RectViewBox` gains `sigViewAll` (middle-click and the menu action) ... (off: today's behaviour)", and his
 "it shouldn't slow things down too much": a deleted plot's view box and its parentless View All menu go with it, as on
 the parent (A5, a guard there); kept, every plot a long session draws stays alive and slows it.
+His live check of the region windows on a real display, folded here by his pick: Qt makes a shown window again when a
+GL view first comes into it or into a window it owns (Surface, the 3D Viewer), a hide and a show at once that offscreen
+drawing never makes, so the row makes them; the window took that hide for a close and let go of its result, so Surface
+stayed on, a slice step did nothing and the 3D Viewer had no data. It keeps them now, and a close still lets them go
+(A6).
 """
 from dataclasses import replace
 from threading import Event
@@ -193,3 +198,48 @@ def test_a5_a_deleted_plot_leaves_no_view_box_or_view_all_menu_behind(qapp):
         holder.deleteLater()
         del holder
     assert left() == before, "a deleted plot's view box and its menu (and the menu's widgets) go with it"
+
+
+def test_a6_a_window_qt_makes_again_keeps_its_result_and_a_closed_one_lets_it_go(qapp, tmp_path):
+    import numpy as np
+
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+    from tests.xdart.scattering.test_volume_view import _settled
+    window, _axes, payload = _region_window(qapp, tmp_path, 3)
+    try:
+        view = window.view
+        view.page_tool("volume").click()  # the 3D Viewer open before the surface first shows
+        settle(qapp, window)
+        viewer = window.volume_window
+        data_view = _settled(viewer.views[0])
+        view.surface_toggle.click()
+        settle(qapp, window)
+        surface = view.keyed_surface
+        assert surface.container.isVisibleTo(window)
+        window.hide()  # Qt making the shown window again as the surface's GL view first comes into it: at once
+        window.show()
+        settle(qapp, window)
+        assert window.host.snapshot is not None and view.keyed_projection is not None, "the window keeps its result"
+        assert viewer.isVisible() and data_view.projection is not None, "and its 3D Viewer stays open"
+        data = view.keyed_projection.panels[0].key
+        before = view.keyed_projection.panel(data).index
+        surface.navigator.step(1)
+        settle(qapp, window)
+        assert view.keyed_projection.panel(data).index == before + 1, "a slice step moves the surface"
+        np.testing.assert_array_equal(surface.view.projection.data, view.keyed_projection.panel(data).image)
+        view.surface_toggle.click()
+        settle(qapp, window)
+        assert not surface.container.isVisibleTo(window), "Surface off takes the surface away"
+        assert view.keyed_panel(data).container.isVisibleTo(window), "and brings the panels back"
+        viewer.close()  # opened again after the remake (his order), it reads the result the window kept
+        settle(qapp, window)
+        view.page_tool("volume").click()
+        settle(qapp, window)
+        viewer = window.volume_window
+        data_view = _settled(viewer.views[0])
+        assert data_view.rgba is not None and data_view.rgba.shape[:3] == np.asarray(payload.intensity).shape
+        window.hide()  # closed: its result and its 3D Viewer go, as on the parent
+        settle(qapp, window)
+        assert window.host.snapshot is None and not viewer.isVisible() and data_view.projection is None
+    finally:
+        close(qapp, window)

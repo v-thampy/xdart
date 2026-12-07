@@ -1602,9 +1602,18 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return next((receipt for receipt in receipts if receipt.status is not PageCleanup.CLEAN), receipts[0])
 
     def hideEvent(self, event):
+        # closed, the window lets go of its result and fit once the event loop runs again; minimised (spontaneous) it
+        # keeps them. On a real display Qt makes a shown window again when a GL view first comes into it or into a
+        # window it owns (Surface, the 3D Viewer): a hide and a show at once, after which it is still shown and keeps
+        # them (his live check: taking that hide for a close, Surface stayed on, a slice step did nothing and the 3D
+        # Viewer had no data)
         if not event.spontaneous():
-            self.release()
+            QtCore.QTimer.singleShot(0, self, self._release_if_closed)
         super().hideEvent(event)
+
+    def _release_if_closed(self):
+        if not self.isVisible():
+            self.release()
 
 
 __all__ = ['BRIGHTEST', 'MAIN_VIEW', 'RegionFitWindow']
