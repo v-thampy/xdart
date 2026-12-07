@@ -7,6 +7,7 @@
 import math
 import os
 import json
+import weakref
 
 # Other imports
 import numpy as np
@@ -39,6 +40,12 @@ def get_rect(x, y):
     width = max(x) - min(x)
     height = max(y) - min(y)
     return Qt.QtCore.QRectF(left, top, width, height)
+
+
+def _report_view_all(box):
+    """A menu's View All, said by the view it belongs to while that view is there."""
+    if box is not None:
+        box.sigViewAll.emit(box)
 
 
 class RectViewBox(pg.ViewBox):
@@ -79,7 +86,10 @@ class RectViewBox(pg.ViewBox):
 
     def _watch_menu(self):
         if self.menu is not None:
-            self.menu.viewAll.triggered.connect(lambda *_args: self.sigViewAll.emit(self))
+            # weakly, as pyqtgraph's menu holds its view: this view keeps its parentless menu, so a strong reference
+            # back from the menu's action kept both, with the menu's widgets, alive after the view was deleted
+            view = weakref.ref(self)
+            self.menu.viewAll.triggered.connect(lambda *_args: _report_view_all(view()))
 
     def setMenuEnabled(self, enableMenu=True):
         had = getattr(self, "menu", None)

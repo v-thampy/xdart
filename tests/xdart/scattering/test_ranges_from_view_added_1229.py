@@ -9,6 +9,9 @@ Design C: a bounds edit keeps "the fit's status" and adds the note; a refused bo
 again the status is the fit's, not that refusal (A3). Review 1 C: "Only adopt a comparison from the currently admitted
 fit request": a held Fit all shows its last frame, maybe another listed result's, and a bounds edit drops that fit with
 its rows kept, as on the parent (A4, a guard there).
+Design A: "`RectViewBox` gains `sigViewAll` (middle-click and the menu action) ... (off: today's behaviour)", and his
+"it shouldn't slow things down too much": a deleted plot's view box and its parentless View All menu go with it, as on
+the parent (A5, a guard there); kept, every plot a long session draws stays alive and slows it.
 """
 from dataclasses import replace
 from threading import Event
@@ -165,3 +168,28 @@ def test_a4_a_bounds_edit_after_fit_all_drops_another_results_fit_and_keeps_the_
         assert host.snapshot.key.result_identity == one.inspection.path
     finally:
         close(qapp, window)
+
+
+def test_a5_a_deleted_plot_leaves_no_view_box_or_view_all_menu_behind(qapp):
+    import gc
+
+    import pyqtgraph as pg
+    from pyqtgraph.graphicsItems.ViewBox.ViewBoxMenu import ViewBoxMenu
+    from pyqtgraph.Qt import QtWidgets
+    from xdart.gui.gui_utils import RectViewBox
+
+    def left():
+        for _pass in range(3):  # deleteLater's deletion: processEvents alone runs no DeferredDelete of its own level
+            qapp.processEvents()
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+            gc.collect()
+        return (sum(isinstance(item, RectViewBox) for item in gc.get_objects()),
+                sum(isinstance(item, ViewBoxMenu) for item in gc.get_objects()), len(qapp.topLevelWidgets()))
+
+    before = left()
+    for _plot in range(3):
+        holder = QtWidgets.QWidget()
+        pg.PlotWidget(holder, viewBox=RectViewBox()).getViewBox().menu.viewAll.trigger()  # its menu's View All, used
+        holder.deleteLater()
+        del holder
+    assert left() == before, "a deleted plot's view box and its menu (and the menu's widgets) go with it"
