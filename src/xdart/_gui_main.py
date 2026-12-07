@@ -1716,6 +1716,11 @@ def run():
     import matplotlib
     matplotlib.use('QtAgg')
     argv = _apply_cli_session_args(sys.argv)
+    # Every window's OpenGL views in one shared group, set before the application exists as Qt requires: pyqtgraph
+    # compiles each 3-D item's shader once, in the first window that draws it, so with a context of its own the next
+    # window drew none of those items (a region window's Surface and its 3D Viewer: the second opened had no surface,
+    # or no box and axes)
+    QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QtWidgets.QApplication(argv)
     # Performance monitoring from launch: XDART_PERF, or Config ▸ Debug ▸ Performance Monitoring remembered on (its
     # garbage-collection timing is registered only in the real app, and only while monitoring is on).

@@ -16,7 +16,11 @@ His live check of the region windows on a real display, folded here by his pick:
 GL view first comes into it or into a window it owns (Surface, the 3D Viewer), a hide and a show at once that offscreen
 drawing never makes, so the row makes them; the window took that hide for a close and let go of its result, so Surface
 stayed on, a slice step did nothing and the 3D Viewer had no data. It keeps them now, and a close still lets them go
-(A6).
+(A6). Kept, both drew, and the window drawn second lost every 3-D item whose shader the first had compiled: pyqtgraph
+compiles each once, in the first window's OpenGL context, and each window had a context of its own (Surface opened
+after the 3D Viewer drew nothing; the 3D Viewer opened after Surface had no box and axes). The app now shares its
+windows' contexts, which Qt allows only before the application exists; offscreen has no OpenGL, so the row asks run()
+whether they are shared when it makes the application, and that the application starts (A7).
 """
 from dataclasses import replace
 from threading import Event
@@ -243,3 +247,45 @@ def test_a6_a_window_qt_makes_again_keeps_its_result_and_a_closed_one_lets_it_go
         assert window.host.snapshot is None and not viewer.isVisible() and data_view.projection is None
     finally:
         close(qapp, window)
+
+
+def test_a7_the_app_shares_its_windows_opengl_contexts_from_before_it_makes_the_application(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    # an interpreter of its own, as the attribute counts only before the application exists; the log file, the log
+    # panel's feed and the crash dump stay out of it
+    code = textwrap.dedent('''
+        from pyqtgraph.Qt import QtCore, QtWidgets
+        from xdart import _gui_main
+
+        SHARED = QtCore.Qt.ApplicationAttribute.AA_ShareOpenGLContexts
+
+
+        class Made(Exception):
+            pass
+
+
+        class Application(QtWidgets.QApplication):
+            def __init__(self, argv):
+                shared = QtCore.QCoreApplication.testAttribute(SHARED)
+                super().__init__(argv)  # a real application, offscreen: no OpenGL, and it starts
+                raise Made(shared, QtWidgets.QApplication.instance() is self)
+
+
+        _gui_main._install_file_log_handler = lambda: None
+        _gui_main.install_log_feed = lambda: None
+        _gui_main._enable_faulthandler = lambda: None
+        _gui_main.QtWidgets = type("QtWidgets", (), {"QApplication": Application})
+        try:
+            _gui_main.run()
+        except Made as made:
+            print("shared", made.args[0], "| started", made.args[1], flush=True)
+    ''')
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", XDART_SESSION_FILE=str(tmp_path / "session.json"),
+               XDART_SETTINGS_FILE=str(tmp_path / "xdart.ini"))
+    proc = subprocess.run([sys.executable, "-c", code], env=env, cwd=tmp_path, capture_output=True, text=True,
+                          timeout=300)
+    assert "shared True | started True" in proc.stdout, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert proc.returncode == 0, f"exit {proc.returncode}\nstderr:\n{proc.stderr}"
