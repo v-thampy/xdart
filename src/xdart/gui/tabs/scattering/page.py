@@ -1999,10 +1999,7 @@ class ScatteringWorkspace(QtWidgets.QWidget):
             return
         source = dialog.fit_source()
         if host is not None and source is not None:
-            if source.kind == "nexus":
-                host._export(path)  # the frame and every frame of its result, named
-            else:  # an .xye file has no frames to batch: its notebook carries the one curve
-                host._request("export", (host.current(),), Path(path))
+            host._export(path)
             return
         from xdart.gui.analysis.fit_export import write_fit_notebook
         snapshot = dialog.export_snapshot()

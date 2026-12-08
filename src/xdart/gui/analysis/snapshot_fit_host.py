@@ -380,7 +380,7 @@ class FitKind:
 
     def shown_export(self, host, request):
         """What an export records for the single fit shown, admitted as ``request``: (its input, its settings, the Fit
-        all targets), or None for the current ones (Peak Fit and Phase Fit carry the shown range in their settings)."""
+        all targets), or None for the current ones. None in the targets slot uses the current list."""
         return None
 
     def says_outcome(self, outcome):
@@ -456,6 +456,20 @@ class _PeakKind(FitKind):
 
     def shown(self, host, request):
         host.dialog.bind_shown_fit(host.snapshot, request.settings)
+
+    def shown_export(self, host, request):
+        shown = host.dialog.shown_fit
+        if shown is None:
+            return None
+        original = request.inputs[0]
+        snapshot = shown.snapshot
+        if isinstance(original, FitTarget) and original.reference is not None:
+            # Keep a portable reference only if it describes the fitted input, including its metric at replay.
+            primary = replace(original, load=lambda: snapshot,
+                              reference=lambda: _bind_input(original, snapshot).reference)
+        else:
+            primary = snapshot
+        return primary, self.settings(host, 'export'), None
 
     def show_trace(self, host):
         options = {'wavelength': host.snapshot.wavelength_angstrom} if host.kind == 'phase' else {}
@@ -1378,11 +1392,15 @@ class SnapshotFitHost(QtCore.QObject):
 
     def _export_inputs(self):
         """What an export records with no Fit all held (review 1 D): the single fit shown's input, settings and Fit all
-        targets as its kind keeps them (a region fit's admitted box and seeds), else the current ones."""
+        targets as its kind keeps them (a region fit's admitted box and seeds), else the current ones. An XYE source
+        contains one curve and has no Fit all targets."""
         shown = self._shown_export()
-        if shown is not None:
-            return shown
-        return self.current(), self._request_settings('export'), () if self.batch is None else tuple(self.batch())
+        current, settings, targets = ((self.current(), self._request_settings('export'), None)
+                                      if shown is None else shown)
+        if targets is None:
+            source = None if getattr(self.dialog, 'source_row', None) is None else self.dialog.fit_source()
+            targets = (() if self.batch is None or getattr(source, 'kind', None) == 'xye' else tuple(self.batch()))
+        return current, settings, targets
 
     def _shown_export(self):
         """The single fit shown's (input, settings, Fit all targets) as its kind exports them, or None."""
