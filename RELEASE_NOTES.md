@@ -1,6 +1,6 @@
 # Release notes
 
-## 1.2.29 (unreleased)
+## 1.2.29 (2026-12-08)
 
 ### Changes
 
@@ -170,6 +170,9 @@
   comb of spikes in the preview, or adds false points to the ring search.
   The refinement's frame check can now also set aside a partial frame
   whose low counts the stuck pixel had hidden.
+- **Make Mask in RSM and Stitch:** the mask window now opens the frame it
+  captures. From 1.2.0 through 1.2.28 it refused every captured frame with
+  "Mask input suffix must identify TIFF, HDF5, or NeXus."
 
 ### Notes
 
@@ -187,6 +190,11 @@
   quick check of RSMs found from their image names can still skip one;
   Replace makes it again. A notebook exported before 1.2.29 replays with
   the foil codes, and one exported now applies transm.
+- **Calibration sessions with a direct beam:** a calibration session that
+  1.2.29 saves with a direct beam does not open in 1.2.28 or earlier, which
+  call it an unsupported calibration session. Opening an older session in
+  1.2.29 and closing the window saves it in the new form when its direct
+  beam is kept.
 
 ## 1.2.28 (2026-12-03)
 

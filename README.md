@@ -9,7 +9,7 @@ integration and [xrayutilities](https://xrayutilities.sourceforge.io/) for
 stitching and reciprocal-space mapping. The same processing tools are available
 in Python through **`xrd_tools`**, the headless core included with xdart.
 
-This README describes **xdart 1.2.28**.
+This README describes **xdart 1.2.29**.
 [Release notes](RELEASE_NOTES.md) · [Upgrading from 1.1.5](MIGRATION.md#upgrading-from-115-to-120) ·
 [Limitations and workarounds](docs/LIMITATIONS.md)
 
@@ -130,9 +130,10 @@ It is a finite workflow with **Preview**, **Run**, and **Stop**.
 
 1. Choose the source and scan groups as for Stitch. `42,43` produces separate
    maps; `[42-44]` combines those scans.
-2. Select or create a calibration. RSM currently requires **six-circle PSIC
-   geometry** and the calibration's `.xu.json` partner within the Project.
-   Single-2θ, four-circle, and two-circle partners are not supported.
+2. Select or create a calibration. RSM requires **six-circle PSIC** or
+   **four-circle** geometry (vertical or horizontal scattering plane) and the
+   calibration's `.xu.json` partner within the Project. Single-2θ and
+   two-circle partners are not supported.
 3. Leave **Use the calibration's refinement** enabled to apply detector-angle
    zero offsets, mount refinement, and the fitted energy correction:
    `scan energy + (fitted calibration energy − recorded calibration energy)`.
@@ -140,7 +141,8 @@ It is a finite workflow with **Preview**, **Run**, and **Stop**.
    The calibrant's fitted sample displacement is not transferred to the sample.
 4. Choose **HKL** or **Q Cartesian (Qx, Qy, Qz; Å⁻¹)**. HKL also needs a UB
    matrix from the source, typed values, or a SPEC scan. **Advanced → Angle
-   mapping** maps metadata to `mu, eta, chi, phi, nu, del`.
+   mapping** maps metadata to `mu, eta, chi, phi, nu, del` (four-circle:
+   `th, chi, phi, tth`).
 5. Set the grid counts, initially `40 × 40 × 40`, plus normalization,
    thresholds, masks, and corrections. Bounds come from the selected data;
    each count must be at least two, with at most 8,000,000 voxels in total.
@@ -148,8 +150,10 @@ It is a finite workflow with **Preview**, **Run**, and **Stop**.
    **Append** skips unchanged completed results; **Replace/Overwrite**
    recomputes them. **Stop** cancels the current calculation and remaining queue.
 7. Inspect the saved map's three planes and profiles, **3D Viewer**, or
-   **Custom Slice**. Tools provide lineout, 2D, and 3D peak fits. Display Log
-   and background controls do not rewrite the scientific fit inputs.
+   **Custom Slice**. Tools provide lineout, 2D, and 3D peak fits. The region
+   fits report S/B and ξ, with a rotatable **Surface**; the 3D fit shows the
+   box's data in 3-D next to its fitted model. Display Log and background
+   controls do not rewrite the scientific fit inputs.
 
 Opening a saved result does not rerun the calculation or restore a complete
 processing setup. Preserve raw data and calibration for processing replay.
@@ -186,6 +190,11 @@ runs display the reason.
 path is replaced. Closing without saving keeps the previous selection.
 **Threshold** applies per-frame intensity limits independently of the mask;
 turning it off does not disable the mask or make nonfinite pixels valid.
+
+Stitch and RSM mask each scan's **hot and dead pixels** by default
+(**Advanced ▸ Corrections**), found once from its first **Unchanged frames**.
+The direct-beam fit leaves out the scan's hot pixels, and the calibration
+window the calibrant scan's hot and dead pixels.
 
 For headless direct-beam fitting, see the [API guide](docs/core/direct_beam.md)
 and [distance-calibration notebook](examples/direct_beam_distance_calibration.ipynb).
@@ -295,7 +304,7 @@ pixi run --locked xdart
 ```
 
 The default `main` branch contains the current source. To use the release
-described here, run `git switch --detach v1.2.28` before installing.
+described here, run `git switch --detach v1.2.29` before installing.
 The lockfile covers Apple Silicon macOS, Linux x86-64, and Windows x86-64.
 Each machine installs its own environment; keep the shared lockfile unchanged
 when testing on another machine.
