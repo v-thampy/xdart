@@ -315,8 +315,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
     <p><b>Fit selected or all</b> (Fit all) fits the results selected on the RSM page, or all listed results when
       none are selected. It applies the same
       box and the same plane or mean by coordinate. Data outside the box is left out. The shown fit supplies the
-      starting values when it is of the current box; one kept over a box edit does not, and the box's own seeds are
-      used. While it runs, and while Fit current runs, the box, the options and the seeds are held: a zoom changes
+      starting values when it matches the current result and box. Otherwise the box's own seeds are used.
+      While it runs, and while Fit current runs, the box, the options and the seeds are held: a zoom changes
       only the view. During Fit current the button reads Stop, which ends the fit and keeps the box, the options and
       any fit shown before it, and the status counts how long the fit has run. <b>Trend column</b> plots any value
       against a scan column, or against

@@ -1432,14 +1432,14 @@ Fit every listed RSM result with the shown fit's settings, and follow a value
 against a scan column or a typed value, such as temperature.
 
 Required inputs
-A shown fit, and the RSM page's results.
+The RSM page's results and a valid box.
 
 Steps
-1. Fit current, then Fit selected or all (Fit all): the results selected on the
+1. Fit selected or all (Fit all): the results selected on the
    RSM page, or every listed one when none is, are each fitted with the same
    box, and the same plane or mean, by coordinate, seeded from the shown fit
-   when it is of that box (a fit kept over a box edit seeds nothing, and the
-   box's own seeds are used); a result's data outside the box is left out.
+   when it matches the current result and box. Otherwise the box's own seeds
+   are used. A result's data outside the box is left out.
    Pause, Resume and Stop control the run; while it runs, as while Fit current
    runs, a zoom changes only the view.
 2. Trend column: a scan column, or Typed values; Edit typed values… sets one x per

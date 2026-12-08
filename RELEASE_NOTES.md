@@ -43,8 +43,9 @@
   Å⁻¹ and its correlation lengths ξ in Å. Data, model and residual panels
   sit beside the options, which hold the results table and the trend.
   Fit selected or all fits the results selected on the RSM page, or
-  all listed results when none are selected, using the same box and
-  starting from the shown fit. It supports Pause and Stop. The trend
+  all listed results when none are selected, using the same box. The
+  shown fit supplies starting values when it matches the current result
+  and box. The run supports Pause and Stop. The trend
   plots each result against its place or a value typed for it, which
   the page's settings save. Diagnostics name common refusals, the
   evaluation limit and fitted centres on a box edge, and suggest a
