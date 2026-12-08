@@ -60,6 +60,36 @@ def test_removing_the_model_replaces_a_pending_shared_log_draw(qapp, monkeypatch
         qapp.processEvents()
 
 
+def test_new_scale_hides_an_older_model_while_its_render_runs(qapp, monkeypatch):
+    shape = (5, 6, 7)
+    axes = tuple(np.arange(size, dtype=float) for size in shape)
+    labels = ("H", "K", "L")
+    values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    projection = VolumeProjection(values, axes, labels)
+    entered, release = _hold_draw(monkeypatch, lambda request: request.follows and request.color_map == "magma")
+    viewer = RSMVolumeWindow(compare=True)
+    try:
+        viewer.show()
+        viewer.show_comparison("comparison", projection, projection, source="comparison")
+        _settled(viewer.view)
+        _settled(viewer.fit_view)
+        assert viewer.fit_view.rgba is not None
+        viewer.view.color_map.setCurrentText("magma")
+        assert _until(qapp, entered.is_set), "the data side has the new scale and the model render started"
+
+        assert viewer.view.rgba is not None
+        assert viewer.fit_view.rgba is None, "the old scale is not shown next to the new scale"
+        release.set()
+        _settled(viewer.fit_view)
+        np.testing.assert_array_equal(viewer.fit_view.rgba, viewer.view.rgba)
+    finally:
+        release.set()
+        viewer.shutdown()
+        viewer.close()
+        viewer.deleteLater()
+        qapp.processEvents()
+
+
 @pytest.mark.parametrize("pending", [False, True], ids=["shown", "pending"])
 def test_reusing_volume_values_on_new_axes_supersedes_the_old_draw(qapp, monkeypatch, pending):
     shape = (5, 6, 7)

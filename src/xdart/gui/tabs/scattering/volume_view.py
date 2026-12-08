@@ -583,8 +583,17 @@ class VolumeView(QtWidgets.QFrame):
         kept = (self._index is not None and self._index_values is values and self._index_log == log
                 and self._index_levels == levels and self._index_log_minimum == minimum)
         index = (self._index, self._alpha) if kept else (None, None)
-        self._ask(_DrawRequest(values, axes, log, False, False, levels, name, table, *index,
-                               log_minimum=minimum if log else None, follows=True))
+        request = _DrawRequest(values, axes, log, False, False, levels, name, table, *index,
+                               log_minimum=minimum if log else None, follows=True)
+        shown = self._requests.shown
+        if self.rgba is not None and (not kept or name != self._drawn_map
+                                      or shown is None or not request.same_grid(shown)):
+            # The leader has adopted a new frame or scale. Retain the colour index for reuse, but stop showing
+            # the old model until its render can be compared with the data.
+            self.rgba = None
+            self._requests.forget()
+            self._clear_items()
+        self._ask(request)
 
     def follow(self, leader: VolumeView) -> None:
         """Mirror ``leader``, a comparison's data side (RSM-3D-REGION-WINDOW-1229, his picks "One shared scale" and
