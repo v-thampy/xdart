@@ -17,6 +17,7 @@ Synthetic fixtures; every value is invented.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,7 +80,8 @@ def test_the_owner_refuses_a_transmission_not_finite_positive_and_at_most_one(va
     from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
     with pytest.raises(BeamNormalizationRefused) as refused:
         frame_divisors(2, transmission=[1.0, value], exposure=[1.0, 1.0])
-    assert refused.value.code == "TRANSMISSION_INVALID" and "transmission" in str(refused.value)
+    assert refused.value.code == "TRANSMISSION_INVALID"
+    assert str(refused.value) == "a recorded transmission must be finite, positive and at most 1"
 
 
 def test_the_owner_keeps_its_refusal_order_with_a_recorded_transmission():
@@ -111,6 +113,32 @@ def test_the_status_names_each_scans_transmission_source_in_plain_words():
     assert transmission_sources(("scan 1", "scan 2"), (), "foil status") == "Transmission from transm: scan 1, scan 2"
     assert transmission_sources(("scan 1",), ("scan 3",), "foil status") == (
         "Transmission from transm: scan 1; from the foil codes in foil status: scan 3")
+
+
+def test_the_transmission_column_is_named_only_under_a_foil_choice_and_apart_from_its_other_columns(tmp_path):
+    """The field is the transmission of the two foil choices: never Monitor's or None's, never one of the choice's other
+    columns, and one column per scan, read at its first occurrence."""
+    fe, mf = RSMNormalizationMode.FOIL_TRANSMISSION_EXPOSURE, RSMNormalizationMode.MONITOR_FOIL_TRANSMISSION
+    with pytest.raises(ValueError, match="takes no transmission selector"):
+        RSMNormalizationPolicy(RSMNormalizationMode.MONITOR, None, None, (0.0, 0.0, 0.0, 0.0), monitor_selector=I0,
+                               transmission_selector=TRANSM)
+    for mode, foil, exposure, monitor in ((fe, TRANSM, SECONDS, None), (fe, FOIL, TRANSM, None),
+                                          (mf, FOIL, None, TRANSM)):
+        with pytest.raises(ValueError, match="^RSM normalization selectors must be distinct$"):
+            RSMNormalizationPolicy(mode, foil, exposure, LENGTHS, monitor_selector=monitor,
+                                   transmission_selector=TRANSM)
+    for foil, exposure in ((TRANSM, SECONDS), (FOIL, TRANSM)):
+        with pytest.raises(ValueError,
+                           match="^the transmission column must be distinct from the foil and exposure columns$"):
+            StitchFoilNormalization(foil, LENGTHS, exposure, transmission_selector=TRANSM)
+    second = MetadataColumnSelector("transm", 1)
+    with pytest.raises(ValueError, match="^the transmission column is read at its first occurrence$"):
+        StitchFoilNormalization(FOIL, LENGTHS, SECONDS, transmission_selector=second)
+    with pytest.raises(ValueError, match="^the transmission column is read at its first occurrence$"):
+        RSMNormalizationPolicy(fe, FOIL, SECONDS, LENGTHS, transmission_selector=second)
+    form = _choice(_transm_form(tmp_path, "multigeometry", scans="1"), "mf")
+    with pytest.raises(ValueError, match="^the monitor and transmission columns must be distinct$"):
+        _requests(replace(form, monitor_selector=TRANSM))
 
 
 # --- Stitch's two backends, frame by frame (what the operation and the live preview call) ---
@@ -211,7 +239,7 @@ def test_a_backend_refuses_a_transmission_above_one(tmp_path, backend):
     run = _pyfai("fe") if backend == "pyfai" else _xu(tmp_path, "fe")
     with pytest.raises((ValueError, XuStitchScienceRefused)) as refused:
         run(dict(_backend_keys("fe"), transmission_key="I0"))  # I0 as the transmission: 3 at frame 0
-    assert "transmission" in str(refused.value)
+    assert "a recorded transmission must be finite, positive and at most 1" in str(refused.value)
     if backend == "xu":
         assert refused.value.code == "TRANSMISSION_INVALID"
 
@@ -228,7 +256,8 @@ _SCANS = {  # per frame: I0, foil status (None: no column), Seconds, transm (Non
 def _transm_form(root, backend, *, scans="3,[1,2,3]", rows=_SCANS):
     """The native Stitch fixture's three scans (scan 3 given scan 1's frames), each with a monitor before the foils
     (I0), its foil codes, its counting time and, for scans 1 and 2, transm; and as columns each frame's divisor under
-    each foil choice (divFE, divMF) and under the foil codes alone (divCE, the rule before 1.2.29)."""
+    each foil choice (divFE, divMF) and under the foil codes alone (divCE, the rule before 1.2.29). A transm given as
+    text (a token such as 1e400) is written as it is, and a divisor it makes non-finite as 1 (unread)."""
     from tests.core.test_stitch_operation import _native_form
     root.mkdir(parents=True, exist_ok=True)
     form = _native_form(root, backend, scans=scans)
@@ -249,10 +278,12 @@ def _transm_form(root, backend, *, scans="3,[1,2,3]", rows=_SCANS):
             out.append(line)  # replaced below, once the scan's columns are known
         elif line and (line[0].isdigit() or line[0] == "-"):
             monitor, code, seconds, transm = rows[scan][row]
+            value = None if transm is None else float(transm)
+            divisors = [_divisor(monitor, code, seconds, value, choice) for choice in ("fe", "mf")]
             cells = [monitor, *([code] if code is not None else []), seconds, *([transm] if transm is not None else []),
-                     _divisor(monitor, code, seconds, transm, "fe"), _divisor(monitor, code, seconds, transm, "mf"),
+                     *(divisor if math.isfinite(divisor) else 1.0 for divisor in divisors),
                      1.0 if code is None else _divisor(monitor, code, seconds, None, "fe")]
-            out.append(line + " " + " ".join(repr(float(value)) for value in cells))
+            out.append(line + " " + " ".join(cell if isinstance(cell, str) else repr(float(cell)) for cell in cells))
             row += 1
             index = max(i for i, text in enumerate(out) if text.startswith("#N "))
             out[index] = f"#N {len(line.split()) + columns}"
@@ -324,14 +355,16 @@ def test_a_stitch_plan_records_the_column_only_when_one_of_its_scans_records_it(
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
-@pytest.mark.parametrize("value", (0.0, 1.5))
+@pytest.mark.parametrize("value", (0.0, 1.5, "1e400"))  # 1e400: a token the SPEC reader admits, read as inf
 def test_a_stitch_transmission_outside_zero_to_one_is_refused_before_any_integration(tmp_path, backend, value):
+    """One stable code naming the column, for each way a transm can be wrong (a SPEC reader refuses a nan or inf
+    token in any column, naming it, as before)."""
     from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused
     rows = {**_SCANS, 1: (_SCANS[1][0], _SCANS[1][1][:3] + (value,))}
-    form = _choice(_transm_form(tmp_path, backend, rows=rows), "fe")
+    form = _choice(_transm_form(tmp_path, backend, scans="[1,2,3]", rows=rows), "fe")
     with pytest.raises(StitchToolPreflightRefused) as refused:
         _requests(form)
-    assert refused.value.code == "TRANSMISSION_INVALID" and "transm" in str(refused.value)
+    assert refused.value.code == "TRANSMISSION_INVALID" and "'transm'" in str(refused.value)
     assert not list(Path(form.output_path).parent.glob("*.nexus"))
 
 
@@ -378,9 +411,9 @@ def test_a_result_made_without_the_column_replays_with_its_foil_codes(tmp_path, 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_append_makes_again_a_stitch_made_without_the_column_its_scans_record(tmp_path, backend):
-    """His pick (PICKS.md §1, "Remake with transm"): Append skips a result made with these settings and frames, and
-    makes again one made before 1.2.29 from scans that record transm. Scan 3 records none: its result keeps its
-    identity, and Append skips it."""
+    """The maintainer's call (2026-12-07, "Remake with transm"): Append skips a result made with these settings and
+    frames, and makes again one made before 1.2.29 from scans that record transm. Scan 3 records none: its result keeps
+    its identity, and Append skips it."""
     old = _transm_form(tmp_path / "old", backend)
     _stitched(_choice(old, "fe", transmission=False))
     assert [stitch_output_current(request) for request in _requests(_choice(old, "fe"))] == [True, False]
@@ -396,6 +429,37 @@ def test_the_stitch_live_preview_keeps_the_column_for_its_backends(tmp_path):
     kernel = _StitchPreviewKernel(_choice(_transm_form(tmp_path, "multigeometry", scans="1"), "fe"))
     assert kernel.base.foil_normalization.transmission_selector == TRANSM
     assert _foil_backend_kwargs(kernel.base)["transmission_key"] == "transm"
+
+
+def _recorded_names(provenance_json):
+    """Every column a result's frames recorded, across its scans."""
+    manifest = json.loads(provenance_json)["source"]["input_manifest"]
+    return {value["name"] for member in manifest.get("members", (manifest,))
+            for item in member["contributions"] for value in item["values"]}
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+@pytest.mark.parametrize("choice", ("monitor", "none"))
+def test_monitor_and_none_never_read_transm(tmp_path, backend, choice):
+    """Monitor (after the foils) and None have no transmission factor: the three scans with and without the column
+    stitch to the same numbers under the same plan record, which names no transmission, and none records transm."""
+    without = {scan: tuple((monitor, code, seconds, None) for monitor, code, seconds, _transm in frames)
+               for scan, frames in _SCANS.items()}
+
+    def chosen(form):
+        return (_column(form, "I0") if choice == "monitor"
+                else replace(form, monitor_selector=None, foil_normalization=None))
+    recorded, plain = chosen(_transm_form(tmp_path / "a", backend)), chosen(_transm_form(tmp_path / "b", backend,
+                                                                                         rows=without))
+    for (_, made), (_, expected) in zip(_stitched(recorded), _stitched(plain), strict=True):
+        for name in ("intensity", "coverage", "normalization"):
+            np.testing.assert_array_equal(getattr(made, name), getattr(expected, name))
+    for request, other in zip(_requests(recorded), _requests(plain), strict=True):
+        made, expected = (json.loads(item.provenance_json)["plan"] for item in (request, other))
+        for key in ("plan_fingerprint", "asset_receipt_fingerprint"):  # they bind the fixture's root
+            made.pop(key, None), expected.pop(key, None)
+        assert made == expected and "transmission_selector" not in json.dumps(made)
+        assert "transm" not in _recorded_names(request.provenance_json)
 
 
 # --- RSM ---
@@ -418,7 +482,8 @@ def _member(root, ordinal, rows):
     lines = [f"#N {len(names)}", "#L " + "  ".join(names)]
     for index, (seconds, monitor, foil, value) in enumerate(rows):
         cells = [seconds, monitor, *([foil] if code else []), *([value] if transm else [])]
-        lines.append(f"{ordinal + index}.0 " + " ".join(repr(float(cell)) for cell in cells))
+        lines.append(f"{ordinal + index}.0 " + " ".join(
+            cell if isinstance(cell, str) else repr(float(cell)) for cell in cells))
     spec.write_text(text[:text.index("#N ")] + "\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return member
 
@@ -471,14 +536,14 @@ def test_an_rsm_plan_records_the_column_only_when_a_member_records_it(tmp_path):
     assert [("transm" in names, "foil status" in names) for names in recorded] == [(True, False), (False, True)]
 
 
-@pytest.mark.parametrize("value", (0.0, 1.5))
+@pytest.mark.parametrize("value", (0.0, 1.5, "1e400"))  # 1e400: a token the SPEC reader admits, read as inf
 def test_an_rsm_transmission_outside_zero_to_one_is_refused_at_preview(tmp_path, value):
     from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
     rows = (_MEMBERS[0][0], _MEMBERS[0][1][:3] + (value,))
     form = _rsm_form(tmp_path, ((0, rows),), "fe")
     with pytest.raises((RSMToolPreflightRefused, RSMOperationRefused)) as refused:
         _rsm_request(form)
-    assert refused.value.code == "TRANSMISSION_INVALID" and "transm" in str(refused.value)
+    assert refused.value.code == "TRANSMISSION_INVALID" and "'transm'" in str(refused.value)
     assert not Path(form.output_path).exists()
 
 
@@ -486,7 +551,7 @@ def test_rsm_refuses_a_non_finite_transmission_with_the_shared_code():
     with pytest.raises(RSMOperationRefused) as refused:
         rsm_normalization_divisors(_policy("fe"), 2, transmission=np.array([np.nan, 0.5]),
                                    exposure_seconds=np.array([1.0, 2.0]))
-    assert refused.value.code == "TRANSMISSION_INVALID"
+    assert refused.value.code == "TRANSMISSION_INVALID" and "'transm'" in str(refused.value)
 
 
 @pytest.mark.parametrize("code", (None, 12.5))
@@ -494,6 +559,20 @@ def test_an_rsm_member_recording_transm_is_never_refused_over_its_foil_column(tm
     rows = tuple((seconds, monitor, code, transm) for seconds, monitor, _code, transm in _MEMBERS[0])
     member, = _rsm_request(_rsm_form(tmp_path, ((0, rows),), "fe")).preflight.members
     assert [item.normalization_divisor for item in member.contributions] == [0.5 * 1.0, 0.125 * 2.0]
+
+
+@pytest.mark.parametrize("choice", ("monitor", "none"))
+def test_rsm_monitor_and_none_never_read_transm(tmp_path, choice):
+    policy = (RSMNormalizationPolicy(RSMNormalizationMode.MONITOR, None, None, (0.0, 0.0, 0.0, 0.0),
+                                     monitor_selector=MetadataColumnSelector("Seconds", 1))
+              if choice == "monitor" else RSMNormalizationPolicy.identity())
+    form = replace(_rsm_form(tmp_path, tuple(enumerate(_MEMBERS)), "fe", transmission=False), normalization=policy)
+    request = _rsm_request(form)
+    for member, rows in zip(request.preflight.members, _MEMBERS, strict=True):
+        assert [item.normalization_divisor for item in member.contributions] == [
+            monitor if choice == "monitor" else 1.0 for _seconds, monitor, _code, _transm in rows]
+        assert "transm" not in {name for item in member.contributions for name, _occurrence, _value in item.values}
+    assert "transmission_selector" not in json.dumps(request.provenance["normalization"])
 
 
 def _gridded(monkeypatch, form):
@@ -509,8 +588,8 @@ def _gridded(monkeypatch, form):
 
 
 def test_append_makes_again_an_rsm_made_without_the_column_its_members_record(tmp_path, monkeypatch):
-    """His pick (PICKS.md §1): an RSM made before 1.2.29 from members that record transm is made again; one made with
-    transm, or from members that record none, is skipped."""
+    """The maintainer's call (2026-12-07): an RSM made before 1.2.29 from members that record transm is made again;
+    one made with transm, or from members that record none, is skipped."""
     recorded = ((0, _MEMBERS[0]), (1, _MEMBERS[1]))
     old = _rsm_form(tmp_path / "old", recorded, "fe", transmission=False)
     _gridded(monkeypatch, old)

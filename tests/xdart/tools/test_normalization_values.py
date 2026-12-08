@@ -20,12 +20,15 @@ def test_each_choice_reads_its_rows_and_refuses_what_it_still_needs():
     assert select("None", "I0", "foil status", "Seconds", lengths) == normalization.NormalizationSelection("None")
     assert select("Monitor", "I0", "foil status", "Seconds", "x") == normalization.NormalizationSelection(
         "Monitor", monitor="I0")  # a row the choice does not read is not checked
-    assert select("Foil transmission × exposure", "I0", "foil status", "Seconds", lengths) == \
-        normalization.NormalizationSelection("Foil transmission × exposure", None, "foil status", "Seconds",
-                                             (1.06, 3.04, 4.65, 9.5))
-    assert select("Monitor × foil transmission", "I0", "foil status", "Seconds", "1 2 3 4") == \
-        normalization.NormalizationSelection("Monitor × foil transmission", "I0", "foil status", None,
-                                             (1.0, 2.0, 3.0, 4.0))
+
+    def rows(selection):
+        """The rows' columns and lengths. The transmission column the foil choices also name (from 1.2.29) has its
+        own oracle (NORMALIZATION-TRANSM-1229)."""
+        return (selection.choice, selection.monitor, selection.foil, selection.exposure, selection.lengths)
+    assert rows(select("Foil transmission × exposure", "I0", "foil status", "Seconds", lengths)) == (
+        "Foil transmission × exposure", None, "foil status", "Seconds", (1.06, 3.04, 4.65, 9.5))
+    assert rows(select("Monitor × foil transmission", "I0", "foil status", "Seconds", "1 2 3 4")) == (
+        "Monitor × foil transmission", "I0", "foil status", None, (1.0, 2.0, 3.0, 4.0))
     for args, need in ((("Monitor", "None"), "a monitor column"),
                        (("Monitor × foil transmission", "I0", "None", "", lengths), "a foil column"),
                        (("Foil transmission × exposure", "", "foil status", "None", lengths), "an exposure column"),

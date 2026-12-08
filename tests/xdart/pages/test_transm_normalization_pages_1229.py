@@ -1,8 +1,9 @@
 """NORMALIZATION-TRANSM-1229 on the pages: the one Normalization row group (``normalization_values``, both pages'
 owner) names the transmission column for the two foil choices, so RSM's default (Foil transmission × exposure on
 foil status) divides a scan that records transm by it with no change of setting, and Stitch's foil choices do the
-same. Preview names which scans took transm and which their foil codes; the Foil and Foil abs rows and help say they
-apply only to scans without transm. Synthetic fixtures; every value is invented."""
+same. Preview and the run bar, after Preview and after Run, name which scans took transm and which their foil codes;
+the Foil and Foil abs rows and help say they apply only to scans without transm. Synthetic fixtures; every value is
+invented."""
 from __future__ import annotations
 
 import pytest
@@ -28,14 +29,16 @@ def test_the_normalization_rows_name_the_transmission_column_for_the_foil_choice
     assert normalization_selection(MONITOR, monitor="I0").transmission is None
     assert normalization_selection(NONE).transmission is None
     assert normalization_selection(MONITOR, monitor="transm").monitor == "transm"  # Monitor alone may divide by it
-    for choice, columns in ((FOIL_EXPOSURE, dict(foil="transm", exposure="Seconds")),
-                            (FOIL_EXPOSURE, dict(foil="foil status", exposure="transm")),
-                            (MONITOR_FOIL, dict(monitor="transm", foil="foil status"))):
-        with pytest.raises(ValueError, match="transm"):  # under a foil choice transm is each frame's transmission
+    # under a foil choice transm is each frame's transmission: the page's readiness says "Needs <these words>"
+    for choice, columns, need in (
+            (FOIL_EXPOSURE, dict(foil="transm", exposure="Seconds"), "a foil column other than transm"),
+            (FOIL_EXPOSURE, dict(foil="foil status", exposure="transm"), "an exposure column other than transm"),
+            (MONITOR_FOIL, dict(monitor="transm", foil="foil status"), "a monitor column other than transm")):
+        with pytest.raises(ValueError, match=f"^{need}$"):
             normalization_selection(choice, lengths=LENGTHS, **columns)
-    assert "transm" in TIPS["normalization"]
+    assert "a scan that records transm" in TIPS["normalization"]
     for key in ("foil_column", "foil_lengths"):
-        assert "transm" in TIPS[key] and "only" in TIPS[key], key
+        assert "Only for scans without transm" in TIPS[key], key
 
 
 def _rsm_scan(number, mu, transm):
@@ -48,15 +51,17 @@ def _rsm_scan(number, mu, transm):
             + "\n".join(rows) + "\n")
 
 
-def test_the_rsm_pages_default_divides_a_transm_scan_by_it_and_names_it(qapp, tmp_path):  # noqa: F811
-    """His December calibration's shape, invented: scan 1 records transm, scan 2 only its foil codes; one RSM of both,
-    on the page's default Normalization (Foil transmission × exposure, foil status, Seconds), no setting changed."""
+def test_the_rsm_pages_default_divides_a_transm_scan_by_it_and_names_it(qapp, tmp_path, monkeypatch):  # noqa: F811
+    """Scan 1 records transm, scan 2 only its foil codes; one RSM of both, on the page's default Normalization (Foil
+    transmission × exposure, foil status, Seconds), no setting changed."""
     import numpy as np
     from tests.core.test_beam_normalization import foil_to_factor
-    from tests.xdart.pages.test_rsm_page import _close, _page, _spec_file, _synthetic_source, _wait
+    from tests.xdart.pages.test_rsm_page import (
+        _close, _commit_instead_of_gridding, _page, _spec_file, _synthetic_source, _values, _wait)
     from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
 
     qt = qapp
+    sources = "Transmission from transm: scan 1; from the foil codes in foil status: scan 2"
     _synthetic_source(tmp_path)
     _spec_file(tmp_path / "source" / "RSM_synth", [_rsm_scan(1, 10, (0.5, 0.125)), _rsm_scan(2, 11, None)])
     page = _page(qt)
@@ -80,9 +85,12 @@ def test_the_rsm_pages_default_divides_a_transm_scan_by_it_and_names_it(qapp, tm
         assert form.normalization.transmission_selector == TRANSM
         page.begin_preview()
         _wait(page, qt, lambda: "Preview ready" in page.run_bar.readinessLabel.full_text())
-        assert ("Transmission from transm: member 1; from the foil codes in foil status: member 2"
-                in page.preview_text.toPlainText())
-        assert "transm" in page.run_bar.readinessLabel.full_text()
+        assert sources in page.preview_text.toPlainText()
+        assert sources in page.run_bar.readinessLabel.full_text()
+        _commit_instead_of_gridding(monkeypatch, _values())  # the run's status, not its gridding
+        page.begin_run()
+        _wait(page, qt, lambda: "Saved" in page.run_bar.readinessLabel.full_text())
+        assert sources in page.run_bar.readinessLabel.full_text()
     finally:
         _close(page, qt)
 
@@ -97,10 +105,14 @@ def test_the_stitch_pages_foil_choice_divides_transm_scans_by_it_and_names_them(
             page.set_field(key, value)
         page.begin_preview()
         _stitch_wait(page, qapp)
-        assert ("Transmission from transm: scan 1, scan 2; from the foil codes in foil status: scan 3"
-                in page.preview_text.toPlainText())
-        assert "transm" in page.run_bar.readinessLabel.full_text()
+        sources = "Transmission from transm: scan 1, scan 2; from the foil codes in foil status: scan 3"
+        assert sources in page.preview_text.toPlainText()
+        assert sources in page.run_bar.readinessLabel.full_text()
         assert page.build_form().foil_normalization.transmission_selector == TRANSM
+        page.preview_dialog.close()
+        page.begin_run()
+        _stitch_wait(page, qapp)
+        assert sources in page.run_bar.readinessLabel.full_text()
     finally:
         page.preview_dialog.close()
         _stitch_close(page, qapp)
@@ -109,4 +121,4 @@ def test_the_stitch_pages_foil_choice_divides_transm_scans_by_it_and_names_them(
 def test_help_says_a_scan_recording_transm_uses_it_and_the_foil_rows_apply_only_to_scans_without():
     from xrd_tools.help_topics import get_topic
     text = " ".join(get_topic("corrections.existing").text.split())
-    assert "records transm" in text and "only to scans without" in text
+    assert "records transm" in text and "apply only to scans without transm" in text

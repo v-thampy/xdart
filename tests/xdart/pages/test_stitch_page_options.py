@@ -1201,7 +1201,13 @@ def test_the_normalization_group_takes_each_choice_to_the_plan(qapp, tmp_path):
             if got is not None:
                 assert got.absorption_lengths == (1.06, 3.04, 4.65, 9.5)
             plan = prepare_stitch_tool(form).request.plan
-            assert plan.foil_normalization == got and plan.monitor_selector == form.monitor_selector
+            planned = plan.foil_normalization
+            assert plan.monitor_selector == form.monitor_selector and (planned is None) is (got is None)
+            if got is not None:  # this scan records no transm: its plan keeps the foil codes and names no
+                # transmission column, which the form names under a foil choice (NORMALIZATION-TRANSM-1229)
+                assert (planned.foil_selector, planned.exposure_selector, planned.absorption_lengths) == (
+                    got.foil_selector, got.exposure_selector, got.absorption_lengths)
+                assert getattr(planned, "transmission_selector", None) is None
         assert page._value('exposure_column') == 'Seconds'  # hidden inputs survive a mode switch
         assert [page._rows[key].label.text() for key in ('foil_column', 'exposure_column', 'foil_lengths')] == [
             'Foil', 'Exposure', 'Foil abs']
