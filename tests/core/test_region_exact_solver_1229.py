@@ -1,8 +1,6 @@
-"""RSM-3D-REGION-WINDOW-1229 item 6 frozen rows: which trust-region solver a region fit takes at the point cap.
+"""A single peak uses the exact trust-region solver up to the point cap.
 
-His pick "Standard solver to cap": "One peak, at any box size up to the 100,000-point cap, uses the standard solver ...
-Fits of two or three peaks in large boxes keep today's solver. The point cap stays the same." Measured on his recorded
-result: the low-memory (LSMR) path ran to the 1,400-evaluation limit where the exact solver converged in 42 evaluations.
+Large fits with multiple peaks keep their existing low-memory solver.
 """
 import numpy as np
 import pytest
@@ -35,8 +33,7 @@ def _peaks(shape, centres):
 
 def _fit(axes, data, centres, profile):
     seeds = tuple(region.PeakSeed(f"p{index + 1}", centre) for index, centre in enumerate(centres))
-    return region._fit_region(data, axes, seeds=seeds, profile=profile, background="linear", mask=None, sigma=None,
-                              transform=None, physical_reason=None, cancel_token=None)
+    return region.fit_3d_region(data, axes, seeds=seeds, profile=profile, background="linear")
 
 
 @pytest.mark.parametrize("profile", ["gaussian", "lorentzian2", "pseudovoigt"])
@@ -49,9 +46,19 @@ def test_x2_one_peak_at_the_point_cap_takes_the_exact_solver(monkeypatch, profil
     assert taken == ["exact"], taken
 
 
-def test_x3_three_peaks_in_a_box_at_the_cap_keep_the_low_memory_solver(monkeypatch):
+@pytest.mark.parametrize(
+    ("shape", "components"),
+    [
+        pytest.param((40, 40, 35), 2, id="two-peaks-within-single-peak-jacobian-budget"),
+        pytest.param((36, 35, 35), 3, id="three-peaks-within-single-peak-jacobian-budget"),
+        pytest.param((46, 46, 46), 3, id="three-peaks-near-point-cap"),
+    ],
+)
+def test_x3_large_multi_peak_fits_keep_the_low_memory_solver(monkeypatch, shape, components):
     taken = _solvers(monkeypatch)
-    centres = [(-0.3, 0.1, 0.2), (0.35, -0.25, -0.1), (0.05, 0.4, -0.45)]
-    axes, data = _peaks((46, 46, 46), centres)
+    centres = [(-0.3, 0.1, 0.2), (0.35, -0.25, -0.1), (0.05, 0.4, -0.45)][:components]
+    axes, data = _peaks(shape, centres)
+    # The first two cases need 1,344,000 and 1,499,400 Jacobian elements. Both are above
+    # the existing exact budget but below the budget that would admit one peak at the cap.
     _fit(axes, data, centres, "gaussian")
     assert taken == ["lsmr"], taken
