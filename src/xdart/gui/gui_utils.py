@@ -82,6 +82,7 @@ class RectViewBox(pg.ViewBox):
         pg.ViewBox.__init__(self, *args, **kwds)
         self.setMouseMode(self.RectMode)
         self.drag_active = False
+        self._drag_axis = None
         self._watch_menu()
 
     def _watch_menu(self):
@@ -122,6 +123,12 @@ class RectViewBox(pg.ViewBox):
             self.sigDragActive.emit(self, True)
         if ev.isFinish():
             self.end_drag()
+
+    def manual_axes(self, enabled):
+        """Which axes the manual signal actually changed during a pan."""
+        if self._drag_axis is None:
+            return enabled
+        return tuple(bool(value) and index == self._drag_axis for index, value in enumerate(enabled))
 
     def childrenBounds(self, frac=None, orthoRange=(None, None), items=None):
         # An image item holding no pixels has no extent (VIEWER2D-AUTOSCALE-NAV-1229). pyqtgraph counts its null
@@ -171,7 +178,11 @@ class RectViewBox(pg.ViewBox):
               and not ev.modifiers() & QtCore.Qt.KeyboardModifier.ShiftModifier):
             # the axis a drag on an AxisItem names: pyqtgraph pans along it, and draws the zoom
             # box only for a drag in the plot area (axis None) (Codex R20-F1)
-            pg.ViewBox.mouseDragEvent(self, ev, axis=axis)
+            self._drag_axis = axis
+            try:
+                pg.ViewBox.mouseDragEvent(self, ev, axis=axis)
+            finally:
+                self._drag_axis = None
         
         else:  # Shift+left or middle: pan
             tr = dif*mask
@@ -182,7 +193,7 @@ class RectViewBox(pg.ViewBox):
             self._resetTarget()
             if x is not None or y is not None:
                 self.translateBy(x=x, y=y)
-            self.sigRangeChangedManually.emit(self.state['mouseEnabled'])
+                self.sigRangeChangedManually.emit(mask)
         self._track_drag(ev)
 
 
@@ -302,6 +313,8 @@ class FollowGestures(QtCore.QObject):
         if not self._enabled or entry is None:
             return
         key, spans = entry
+        if isinstance(box, RectViewBox):
+            mask = box.manual_axes(mask)
         value = spans(box, mask)
         if value is not None:
             self._capture(box, key, value)

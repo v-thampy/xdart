@@ -136,6 +136,32 @@ def test_a_typed_lineout_range_supersedes_an_unsettled_zoom(qapp):
         _close(qapp, dialog)
 
 
+@pytest.mark.parametrize("button", [QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.MouseButton.MiddleButton])
+def test_dragging_only_the_vertical_axis_does_not_set_the_fit_range(qapp, button):
+    """A vertical pan cannot adopt an x zoom made while Follow view was off."""
+    from tests.xdart.scattering.test_ranges_from_view_1229 import _peak_dialog, _release
+
+    dialog, _axis = _peak_dialog(qapp)
+    try:
+        widget, box = _plot_parts(dialog.fit_view)
+        _notches(widget, _point(widget, box), count=3)
+        dialog.fit_view.follow_view.setChecked(True)
+        assert dialog.full_btn.isChecked()
+        axis = dialog.fit_view.plot.getPlotItem().getAxis("left")
+        point = widget.mapFromScene(axis.mapRectToScene(axis.rect()).center())
+        x_before, y_before = (tuple(span) for span in box.viewRange())
+        _press(widget, point, button)
+        for distance in (15, 30, 45):
+            _move(widget, point + QtCore.QPoint(0, distance), button)
+        _release(widget, point + QtCore.QPoint(0, 45), button)
+        assert tuple(box.viewRange()[1]) != y_before, "the y-axis gesture moved the plot"
+        assert tuple(box.viewRange()[0]) == pytest.approx(x_before)
+        _quiet(qapp)
+        assert dialog.full_btn.isChecked(), "the vertical pan does not change the fit range"
+    finally:
+        _close(qapp, dialog)
+
+
 def test_an_explicit_rsm_slice_step_supersedes_an_unsettled_zoom(qapp, tmp_path, monkeypatch):
     """A gesture of the old drawn map cannot update the new explicit slice."""
     from tests.xdart.pages.test_ranges_from_view_page_1229 import _key, _ranges, _shown_page
