@@ -7,6 +7,7 @@ and RSM operations apply.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import PurePath
 
@@ -347,16 +348,22 @@ def records_transmission(names, column: str = TRANSMISSION_COLUMN) -> bool:
 
 
 def source_column_names(source):
-    """A frame source's ordered physical column names when it knows them (a SPEC scan's
-    ``physical_metadata_columns``), else None: each frame's own metadata keys then decide whether
-    it records the transmission (a generic source's; the Stitch operation's sources show a
-    scan's transm only when its own columns hold it). Read once per run: the property rebuilds
-    its columns on each access."""
+    """Look up a frame's physical column names, reading each source's inventory once."""
+    from xrd_tools.sources.composite import CompositeFrameSource
+
+    if isinstance(source, CompositeFrameSource):
+        members = {id(member): source_column_names(member) for member in source.members}
+
+        def names_for_frame(index):
+            member, label = source.member_frame(index)
+            return members[id(member)](label)
+
+        return names_for_frame
+
     raw = getattr(source, "physical_metadata_columns", None)
-    if raw is None:
-        return None
     raw = raw() if callable(raw) else raw
-    return tuple(str(item[0]) for item in raw)
+    names = None if raw is None else tuple(str(item[0]) for item in raw)
+    return lambda _label: names
 
 
 def frame_records_transmission(names, metadata, column: str) -> bool:
@@ -408,7 +415,10 @@ def transmission_phrase(members) -> str:
     for source, words, recorded, foil_column in members:
         distinct.setdefault((str(source), str(words)), (bool(recorded), str(foil_column)))
     keys = tuple(distinct)
-    named = distinct_words((PurePath(source).name, words) for source, words in keys)
+    labels = tuple((PurePath(source).name, words) for source, words in keys)
+    counts = Counter(labels)
+    named = distinct_words((source if counts[label] > 1 else label[0], words)
+                           for (source, words), label in zip(keys, labels, strict=True))
     coded = tuple((name, distinct[key][1]) for name, key in zip(named, keys) if not distinct[key][0])
     return transmission_sources((name for name, key in zip(named, keys) if distinct[key][0]),
                                 (name for name, _foil in coded), coded[0][1] if coded else "")

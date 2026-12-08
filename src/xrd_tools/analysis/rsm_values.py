@@ -838,10 +838,7 @@ class RSMToolFormV2:
             raise TypeError("RSM v2 tool form is invalid")
         _validate_rsm_form_asset_pins(self)
         normalization_keys = {
-            (selector.name, selector.occurrence) for selector in (
-                *self.normalization.selectors,
-                *(() if self.normalization.transmission_selector is None
-                  else (self.normalization.transmission_selector,)))
+            (selector.name, selector.occurrence) for selector in self.normalization.selectors
         }
         for member in self.members:
             motor_keys = {

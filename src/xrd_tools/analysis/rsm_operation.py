@@ -2995,7 +2995,6 @@ class RSMOperationPlanV2:
             for selector in (
                 self.normalization.foil_selector,
                 self.normalization.exposure_selector,
-                self.normalization.transmission_selector,
             )
             if selector is not None
         }
@@ -4797,6 +4796,8 @@ def required_rsm_selectors_v2(
     if recorded and normalization.transmission_selector is None:
         raise ValueError("a recorded transmission is read only under a policy naming its column")
     requested = [selector for _role, selector in motor_selectors]
+    if recorded and normalization.transmission_selector in requested:
+        raise ValueError("RSM normalization selectors must be disjoint from motor selectors")
     requested.extend(normalization.selectors if not recorded else (
         *(selector for selector in normalization.selectors if selector != normalization.foil_selector),
         normalization.transmission_selector))

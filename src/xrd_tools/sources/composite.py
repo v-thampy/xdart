@@ -70,9 +70,14 @@ class CompositeFrameSource(BaseFrameSource):
         mi, label = self._map[int(index)]
         return np.asarray(self._members[mi].load_frame(label))
 
-    def metadata_for(self, index: int) -> Mapping[str, Any]:
+    def member_frame(self, index: int):
+        """Return the member source and its local label for a composite frame."""
         mi, label = self._map[int(index)]
-        return self._members[mi].metadata_for(label)
+        return self._members[mi], label
+
+    def metadata_for(self, index: int) -> Mapping[str, Any]:
+        member, label = self.member_frame(index)
+        return member.metadata_for(label)
 
     def load_native_frame(self, index: int) -> np.ndarray:
         mi, label = self._map[int(index)]

@@ -264,6 +264,12 @@ class NexusStackSource(BaseFrameSource):
         provider = self._metadata_provider()
         return dict(provider.motors()) if provider is not None else {}
 
+    @property
+    def physical_metadata_column_names(self) -> tuple[str, ...]:
+        """The entry's per-frame columns, excluding broadcast positioners."""
+        provider = self._metadata_provider()
+        return tuple(provider.scan_table()) if provider is not None else ()
+
     def metadata_for(self, index: int) -> Mapping[str, Any]:
         provider = self._metadata_provider()
         if provider is None:

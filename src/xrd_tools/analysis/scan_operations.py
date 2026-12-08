@@ -274,9 +274,8 @@ class MetadataTableResult:
     policy_fingerprint: str = ""
     table_fingerprint: str = ""
     storage_bytes: int = 0
-    #: NORMALIZATION-TRANSM-1229, in memory only (never stored, digested or compared): a SPEC scan's physical ``#L``
-    #: column names in order, repeats kept, as this read found them before any projection (never the scan-start
-    #: motors its columns are joined with); None for other kinds, whose columns join nothing
+    #: Physical SPEC or NeXus columns in read order, before projection or joining fixed positions.
+    #: Kept in memory and excluded from persisted identity.
     physical_column_names: tuple[str, ...] | None = field(default=None, compare=False)
 @dataclass(frozen=True, slots=True)
 class MetadataTableRequalificationPlan:
@@ -862,6 +861,10 @@ def _snapshot(
         grouped_aliases: set[Path] = set()
         container_graph = None
         from xrd_tools.sources.point_images import PointImageSource
+        if isinstance(source, _CursorSource):
+            physical_names = tuple(source.provider.scan_table())
+        elif isinstance(source, PointImageSource) and isinstance(source.source, NexusStackSource):
+            physical_names = source.source.physical_metadata_column_names
         if isinstance(source, (_CursorSource, PointImageSource)):
             from xrd_tools.sources.execution_graph import qualify_source_execution_graph
             container_graph = qualify_source_execution_graph(
@@ -1605,9 +1608,11 @@ def _numeric_column(table: MetadataTableResult, name: str) -> np.ndarray:
 
 
 def metadata_table_physical_names(table: MetadataTableResult) -> tuple[str, ...] | None:
-    """A completed metadata table's ordered physical column names (NORMALIZATION-TRANSM-1229): a SPEC scan's ``#L``
-    names as its read found them, before any projection and never its scan-start motors; another kind's columns,
-    which join nothing. None for a SPEC table read without them: unknown, never its joined names."""
+    """Ordered per-frame names, with duplicates preserved before projection.
+
+    A SPEC table without its read's physical catalog is unknown. Other sources
+    without a separate catalog use the table's own column names.
+    """
     if table.physical_column_names is not None:
         return table.physical_column_names
     if table.receipt is not None and table.receipt.resolved_kind is SourceKind.SPEC:

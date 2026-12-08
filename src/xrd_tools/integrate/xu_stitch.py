@@ -1670,8 +1670,7 @@ def run_xu_hist_stitch_1d(
     validated_extrapolation_count = 0
     validated_domain = validation["validated_scan_domain_source_deg"]
     control_domain = validation["control_domain_source_deg"]
-    # NORMALIZATION-TRANSM-1229: the source's own column names, once (None: each frame's metadata keys decide)
-    column_names = None if transmission_key is None else source_column_names(source)
+    names_for_frame = None if transmission_key is None else source_column_names(source)
     for label in labels:
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
@@ -1733,8 +1732,8 @@ def run_xu_hist_stitch_1d(
                     "INVALID_MONITOR_VALUE", "monitor must be finite and positive"
                 )
         try:
-            recorded = transmission_key is not None and frame_records_transmission(
-                column_names, metadata, transmission_key)
+            recorded = names_for_frame is not None and frame_records_transmission(
+                names_for_frame(label), metadata, transmission_key)
         except BeamNormalizationRefused as error:
             raise XuStitchScienceRefused(error.code, str(error)) from None
         if recorded:  # its recorded transmission, never its foil column (NORMALIZATION-TRANSM-1229)

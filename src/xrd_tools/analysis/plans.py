@@ -1513,14 +1513,14 @@ def _recorded_transmission_divisors(source: FrameSource, labels: Sequence[int], 
     a frame whose scan records it is divided by its transm (read by its exact name, from the frame itself, never a
     composite's padded arrays), the others by their foil codes; the monitor and exposure as the foil-only rule reads
     them. Each kind of frame is one ``frame_divisors`` call, so each keeps the shared refusal order."""
-    names = source_column_names(source)
+    names_for_frame = source_column_names(source)
     frame_metadata = getattr(source, "metadata_for", None)
     recorded: list[int] = []
     values: list[float] = []
     for position, label in enumerate(labels):
         metadata = (frame_metadata(int(label)) if callable(frame_metadata)
                     else source.frame_for(int(label)).metadata) or {}
-        if frame_records_transmission(names, metadata, plan.transmission_key):
+        if frame_records_transmission(names_for_frame(int(label)), metadata, plan.transmission_key):
             recorded.append(position)
             values.append(float(metadata[plan.transmission_key]))
     taken = set(recorded)
