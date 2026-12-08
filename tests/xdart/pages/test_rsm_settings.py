@@ -433,7 +433,10 @@ def test_the_scan43_settings_file_makes_the_retired_presets_form_on_any_project(
     window or Append/Replace, and its Output follows the Source: loaded onto a page whose Project holds the
     preset's scan and the canonical calibration, it makes the dialog's exact scan-43 form, as the page row does
     (test_rsm_page: Int's Auto threshold, Replace, the Calibration row's geometry, Max chunk MiB Auto, and Mask
-    dead pixels on, the page's default since 1.2.29, which the file predates)."""
+    dead pixels on, the page's default since 1.2.29, which the file predates). Its foil choice is the preset's,
+    and also names the transmission column a scan may record (NORMALIZATION-TRANSM-1229), which the comparison
+    takes from the page."""
+    from xdart.gui.tools.rsm_values import rsm_tool_preset
     from xrd_tools.integrate.stitch_conditioning import StitchConditioning
     document = RSM_SETTINGS.load(_SCAN43.read_text(encoding="utf-8"))
     assert "project_root" not in document["fields"] and document["fields"]["output_path"] == ""
@@ -450,11 +453,16 @@ def test_the_scan43_settings_file_makes_the_retired_presets_form_on_any_project(
         form = page.build_form()
         assert Path(form.output_path).name == "STO_align-43_rsm.nexus"  # the scan's own slot
         dialog = _scan43_dialog_form(tmp_path, Path(form.output_path))
+        normalization, preset = form.normalization, rsm_tool_preset().normalization
+        assert (normalization.mode, normalization.foil_selector, normalization.exposure_selector,
+                normalization.absorption_lengths, normalization.monitor_selector) == (
+            preset.mode, preset.foil_selector, preset.exposure_selector, preset.absorption_lengths,
+            preset.monitor_selector)
         assert form.fingerprint == replace(
             dialog, conditioning=replace(dialog.conditioning, high_threshold=None, dead_pixels=True),
             corrections=replace(dialog.corrections, threshold=StitchConditioning("auto")),
-            overwrite=AnalysisArtifactOverwrite.REPLACE, geometry_asset=form.geometry_asset, max_chunk_bytes=None,
-            output_family=form.output_family).fingerprint
+            overwrite=AnalysisArtifactOverwrite.REPLACE, geometry_asset=form.geometry_asset,
+            normalization=normalization, max_chunk_bytes=None, output_family=form.output_family).fingerprint
     finally:
         _close(page, qapp)
 
