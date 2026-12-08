@@ -109,9 +109,15 @@ class _DrawRequest:
     partner: np.ndarray | None = None
     follows: bool = False
 
+    def same_grid(self, other) -> bool:
+        """The same array and native coordinate axes, as used by the drawing."""
+        return self.values is other.values and all(
+            axis is other_axis for axis, other_axis in zip(self.axes, other.axes, strict=True)
+        )
+
     def matches(self, other) -> bool:
         """The same draw: the same volume, index and settings."""
-        return (other is not None and other.values is self.values and other.index is self.index
+        return (other is not None and self.same_grid(other) and other.index is self.index
                 and other.partner is self.partner
                 and (other.log, other.automatic, other.reset, other.levels, other.color_map, other.percentiles,
                      other.log_minimum, other.follows)
@@ -318,8 +324,8 @@ class VolumeView(QtWidgets.QFrame):
         self._requests = LatestRequestOwner(
             lambda request, cancel, progress: _draw_volume(request, cancel, progress), self._done,
             same=lambda request, other: request.matches(other),
-            unchanged=lambda request, _shown: (request.index is not None and request.index is self._index
-                                               and request.color_map == self._drawn_map),
+            unchanged=lambda request, shown: (request.index is not None and request.index is self._index
+                                              and request.same_grid(shown) and request.color_map == self._drawn_map),
             parent=self)
         self.color_map.currentTextChanged.connect(lambda _name: self._draw())
         self.log_scale.toggled.connect(lambda _checked: self._draw(reset_levels=True))
@@ -821,8 +827,8 @@ class VolumeComparison(QtWidgets.QSplitter):
         self._source = source
         if self.fit_view.projection is not None:
             self.fit_view._apply_ranges()  # cropped by the data side's ranges, drawn after its draw
-        elif self.view.log_scale.isChecked() and self.view._index_partner is not None:
-            self.view._draw()  # no model now: the data's Log takes its own minimum again
+        elif self.view.log_scale.isChecked():
+            self.view._draw()  # no model now: replace a shown or pending draw that used its Log minimum
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
