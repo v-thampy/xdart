@@ -396,6 +396,14 @@ def _cropped(window, axes, payload, data_view):
     return box
 
 
+def _same_frame(data_view, fit_view):
+    data, model = data_view.projection, fit_view.projection
+    assert model.values.shape == data.values.shape, "both views draw the same frame"
+    assert model.labels == data.labels
+    for data_axis, model_axis in zip(data.axes, model.axes, strict=True):
+        np.testing.assert_array_equal(model_axis, data_axis)
+
+
 def test_m1_the_3d_view_mirrors_one_set_of_controls_and_shows_the_data_cropped_to_the_box(qapp, tmp_path,
                                                                                           monkeypatch):
     """His "The box" and "The box, fit side empty": before any fit, the data cropped to the box in the rows, and the
@@ -437,19 +445,28 @@ def test_m2_after_a_fit_both_show_the_box_in_the_rows_and_the_model_where_its_ow
         _settled(data_view)
         _settled(fit_view)
         _cropped(window, axes, payload, data_view)
-        assert fit_view.projection.values.shape == data_view.projection.values.shape
+        _same_frame(data_view, fit_view)
         np.testing.assert_allclose(fit_view.projection.values, fitted.model(), rtol=1e-6)
-        _type_bounds(window.range_rows["h"], (f"{h[5]:.6g}", f"{h[20]:.6g}"))
+        _type_bounds(window.range_rows["h"], (f"{h[5]:.6g}", f"{h[18]:.6g}"))
         settle(qapp, window)
         _settled(data_view)
         _settled(fit_view)
         assert window.outcome is fitted, "the fit stays shown until Fit current"
         box = _cropped(window, axes, payload, data_view)
-        assert box[0] == slice(5, 21)
+        assert box[0] == slice(5, 19)
+        _same_frame(data_view, fit_view)
         model = np.asarray(fit_view.projection.values, dtype=float)
-        assert model.shape == data_view.projection.values.shape, "both views draw the same frame"
         assert np.isnan(model[:3]).all(), "blank outside the fitted box"
-        np.testing.assert_allclose(model[3:], fitted.model(), rtol=1e-6)
+        np.testing.assert_allclose(model[3:], fitted.model()[:-2], rtol=1e-6)
+
+        _type_bounds(window.range_rows["h"], (f"{h[0]:.6g}", f"{h[5]:.6g}"))
+        settle(qapp, window)
+        _settled(data_view)
+        _settled(fit_view)
+        assert window.outcome is fitted
+        assert _cropped(window, axes, payload, data_view)[0] == slice(0, 6)
+        _same_frame(data_view, fit_view)
+        assert np.isnan(fit_view.projection.values).all(), "disjoint boxes have no model voxels in the new frame"
     finally:
         close(qapp, window)
 
@@ -459,7 +476,7 @@ def test_m3_one_intensity_row_colours_both_views_and_auto_ranges_return_to_the_b
     from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
     from tests.xdart.scattering.test_rsm_fit_windows_ui_1229_review import _set_display_bounds
     from tests.xdart.scattering.test_volume_view import _settled
-    from xrd_tools.rsm.volume_render import volume_rgba
+    from xrd_tools.rsm.volume_render import volume_levels, volume_rgba
     _gl(monkeypatch)
     window, _axes, _payload = _region_window(qapp, tmp_path, 3)
     try:
@@ -469,6 +486,11 @@ def test_m3_one_intensity_row_colours_both_views_and_auto_ranges_return_to_the_b
         assert window.outcome is not None, window.status.text()
         _settled(data_view)
         _settled(fit_view)
+        levels = volume_levels(data_view.projection.values)
+        np.testing.assert_array_equal(
+            fit_view.rgba, volume_rgba(fit_view.projection.values, levels=levels),
+            err_msg="Autoscale colors the fit at the data's resolved intensity levels",
+        )
         data_view.intensity.set_absolute_limits(5, 20)
         settle(qapp, window)
         _settled(fit_view)
@@ -500,6 +522,7 @@ def test_m4_the_3d_viewer_mirrors_the_same_way(qapp, tmp_path):
     """His "Mirror there too": the 3D Viewer window's comparison (the shared VolumeComparison)."""
     from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
     from tests.xdart.scattering.test_volume_view import _settled
+    from xrd_tools.rsm.volume_render import volume_rgba
     window, axes, payload = _region_window(qapp, tmp_path, 3)
     try:
         h = axes[0]
@@ -518,7 +541,12 @@ def test_m4_the_3d_viewer_mirrors_the_same_way(qapp, tmp_path):
         settle(qapp, window)
         _settled(fit_view)
         assert window.outcome is not None, window.status.text()
+        _same_frame(data_view, fit_view)
         np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
+        data_view.intensity.set_absolute_limits(5, 20)
+        _settled(data_view)
+        _settled(fit_view)
+        np.testing.assert_array_equal(fit_view.rgba, volume_rgba(fit_view.projection.values, levels=(5, 20)))
     finally:
         close(qapp, window)
 
@@ -542,6 +570,44 @@ def test_m5_the_rsm_pages_one_view_3d_viewer_keeps_its_own_controls_and_the_whol
         viewer.shutdown()
         viewer.close()
         viewer.deleteLater()
+
+
+def test_m6_mirrored_log_assigns_equal_colors_to_equal_intensities_on_both_sides(qapp):
+    """One shared Log scale applies one offset even when the two finite minima differ."""
+    from tests.xdart.scattering.test_volume_view import _settled
+    from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow
+    from xdart.gui.tabs.scattering.volume_view import VolumeProjection
+    from xrd_tools.rsm.volume_render import log_transform, volume_levels, volume_rgba
+
+    shape = (5, 6, 7)
+    axes = tuple(np.linspace(-1.0, 1.0, size) for size in shape)
+    labels = ("H", "K", "L")
+    data = np.linspace(-20.0, 40.0, np.prod(shape), dtype=np.float32).reshape(shape)
+    model = np.linspace(-5.0, 20.0, np.prod(shape), dtype=np.float32).reshape(shape)
+    reference = (2, 3, 4)
+    data[reference] = model[reference] = 5.0
+    viewer = RSMVolumeWindow(compare=True)
+    try:
+        viewer.show()
+        viewer.show_comparison("comparison", VolumeProjection(data, axes, labels),
+                               VolumeProjection(model, axes, labels), source="comparison")
+        data_view, fit_view = viewer.views
+        _settled(data_view)
+        _settled(fit_view)
+        data_view.log_scale.click()
+        _settled(data_view)
+        _settled(fit_view)
+        assert 0 < data_view.rgba[reference][3] < 255, "the reference is visible and within the scale"
+        np.testing.assert_array_equal(fit_view.rgba[reference], data_view.rgba[reference],
+                                      err_msg="equal intensity has equal color in both Log views")
+        levels = volume_levels(log_transform(data), log=True)
+        shown_model = np.log10(model.astype(np.float64) - float(data.min()) + 1.0).astype(np.float32)
+        np.testing.assert_array_equal(fit_view.rgba, volume_rgba(shown_model, levels=levels))
+    finally:
+        viewer.shutdown()
+        viewer.close()
+        viewer.deleteLater()
+        qapp.processEvents()
 
 
 # ---- S: the scrollable bottom message box (item 4) -----------------------------------------------------------------
