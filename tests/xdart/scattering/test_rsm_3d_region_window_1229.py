@@ -572,19 +572,21 @@ def test_m5_the_rsm_pages_one_view_3d_viewer_keeps_its_own_controls_and_the_whol
         viewer.deleteLater()
 
 
-@pytest.mark.parametrize("log", [False, True], ids=["linear", "log"])
-def test_m6_mirrored_autoscale_assigns_equal_colors_to_equal_intensities_on_both_sides(qapp, log):
+@pytest.mark.parametrize(("log", "lower_side"), [(False, "data"), (True, "data"), (True, "fit")],
+                         ids=["linear", "log-data-minimum", "log-fit-minimum"])
+def test_m6_mirrored_autoscale_assigns_equal_colors_to_equal_intensities_on_both_sides(qapp, log, lower_side):
     """One shared scale uses the data's levels and, under Log, the same offset on unequal finite minima."""
     from tests.xdart.scattering.test_volume_view import _settled
     from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow
     from xdart.gui.tabs.scattering.volume_view import VolumeProjection
-    from xrd_tools.rsm.volume_render import log_transform, volume_levels, volume_rgba
+    from xrd_tools.rsm.volume_render import volume_levels, volume_rgba
 
     shape = (5, 6, 7)
     axes = tuple(np.linspace(-1.0, 1.0, size) for size in shape)
     labels = ("H", "K", "L")
-    data = np.linspace(-20.0, 40.0, np.prod(shape), dtype=np.float32).reshape(shape)
-    model = np.linspace(-5.0, 20.0, np.prod(shape), dtype=np.float32).reshape(shape)
+    data_minimum, model_minimum = (-20.0, -5.0) if lower_side == "data" else (-5.0, -20.0)
+    data = np.linspace(data_minimum, 40.0, np.prod(shape), dtype=np.float32).reshape(shape)
+    model = np.linspace(model_minimum, 20.0, np.prod(shape), dtype=np.float32).reshape(shape)
     reference = (2, 3, 4)
     data[reference] = model[reference] = 5.0
     viewer = RSMVolumeWindow(compare=True)
@@ -603,9 +605,14 @@ def test_m6_mirrored_autoscale_assigns_equal_colors_to_equal_intensities_on_both
         assert 0 < data_view.rgba[reference][3] < 255, "the reference is visible and within the scale"
         np.testing.assert_array_equal(fit_view.rgba[reference], data_view.rgba[reference],
                                       err_msg="equal intensity has equal color in both views")
-        levels = volume_levels(log_transform(data) if log else data, log=log)
-        shown_model = (np.log10(model.astype(np.float64) - float(data.min()) + 1.0).astype(np.float32)
-                       if log else model)
+        shown_data, shown_model = data, model
+        if log:
+            common_minimum = min(data_minimum, model_minimum)
+            shown_data, shown_model = (
+                np.log10(side.astype(np.float64) - common_minimum + 1.0).astype(np.float32)
+                for side in (data, model)
+            )
+        levels = volume_levels(shown_data, log=log)
         np.testing.assert_array_equal(fit_view.rgba, volume_rgba(shown_model, colormap="magma", levels=levels))
     finally:
         viewer.shutdown()
