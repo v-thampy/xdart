@@ -545,23 +545,56 @@ class VolumeView(QtWidgets.QFrame):
         self.notice.setVisible(bool(text))
         self.half_view.setVisible(offer_half)
 
-    def _clear_items(self) -> None:
+    def _clear_items(self, *, keep_volume=False) -> None:
         if self.gl is None:
             return
-        for item in (self._volume, self._box, *self._axis_items):
+        for item in (self._box, *self._axis_items):
             if item is not None:
                 self.gl.removeItem(item)
-        self._volume = self._box = None
+        if self._volume is not None and not keep_volume:
+            self._delete_volume_texture()
+            self.gl.removeItem(self._volume)
+            self._volume.setData(None)
+            self._volume = None
+        self._box = None
         self._axis_items = []
         self.gl.setToolTip("")
+
+    def _delete_volume_texture(self) -> None:
+        """Release pyqtgraph's raw texture while its owning OpenGL context can still use it."""
+        texture = self._volume.texture
+        if texture is None:
+            return  # the item has never uploaded
+        context = self.gl.context()
+        if context is None or not context.isValid():
+            return
+        from OpenGL import GL
+
+        previous = QtGui.QOpenGLContext.currentContext()
+        surface = None if previous is None else previous.surface()
+        if previous is not context:
+            self.gl.makeCurrent()
+        try:
+            if QtGui.QOpenGLContext.currentContext() is context:
+                GL.glDeleteTextures([texture])
+                self._volume.texture = None
+        finally:
+            if previous is not context and QtGui.QOpenGLContext.currentContext() is context:
+                self.gl.doneCurrent()
+                if previous is not None and surface is not None:
+                    previous.makeCurrent(surface)
 
     def _draw_items(self, axes) -> None:
         if self.gl is None:
             return
         import pyqtgraph.opengl as gl
-        self._clear_items()
+        self._clear_items(keep_volume=True)
         nx, ny, nz = self.rgba.shape[:3]
-        self._volume = gl.GLVolumeItem(self.rgba, sliceDensity=1, smooth=True, glOptions="translucent")
+        if self._volume is None:
+            self._volume = gl.GLVolumeItem(self.rgba, sliceDensity=1, smooth=True, glOptions="translucent")
+            self.gl.addItem(self._volume)
+        else:
+            self._volume.setData(self.rgba)
         self._box = gl.GLBoxItem(size=QtGui.QVector3D(nx, ny, nz))
         labels = self._projection.labels
         for arrow, colour in zip(axis_arrows((nx, ny, nz), axes, labels), ARROW_COLOURS, strict=True):
@@ -578,7 +611,7 @@ class VolumeView(QtWidgets.QFrame):
         self.gl.setToolTip(
             "Drag to turn the volume, scroll to zoom. The red, green and blue arrows point along increasing "
             f"{labels[0]}, {labels[1]} and {labels[2]}, each labeled with the range drawn.")
-        for item in (self._volume, self._box, *self._axis_items):
+        for item in (self._box, *self._axis_items):
             self.gl.addItem(item)
         self.gl.opts["center"] = QtGui.QVector3D(nx / 2.0, ny / 2.0, nz / 2.0)
         # GLViewWidget uses a fixed horizontal field of view. Wider viewports
