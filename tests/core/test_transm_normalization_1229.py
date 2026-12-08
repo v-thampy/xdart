@@ -114,6 +114,44 @@ def test_the_status_names_each_scans_transmission_source_in_plain_words():
         "Transmission from transm: scan 1; from the foil codes in foil status: scan 3")
 
 
+def test_the_status_names_a_scans_file_or_entry_only_as_needed():
+    """A SPEC scan is "scan N" (its later occurrence "scan N.2"), a NeXus member its entry; the source's name comes
+    first only when another source has a member of the same words (review event 1)."""
+    from xrd_tools.corrections.normalization import distinct_words, entry_words, scan_words
+    assert [scan_words(key) for key in ("12.1", "12.2", "7")] == ["scan 12", "scan 12.2", "scan 7"]
+    assert entry_words("entry0001") == "entry entry0001"
+    assert distinct_words((("a", "scan 1"), ("a", "scan 2"))) == ("scan 1", "scan 2")
+    assert distinct_words((("a", "scan 1"), ("b", "scan 1"), ("b", "scan 2"))) == ("a scan 1", "b scan 1", "scan 2")
+
+
+def test_a_foil_choice_without_the_column_keeps_its_identity_and_records_literally():
+    """The parent's anchor (a guard, green before 1.2.29): a foil choice that names no transmission column keeps the
+    identity and records it had, value for value, so no implementation can move every identity alike."""
+    from types import SimpleNamespace
+    from xrd_tools.analysis.rsm_operation import _normalization_provenance
+    from xrd_tools.analysis.stitch_operation import _foil_normalization_identity, _foil_normalization_record
+    exposure = SimpleNamespace(foil_normalization=StitchFoilNormalization(FOIL, LENGTHS, SECONDS))
+    monitor = SimpleNamespace(foil_normalization=StitchFoilNormalization(FOIL, LENGTHS))
+    assert _foil_normalization_identity(exposure) == (
+        ("beam-normalization-v1", "foil-transmission-exposure", ("foil status", 0), ("Seconds", 0), LENGTHS),)
+    assert _foil_normalization_identity(monitor) == (
+        ("beam-normalization-v1", "monitor-foil-transmission", ("foil status", 0), None, LENGTHS),)
+    assert _foil_normalization_record(monitor) == {
+        "mode": "monitor-foil-transmission", "foil_selector": {"name": "foil status", "occurrence": 0},
+        "exposure_selector": None, "absorption_lengths": list(LENGTHS)}
+    fe = RSMNormalizationPolicy(RSMNormalizationMode.FOIL_TRANSMISSION_EXPOSURE, FOIL, SECONDS, LENGTHS)
+    mf = RSMNormalizationPolicy(RSMNormalizationMode.MONITOR_FOIL_TRANSMISSION, FOIL, None, LENGTHS,
+                                monitor_selector=I0)
+    assert fe._canonical_value() == (RSMNormalizationMode.FOIL_TRANSMISSION_EXPOSURE, ("foil status", 0),
+                                     ("Seconds", 0), LENGTHS)
+    assert mf._canonical_value() == (RSMNormalizationMode.MONITOR_FOIL_TRANSMISSION, ("foil status", 0), None,
+                                     LENGTHS, ("I0", 0))
+    assert _normalization_provenance(mf) == {
+        "mode": "monitor-foil-transmission", "foil_selector": {"name": "foil status", "occurrence": 0},
+        "exposure_selector": None, "absorption_lengths": list(LENGTHS),
+        "placement": "conditioned-numerator-before-grid", "monitor_selector": {"name": "I0", "occurrence": 0}}
+
+
 def test_the_transmission_column_is_named_only_under_a_foil_choice_and_apart_from_its_other_columns(tmp_path):
     """The field is the transmission of the two foil choices: never Monitor's or None's, never one of the choice's other
     columns, and one column per scan, read at its first occurrence."""
@@ -413,6 +451,18 @@ def test_a_stitch_transmission_outside_zero_to_one_is_refused_before_any_integra
         _requests(form)
     assert refused.value.code == "TRANSMISSION_INVALID" and "'transm'" in str(refused.value)
     assert not list(Path(form.output_path).parent.glob("*.nexus"))
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_a_stitch_transmission_is_checked_in_the_owners_order(tmp_path, backend):
+    """Stitch checks a recorded transm before it captures the scan's record, in the owner's order: a counting time that
+    is not positive is named before a transm above 1, as it is before the foil codes (review event 1)."""
+    from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused
+    rows = {**_SCANS, 1: (_SCANS[1][0], (5.0, 0.0, 0.0, 1.5))}
+    form = _choice(_transm_form(tmp_path, backend, scans="[1,2,3]", rows=rows), "fe")
+    with pytest.raises(StitchToolPreflightRefused) as refused:
+        _requests(form)
+    assert refused.value.code == "EXPOSURE_INVALID"
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
