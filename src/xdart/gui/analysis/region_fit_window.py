@@ -741,10 +741,17 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if (self._payload is not None and self._start() == MAIN_VIEW and result in (None, self._name)
                 and key != self._applied_main):
             self.view.cancel_follow()
-            bounds_only = (self.outcome is not None and key is not None and self._applied_main is not None
-                           and key[1] == self._applied_main[1])
             index = self._display_index
             self._apply_start()
+            shown = self.host.shown_snapshot
+            # The tool can have fitted a manually selected plane after the previous page push.
+            # Compare with the plane actually fitted, even when the page has kept its own index.
+            bounds_only = False
+            if self._keeps_shown_fit():
+                try:
+                    bounds_only = shown.key.selection[1:] == self._plane_selection()
+                except ValueError:
+                    pass  # The new slice is invalid; a bounds-only edit cannot account for it.
             if bounds_only:
                 self._display_index = index  # the data's slice, kept by its coordinate (``paint``)
                 self._box_edited()
@@ -769,32 +776,37 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if spans is not None and len(spans) != len(in_plane):
             return
         bounds = dict(current)
+        affected = []
         for place, name in enumerate(in_plane):
             axis = coordinates[name]
             if spans is None:
                 bounds[name] = (float(np.min(axis)), float(np.max(axis)))
-                continue
-            inside = _inside(axis, *sorted(float(bound) for bound in spans[place]))
-            if inside.size >= 2:
+            else:
+                inside = _inside(axis, *sorted(float(bound) for bound in spans[place]))
+                if inside.size < 2:
+                    continue
                 bounds[name] = (float(axis[inside[0]]), float(axis[inside[-1]]))
-        bounds = self._trimmed(bounds, in_plane)
+            affected.append(name)
+        if not affected:
+            return
+        bounds = self._trimmed(bounds, affected)
         counts = {name: _inside(coordinates[name], *bounds[name]).size for name in self._fitted_names()}
         total, note = math.prod(counts.values()), ''
-        if total > MAX_POINTS and min(counts[name] for name in in_plane) >= 2:
-            # the third axis of a box keeps its count; the two set axes share the rest of the cap
-            fixed = math.prod(count for name, count in counts.items() if name not in in_plane)
-            shrunk = _shrunk([counts[name] for name in in_plane], limit=max(4, MAX_POINTS // fixed))
-            for name, count in zip(in_plane, shrunk):
+        if total > MAX_POINTS and min(counts[name] for name in affected) >= 2:
+            # The normal and any axis with fewer than two visible centres keep their counts.
+            fixed = math.prod(count for name, count in counts.items() if name not in affected)
+            shrunk = _shrunk([counts[name] for name in affected], limit=MAX_POINTS // fixed)
+            for name, count in zip(affected, shrunk):
                 kept = _inside(coordinates[name], *bounds[name])
                 first, last = _about((kept[0] + kept[-1]) / 2, count, coordinates[name].size)
                 bounds[name] = tuple(sorted((float(coordinates[name][first]), float(coordinates[name][last]))))
-            bounds = self._trimmed(bounds, in_plane)
+            bounds = self._trimmed(bounds, affected)
             note = (f"Follow view: the box in view holds {total:,} points with data, over the {MAX_POINTS:,} a region "
                     f"fit takes, so it is shrunk about its centre to {' × '.join(map(str, shrunk))} bins.")
         if all(np.array_equal(_inside(coordinates[name], *bounds[name]), _inside(coordinates[name], *current[name]))
-               for name in in_plane):
+               for name in affected):
             return
-        for name in in_plane:
+        for name in affected:
             self.range_rows[name].set_values(*bounds[name])
         self._note = note
         self._box_edited()
@@ -820,7 +832,6 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             raise ValueError('FIT_INPUT_UNAVAILABLE: select an RSM result')
         if not self._ready:
             raise ValueError('FIT_INPUT_LOADING: finding the brightest spot')
-        mean = self._mean_map()
         normal = self._plane() if self.ndim == 2 else None
         bounds = []
         for name, row in self.range_rows.items():
@@ -832,21 +843,22 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             if not (math.isfinite(low) and math.isfinite(high) and (low <= high if one_bin else low < high)):
                 raise ValueError(f'FIT_REGION_BOUNDS_INVALID: enter two increasing finite {name} bounds')
             bounds.append((name, (low, high)))
-        selection = (('bounds', tuple(bounds)),)
-        if mean:
-            selection += (('plane', normal), ('mean', True))
-        elif normal is not None:
-            axis = dict(self._payload.axes)[normal]
+        return (('bounds', tuple(bounds)),) + self._plane_selection()
+
+    def _plane_selection(self):
+        """The fitted plane or mean, independent of the box bounds."""
+        if self.ndim == 3:
+            return ()
+        normal = self._plane()
+        if self._mean_map():
+            return (('plane', normal), ('mean', True))
+        axis = dict(self._payload.axes)[normal]
+        index = self._slice_index()
+        if index is None:
             text = self.rows['index'].editor.text().strip()
-            try:
-                index = int(text)
-            except ValueError:
-                index = -1
-            if not 0 <= index < len(axis):
-                raise ValueError(f'FIT_SLICE_INDEX_INVALID: {normal} has bins 0 to {len(axis) - 1}, not {text or "none"}.'
-                                 f'\n{next_step("FIT_SLICE_INDEX_INVALID")}')
-            selection += (('plane', normal), ('coordinate', float(axis[index])))
-        return selection
+            raise ValueError(f'FIT_SLICE_INDEX_INVALID: {normal} has bins 0 to {len(axis) - 1}, not {text or "none"}.'
+                             f'\n{next_step("FIT_SLICE_INDEX_INVALID")}')
+        return (('plane', normal), ('coordinate', float(axis[index])))
 
     def _admission(self, selection):
         """Why the box cannot be fitted ('' : it can), said with its counts and next step (item 9)."""
@@ -1214,8 +1226,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if self.host.shown_outcome is None or shown is None or self._payload is None:
             return False
         own = self._input_key(shown.key.selection)
-        return ((shown.key.result_identity, shown.key.path, shown.key.fingerprint, shown.key.generation)
-                == (own.result_identity, own.path, own.fingerprint, own.generation))
+        # Batch targets count page form revisions; Fit current counts the window's result admissions.
+        return ((shown.key.result_identity, shown.key.path, shown.key.fingerprint)
+                == (own.result_identity, own.path, own.fingerprint))
 
     def _box_row_edited(self):
         """A typed box row: a bounds edit, the box no longer the one a start or Follow view set (its note goes)."""
@@ -1235,7 +1248,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _shows_current_box(self):
         """Whether the fit shown is of the current box (a bounds edit may keep one of another, review 1 C)."""
         shown = self.host.shown_snapshot
-        if self.outcome is None or shown is None:
+        if not self._keeps_shown_fit():
             return False
         try:
             return shown.key.selection == self.selection()
