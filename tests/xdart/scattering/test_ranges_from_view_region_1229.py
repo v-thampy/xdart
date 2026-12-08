@@ -4,6 +4,7 @@ import numpy as np
 
 from tests.xdart.scattering.test_ranges_from_view_1229 import _bounds, _region_window, _type_bounds, qapp
 from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+from tests.xdart.scattering.test_rsm_fit_windows_ui_1229 import _rows_box
 from tests.xdart.scattering.test_volume_view import _settled
 
 
@@ -67,10 +68,19 @@ def test_kept_3d_comparisons_use_the_fitted_grid_and_match_the_data_slice_by_coo
         data_view, fit_view = window.volume_window.views
         _settled(data_view)
         _settled(fit_view)
-        np.testing.assert_array_equal(data_view.projection.values, payload.intensity)
-        for drawn, axis in zip(fit_view.projection.axes, fitted.axes, strict=True):
-            np.testing.assert_array_equal(drawn, axis.values)
-        np.testing.assert_allclose(fit_view.projection.values, outcome.model(), rtol=1e-6)
+        # RSM-3D-REGION-WINDOW-1229 (superseded; it drew the whole volume and the model on its own fitted grid): his
+        # pick "The box in the rows", the data in the new box and the kept model placed on that frame by coordinate,
+        # blank where the fitted box does not reach
+        box = _rows_box(window, payload)
+        np.testing.assert_array_equal(data_view.projection.values, payload.intensity[box])
+        for drawn, axis, part in zip(fit_view.projection.axes, axes, box, strict=True):
+            np.testing.assert_array_equal(drawn, axis[part])
+        inside = [np.isin(axis[part], each.values) for axis, part, each in zip(axes, box, fitted.axes, strict=True)]
+        placed = [np.isin(each.values, axis[part]) for axis, part, each in zip(axes, box, fitted.axes, strict=True)]
+        expected = np.full(fit_view.projection.values.shape, np.nan)
+        expected[np.ix_(*inside)] = outcome.model()[np.ix_(*placed)]
+        assert np.isnan(expected).any() and np.isfinite(expected).any(), "the boxes overlap in part"
+        np.testing.assert_allclose(fit_view.projection.values, expected, rtol=1e-6)
 
         _type_bounds(window.range_rows["h"], fitted_bounds["h"])
         _type_bounds(window.range_rows["l"], fitted_bounds["l"])

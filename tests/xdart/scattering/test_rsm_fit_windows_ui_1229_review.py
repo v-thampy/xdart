@@ -11,6 +11,7 @@ from tests.core.test_fit_sources_1230 import rsm_payload
 from tests.xdart.scattering.test_rsm_fit_windows_1230 import (  # noqa: F401
     _axes, _batch_payloads, _provider, _type_bounds, _volume, close, qapp, settle,
 )
+from tests.xdart.scattering.test_rsm_fit_windows_ui_1229 import _rows_box
 
 
 def test_b1_a_typed_lineout_batch_range_keeps_its_coordinates_across_sparse_results(qapp, tmp_path):
@@ -88,7 +89,8 @@ def test_d1_the_3d_viewer_reads_a_result_again_after_showing_another(qapp, tmp_p
             assert window.host.snapshot.key.result_identity == expected.inspection.path, window.status.text()
             _settled(data_view)
             assert data_view.projection is not None, data_view.notice.text()
-            np.testing.assert_allclose(data_view.projection.values, expected.intensity)
+            # RSM-3D-REGION-WINDOW-1229 (superseded; the whole volume): his pick "The box", the box in the rows
+            np.testing.assert_allclose(data_view.projection.values, expected.intensity[_rows_box(window, expected)])
     finally:
         close(qapp, window)
 
@@ -179,9 +181,10 @@ def test_d1_both_sides_drop_stale_draws_when_the_fitted_source_changes(qapp, tmp
         settle(qapp, window)
         data_view, fit_view = window.volume_window.views
         assert all(view.rgba is not None for view in (data_view, fit_view))
-        for view in (data_view, fit_view):
-            _set_display_bounds(view, (0, 1))
-            view.intensity.set_absolute_limits(5, 20)
+        # RSM-3D-REGION-WINDOW-1229 (superseded; each side had its own controls): his pick "One shared scale", one
+        # Display ranges card and one intensity row, the data side's, for both sides
+        _set_display_bounds(data_view, (0, 1))
+        data_view.intensity.set_absolute_limits(5, 20)
         settle(qapp, window)
         old_data, old_fit = data_view.projection, fit_view.projection
 
@@ -194,10 +197,10 @@ def test_d1_both_sides_drop_stale_draws_when_the_fitted_source_changes(qapp, tmp
         assert window.host.snapshot.key.result_identity == second.inspection.path
         assert np.shares_memory(data_view.projection.values, second.intensity)
         assert fit_view.projection is not old_fit
-        assert data_view.computing and fit_view.computing
+        # the fit side draws after the data side, on its scale: it waits, showing nothing stale
+        assert data_view.computing and not fit_view.computing and "Drawing" in fit_view.notice.text()
         assert data_view.rgba is None and fit_view.rgba is None
-        for view in (data_view, fit_view):
-            assert not any(editor.text() for editor in view.axis_ranges[0].editors)
+        assert not any(editor.text() for editor in data_view.axis_ranges[0].editors)
         held.release.set()
         settle(qapp, window)
         for view in (data_view, fit_view):
@@ -229,10 +232,13 @@ def test_d1_refitting_the_same_grid_keeps_the_fit_display_controls(qapp, tmp_pat
         h = first_fit.axes[0]
         low, high = h[3], h[-4]
         bounds = tuple(map(str, (low, high)))
-        _set_display_bounds(fit_view, bounds)
-        fit_view.intensity.set_absolute_limits(5, 20)
+        # RSM-3D-REGION-WINDOW-1229 (superseded; the fit side had its own controls): his pick "One shared scale", the
+        # data side's Display ranges and intensity draw both sides, and a refit on the same grid keeps them
+        _set_display_bounds(data_view, bounds)
+        data_view.intensity.set_absolute_limits(5, 20)
         settle(qapp, window)
-        assert tuple(editor.text() for editor in fit_view.axis_ranges[0].editors) == bounds
+        assert tuple(editor.text() for editor in data_view.axis_ranges[0].editors) == bounds
+        assert data_view.intensity.values() == (5, 20) and not data_view.intensity.autoscale.isChecked()
         assert fit_view.intensity.values() == (5, 20) and not fit_view.intensity.autoscale.isChecked()
         np.testing.assert_array_equal(fit_view.rgba, volume_rgba(first_fit.values[3:-3], levels=(5, 20)))
 
@@ -240,7 +246,7 @@ def test_d1_refitting_the_same_grid_keeps_the_fit_display_controls(qapp, tmp_pat
         settle(qapp, window)
         assert fit_view.projection is not first_fit and data_view.projection is first_data
         np.testing.assert_array_equal(fit_view.projection.axes[0], h)
-        assert tuple(editor.text() for editor in fit_view.axis_ranges[0].editors) == bounds
+        assert tuple(editor.text() for editor in data_view.axis_ranges[0].editors) == bounds
         assert fit_view.intensity.values() == (5, 20) and not fit_view.intensity.autoscale.isChecked()
         np.testing.assert_array_equal(fit_view.rgba,
                                       volume_rgba(fit_view.projection.values[3:-3], levels=(5, 20)))
@@ -281,7 +287,8 @@ def test_d1_a_failed_source_is_read_again_after_showing_a_resident_result(qapp, 
         settle(qapp, window, limit=120)
         assert window.host.snapshot.key.result_identity == second.inspection.path
         assert data_view.projection is not None, data_view.notice.text()
-        np.testing.assert_allclose(data_view.projection.values, second.intensity)
+        # RSM-3D-REGION-WINDOW-1229 (superseded; the whole volume): his pick "The box", the box in the rows
+        np.testing.assert_allclose(data_view.projection.values, second.intensity[_rows_box(window, second)])
     finally:
         if moved.exists():
             moved.rename(source)

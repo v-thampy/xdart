@@ -29,6 +29,18 @@ def _settle(qapp, count=8):
         qapp.processEvents()
 
 
+def _rows_box(window, payload):
+    """The box in the rows as one slice per axis of ``payload``'s grid, its bins selected exactly as the fit selects
+    them: what the 3D Viewer shows (RSM-3D-REGION-WINDOW-1229, his pick "The box")."""
+    bounds = dict(dict(window.selection())["bounds"])
+    box = []
+    for name, values in payload.axes:
+        values = np.asarray(values)
+        bins = np.flatnonzero((values >= bounds[name][0]) & (values <= bounds[name][1]))
+        box.append(slice(int(bins[0]), int(bins[-1]) + 1))
+    return tuple(box)
+
+
 def _coordinates(axes, name, first, last):
     axis = axes["hkl".index(name)]
     return float(axis[first]), float(axis[last])
@@ -285,7 +297,7 @@ def test_c2_guard_the_footer_and_source_card_frame_fields_keep_five_glyphs(qapp)
 
 # ---- D: the 3D Viewer beside the fit ---------------------------------------------------------------------------------
 
-def test_d1_d3_the_3d_viewer_shows_the_whole_volume_beside_the_fitted_model(qapp, tmp_path):
+def test_d1_d3_the_3d_viewer_shows_the_box_beside_the_fitted_model(qapp, tmp_path):
     from tests.xdart.scattering.test_volume_view import _settled
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
     axes = _axes((20, 22, 24))
@@ -305,15 +317,19 @@ def test_d1_d3_the_3d_viewer_shows_the_whole_volume_beside_the_fitted_model(qapp
         data_view, fit_view = viewer.views
         assert viewer.isVisible()
         _settled(data_view)
-        assert data_view.rgba is not None and data_view.rgba.shape[:3] == np.asarray(payload.intensity).shape
+        # RSM-3D-REGION-WINDOW-1229 (superseded; the data side drew the whole volume): his pick "The box", the data in
+        # the box in the rows, the box the panels show
+        assert data_view.rgba is not None and data_view.rgba.shape[:3] == np.asarray(window.host.snapshot.values).shape
+        np.testing.assert_array_equal(data_view.projection.values, payload.intensity[_rows_box(window, payload)])
         assert fit_view.projection is None, "no fit shown yet"
         window.fit()
         settle(qapp, window)
         _settle(qapp)
+        _settled(data_view)
         _settled(fit_view)
         assert window.outcome is not None, window.status.text()
         assert fit_view.rgba is not None and fit_view.rgba.shape[:3] == np.asarray(window.host.snapshot.values).shape
-        assert fit_view.rgba.shape[0] < data_view.rgba.shape[0]
+        assert fit_view.rgba.shape == data_view.rgba.shape, "both sides draw the box"
         for drawn, axis in zip(fit_view.projection.axes, window.host.snapshot.axes):
             np.testing.assert_array_equal(drawn, axis.values)
         np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
@@ -322,9 +338,14 @@ def test_d1_d3_the_3d_viewer_shows_the_whole_volume_beside_the_fitted_model(qapp
         settle(qapp, window)
         # RSM-RANGES-FROM-VIEW-1229 (superseded in the freeze; it asserted the fit side cleared): his pick "Keep for
         # every box edit" keeps the fit until Fit current, and the 3D Viewer keeps drawing its model
+        _settled(data_view)
         _settled(fit_view)
         assert window.outcome is kept and fit_view.projection is not None
-        np.testing.assert_allclose(fit_view.projection.values, kept.model(), rtol=1e-6)
+        # RSM-3D-REGION-WINDOW-1229: the kept model on the new box's frame (his pick "The box in the rows"); this box
+        # lies inside the fitted one, so every voxel of the frame holds the model
+        fitted_h, frame_h = window.host.shown_snapshot.axes[0].values, fit_view.projection.axes[0]
+        assert np.isin(frame_h, fitted_h).all() and frame_h.size < fitted_h.size
+        np.testing.assert_allclose(fit_view.projection.values, kept.model()[np.isin(fitted_h, frame_h)], rtol=1e-6)
         window.fit()
         settle(qapp, window)
         _settled(fit_view)
@@ -337,7 +358,7 @@ def test_d1_d3_the_3d_viewer_shows_the_whole_volume_beside_the_fitted_model(qapp
         close(qapp, window)
 
 
-def test_d1_the_comparison_uses_the_whole_result_that_fit_all_actually_shows(qapp, tmp_path):
+def test_d1_the_comparison_uses_the_result_that_fit_all_actually_shows(qapp, tmp_path):
     from tests.xdart.scattering.test_volume_view import _settled
     from xdart.gui.analysis.region_fit_window import RegionFitWindow
 
@@ -363,12 +384,14 @@ def test_d1_the_comparison_uses_the_whole_result_that_fit_all_actually_shows(qap
         assert [outcome.ok for outcome in window.host.outcomes] == [True, True, False]
         _settled(data_view)
         _settled(fit_view)
-        np.testing.assert_allclose(data_view.projection.values, second.intensity)
+        # RSM-3D-REGION-WINDOW-1229 (superseded; it compared the whole volume): his pick "The box", the box in the rows
+        # on the grid of the result Fit all shows
+        np.testing.assert_allclose(data_view.projection.values, second.intensity[_rows_box(window, second)])
         np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
         window.show_result(second.inspection.path, second)
         settle(qapp, window)
         assert fit_view.projection is None
-        np.testing.assert_allclose(data_view.projection.values, second.intensity)
+        np.testing.assert_allclose(data_view.projection.values, second.intensity[_rows_box(window, second)])
     finally:
         close(qapp, window)
 

@@ -567,7 +567,7 @@ def test_a12_the_3d_window_opens_on_its_3d_view_and_slices_brings_back_the_panel
     from tests.xdart.scattering.test_volume_view import _settled
     from xdart.gui.analysis import region_fit_window
     monkeypatch.setattr(region_fit_window, "opengl_available", lambda: True)  # the window's rule; offscreen has none
-    window, _axes, payload = _region_window(qapp, tmp_path / "gl", 3)
+    window, _axes, _payload = _region_window(qapp, tmp_path / "gl", 3)
     try:
         view, comparison = window.view, window.comparison
         data_view, fit_view = comparison.views
@@ -576,11 +576,13 @@ def test_a12_the_3d_window_opens_on_its_3d_view_and_slices_brings_back_the_panel
         assert view.slices_toggle.isVisibleTo(window) and view.slices_toggle.minimumWidth() >= _bold_width(
             view.slices_toggle)
         assert comparison.orientation() == QtCore.Qt.Orientation.Vertical, "data above the model, as the window fits"
-        hidden = (view.keyed_panel(data).container, view.surface_toggle, view.follow_view, view.color_map,
-                  view.log_scale)
+        # RSM-3D-REGION-WINDOW-1229 (superseded; Follow view was hidden here and the data side drew the whole volume):
+        # his picks "Switch in both views" (Follow view beside Slices) and "The box" (the box in the rows)
+        hidden = (view.keyed_panel(data).container, view.surface_toggle, view.color_map, view.log_scale)
         assert not any(widget.isVisibleTo(window) for widget in hidden), "the slices and their controls hidden"
+        assert view.follow_view.isVisibleTo(window), "Follow view beside Slices"
         _settled(data_view)
-        assert data_view.rgba is not None and data_view.rgba.shape[:3] == np.asarray(payload.intensity).shape
+        assert data_view.rgba is not None and data_view.rgba.shape[:3] == np.asarray(window.host.snapshot.values).shape
         assert fit_view.projection is None, "no fit shown yet"
         window.fit()
         settle(qapp, window)

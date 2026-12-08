@@ -459,8 +459,10 @@ def test_x3_without_a_ub_the_status_names_the_missing_metric_and_with_one_xi_and
         window.fit()
         settle(qapp, window)
         assert window.outcome is not None
-        assert code in window.status.text()
-        from xrd_tools.help_topics import next_step
+        # RSM-3D-REGION-WINDOW-1229 (superseded; the note carried the code): his pick "Status codes in words", the
+        # completed fit says it in words, with its next step
+        from xrd_tools.help_topics import diagnostic_words, next_step
+        assert code not in window.status.text() and diagnostic_words(code) in window.status.text()
         assert next_step(code) in window.status.text()
         assert not any(name.startswith("p1.xi_") for name in _rows(window))
         window.show_result(metric.inspection.path, metric)
