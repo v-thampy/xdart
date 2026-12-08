@@ -598,6 +598,9 @@ def test_append_makes_again_an_rsm_made_without_the_column_its_members_record(tm
     _gridded(monkeypatch, new)
     assert rsm_output_current(_rsm_request(new))
     coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe", transmission=False)
+    _gridded(monkeypatch, coded)  # made before 1.2.29 from a member that records no transm: still current
+    assert rsm_output_current(_rsm_request(replace(coded, normalization=_policy("fe"))))
+    coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe", transmission=False)
     _gridded(monkeypatch, coded)
     assert rsm_output_current(_rsm_request(replace(coded, normalization=_policy("fe"))))
 

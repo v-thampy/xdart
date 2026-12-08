@@ -181,7 +181,9 @@ def test_the_page_builds_the_retired_dialogs_exact_scan43_form(qapp, tmp_path):
     the dialog's own before deleting it. The page's differences are deliberate: it replaces its own result
     (stage 2), its geometry is its Calibration row's (stage 2b C7b), its Max chunk MiB is Auto (S3a), and its
     threshold is Int's (Auto by default), the dialog's "High → NaN" retired into Int's Manual High (G8b), and it
-    masks dead pixels (HOT-PIXEL-MASK-1229, on by default), which ``_as_page`` applies."""
+    masks dead pixels (HOT-PIXEL-MASK-1229, on by default), which ``_as_page`` applies. Its foil choice is the
+    preset's, and also names the transmission column a scan may record (NORMALIZATION-TRANSM-1229), which
+    ``_as_page`` takes from the page."""
     from dataclasses import replace as replaced
     from xrd_tools.integrate.stitch_conditioning import StitchConditioning
 
@@ -200,10 +202,16 @@ def test_the_page_builds_the_retired_dialogs_exact_scan43_form(qapp, tmp_path):
                            ("frame_last", "60")):
             page.set_field(key, value)
         page.resolve_source()
-        geometry = page.build_form().geometry_asset
+        geometry, normalization = page.build_form().geometry_asset, page.build_form().normalization
+        preset = rsm_tool_preset().normalization
+        assert (normalization.mode, normalization.foil_selector, normalization.exposure_selector,
+                normalization.absorption_lengths, normalization.monitor_selector) == (
+            preset.mode, preset.foil_selector, preset.exposure_selector, preset.absorption_lengths,
+            preset.monitor_selector)
         assert page.build_form().fingerprint == _as_page(
             _scan43_dialog_form(tmp_path, output), overwrite=AnalysisArtifactOverwrite.REPLACE,
-            geometry_asset=geometry, max_chunk_bytes=None, output_family="STO_align-43").fingerprint
+            geometry_asset=geometry, normalization=normalization, max_chunk_bytes=None,
+            output_family="STO_align-43").fingerprint
         page.set_field("coordinates", RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU.display_name)
         page.set_field("grid", "Full 200×200×200")
         page.set_field("normalization", "None")
