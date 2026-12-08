@@ -797,11 +797,17 @@ class VolumeComparison(QtWidgets.QSplitter):
                 view.gl.installEventFilter(self)
         self._source = None
         self._balanced = False
+        self._camera_source = None
+        self._camera_timer = QtCore.QTimer(self)
+        self._camera_timer.setSingleShot(True)
+        self._camera_timer.timeout.connect(self._copy_camera)
 
     def show_comparison(self, data, fit, *, source) -> None:
         """Draw each side (a ``VolumeProjection``) or show its notice (text). The full ``source`` key governs control
         retention. The fit side is set first and draws last, after the data side's draw has taken it in."""
         same_source = source == self._source
+        if not same_source:
+            self._clear_camera_copy()
         self.fit_view._suspended = True
         try:
             for view, side in ((self.fit_view, fit), (self.view, data)):
@@ -843,14 +849,29 @@ class VolumeComparison(QtWidgets.QSplitter):
             self.setSizes([first, total - first])
 
     def eventFilter(self, watched, event) -> bool:
-        """One camera pose (his pick "One shared scale"): a turn, pan or zoom in either view is given to the other once
-        that view has taken it; the copy is no input event, so it comes back to neither."""
+        """Copy the edited pose after the GL view handles its input. If input switches sides first, give the new
+        source the pending pose before it handles its event, so the gestures build on one another."""
         kind = event.type()
         if kind in _CAMERA_EVENTS and (kind != QtCore.QEvent.Type.MouseMove or event.buttons()):
-            for source, target in ((self.view, self.fit_view), (self.fit_view, self.view)):
+            for source in self.views:
                 if watched is source.gl:
-                    QtCore.QTimer.singleShot(0, self, lambda source=source, target=target: target.take_pose(source))
+                    if self._camera_source is not source:
+                        self._copy_camera()
+                    self._camera_source = source
+                    self._camera_timer.start(0)
+                    break
         return super().eventFilter(watched, event)
+
+    def _copy_camera(self) -> None:
+        source = self._camera_source
+        self._clear_camera_copy()
+        if source is not None:
+            target = self.fit_view if source is self.view else self.view
+            target.take_pose(source)
+
+    def _clear_camera_copy(self) -> None:
+        self._camera_source = None
+        self._camera_timer.stop()
 
     @property
     def computing(self) -> bool:
@@ -859,6 +880,7 @@ class VolumeComparison(QtWidgets.QSplitter):
 
     def release(self) -> None:
         """Both views let their volumes go (``VolumeView.release``)."""
+        self._clear_camera_copy()
         for view in self.views:
             view.release()
         self._source = None
@@ -866,6 +888,7 @@ class VolumeComparison(QtWidgets.QSplitter):
     def shutdown(self):
         """The views' workers closed with the host (``VolumeView.shutdown``), every view asked on each visit, so a busy
         draw in one never holds up the other's: the first not CLEAN, else CLEAN."""
+        self._clear_camera_copy()
         receipts = [view.shutdown() for view in self.views]
         return next((receipt for receipt in receipts if receipt.status is not PageCleanup.CLEAN), receipts[0])
 
