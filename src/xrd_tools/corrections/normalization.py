@@ -184,9 +184,14 @@ def scale_to_range(
     return (out - data_min) / data_range * (float(vmax) - float(vmin)) + float(vmin)
 
 
+#: The column in which the newer filter controls record each point's transmission
+#: (NORMALIZATION-TRANSM-1229): a scan that records it uses it instead of its foil codes.
+TRANSMISSION_COLUMN = "transm"
+
+
 class BeamNormalizationRefused(ValueError):
-    """A frame's monitor, foil status or exposure that cannot be admitted. ``code`` is
-    the stable refusal code a calling operation reports as its own."""
+    """A frame's monitor, foil status, transmission or exposure that cannot be admitted.
+    ``code`` is the stable refusal code a calling operation reports as its own."""
 
     def __init__(self, code: str, message: str):
         self.code = code
@@ -248,6 +253,7 @@ def frame_divisors(
     foil=None,
     exposure=None,
     absorption_lengths=None,
+    transmission=None,
 ) -> np.ndarray:
     """Each frame's finite positive beam divisor: the product of the factors given.
 
@@ -255,6 +261,9 @@ def frame_divisors(
       attenuation; one before them is given with ``foil``).
     - ``foil`` with ``absorption_lengths``: the foils' transmission
       (``foil_transmission``).
+    - ``transmission``: a recorded transmission (the ``transm`` column), given
+      instead of ``foil`` and ``absorption_lengths``; it takes their place in the
+      product and in the refusals, and must be finite, positive and at most 1.
     - ``exposure``: the counting time in seconds. Never with a monitor, which
       already counts over it.
 
@@ -269,9 +278,12 @@ def frame_divisors(
         raise ValueError("an exposure is never combined with a monitor, which already counts over it")
     if (foil is None) is not (absorption_lengths is None):
         raise ValueError("foil status and absorption lengths are given together")
+    if transmission is not None and foil is not None:
+        raise ValueError("a recorded transmission is given instead of the foil status")
     lengths = None if absorption_lengths is None else _absorption_lengths(absorption_lengths)
     arrays = {name: np.asarray(value, dtype=np.float64)
-              for name, value in (("monitor", monitor), ("foil", foil), ("exposure", exposure))
+              for name, value in (("monitor", monitor), ("foil", foil), ("transmission", transmission),
+                                  ("exposure", exposure))
               if value is not None}
     if not arrays:
         result = np.ones(frame_count, dtype=np.float64)
@@ -290,18 +302,24 @@ def frame_divisors(
             not np.all(np.isfinite(arrays["monitor"])) or np.any(arrays["monitor"] <= 0)):
         raise BeamNormalizationRefused(
             "INVALID_MONITOR_VALUE", "monitor values must be finite and strictly positive")
-    transmission = None if codes is None else _transmission(codes, lengths)
+    if transmission is not None:
+        transmission = arrays["transmission"]
+        if not np.all(np.isfinite(transmission)) or np.any(transmission <= 0) or np.any(transmission > 1):
+            raise BeamNormalizationRefused(
+                "TRANSMISSION_INVALID", "a recorded transmission must be finite, positive and at most 1")
+    elif codes is not None:
+        transmission = _transmission(codes, lengths)
     factors = [value for value in (arrays.get("monitor"), transmission, arrays.get("exposure"))
                if value is not None]
     divisors = factors[0]
     for value in factors[1:]:
         divisors = divisors * value
-    if transmission is not None and (
+    if codes is not None and (
             not np.all(np.isfinite(transmission)) or np.any(transmission <= 0)):
         raise BeamNormalizationRefused(
             "TRANSMISSION_INVALID", "foil transmission is non-finite or non-positive")
     if not np.all(np.isfinite(divisors)) or np.any(divisors <= 0):
-        names = "/".join(name for name in ("monitor", "foil", "exposure") if name in arrays)
+        names = "/".join(name for name in ("monitor", "foil", "transmission", "exposure") if name in arrays)
         raise BeamNormalizationRefused(
             "NORMALIZATION_DIVISOR_INVALID", f"{names} divisor is non-finite or non-positive")
     result = np.array(divisors, dtype=np.float64, copy=True, order="C")
@@ -309,10 +327,63 @@ def frame_divisors(
     return result
 
 
+def records_transmission(names, column: str = TRANSMISSION_COLUMN) -> bool:
+    """Whether a scan records its transmission: its ordered physical column names (a SPEC scan's
+    ``#L`` labels, a NeXus entry's per-frame columns, a live point's columns; never a scan-start
+    motor's, which a flattened metadata mapping lays under them) hold ``column`` exactly once.
+    Exact names, never values (a composite source pads a member's missing column with NaN). Two
+    or more refuse (``TRANSMISSION_COLUMN_AMBIGUOUS``): which one is the transmission is unknown."""
+    count = sum(1 for name in names if name == column)
+    if count > 1:
+        raise BeamNormalizationRefused(
+            "TRANSMISSION_COLUMN_AMBIGUOUS", f"the scan records {count} columns named {column!r}")
+    return count == 1
+
+
+def scan_words(key) -> str:
+    """A SPEC scan in the status: "scan 12" for its first occurrence (12.1), "scan 12.2" for a
+    later one."""
+    text = str(key)
+    number, dot, occurrence = text.partition(".")
+    return f"scan {number}" if not dot or occurrence == "1" else f"scan {text}"
+
+
+def entry_words(entry) -> str:
+    """A NeXus member in the status: its entry."""
+    return f"entry {entry}"
+
+
+def distinct_words(members) -> tuple[str, ...]:
+    """Each ``(source name, words)`` member's words, with its source's name first only when
+    another source has a member of the same words ("a scan 1", "b scan 1")."""
+    members = tuple((str(source), str(words)) for source, words in members)
+    sources: dict[str, set[str]] = {}
+    for source, words in members:
+        sources.setdefault(words, set()).add(source)
+    return tuple(words if len(sources[words]) == 1 else f"{source} {words}" for source, words in members)
+
+
+def transmission_sources(recorded, coded, foil_column) -> str:
+    """The status's words for where each scan's transmission came from, one owner for Stitch and
+    RSM: "Transmission from transm: scan 1, scan 2; from the foil codes in foil status: scan 3".
+    Empty when no scan records the column, so the status keeps the words it had."""
+    recorded, coded = tuple(recorded), tuple(coded)
+    if not recorded:
+        return ""
+    text = f"Transmission from {TRANSMISSION_COLUMN}: " + ", ".join(recorded)
+    return text + (f"; from the foil codes in {foil_column}: " + ", ".join(coded) if coded else "")
+
+
 __all__ = [
     "BeamNormalizationRefused",
+    "TRANSMISSION_COLUMN",
+    "distinct_words",
+    "entry_words",
     "foil_transmission",
     "frame_divisors",
+    "records_transmission",
+    "scan_words",
+    "transmission_sources",
     "normalize_monitor",
     "normalize_stack",
     "normalize_time",

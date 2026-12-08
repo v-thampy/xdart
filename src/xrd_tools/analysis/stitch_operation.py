@@ -1422,15 +1422,21 @@ class StitchFoilNormalization:
     add the 4th choice"): each frame divided by its foils' transmission, with its exposure when the plan has no
     monitor (Foil transmission × exposure), or with a monitor before the foils (Monitor × foil transmission; a
     monitor after the foils already includes their attenuation, and is the plan's monitor alone). The divisor is
-    the shared ``xrd_tools.corrections.normalization.frame_divisors``, RSM's too."""
+    the shared ``xrd_tools.corrections.normalization.frame_divisors``, RSM's too.
+
+    ``transmission_selector`` (NORMALIZATION-TRANSM-1229): the column in which a scan records its transmission
+    (``transm``). A scan that records it is divided by it in place of its foil codes, and never reads its foil column;
+    the others keep their codes. None is the rule before 1.2.29, every scan's foil codes, and keeps every identity."""
 
     foil_selector: MetadataColumnSelector
     absorption_lengths: tuple[float, float, float, float]
     exposure_selector: MetadataColumnSelector | None = None
+    transmission_selector: MetadataColumnSelector | None = None
 
     def __post_init__(self) -> None:
-        if type(self.foil_selector) is not MetadataColumnSelector or (
-                self.exposure_selector is not None and type(self.exposure_selector) is not MetadataColumnSelector):
+        if type(self.foil_selector) is not MetadataColumnSelector or any(
+                selector is not None and type(selector) is not MetadataColumnSelector
+                for selector in (self.exposure_selector, self.transmission_selector)):
             raise TypeError("a foil correction's columns must be exact MetadataColumnSelectors")
         if type(self.absorption_lengths) is not tuple or len(self.absorption_lengths) != 4:
             raise TypeError("foil absorption lengths must be an exact four-tuple")
@@ -1439,6 +1445,11 @@ class StitchFoilNormalization:
             raise ValueError("foil absorption lengths must be finite, non-negative and not all zero")
         if self.exposure_selector == self.foil_selector:
             raise ValueError("the foil and exposure columns must be distinct")
+        if self.transmission_selector is not None:
+            if self.transmission_selector in (self.foil_selector, self.exposure_selector):
+                raise ValueError("the transmission column must be distinct from the foil and exposure columns")
+            if self.transmission_selector.occurrence != 0:
+                raise ValueError("the transmission column is read at its first occurrence")
         object.__setattr__(self, "absorption_lengths", lengths)
 
     def mode(self) -> str:
@@ -1876,17 +1887,24 @@ def _foil_normalization_field(plan):
             "before the foils with no exposure (Monitor × foil transmission)")
     if plan.monitor_selector == foil.foil_selector:
         raise ValueError("the monitor and foil columns must be distinct")
+    if foil.transmission_selector is not None and plan.monitor_selector == foil.transmission_selector:
+        raise ValueError("the monitor and transmission columns must be distinct")
 
 
 def _foil_normalization_identity(plan):
-    """Only a foil-corrected plan changes its identity; None and the monitor alone keep the one they had."""
+    """Only a foil-corrected plan changes its identity; None and the monitor alone keep the one they had, and so does
+    a foil choice that names no transmission column."""
     foil = plan.foil_normalization
     if foil is None:
         return ()
-    return (("beam-normalization-v1", foil.mode(), (foil.foil_selector.name, foil.foil_selector.occurrence),
-             None if foil.exposure_selector is None
-             else (foil.exposure_selector.name, foil.exposure_selector.occurrence),
-             foil.absorption_lengths),)
+    identity = ("beam-normalization-v1", foil.mode(), (foil.foil_selector.name, foil.foil_selector.occurrence),
+                None if foil.exposure_selector is None
+                else (foil.exposure_selector.name, foil.exposure_selector.occurrence),
+                foil.absorption_lengths)
+    if foil.transmission_selector is not None:
+        identity += (("recorded-transmission-v1", foil.transmission_selector.name,
+                      foil.transmission_selector.occurrence),)
+    return (identity,)
 
 
 def _foil_normalization_record(plan):
@@ -1898,6 +1916,8 @@ def _foil_normalization_record(plan):
                               {"name": foil.exposure_selector.name,
                                "occurrence": foil.exposure_selector.occurrence}),
         "absorption_lengths": list(foil.absorption_lengths),
+        **({} if foil.transmission_selector is None else {"transmission_selector": {
+            "name": foil.transmission_selector.name, "occurrence": foil.transmission_selector.occurrence}}),
     }
 
 

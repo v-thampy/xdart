@@ -41,6 +41,10 @@ _OPTIONAL_FORM_FIELDS = {
                      "hot_pixel_cutoff", "dead_pixels", "unchanged_frames"),
     RSMImageConditioning: ("dead_pixels", "unchanged_frames"),  # HOT-PIXEL-MASK-1229: 1.2.28's notebooks restore
     RSMToolFormV2: (*_ASSET_BINDING_FIELDS, "grid_range"),  # RSM-HKL-GRID-RANGE-1228: Auto omits it
+    # NORMALIZATION-TRANSM-1229: a foil choice naming no transmission column keeps the payload it had, and a notebook
+    # exported before 1.2.29 restores None, its foil codes
+    StitchFoilNormalization: ("transmission_selector",),
+    RSMNormalizationPolicy: ("transmission_selector",),
 }
 _TYPES = {cls.__name__: cls for cls in (
     StitchToolForm, StitchFrameSelector, StitchSourceSelection, StitchConditioning, StitchGI, PointImagePolicy,

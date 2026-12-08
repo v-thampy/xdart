@@ -293,13 +293,18 @@ def _canonical_roi(
 class RSMNormalizationPolicy:
     """Mandatory per-frame numerator normalization for one RSM plan: the shared beam divisor
     (``corrections.normalization.frame_divisors``) of the mode's columns. ``monitor_selector`` is set only for
-    the two monitor modes, so the two original modes keep their canonical value and every fingerprint over it."""
+    the two monitor modes, so the two original modes keep their canonical value and every fingerprint over it.
+    ``transmission_selector`` (NORMALIZATION-TRANSM-1229), only under the two foil modes: the column in which a member
+    records its transmission (``transm``); such a member is divided by it in place of its foil codes and never reads
+    its foil column. None is the rule before 1.2.29 and keeps every canonical value. It is never one of
+    ``selectors``, which every member must hold."""
 
     mode: RSMNormalizationMode
     foil_selector: MetadataColumnSelector | None
     exposure_selector: MetadataColumnSelector | None
     absorption_lengths: tuple[float, float, float, float]
     monitor_selector: MetadataColumnSelector | None = None
+    transmission_selector: MetadataColumnSelector | None = None
 
     def __post_init__(self) -> None:
         if type(self.mode) is not RSMNormalizationMode:
@@ -327,12 +332,20 @@ class RSMNormalizationPolicy:
                 raise TypeError(f"{mode.value} RSM normalization requires an exact {name} selector")
             if not wanted and value is not None:
                 raise ValueError(f"{mode.value} RSM normalization takes no {name} selector")
+        transmission = self.transmission_selector
+        if transmission is not None and not foil:
+            raise ValueError(f"{mode.value} RSM normalization takes no transmission selector")
+        if transmission is not None and type(transmission) is not MetadataColumnSelector:
+            raise TypeError(f"{mode.value} RSM normalization requires an exact transmission selector")
         if foil and not any(value > 0 for value in lengths):
             raise ValueError("foil absorption lengths cannot all be zero")
         if not foil and lengths != (0.0, 0.0, 0.0, 0.0):
             raise ValueError(f"{mode.value} RSM normalization requires zero absorption lengths")
-        if len(set(self.selectors)) != len(self.selectors):
+        read = self.selectors + (() if transmission is None else (transmission,))
+        if len(set(read)) != len(read):
             raise ValueError("RSM normalization selectors must be distinct")
+        if transmission is not None and transmission.occurrence != 0:
+            raise ValueError("the transmission column is read at its first occurrence")
         object.__setattr__(self, "absorption_lengths", lengths)
 
     @property
@@ -357,7 +370,10 @@ class RSMNormalizationPolicy:
             _selector_value(self.exposure_selector),
             self.absorption_lengths,
         )
-        return value if self.monitor_selector is None else value + (_selector_value(self.monitor_selector),)
+        value = value if self.monitor_selector is None else value + (_selector_value(self.monitor_selector),)
+        # a recorded transmission's; without it, the value it had
+        return value if self.transmission_selector is None else value + (
+            ("recorded-transmission-v1",) + _selector_value(self.transmission_selector),)
 
 
 @dataclass(frozen=True, slots=True)
@@ -800,6 +816,9 @@ class RSMOperationPlan:
             or type(self.normalization) is not RSMNormalizationPolicy
         ):
             raise TypeError("RSM operation plan requires exact typed policies")
+        if self.normalization.transmission_selector is not None:
+            # its legacy projection reads no per-member columns (NORMALIZATION-TRANSM-1229 review event 1)
+            raise ValueError("recorded transmission requires RSM v2")
         motor_keys = {
             (selector.name, selector.occurrence)
             for _role, selector in self.geometry.motor_selectors
@@ -2361,6 +2380,9 @@ def _normalization_provenance(
         **({} if normalization.monitor_selector is None else {"monitor_selector": {
             "name": normalization.monitor_selector.name,
             "occurrence": normalization.monitor_selector.occurrence}}),
+        **({} if normalization.transmission_selector is None else {"transmission_selector": {
+            "name": normalization.transmission_selector.name,
+            "occurrence": normalization.transmission_selector.occurrence}}),
     }
 
 

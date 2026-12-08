@@ -591,6 +591,9 @@ class StitchToolForm:
                                      None if foil.exposure_selector is None
                                      else (foil.exposure_selector.name, foil.exposure_selector.occurrence),
                                      foil.absorption_lengths))
+            if foil.transmission_selector is not None:  # a recorded transmission's; without it, the identity it had
+                canonical = (canonical, ("recorded-transmission-v1", foil.transmission_selector.name,
+                                         foil.transmission_selector.occurrence))
         if self.allow_extrapolation:
             canonical = (canonical, ("xu-allow-extrapolation", True))
         if self.bad_pixels.active:  # a hot- or dead-pixel mask's; off keeps the identity it had

@@ -677,6 +677,12 @@ def _rsm_v2_module_request(
     )
 
 
+def _first_occurrence_selector(value) -> bool:
+    """A recorded column's selector record at its first occurrence: ``{"name": <non-empty text>, "occurrence": 0}``."""
+    return (type(value) is dict and set(value) == {"name", "occurrence"} and type(value["name"]) is str
+            and bool(value["name"]) and type(value["occurrence"]) is int and value["occurrence"] == 0)
+
+
 def _validate_xu_stitch_v2_intent(
     request: ModuleOperationRequest,
     provenance: Mapping[str, object],
@@ -769,11 +775,14 @@ def _validate_xu_stitch_v2_intent(
                                             or len(plan["azimuth_range_1d"]) != 2))
         # HOT-PIXEL-MASK-1229's rule (``hot_pixels.BadPixelPolicy.record``): native, only when the plan masks
         or ("bad_pixels" in plan and (not native or not _bad_pixels_record(plan["bad_pixels"])))
-        # decision 4's foil choices, only when the plan has one
+        # decision 4's foil choices, only when the plan has one; a recorded transmission's column only when named
         or ("foil_normalization" in plan and (
             type(plan["foil_normalization"]) is not dict
-            or set(plan["foil_normalization"]) != {"mode", "foil_selector", "exposure_selector", "absorption_lengths"}
-            or plan["foil_normalization"]["mode"] not in {"foil-transmission-exposure", "monitor-foil-transmission"}))
+            or set(plan["foil_normalization"]) - {"transmission_selector"}
+            != {"mode", "foil_selector", "exposure_selector", "absorption_lengths"}
+            or plan["foil_normalization"]["mode"] not in {"foil-transmission-exposure", "monitor-foil-transmission"}
+            or ("transmission_selector" in plan["foil_normalization"]
+                and not _first_occurrence_selector(plan["foil_normalization"]["transmission_selector"]))))
         # a Stitch 2D's map: native, for its Stitch 2D output only
         or ("map" in plan) is not (plan.get("mode") == "2d")
         or (plan.get("mode") == "2d") is not (request.output.kind is AnalysisArtifactKind.STITCH_2D)
