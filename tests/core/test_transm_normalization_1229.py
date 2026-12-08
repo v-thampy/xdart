@@ -650,7 +650,8 @@ def test_the_rsm_preset_keeps_its_existing_unnamed_policy():
     from xrd_tools.analysis.rsm_values import rsm_tool_preset
     preset = rsm_tool_preset()
     assert getattr(preset.normalization, "transmission_selector", None) is None
-    assert preset.plan().normalization is preset.normalization
+    assert preset.plan().normalization == preset.normalization
+    assert preset.plan().fingerprint == "0b23376663006cd9d9d3f05654ad2080e069544bbc27e64a0cdc8d367fd9e82a"
 
 
 def test_an_rsm_v1_plan_refuses_an_explicit_recorded_transmission_policy():
@@ -731,8 +732,11 @@ def _preview_point(*columns, fixed=None):
     from types import MappingProxyType
     from xrd_tools.sources.live_preview import PreviewPoint
 
-    metadata = {} if fixed is None else {"transm": fixed}
-    metadata.update(dict(columns))
+    physical = {}
+    for name, value in columns:
+        physical.setdefault(name, value)
+    motors = {} if fixed is None else {"transm": fixed}
+    metadata = {**motors, **physical}
     return PreviewPoint(0, MappingProxyType(metadata), columns, (), None, (), (9, 13), "uint16", 0, 0, 234)
 
 

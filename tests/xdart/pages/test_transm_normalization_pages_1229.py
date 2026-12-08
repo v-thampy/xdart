@@ -113,13 +113,18 @@ def test_a_queued_rsm_preview_and_run_name_the_sources_across_outputs(qapp, tmp_
         page.begin_preview()
         _wait(page, qapp, lambda: "Preview ready · 2 RSMs" in label.full_text())
         preview_status = label.full_text()
+        preview_tooltip = label.toolTip()
         preview = page.preview_text.toPlainText()
         _commit_instead_of_gridding(monkeypatch, _values())
         page.begin_run()
         _wait(page, qapp, lambda: "Saved 2 of 2 RSMs" in label.full_text())
         assert sources in preview_status
+        assert sources in preview_tooltip
         assert sources in label.full_text()
-        assert "Transmission from transm: scan 1" in preview
+        assert sources in label.toolTip()
+        first, header, second = preview.partition("\nRSM 2 of 2")
+        assert header and "Transmission from transm: scan 1" in first
+        assert "Transmission from transm" not in second
     finally:
         _close(page, qapp)
 
@@ -148,8 +153,12 @@ def test_the_stitch_pages_foil_choice_divides_transm_scans_by_it_and_names_them(
         if scans.startswith("["):
             assert sources in preview
         else:
-            assert "Transmission from transm: scan 1" in preview
-            assert "Transmission from transm: scan 2" in preview
+            first, header, remaining = preview.partition("\n2. ")
+            second, next_header, third = remaining.partition("\n3. ")
+            assert header and next_header
+            assert "Transmission from transm: scan 1" in first
+            assert "Transmission from transm: scan 2" in second
+            assert "Transmission from transm" not in third
         assert page.build_form().foil_normalization.transmission_selector == TRANSM
     finally:
         page.preview_dialog.close()
