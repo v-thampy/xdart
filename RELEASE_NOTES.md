@@ -42,12 +42,16 @@
   and, when the result records its UB matrix (or is in Q), its widths in
   Å⁻¹ and its correlation lengths ξ in Å. Data, model and residual panels
   sit beside the options, which hold the results table and the trend.
-  Fit all fits the selected results, or all listed results when none
-  are selected, using the same box and starting from the shown fit.
-  It supports Pause and Stop. The trend plots each result against its
-  place or a value typed for it, which the page's settings save.
-  Diagnostics name common refusals, the evaluation limit and fitted
-  centres on a box edge, and suggest a next step. Each option has "?"
+  Fit selected or all fits the results selected on the RSM page, or
+  all listed results when none are selected, using the same box and
+  starting from the shown fit. It supports Pause and Stop. The trend
+  plots each result against its place or a value typed for it, which
+  the page's settings save. Diagnostics name common refusals, the
+  evaluation limit and fitted centres on a box edge, and suggest a
+  next step; a completed fit's note, such as a missing UB matrix, says
+  it in words. While Fit current runs, the window holds its box,
+  options and seeds as Fit all does: a zoom moves only the view, the
+  status counts the time, and Stop ends the fit. Each option has "?"
   help, and Help has an illustrated region-fit guide.
 - **S/B and ξ in Peak Fit:** Peak Fit in Int, Stitch and the RSM lineout
   reports each peak's S/B (its height over the background at its centre),
@@ -70,17 +74,23 @@
   notebook replays the mean. Each start trims the box to where the map
   has data.
 - **3D Viewer and Surface in the region fits:** the 3-D window opens on
-  a 3-D view of the whole recorded volume above the fitted model on its
-  box, following the fit shown; Slices, in its top bar, brings back the
-  data, model and residual slices, where the box is edited and Follow
-  view works. Without OpenGL it opens on the slices. Its 3D Viewer shows
-  the same side by side in a window of its own; it opens within the
-  screen. Long titles in the plots' top bars shorten when space runs
-  out. Surface, in both windows, draws the data as a 3-D surface with
-  the model as a light wire mesh just above it: drag to rotate, scroll
-  to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan. The status
-  below a region fit's buttons shows every line, and the bar above it
-  drags up to make it taller.
+  a 3-D view of the data in the box above the fitted model in the same
+  box, following the box and the fit shown. The two views share one
+  colour map, Log, intensity and Display ranges, and one camera: turn,
+  zoom or pan either and the other follows. The model is placed by
+  coordinate, blank where a kept fit's box does not reach. Slices, in
+  its top bar, brings back the data, model and residual slices, where
+  the box is edited and Follow view works; Slices normal to, the slices'
+  axis, shows only with them. Follow view sits beside Slices in the 3-D
+  view, where a click brings up the slices. Without OpenGL it opens on
+  the slices. Its 3D Viewer shows the same side by side in a window of
+  its own; it opens within the screen. Long titles in the plots' top
+  bars shorten when space runs out, and a refused box keeps the
+  result's name. Surface, in both windows, draws the data as a 3-D
+  surface with the model as a light wire mesh just above it: drag to
+  rotate, scroll to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan.
+  The status below a region fit's buttons grows with its message, then
+  scrolls, and the bar above it drags up to make it taller.
 - **Fit plots follow the data:** Peak Fit's plot in Int, Stitch and the
   RSM lineout spans the data's finite range rather than the whole axis,
   and on an axis whose values lie between -1 and 1 its tick labels are no
@@ -141,6 +151,11 @@
 - **2-D region fit Profile:** the Lorentzian choice no longer refuses
   every fit (it had since 1.2.0); the choices are Gaussian, Lorentzian²
   and pseudo-Voigt.
+- **Large one-peak 3-D region fits:** one peak uses the exact solver up
+  to the 100,000-point cap. A box above about 70,000 to 95,000 points,
+  by profile and background, took an iterative solver, which could stop
+  at the evaluation limit on a peak the exact solver fits in a few dozen
+  evaluations.
 - **Region fits on a coarse last axis:** the resolution floor measures
   each axis in its own bins, so a resolved peak on a coarse l grid is no
   longer refused as undersampled.

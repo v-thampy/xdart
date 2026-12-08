@@ -1253,6 +1253,8 @@ Steps
 2. 2-D: Plane normal picks the axis averaged or held fixed. In a mean (Main view
    on the page's Mean over range) its range is the range averaged: the bins whose
    centres lie in it, at least one. In a plane, Slice index picks the plane.
+   3-D: Slices normal to picks the slices the panels show; it shows with the
+   slices and does not change the fit.
 3. Fit. The comparison panels show data, model and residual in the box.
 
 Units and conventions
@@ -1433,11 +1435,13 @@ Required inputs
 A shown fit, and the RSM page's results.
 
 Steps
-1. Fit current, then Fit all: each result is fitted with the same box, and the
-   same plane or mean, by coordinate, seeded from the shown fit when it is of
-   that box (a fit kept over a box edit seeds nothing, and the box's own seeds
-   are used); a result's data outside the box is left out. Pause, Resume and
-   Stop control the run; while it runs, a zoom changes only the view.
+1. Fit current, then Fit selected or all (Fit all): the results selected on the
+   RSM page, or every listed one when none is, are each fitted with the same
+   box, and the same plane or mean, by coordinate, seeded from the shown fit
+   when it is of that box (a fit kept over a box edit seeds nothing, and the
+   box's own seeds are used); a result's data outside the box is left out.
+   Pause, Resume and Stop control the run; while it runs, as while Fit current
+   runs, a zoom changes only the view.
 2. Trend column: a scan column, or Typed values; Edit typed values… sets one x per
    result and its label, such as Temperature (K).
 3. Read the trend; CSV and the notebook export the run as it was admitted.
@@ -1481,7 +1485,8 @@ Steps
    light wire mesh just above its heights: left-drag to rotate, the mouse wheel to zoom,
    ⌘-drag (Ctrl+drag) or middle-drag to pan. It steps a 3-D fit's slice as the
    panels do; off brings the panels back. The 3-D window opens on a 3-D view, the
-   whole recorded volume above the fitted model on its box, following the fit
+   data in the box in the rows above the fitted model in the same box, on one
+   colour map, Log, intensity and camera, following the box and the fit
    (without OpenGL, on the slices); Slices brings the panels back. 3D Viewer
    shows the same side by side in their own window.
 3. Export: CSV of the rows, or a Jupyter and marimo notebook that replays the fit.

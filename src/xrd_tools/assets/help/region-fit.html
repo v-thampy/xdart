@@ -167,7 +167,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
         fitted centre and shows the height h over the background there. The map's axes are h and k in reciprocal
         lattice units, which are not lengths: the result's UB matrix turns them into Q in Å⁻¹ (here a square lattice,
         a = 5.5 Å). Through that metric each principal width becomes a HWHM in Å⁻¹ and a correlation length in Å.
-        Without a UB matrix the fit still runs in native units, and the status names RECIPROCAL_TRANSFORM_REQUIRED.
+        Without a UB matrix the fit still runs in native units, and the status says in words that the widths in Å⁻¹
+        and ξ need it (RECIPROCAL_TRANSFORM_REQUIRED), with the next step.
         </figcaption>
     </figure>
     <p>A 2-D fit sees one plane, so it reports that plane's two principal widths and no Q centre or integral, which
@@ -255,7 +256,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
         drag the rectangle, the 2-D window's box editor. Fit uses exactly the bins inside the box, and Fit all applies
         the same box by coordinate to every result, so data outside it is left out.</li>
       <li><b>Follow view</b>, in the panels' controls row, is on by default in both windows and is not saved;
-        Surface and the 3-D window's 3-D view hide it. When a zoom or pan settles, the two axes the panel draws
+        Surface hides it. In the 3-D window's 3-D view it sits beside Slices, and a click there brings up the slices
+        with it on. When a zoom or pan settles, the two axes the panel draws
         take the bins whose centres it
         shows (a 3-D slice's two; the plane normal keeps its row, and an axis showing fewer than two keeps its own),
         trimmed to the bins holding data and capped at 100,000 points about the centre, as Main view's box is. View all ("A", a middle-click or right-click ▸ View All) takes the whole axes.
@@ -278,17 +280,22 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       fitted model as a light wire mesh drawn just above its heights, so the surface rises through the wire where the
       data is above the model. Left-drag to rotate, the mouse wheel to zoom, ⌘-drag (Ctrl+drag) or middle-drag to pan; a point
       without data sits on the floor, transparent. It steps a 3-D fit's slice as the panels do, and off brings the
-      data, model and residual panels back. The 3-D window opens on a 3-D view: the whole recorded volume above the
-      fitted model on its box, each with its own colour map, Log and intensity, following the fit shown (without OpenGL
-      it opens on the slices). <b>Slices</b>, in its top bar, brings back the data, model and residual slices, where the
-      box is drawn and edited, Follow view follows a zoom and Surface draws a slice. <b>3D Viewer</b> shows the same
-      volume and model side by side in their own window.</p>
+      data, model and residual panels back. The 3-D window opens on a 3-D view: the data in the box in the rows above
+      the fitted model in the same box, following the box and the fit shown (without OpenGL it opens on the slices).
+      The two share the data side's colour map, Log, intensity and Display ranges, and one camera: turn, zoom or pan
+      either and the other follows. The model sits on the data by native coordinate, so it is blank where a kept fit's
+      box does not reach; before any fit, or over the 3-D size limit, the fit side says why it is empty.
+      <b>Slices</b>, in its top bar, brings back the data, model and residual slices, where the box is drawn and
+      edited, Follow view follows a zoom and Surface draws a slice; <b>Slices normal to</b>, the axis the slices are
+      normal to, shows with them and does not change the fit. <b>3D Viewer</b> shows the same box and model side by
+      side in their own window.</p>
   </section>
 
   <section>
     <h2>When a fit is refused</h2>
-    <p>The status, below the buttons, leads with the code and then the next step; drag the bar above it up to make it
-      taller:</p>
+    <p>The status, below the buttons, leads with the code and then the next step (a completed fit's note, such as a
+      missing UB matrix, says it in words). It grows with its message for a few lines and then scrolls; drag the bar
+      above it up to make it taller:</p>
     <ul>
       <li><b>PEAK_UNDERSAMPLED</b>: the peak is under a quarter of a bin wide along an axis. Use finer measured
         sampling or a finer grid, down to the instrument's resolution floor; or seed a FWHM, which may change the
@@ -305,10 +312,14 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
 
   <section>
     <h2>Fit all and the trend</h2>
-    <p><b>Fit all</b> fits the selected results, or all listed results when none are selected. It applies the same
+    <p><b>Fit selected or all</b> (Fit all) fits the results selected on the RSM page, or all listed results when
+      none are selected. It applies the same
       box and the same plane or mean by coordinate. Data outside the box is left out. The shown fit supplies the
       starting values when it is of the current box; one kept over a box edit does not, and the box's own seeds are
-      used. While it runs the box is locked: a zoom changes only the view. <b>Trend column</b> plots any value against a scan column, or against
+      used. While it runs, and while Fit current runs, the box, the options and the seeds are held: a zoom changes
+      only the view. During Fit current the button reads Stop, which ends the fit and keeps the box, the options and
+      any fit shown before it, and the status counts how long the fit has run. <b>Trend column</b> plots any value
+      against a scan column, or against
       <b>Typed values</b>, one x per result such as its temperature, saved with the RSM page's settings. The rows,
       the CSV and the notebook keep the run as it was admitted until the next Fit current, Reload or Fit all, so a
       later edit cannot change what a finished run exported. Fitting one reflection at several temperatures, with and
