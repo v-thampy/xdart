@@ -42,6 +42,7 @@ import numpy as np
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from xdart.gui.pages.operation_owner import OperationCancelled, OperationTerminalStatus
+from xdart.gui.pages.values import PageCleanup
 from xdart.gui.widgets.controls_panel import RangeRow, SectionCard
 from xdart.gui.widgets.intensity_controls import IntensityControls
 from xdart.gui.widgets.latest_request import LatestRequestOwner
@@ -586,7 +587,55 @@ class VolumeView(QtWidgets.QFrame):
         self.gl.setCameraPosition(distance=2.8 * max(nx, ny, nz) * max(1.0, aspect / 1.55))
 
 
+class VolumeComparison(QtWidgets.QSplitter):
+    """A data volume and a fitted model on two ``VolumeView``s: the 3D Viewer window's comparison, side by side
+    (RSM-FIT-WINDOWS-UI-1229 D2, his pick "Data and fit side by side"), and a 3-D region fit's own 3-D view, one above
+    the other (RSM-RANGES-FROM-VIEW-1229, his pick "3-D view inside"; side by side they need about 1,620 px beside the
+    window's options). ``show_comparison`` draws each side or shows its notice; the full ``source`` key decides whether
+    a side redrawn keeps its controls."""
+
+    def __init__(self, orientation=QtCore.Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self.setObjectName("volumeComparison")
+        self.setChildrenCollapsible(False)
+        self.view, self.fit_view = VolumeView(), VolumeView()
+        #: the data's view, then the model's
+        self.views = (self.view, self.fit_view)
+        for view in self.views:
+            self.addWidget(view)
+        self._source = None
+
+    def show_comparison(self, data, fit, *, source) -> None:
+        """Draw each side (a ``VolumeProjection``) or show its notice (text). The full ``source`` key governs control
+        retention."""
+        same_source = source == self._source
+        for view, side in zip(self.views, (data, fit), strict=True):
+            if isinstance(side, str):
+                if view.projection is not None or view.notice.text() != side:
+                    view.clear(side)
+            elif side is not view.projection or not same_source:
+                view.reconcile(side, clear_previous_draw=True, preserve_controls=same_source)
+        self._source = source
+
+    @property
+    def computing(self) -> bool:
+        """Whether a draw asked for is still being computed in a view (``VolumeView.computing``)."""
+        return any(view.computing for view in self.views)
+
+    def release(self) -> None:
+        """Both views let their volumes go (``VolumeView.release``)."""
+        for view in self.views:
+            view.release()
+        self._source = None
+
+    def shutdown(self):
+        """The views' workers closed with the host (``VolumeView.shutdown``), every view asked on each visit, so a busy
+        draw in one never holds up the other's: the first not CLEAN, else CLEAN."""
+        receipts = [view.shutdown() for view in self.views]
+        return next((receipt for receipt in receipts if receipt.status is not PageCleanup.CLEAN), receipts[0])
+
+
 _DRAWING = "Drawing the 3D view…"
 
-__all__ = ["ARROW_COLOURS", "AxisArrow", "VolumeProjection", "VolumeView", "arrow_head", "axis_arrows",
-           "opengl_available"]
+__all__ = ["ARROW_COLOURS", "AxisArrow", "VolumeComparison", "VolumeProjection", "VolumeView", "arrow_head",
+           "axis_arrows", "opengl_available"]

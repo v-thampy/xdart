@@ -255,7 +255,8 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
         drag the rectangle, the 2-D window's box editor. Fit uses exactly the bins inside the box, and Fit all applies
         the same box by coordinate to every result, so data outside it is left out.</li>
       <li><b>Follow view</b>, in the panels' controls row, is on by default in both windows and is not saved;
-        Surface hides it. When a zoom or pan settles, the two axes the panel draws take the bins whose centres it
+        Surface and the 3-D window's 3-D view hide it. When a zoom or pan settles, the two axes the panel draws
+        take the bins whose centres it
         shows (a 3-D slice's two; the plane normal keeps its row, and an axis showing fewer than two keeps its own),
         trimmed to the bins holding data and capped at 100,000 points about the centre, as Main view's box is. View all ("A", a middle-click or right-click ▸ View All) takes the whole axes.
         The rectangle is hidden while it is on. A box edit, from the view, a typed bound, the rectangle or a Main view
@@ -277,8 +278,11 @@ svg .flow { stroke: var(--muted); stroke-width: 1.4; fill: none; }
       fitted model as a light wire mesh drawn just above its heights, so the surface rises through the wire where the
       data is above the model. Left-drag to rotate, the mouse wheel to zoom, ⌘-drag (Ctrl+drag) or middle-drag to pan; a point
       without data sits on the floor, transparent. It steps a 3-D fit's slice as the panels do, and off brings the
-      data, model and residual panels back. In the 3-D window, <b>3D Viewer</b> shows the whole recorded volume beside
-      the fitted model on its box, in their own window, following the fit shown.</p>
+      data, model and residual panels back. The 3-D window opens on a 3-D view: the whole recorded volume above the
+      fitted model on its box, each with its own colour map, Log and intensity, following the fit shown (without OpenGL
+      it opens on the slices). <b>Slices</b>, in its top bar, brings back the data, model and residual slices, where the
+      box is drawn and edited, Follow view follows a zoom and Surface draws a slice. <b>3D Viewer</b> shows the same
+      volume and model side by side in their own window.</p>
   </section>
 
   <section>

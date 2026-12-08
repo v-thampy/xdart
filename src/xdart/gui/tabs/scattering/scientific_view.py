@@ -80,6 +80,7 @@ from .shell_widgets import (
     set_combo,
     set_combo_value,
     spin,
+    TitleLabel,
 )
 from .shell_values import (
     AxisProjection,
@@ -580,6 +581,10 @@ class _KeyedImagePanel:
             widget.setEnabled(False)
 
 
+#: the top bar's Slices switch, for a host's volume display (RSM-RANGES-FROM-VIEW-1229, ``offer_volume_display``)
+SLICES_TOOLTIP = ("Show the slices (the data, model and residual maps) in place of the 3-D view: the box is drawn and "
+                  "edited there, Follow view follows a zoom and Surface draws a slice. Off: the data and the fitted "
+                  "model in 3-D.")
 #: the top bar's Surface toggle (RSM-FIT-WINDOWS-UI-1229 S2)
 SURFACE_TOOLTIP = ("Show the data as a 3-D surface you can turn, coloured as the 3D Viewer colours it, with the fitted "
                    "model as a wire mesh on it; off, the data, model and residual maps again. The surface's own tip "
@@ -830,6 +835,9 @@ class ScientificView(QtWidgets.QFrame):
         #: whether it is shown now in place of the keyed panels
         self.keyed_surface: _KeyedSurfacePanel | None = None
         self._surface_on = False
+        #: a host's 3-D display in place of the keyed panels (``offer_volume_display``), or None, and whether it shows
+        self.volume_display: QtWidgets.QWidget | None = None
+        self._volume_shown = False
         self._keyed_hidden: tuple[QtWidgets.QWidget, ...] = ()
         #: where Int's plot-mode combo and Clear came from (layout, index, shown) and the modes the combo offered,
         #: while a keyed projection that names its modes has them on the keyed row (``_show_keyed_plot_modes``)
@@ -1410,7 +1418,7 @@ class ScientificView(QtWidgets.QFrame):
         self.phases.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.phases.setEnabled(False)
         self.phases.setToolTip(PHASES_TOOLTIP + ' ' + PHASES_NONE_LISTED)
-        self.title = QtWidgets.QLabel("Current")
+        self.title = TitleLabel("Current")  # shortened when the bar is narrower, as the fit view's and 3D Viewer's are
         self.title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.color_map = color_map_combo()  # Int's list, shared with the 3D Viewer (shell_widgets)
         self._color_map_choices = color_map_choices()
@@ -1423,6 +1431,8 @@ class ScientificView(QtWidgets.QFrame):
         self.surface_toggle.setToolTip(SURFACE_TOOLTIP)
         self.surface_toggle.setVisible(False)
         fit_bold_text(self.surface_toggle)  # checked, the theme draws it bold
+        #: the Slices switch, made after Surface where a host offers a volume display (``offer_volume_display``), or None
+        self.slices_toggle: QtWidgets.QPushButton | None = None
         self.raw_popup_button = QtWidgets.QPushButton("Raw")
         row.addWidget(self.norm)
         row.addWidget(self.background)
@@ -4785,7 +4795,8 @@ class ScientificView(QtWidgets.QFrame):
 
     def offer_follow_view(self, on: bool) -> None:
         """Offer Follow view, the host's opt-in (as ``set_hidden_tools`` hides tools): its switch shows on the keyed
-        row right after Share Axis (hidden with that row while Surface is on), checked as ``on``. While it is
+        row right after Share Axis (hidden with that row while Surface or a volume display shows), checked as ``on``.
+        While it is
         checked, the keyed panels drawn and not locked (``set_regions_locked``), each settled zoom or pan of a keyed
         panel, and each View all there, emits ``keyedViewSettled`` once (``FollowGestures``); a program's view change
         emits nothing."""
@@ -4808,7 +4819,7 @@ class ScientificView(QtWidgets.QFrame):
 
     def _update_follow(self) -> None:
         self._follow.set_enabled(self._follow_offered and self.follow_view.isChecked() and not self.regions_locked
-                                 and self._layout_mode == "keyed" and not self._surface_on)
+                                 and self._layout_mode == "keyed" and not self._surface_on and not self._volume_shown)
 
     def keyed_region(self, key: PanelKey) -> RectRegion | None:
         """The keyed image panel's rectangle where it is now, or None."""
@@ -4900,14 +4911,19 @@ class ScientificView(QtWidgets.QFrame):
         """The keyed surface (S2): the top bar's Surface toggle offered for a projection naming its ``surface_panels``,
         set from its ``surface``; on, the surface panel drawn from those panels in place of the keyed panels and the
         controls below them, which set the panels' levels and links (the surface takes the 3D Viewer's levels), its
-        camera set back each time it is switched on. The keyed panels are drawn all the same, so off shows them."""
+        camera set back each time it is switched on. The keyed panels are drawn all the same, so off shows them. A host's
+        volume display (``offer_volume_display``), while the Slices switch is off, takes the place of both, Surface
+        hidden."""
         blocker = QtCore.QSignalBlocker(self.surface_toggle)
         self.surface_toggle.setChecked(state.surface)
         del blocker
-        self.surface_toggle.setVisible(state.surface_panels is not None)
-        if not state.surface:
+        volume = self._volume_mode()
+        self.surface_toggle.setVisible(state.surface_panels is not None and not volume)
+        if volume or not state.surface:
             self._hide_keyed_surface()
+            self._show_volume_display(volume)
             return
+        self._show_volume_display(False)
         if self.keyed_surface is None:
             self.keyed_surface = _KeyedSurfacePanel(self)
             self._main_layout.insertWidget(self._main_layout.indexOf(self._keyed_area) + 1,
@@ -4929,9 +4945,76 @@ class ScientificView(QtWidgets.QFrame):
             self.keyed_surface.container.setVisible(False)
             self.keyed_surface.clear()
         if self._surface_on:
-            self._keyed_area.setVisible(True)
-            self.viewer_intensity_row.setVisible(True)  # a host's hidden tools hide it again (``_apply_hidden_tools``)
+            back = not self._volume_mode()  # a volume display shown keeps them hidden
+            self._keyed_area.setVisible(back)
+            self.viewer_intensity_row.setVisible(back)  # a host's hidden tools hide it again (``_apply_hidden_tools``)
         self._surface_on = False
+        self._update_follow()
+
+    def offer_volume_display(self, widget: QtWidgets.QWidget, *, shown: bool) -> None:
+        """A host's 3-D display of the volume its keyed panels slice (a 3-D region fit's data and model in 3-D,
+        ``VolumeComparison``; RSM-RANGES-FROM-VIEW-1229, his pick "3-D view inside"), in their place under the top
+        bar. The top bar's Slices switch, checked, shows the keyed panels and, unchecked, this display; it starts as
+        ``shown`` says. While the display shows, the keyed panels are drawn all the same but hidden, with their row
+        (Share Axis, Follow view, the intensity controls), Surface and the top bar's colour map and Log (the display
+        has its own), and Follow view follows nothing. Offered once, before or after the first keyed draw; it shows
+        only in the keyed layout."""
+        if self.volume_display is not None:
+            raise RuntimeError("a view takes one volume display")
+        self.volume_display = widget
+        widget.setVisible(False)
+        self._main_layout.insertWidget(self._main_layout.indexOf(self.vertical_splitter) + 1, widget, 1)
+        # checked, the keyed panels; unchecked, the display (made here: every page's view has this top bar)
+        self.slices_toggle = QtWidgets.QPushButton("Slices")
+        self.slices_toggle.setObjectName("e7SlicesToggle")
+        self.slices_toggle.setCheckable(True)
+        self.slices_toggle.setChecked(not shown)
+        self.slices_toggle.setToolTip(SLICES_TOOLTIP)
+        self.slices_toggle.setVisible(False)
+        fit_bold_text(self.slices_toggle)  # checked, the theme draws it bold
+        self._top_bar_row.insertWidget(self._top_bar_row.indexOf(self.surface_toggle) + 1, self.slices_toggle)
+        self.slices_toggle.toggled.connect(lambda _value: self._apply_volume_display())
+        self._apply_volume_display()
+
+    @property
+    def volume_shown(self) -> bool:
+        """Whether the host's volume display shows now in place of the keyed panels."""
+        return self._volume_shown
+
+    def _volume_mode(self) -> bool:
+        return self.volume_display is not None and self._layout_mode == "keyed" and not self.slices_toggle.isChecked()
+
+    def _apply_volume_display(self) -> None:
+        """The volume display or the keyed panels, as the Slices switch says: the surface, the panels and their
+        controls set again from the keyed layout drawn."""
+        if self.volume_display is None:
+            return
+        state = self._keyed_shown
+        if state is not None and self._layout_mode == "keyed":
+            self._show_keyed_surface(state)
+        else:
+            volume = self._volume_mode()
+            if volume:
+                self._hide_keyed_surface()
+                self.surface_toggle.setVisible(False)
+            self._show_volume_display(volume)
+        self._apply_hidden_tools()
+
+    def _show_volume_display(self, shown: bool) -> None:
+        """The host's volume display shown in place of the keyed panels and their controls, or hidden for them."""
+        if self.volume_display is None:
+            return
+        keyed = self._layout_mode == "keyed"
+        self.slices_toggle.setVisible(keyed)
+        changed = shown != self._volume_shown
+        self._volume_shown = shown
+        self.volume_display.setVisible(shown)
+        if keyed and self._keyed_area is not None and not self._surface_on:
+            self._keyed_area.setVisible(not shown)
+            self.viewer_intensity_row.setVisible(not shown)  # a host's hidden tools hide it again
+        if changed:
+            self.color_map.setVisible(not shown)
+            self.log_scale.setVisible(not shown)
         self._update_follow()
 
     def _keyed_axes(self, state: KeyedPanelsProjection) -> dict[tuple[str, str], tuple[tuple[pg.ViewBox, int], ...]]:
@@ -5153,6 +5236,8 @@ class ScientificView(QtWidgets.QFrame):
         self.options.show()
         self._layout_mode = self._processing_mode = "keyed"
         self.follow_view.setVisible(self._follow_offered)
+        if self.volume_display is not None:  # a host's volume display, as its Slices switch says, before any draw
+            self._show_volume_display(self._volume_mode())
         self._update_follow()
         self._apply_hidden_tools()
 
@@ -5161,6 +5246,13 @@ class ScientificView(QtWidgets.QFrame):
         self._restore_keyed_plot_modes()
         self._hide_keyed_surface()
         self.surface_toggle.setVisible(False)
+        if self.volume_display is not None:  # Int's own modes have no volume display
+            self.volume_display.setVisible(False)
+            self.slices_toggle.setVisible(False)
+            if self._volume_shown:
+                self.color_map.setVisible(True)
+                self.log_scale.setVisible(True)
+            self._volume_shown = False
         self._link_keyed_axes(False)
         if self._keyed_area is not None:
             self._keyed_area.setVisible(False)

@@ -1477,8 +1477,10 @@ Steps
    the data as a 3-D surface coloured as the 3D Viewer colours it, the model as a
    light wire mesh just above its heights: left-drag to rotate, the mouse wheel to zoom,
    ⌘-drag (Ctrl+drag) or middle-drag to pan. It steps a 3-D fit's slice as the
-   panels do; off brings the panels back. In the 3-D window, 3D Viewer shows the
-   whole recorded volume beside the fitted model on its box, following the fit.
+   panels do; off brings the panels back. The 3-D window opens on a 3-D view, the
+   whole recorded volume above the fitted model on its box, following the fit
+   (without OpenGL, on the slices); Slices brings the panels back. 3D Viewer
+   shows the same side by side in their own window.
 3. Export: CSV of the rows, or a Jupyter and marimo notebook that replays the fit.
 
 Units and conventions

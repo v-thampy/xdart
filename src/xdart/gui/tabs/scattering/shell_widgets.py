@@ -1560,11 +1560,11 @@ def log_toggle() -> QtWidgets.QPushButton:
 
 
 class TitleLabel(QtWidgets.QLabel):
-    """A top bar's title (``FitView``'s, the 3D Viewer's ``VolumeView``'s). Its text stays whole (``text()``, which its
-    consumers read); it is drawn shortened with an ellipsis when the bar is narrower, so it never pushes the bar's
-    controls off the edge or widens its window (RSM-RANGES-FROM-VIEW-1229, his picks: "The trace title then shortens
-    instead of pushing the bar off the edge"; for the 3D Viewer, "Shorten the two long view titles when space runs
-    out")."""
+    """A top bar's title (``FitView``'s, the 3D Viewer's ``VolumeView``'s, the shared ``ScientificView``'s). Its text
+    stays whole (``text()``, which its consumers read); it is drawn shortened with an ellipsis when the bar is narrower,
+    so it never pushes the bar's controls off the edge or widens its window (RSM-RANGES-FROM-VIEW-1229, his picks: "The
+    trace title then shortens instead of pushing the bar off the edge"; for the 3D Viewer, "Shorten the two long view
+    titles when space runs out"; the shared view's, so a 3-D region window's Slices switch leaves its bar unscrolled)."""
 
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)

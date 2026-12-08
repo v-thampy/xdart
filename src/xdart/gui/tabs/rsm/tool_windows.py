@@ -26,7 +26,7 @@ from xdart.gui.tabs.scattering.shell_values import (
     AxisProjection, KeyedImageProjection, KeyedPanelsProjection, KeyedTraceProjection, ShellCommandKind,
 )
 from xdart.gui.tabs.scattering.tool_window import fit_to_screen
-from xdart.gui.tabs.scattering.volume_view import VolumeProjection, VolumeView
+from xdart.gui.tabs.scattering.volume_view import VolumeComparison, VolumeProjection, VolumeView
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
 from xdart.gui.widgets.latest_request import LatestRequestOwner
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame
@@ -44,7 +44,8 @@ class RSMVolumeWindow(QtWidgets.QDialog):
 
     With ``compare`` (a 3-D region fit's; RSM-FIT-WINDOWS-UI-1229 D2, his "a button on top that shows the full 3d data
     volume as well as the 3d fit using the same 3d viewer", his pick "Data and fit side by side"): a second view
-    beside the first, the data's whole volume beside the fitted model on its box (``show_comparison``)."""
+    beside the first, the data's whole volume beside the fitted model on its box (``show_comparison``), the shared
+    ``VolumeComparison`` that a 3-D region fit also shows in its own window."""
 
     #: closed (not minimised): the views have let their volumes go, and a host lets go of what it read for them
     closed = QtCore.Signal()
@@ -54,25 +55,22 @@ class RSMVolumeWindow(QtWidgets.QDialog):
         self.setObjectName("rsmVolumeWindow")
         self.setModal(False)
         self._title = "RSM 3D Viewer — data and fit" if compare else "RSM 3D Viewer"
-        self._comparison_source = None
         self.setWindowTitle(self._title)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.view = VolumeView()
-        #: the views, the data's first (one, or the data and the fit with ``compare``)
-        self.views = (self.view,)
+        #: the data beside the fit (``compare``), or None
+        self.comparison = None
         if compare:
-            self.fit_view = VolumeView()
-            self.views = (self.view, self.fit_view)
-            split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal, self)
-            split.setChildrenCollapsible(False)
-            for view in self.views:
-                split.addWidget(view)
-            layout.addWidget(split)
+            self.comparison = VolumeComparison(QtCore.Qt.Orientation.Horizontal, self)
+            self.view, self.fit_view = self.comparison.views
+            layout.addWidget(self.comparison)
             fit_to_screen(self, (1500, 720))  # within its screen (his "too wide and can't be contracted")
         else:
+            self.view = VolumeView()
             layout.addWidget(self.view)
             fit_to_screen(self, (900, 720))
+        #: the views, the data's first (one, or the data and the fit with ``compare``)
+        self.views = (self.view,) if self.comparison is None else self.comparison.views
 
     def show_result(self, name: str, values) -> None:
         self.setWindowTitle(f"RSM 3D Viewer — {name}")
@@ -81,15 +79,8 @@ class RSMVolumeWindow(QtWidgets.QDialog):
                                              name))
 
     def show_comparison(self, name: str, data, fit, *, source) -> None:
-        """Draw each comparison side or show its notice. The full ``source`` key governs control retention."""
-        same_source = source == self._comparison_source
-        for view, side in zip(self.views, (data, fit), strict=True):
-            if isinstance(side, str):
-                if view.projection is not None or view.notice.text() != side:
-                    view.clear(side)
-            elif side is not view.projection or not same_source:
-                view.reconcile(side, clear_previous_draw=True, preserve_controls=same_source)
-        self._comparison_source = source
+        """Draw each comparison side or show its notice (``VolumeComparison.show_comparison``), titled after ``name``."""
+        self.comparison.show_comparison(data, fit, source=source)
         self.setWindowTitle(f"{self._title} — {name}" if name else self._title)
 
     @property
@@ -98,9 +89,7 @@ class RSMVolumeWindow(QtWidgets.QDialog):
         return any(view.computing for view in self.views)
 
     def release(self) -> None:
-        for view in self.views:
-            view.release()
-        self._comparison_source = None
+        (self.view if self.comparison is None else self.comparison).release()
         self.setWindowTitle(self._title)
 
     def shutdown(self):

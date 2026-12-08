@@ -69,14 +69,18 @@
   averages each result over the same range by coordinate, and the
   notebook replays the mean. Each start trims the box to where the map
   has data.
-- **3D Viewer and Surface in the region fits:** the 3-D window's 3D
-  Viewer shows the whole recorded volume beside the fitted model on its
-  box, following the fit shown; it opens within the screen, and long
-  titles shorten. Surface, in both windows, draws the data as a 3-D
-  surface with the model as a light wire mesh just above it: drag to
-  rotate, scroll to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan.
-  The status below a region fit's buttons shows every line, and the bar
-  above it drags up to make it taller.
+- **3D Viewer and Surface in the region fits:** the 3-D window opens on
+  a 3-D view of the whole recorded volume above the fitted model on its
+  box, following the fit shown; Slices, in its top bar, brings back the
+  data, model and residual slices, where the box is edited and Follow
+  view works. Without OpenGL it opens on the slices. Its 3D Viewer shows
+  the same side by side in a window of its own; it opens within the
+  screen. Long titles in the plots' top bars shorten when space runs
+  out. Surface, in both windows, draws the data as a 3-D surface with
+  the model as a light wire mesh just above it: drag to rotate, scroll
+  to zoom, and ⌘-drag (Ctrl+drag) or middle-drag to pan. The status
+  below a region fit's buttons shows every line, and the bar above it
+  drags up to make it taller.
 - **Fit plots follow the data:** Peak Fit's plot in Int, Stitch and the
   RSM lineout spans the data's finite range rather than the whole axis,
   and on an axis whose values lie between -1 and 1 its tick labels are no

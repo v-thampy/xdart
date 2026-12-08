@@ -29,6 +29,7 @@ from xdart.gui.tabs.scattering.shell_values import (
 )
 from xdart.gui.tabs.scattering.tool_window import ToolWindowSplit
 from xdart.gui.tabs.scattering.trend_view import TrendView
+from xdart.gui.tabs.scattering.volume_view import VolumeComparison, opengl_available
 from xdart.gui.widgets.controls_panel import FormRow, RangeRow, SectionCard
 from xdart.gui.widgets.context_help import bind_topic
 from xdart.gui.widgets.latest_request import LatestRequestOwner
@@ -315,6 +316,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         #: source and payload, the data's projection, the model's (outcome, projection), a read that failed); whether
         #: an update is due; and the page's admitted results by path (``use_payloads``), reused before any read
         self.volume_window = self._volume_reader = None
+        #: a 3-D window's own 3-D view of the data and the model (H5, his pick "3-D view inside"), or None
+        self.comparison = None
         self._volume_data = self._volume_projection = self._volume_model = self._volume_failed = None
         self._volume_due = False
         self._payloads = None
@@ -477,6 +480,16 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if self.ndim == 3:  # D1: the whole volume beside the fitted model, in their own window
             self.view.set_page_tools(('volume', '3D Viewer', _VOLUME_TIP))
             bind_topic(self.view.page_tool('volume'), 'region-fit.results')
+            # H5 (RSM-RANGES-FROM-VIEW-1229, his pick "3-D view inside"): the window opens on the data and the model in
+            # 3-D, one above the other (side by side they need about 1,620 px beside the options), in place of the
+            # panels, and Slices brings the panels back. Without OpenGL it opens on Slices, since the 3-D view could
+            # only say OpenGL is missing. Made with the window, before it first shows: Qt makes a shown window again
+            # when a GL view first comes into it
+            self.comparison = VolumeComparison(QtCore.Qt.Orientation.Vertical)
+            self.comparison.setObjectName('region3dFitVolumes')
+            self.view.offer_volume_display(self.comparison, shown=opengl_available())
+            self.view.slices_toggle.toggled.connect(self._slices_toggled)
+            bind_topic(self.view.slices_toggle, 'region-fit.results')
         self.view.commandRequested.connect(self._view_command)
         self.view.keyedRegionChanged.connect(self._region_changed)
         # Follow view (RSM-RANGES-FROM-VIEW-1229, on by default here; not saved): a settled zoom or pan sets the box;
@@ -1461,7 +1474,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if self.volume_window is None:
             from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow  # region windows are RSM's tools (D3)
             self.volume_window = RSMVolumeWindow(self, compare=True)
-            self.volume_window.closed.connect(self._volume_closed)
+            self.volume_window.closed.connect(self._volume_window_closed)
         self.volume_window.show()
         self.volume_window.raise_()
         self.volume_window.activateWindow()
@@ -1472,21 +1485,49 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         the buffer the page holds rather than reading it again."""
         self._payloads = payloads
 
+    def _slices_toggled(self, slices):
+        """Slices (H5): the panels again, and the 3-D view lets its volumes go, as closing the 3D Viewer does (the
+        window's read goes too unless the 3D Viewer still shows it); off, the 3-D view draws them again from what the
+        window holds."""
+        if slices:
+            self.comparison.release()
+            if self.volume_window is None or not self.volume_window.isVisible():
+                self._volume_closed()
+        else:
+            self._schedule_volume()
+
+    def _volume_targets(self):
+        """The 3-D displays kept on the fit shown: this window's own 3-D view while it shows (H5), and the 3D Viewer
+        while it is open."""
+        targets = []
+        if self.comparison is not None and self.view.volume_shown and self.isVisible():
+            targets.append(self.comparison)
+        if self.volume_window is not None and self.volume_window.isVisible():
+            targets.append(self.volume_window)
+        return targets
+
+    def _show_volumes(self, targets, name, data, fit, source):
+        for target in targets:
+            if target is self.volume_window:
+                target.show_comparison(name, data, fit, source=source)
+            else:
+                target.show_comparison(data, fit, source=source)
+
     def _schedule_volume(self):
-        """Bring the 3D Viewer up to date once the event in hand is done (a run's end shows its input, then its fit:
-        one update for both); the window is active until then. A hidden viewer starts no work."""
-        if self._volume_due or self.volume_window is None or not self.volume_window.isVisible():
+        """Bring the 3-D displays up to date once the event in hand is done (a run's end shows its input, then its
+        fit: one update for both); the window is active until then. A hidden display starts no work."""
+        if self._volume_due or not self._volume_targets():
             return
         self._volume_due = True
         QtCore.QTimer.singleShot(0, self, self._update_volume)
 
     def _update_volume(self):
-        """Keep the 3D Viewer on the fit shown (D, event 1): the whole volume of the result that fit was made on (its
-        identity and fingerprint: a Fit all may end on another result than this window's) beside the model on the
-        fitted box; with no fit shown, this window's result beside no model."""
+        """Keep the 3-D displays (``_volume_targets``) on the fit shown (D, event 1): the whole volume of the result
+        that fit was made on (its identity and fingerprint: a Fit all may end on another result than this window's)
+        beside the model on the fitted box; with no fit shown, this window's result beside no model."""
         self._volume_due = False
-        window = self.volume_window
-        if window is None or not window.isVisible():
+        targets = self._volume_targets()
+        if not targets:
             return
         shown, snapshot = self.outcome, self.host.shown_snapshot  # the fitted box, also after a bounds edit
         if shown is not None and snapshot is not None:
@@ -1496,7 +1537,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             shown, source = None, (self._name, self._name, self._payload.result_fingerprint)
         else:
             self._volume_data = self._volume_projection = None
-            window.show_comparison('', 'Select a recorded RSM result to fit.', _NO_FIT, source=None)
+            self._show_volumes(targets, '', 'Select a recorded RSM result to fit.', _NO_FIT, None)
             return
         name = Path(source[0]).name
         fit = _NO_FIT if shown is None else self._model_projection(shown, snapshot, name)
@@ -1508,7 +1549,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             fit = "No comparison: the fitted result's volume is unavailable."
         else:
             data = f'Reading {name}…'
-        window.show_comparison(name, data, fit, source=source)
+        self._show_volumes(targets, name, data, fit, source)
 
     def _volume_payload(self, source):
         """The admitted payload of ``source`` (identity, path, fingerprint): this window's, the one read for it, or the
@@ -1581,10 +1622,18 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """Whether the 3D Viewer reads a source or draws a side."""
         reader = self._volume_reader
         return ((reader is not None and (reader.computing or reader.running is not None))
-                or (self.volume_window is not None and self.volume_window.computing))
+                or (self.volume_window is not None and self.volume_window.computing)
+                or (self.comparison is not None and self.comparison.computing))
+
+    def _volume_window_closed(self):
+        """The 3D Viewer closed: its views let go already; the window's read and what it holds go too, unless this
+        window's own 3-D view still shows them (H5)."""
+        if self.comparison is not None and self.view.volume_shown and self.isVisible():
+            return
+        self._volume_closed()
 
     def _volume_closed(self):
-        """The 3D Viewer closed: its views let go already; its read and what it holds go too."""
+        """The 3-D displays closed: their views let go already; the read and what it holds go too."""
         if self._volume_reader is not None:
             self._volume_reader.release()
         self._volume_data = self._volume_projection = self._volume_model = self._volume_failed = None
@@ -1601,19 +1650,27 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if self.volume_window is not None:  # D3: the 3D Viewer closes with the window, its read and draws dropped
             self.volume_window.release()
             self.volume_window.hide()
+        if self.comparison is not None:  # H5: and its own 3-D view lets its volumes go
+            self.comparison.release()
         self._volume_closed()
         self.host.invalidate()
 
     def shutdown(self):
-        """The host's worker and the 3D Viewer's (its read and both draws) closed: every owner asked on each visit,
+        """The host's worker and the 3-D displays' (the read and every draw) closed: every owner asked on each visit,
         the first receipt not CLEAN returned, else CLEAN."""
         self.release()
         receipts = [self.host.shutdown()]
         if self.volume_window is not None:
             receipts.append(self.volume_window.shutdown())
+        if self.comparison is not None:
+            receipts.append(self.comparison.shutdown())
         if self._volume_reader is not None:
             receipts.append(self._volume_reader.shutdown())
         return next((receipt for receipt in receipts if receipt.status is not PageCleanup.CLEAN), receipts[0])
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_volume()  # its own 3-D view (H5) draws once the window shows
 
     def hideEvent(self, event):
         # closed, the window lets go of its result and fit once the event loop runs again; minimised (spontaneous) it

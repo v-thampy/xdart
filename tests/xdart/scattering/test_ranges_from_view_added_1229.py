@@ -26,12 +26,16 @@ Follow view's was clipped; it, and Surface beside it, keep the width of their bo
 titles made it wider than his screen: they shorten now, keeping their whole text, and it opens within its screen (A9).
 The region window's status could not be made taller: a handle above it does that, a longer message still shows every
 line, and neither moves the box or reports a view (A10). Surface's wire, near black, vanished on the map's dark floor:
-it is drawn light, 2 px, just above the model's heights, which stay as the frozen rows pin them (A11).
+it is drawn light, 2 px, just above the model's heights, which stay as the frozen rows pin them (A11). His pick "3-D
+view inside": the 3-D window opens on the data's whole volume above the fitted model in 3-D, the panels, Surface,
+Follow view and the top bar's colour map and Log hidden; Slices brings them back and lets the 3-D volumes go, and off
+draws them again; beside Slices, a long title still widens nothing. Offscreen there is no OpenGL, so the row sets the
+window's own rule, and without it the window opens on its slices (A12).
 """
 from dataclasses import replace
 from threading import Event
 
-from pyqtgraph.Qt import QtCore
+from pyqtgraph.Qt import QtCore, QtWidgets
 
 from tests.xdart.scattering.test_ranges_from_view_1229 import (
     _HK, _close, _image_parts, _move, _notches, _offered_keyed_view, _plot_parts, _point, _press, _quiet, _region_window,
@@ -417,3 +421,62 @@ def test_a11_surfaces_wire_is_drawn_light_thicker_and_just_above_the_models_heig
         view.deleteLater()
         qapp.processEvents()
 
+
+
+def test_a12_the_3d_window_opens_on_its_3d_view_and_slices_brings_back_the_panels(qapp, tmp_path, monkeypatch):
+    import numpy as np
+
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+    from tests.xdart.scattering.test_volume_view import _settled
+    from xdart.gui.analysis import region_fit_window
+    monkeypatch.setattr(region_fit_window, "opengl_available", lambda: True)  # the window's rule; offscreen has none
+    window, _axes, payload = _region_window(qapp, tmp_path / "gl", 3)
+    try:
+        view, comparison = window.view, window.comparison
+        data_view, fit_view = comparison.views
+        data = view.keyed_projection.panels[0].key
+        assert view.volume_shown and comparison.isVisibleTo(window) and not view.slices_toggle.isChecked()
+        assert view.slices_toggle.isVisibleTo(window) and view.slices_toggle.minimumWidth() >= _bold_width(
+            view.slices_toggle)
+        assert comparison.orientation() == QtCore.Qt.Orientation.Vertical, "data above the model, as the window fits"
+        hidden = (view.keyed_panel(data).container, view.surface_toggle, view.follow_view, view.color_map,
+                  view.log_scale)
+        assert not any(widget.isVisibleTo(window) for widget in hidden), "the slices and their controls hidden"
+        _settled(data_view)
+        assert data_view.rgba is not None and data_view.rgba.shape[:3] == np.asarray(payload.intensity).shape
+        assert fit_view.projection is None, "no fit shown yet"
+        window.fit()
+        settle(qapp, window)
+        _settled(fit_view)
+        assert window.outcome is not None, window.status.text()
+        np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
+        view.slices_toggle.click()  # Slices: the panels and their controls back, the 3-D volumes let go
+        settle(qapp, window)
+        assert not view.volume_shown and not comparison.isVisibleTo(window)
+        assert all(widget.isVisibleTo(window) for widget in hidden)
+        assert data_view.projection is None and fit_view.projection is None
+        bar = view.findChild(QtWidgets.QScrollArea, "e3ScrollableToolbar").widget()
+        narrowest = bar.minimumSizeHint().width()
+        view.title.setText("a_result_named_at_some_length_" * 6)  # beside Slices and Surface, it shortens
+        bar.layout().activate()
+        assert bar.minimumSizeHint().width() <= narrowest, "a long title widens the bar the Slices switch shares"
+        view.slices_toggle.click()  # 3-D again, drawn from what the window holds
+        settle(qapp, window)
+        _settled(data_view)
+        _settled(fit_view)
+        assert data_view.rgba is not None and fit_view.projection is not None
+        np.testing.assert_allclose(fit_view.projection.values, window.outcome.model(), rtol=1e-6)
+        window.hide()  # closed: the 3-D view lets its volumes go
+        settle(qapp, window)
+        assert data_view.projection is None and fit_view.projection is None
+    finally:
+        close(qapp, window)
+    monkeypatch.undo()  # offscreen as it is, no OpenGL: the window opens on its slices
+    window, _axes, _payload = _region_window(qapp, tmp_path / "plain", 3)
+    try:
+        view = window.view
+        data = view.keyed_projection.panels[0].key
+        assert view.slices_toggle.isChecked() and not view.volume_shown
+        assert view.keyed_panel(data).container.isVisibleTo(window) and not window.comparison.isVisibleTo(window)
+    finally:
+        close(qapp, window)
