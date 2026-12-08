@@ -353,6 +353,17 @@ def _missing_role_in_table(table, motor_selectors):
     return None
 
 
+def _spec_header_labels(path, scan) -> tuple[str, ...]:
+    """A SPEC member's ``#L`` names from its header, only to choose what its read requests (NORMALIZATION-TRANSM-1229):
+    the member requires its exact scan (or ``N.1``), as the header read takes it. () when the header cannot be read
+    or has no such scan, so the read itself refuses as before, or its names disagree and refuse."""
+    from xrd_tools.io.spec import read_spec_scan_labels
+    try:
+        return read_spec_scan_labels(path, scan) or ()
+    except (OSError, ValueError, KeyError, IndexError):  # silx's SfError is an OSError
+        return ()
+
+
 def rsm_transmission_members(request) -> tuple[tuple[str, str, bool, str], ...]:
     """One RSM's members for the status's phrase (``corrections.normalization.transmission_phrase``), under a foil
     mode (NORMALIZATION-TRANSM-1229): each one's ``(source path, words, recorded, foil column)``, recorded when its
@@ -2209,10 +2220,8 @@ def _prepare_rsm_tool_v2(
         )
         # NORMALIZATION-TRANSM-1229: a scan recording its transmission requests it in place of its foil column; its
         # header chooses the projection, and the projected read's own physical names must agree
-        from xrd_tools.io.spec import read_spec_scan_labels
         recorded = form.normalization.transmission_selector is not None and _member_records_transmission(
-            form.normalization, read_spec_scan_labels(project / spec_relative, member.scan) or (),
-            f"scan {member.scan}")
+            form.normalization, _spec_header_labels(project / spec_relative, member.scan), f"scan {member.scan}")
         selectors = required_rsm_selectors_v2(member.motor_selectors, form.normalization, recorded=recorded)
         source_spec = SourceSpec(
             project / spec_relative,
