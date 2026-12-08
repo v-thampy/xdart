@@ -24,14 +24,10 @@ from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
 from tests.xdart.scattering.test_ranges_from_view_1229 import (  # noqa: F401
     _bounds, _data_parts, _inside, _notches, _point, _quiet, _region_window, _type_bounds, _until, qapp)
 
-#: the status while Fit current runs: how long it has run (his "the message shows how long it has run")
-_RUNNING = re.compile(r"Fitting for \d+:\d\d\. Stop ends the fit\.")
+#: The elapsed time in the running status.
+_ELAPSED = re.compile(r"\b(\d+):(\d{2})\b")
 #: a status code such as RECIPROCAL_TRANSFORM_REQUIRED
 _CODE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
-#: the region windows' Fit all button (his pick "Name what Fit all fits": "such as Fit all listed")
-_FIT_ALL_LISTED = "Fit all listed"
-
-
 def _keys(editor, text):
     """Type ``text`` over ``editor``'s text with real key events, then Return: a disabled editor takes none."""
     editor.selectAll()
@@ -63,11 +59,16 @@ def _held_fit(window):
     return entered, gate, lambda: setattr(window.host, "current", current)
 
 
-def _start_held_fit(window):
+def _start_held_fit(qapp, window):
     entered, gate, restore = _held_fit(window)
-    window.fit()
-    restore()
-    assert entered.wait(10) and window.host.computing, window.status.text()
+    try:
+        window.fit_button.click()
+        assert _until(qapp, entered.is_set) and window.host.computing, window.status.text()
+    except BaseException:
+        gate.set()
+        raise
+    finally:
+        restore()
     return gate
 
 
@@ -125,7 +126,8 @@ def test_b1_his_case_a_typed_h_bound_while_fit_current_runs_changes_nothing_and_
         low = int(_inside(h, *bounds["h"])[0])
         editor = window.range_rows["h"].editors[0]
         before = editor.text()
-        gate = _start_held_fit(window)
+        idle = window.batch_btn.text()
+        gate = _start_held_fit(qapp, window)
 
         _keys(editor, f"{h[low - 3]:.6g}")
         status = window.status.text()
@@ -137,14 +139,18 @@ def test_b1_his_case_a_typed_h_bound_while_fit_current_runs_changes_nothing_and_
         assert window.batch_btn.text() == STOP and window.batch_btn.isEnabled(), window.batch_btn.text()
         assert "Fit current" in window.batch_btn.toolTip(), window.batch_btn.toolTip()
         assert not window.pause_btn.isVisibleTo(window), "a single fit has no frames to pause between"
-        assert _until(qapp, lambda: _RUNNING.fullmatch(window.status.text()) and "0:00" not in window.status.text(),
-                      limit=5), window.status.text()
+        assert not any(button.isEnabled() for button in window.export_actions.buttons.values()), (
+            "an export cannot replace the running fit on its worker")
+        assert _until(qapp, lambda: (match := _ELAPSED.search(window.status.text()))
+                      and int(match[1]) * 60 + int(match[2]) > 0), window.status.text()
+        assert "stop" in window.status.text().lower(), window.status.text()
 
         window.batch_btn.click()  # Stop
         assert not window.host.computing, window.status.text()
         assert window.status.text().startswith("Fit stopped after "), window.status.text()
         assert editor.isEnabled() and window.fit_button.isEnabled() and not window.view.regions_locked
-        assert window.batch_btn.text() == _FIT_ALL_LISTED, window.batch_btn.text()
+        assert window.batch_btn.text() == idle
+        assert all(button.isEnabled() for button in window.export_actions.buttons.values())
         gate.set()
         settle(qapp, window)
         assert window.outcome is None and _bounds(window) == bounds
@@ -165,7 +171,8 @@ def test_b2_the_2d_window_holds_all_options_too_and_a_fit_that_ends_by_itself_un
         bounds = _bounds(window)
         editor = window.range_rows["h"].editors[1]
         before = editor.text()
-        gate = _start_held_fit(window)
+        idle = window.batch_btn.text()
+        gate = _start_held_fit(qapp, window)
         _keys(editor, f"{axes[0][5]:.6g}")
         assert window.host.computing and editor.text() == before and _bounds(window) == bounds
         for name in ("start", "plane", "index", "components", "profile", "background", "use_uncertainties"):
@@ -179,32 +186,42 @@ def test_b2_the_2d_window_holds_all_options_too_and_a_fit_that_ends_by_itself_un
         _quiet(qapp, 1.3)
         assert window.status.text().startswith("Fit complete"), "the time stops with the fit"
         assert editor.isEnabled() and window.rows["profile"].editor.isEnabled() and window.fit_button.isEnabled()
-        assert not window.view.regions_locked and window.batch_btn.text() == _FIT_ALL_LISTED
+        assert not window.view.regions_locked and window.batch_btn.text() == idle
     finally:
         gate.set()
         close(qapp, window)
 
 
-def test_b3_a_main_view_and_a_result_change_from_the_page_wait_for_the_end_of_fit_current(qapp, tmp_path):
+@pytest.mark.parametrize("stop", [False, True], ids=["finish", "stop"])
+def test_b3_page_changes_wait_for_the_end_of_fit_current(qapp, tmp_path, stop):
     """His "Hold all, as Fit all": a result, Main view or Project change from the RSM page waits and applies when the
     fit ends or Stop is pressed."""
     from tests.core.test_fit_sources_1230 import rsm_payload
-    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _volume, close, settle
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _provider, _volume, close, settle
     window, axes, payload = _region_window(qapp, tmp_path, 3, start="Main view")
     gate = threading.Event()
     try:
         other = rsm_payload(tmp_path, axes, _volume(axes, (0.2, -0.3, 0.4)), name="other_rsm.nexus")
+        project = tmp_path / "project"
+        project.mkdir()
+        provider = _provider([(other, None)])
         name = Path(payload.inspection.path).name
         bounds = _bounds(window)
         narrower = tuple((axis_name, (float(axis[4]), float(axis[-5]))) for axis_name, axis in zip("hkl", axes))
-        gate = _start_held_fit(window)
+        gate = _start_held_fit(qapp, window)
         window.set_main_view(narrower, indices=(10, 10, 10))
         window.show_result(other.inspection.path, other)
+        window.configure_batch(provider, source_root=project)
         assert window.host.computing and window.host.owner.wanted.action == "fit", window.status.text()
         assert _bounds(window) == bounds and window.view.title.text() == name, "both wait for the fit"
+        assert window.source_root is None, "Project waits with the other page changes"
+        if stop:
+            window.batch_btn.click()
+            assert not window.host.computing, window.status.text()
         gate.set()
         settle(qapp, window)
         assert window.view.title.text() == Path(other.inspection.path).name, "the result change applied at the end"
+        assert window.source_root == project
         shown = _bounds(window)
         for axis_name, axis in zip("hkl", axes):
             np.testing.assert_array_equal(_inside(axis, *shown[axis_name]), np.arange(4, axis.size - 4))
@@ -220,7 +237,7 @@ def test_b4_closing_the_window_mid_fit_ends_the_run_and_the_reopened_window_fits
     window, _axes, payload = _region_window(qapp, tmp_path, 3)
     gate = threading.Event()
     try:
-        gate = _start_held_fit(window)
+        gate = _start_held_fit(qapp, window)
         window.close()
         assert _until(qapp, lambda: not window.host.computing, limit=5), "closing drops the running fit"
         gate.set()
@@ -230,7 +247,7 @@ def test_b4_closing_the_window_mid_fit_ends_the_run_and_the_reopened_window_fits
         settle(qapp, window)
         assert window.fit_button.isEnabled() and window.range_rows["h"].editors[0].isEnabled()
         assert window.rows["profile"].editor.isEnabled() and not window.view.regions_locked
-        assert window.batch_btn.text() != STOP and not _RUNNING.fullmatch(window.status.text())
+        assert window.batch_btn.text() != STOP and not _ELAPSED.search(window.status.text())
         window.fit()
         settle(qapp, window)
         assert window.outcome is not None, window.status.text()
@@ -246,15 +263,63 @@ def test_b5_a_follow_view_zoom_while_fit_current_runs_moves_only_the_view(qapp, 
     try:
         assert window.view.follow_view.isChecked()
         bounds = _bounds(window)
-        gate = _start_held_fit(window)
+        gate = _start_held_fit(qapp, window)
         widget, box = _data_parts(window)
+        original = box.viewRange()
         _notches(widget, _point(widget, box), count=2)
+        assert box.viewRange() != original, "the wheel really zoomed the view"
         _quiet(qapp, 1.0)
         assert window.host.computing and window.host.owner.wanted.action == "fit", window.status.text()
         assert _bounds(window) == bounds, "a zoom during Fit current changes only the view"
         gate.set()
         settle(qapp, window)
         assert window.outcome is not None, window.status.text()
+    finally:
+        gate.set()
+        close(qapp, window)
+
+
+def test_b6_changing_the_live_batch_list_does_not_invalidate_fit_current(qapp, tmp_path):
+    """A pending page selection does not change the admitted single-fit input."""
+    from tests.core.test_fit_sources_1230 import rsm_payload
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _provider, _volume, close, settle
+
+    window, axes, payload = _region_window(qapp, tmp_path, 2)
+    gate = threading.Event()
+    try:
+        replacement = rsm_payload(tmp_path, axes, _volume(axes, (0.2, -0.3, 0.4)), name="selected.nexus")
+        selected = [(payload, None)]
+        window.configure_batch(lambda bounds: _provider(selected)(bounds), source_root=tmp_path)
+        settle(qapp, window)
+        gate = _start_held_fit(qapp, window)
+        selected[:] = [(replacement, None)]
+        gate.set()
+        settle(qapp, window)
+        assert window.outcome is not None, window.status.text()
+        assert window.host.shown_snapshot.key.path == payload.inspection.path
+    finally:
+        gate.set()
+        close(qapp, window)
+
+
+def test_b7_stop_keeps_the_previous_fit_and_its_input(qapp, tmp_path):
+    """Stopping the new single fit leaves the previously adopted fit on screen."""
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+
+    window, _axes, _payload = _region_window(qapp, tmp_path, 2)
+    gate = threading.Event()
+    try:
+        window.fit_button.click()
+        settle(qapp, window)
+        outcome, snapshot = window.outcome, window.host.shown_snapshot
+        assert outcome is not None, window.status.text()
+        gate = _start_held_fit(qapp, window)
+        window.batch_btn.click()
+        assert not window.host.computing, "Stop is available during a single fit, without a Batch provider"
+        gate.set()
+        settle(qapp, window)
+        assert window.outcome is outcome
+        assert window.host.shown_snapshot is snapshot and window.fit_button.isEnabled()
     finally:
         gate.set()
         close(qapp, window)
@@ -495,8 +560,8 @@ def test_s1_the_bottom_message_box_scrolls_a_long_status(qapp, tmp_path, ndim):
         _quiet(qapp, 0.3)
         bar = scroll.verticalScrollBar()
         assert bar.maximum() > 0, "a status taller than the box scrolls"
-        bar.setValue(bar.maximum())
-        assert bar.value() == bar.maximum()
+        _notches(scroll, scroll.viewport().rect().center(), count=3, sign=-1)
+        assert _until(qapp, lambda: bar.value() > 0), "the wheel scrolls the message itself"
     finally:
         close(qapp, window)
 
@@ -541,17 +606,22 @@ def test_w1_a_completed_fit_without_a_usable_ub_says_so_in_words(qapp, tmp_path,
 
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_l1_the_fit_all_button_says_it_fits_the_listed_results(qapp, tmp_path, ndim):
-    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import _provider, close, settle
     from xdart.gui.analysis.peak_fit_dialog import STOP
-    window, _axes, _payload = _region_window(qapp, tmp_path, ndim)
+    window, _axes, payload = _region_window(qapp, tmp_path, ndim)
     gate = threading.Event()
     try:
-        assert window.batch_btn.text() == _FIT_ALL_LISTED, window.batch_btn.text()
-        gate = _start_held_fit(window)
+        window.configure_batch(_provider([(payload, None)]), source_root=tmp_path)
+        settle(qapp, window)
+        idle = window.batch_btn.text()
+        assert "selected" in idle.lower() and "all" in idle.lower(), idle
+        tip = window.batch_btn.toolTip().lower()
+        assert "selected" in tip and "listed" in tip, tip
+        gate = _start_held_fit(qapp, window)
         assert window.batch_btn.text() == STOP
         gate.set()
         settle(qapp, window)
-        assert window.batch_btn.text() == _FIT_ALL_LISTED
+        assert window.batch_btn.text() == idle
     finally:
         gate.set()
         close(qapp, window)
