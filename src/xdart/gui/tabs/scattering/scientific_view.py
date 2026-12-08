@@ -4893,17 +4893,15 @@ class ScientificView(QtWidgets.QFrame):
         widgets = self._keyed_panels[key]
         return widgets.regions.get(str(name)) if name else widgets.region
 
-    def clear_keyed(self, detail: str = "", *, keep_title: bool = False) -> None:
-        """Empty every keyed panel, keeping the layout (and the surface panel, shown or not). ``keep_title``: the host
-        reads the input it names again (a box edit), so the title stays (RSM-3D-REGION-WINDOW-1229)."""
+    def clear_keyed(self, detail: str = "", *, title: str = "") -> None:
+        """Empty every keyed panel and show the host's title while its input is read again."""
         self.cancel_follow()
         for widgets in self._keyed_panels.values():
             widgets.clear()
         if self.keyed_surface is not None:
             self.keyed_surface.clear()
         if self._layout_mode == "keyed":
-            if not keep_title:
-                self.title.setText("")
+            self.title.setText(title)
             self._set_status_text(str(detail))
             self._refresh_keyed_intensity()
         self._keyed_shown = None

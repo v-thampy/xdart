@@ -1172,6 +1172,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 or self._volume_busy())
 
     def fit(self):
+        if self._running:
+            return
         self.view.settle_follow()
         if not self._await_mean_for_fit(self.fit):
             self.host._action('fit', None)
@@ -1481,7 +1483,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def clear_input(self):
         if self._fit_request is not None and self.host.owner.wanted is not self._fit_request:
             self.set_batch_running(False)  # its fit dropped with the input (the host's ``invalidate``)
-        self.view.clear_keyed(keep_title=self._keep_title)
+        self.view.clear_keyed(title=Path(self._name).name if self._keep_title else '')
         self.table.clear_rows()
         self._display_index = -1
         self._schedule_volume()  # the fit shown went: the 3D Viewer's model goes with it
@@ -1663,6 +1665,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         return targets
 
     def _show_volumes(self, targets, name, data, fit, source):
+        if isinstance(data, str):
+            self._volume_projection = None
+        if isinstance(fit, str):
+            self._volume_model = None
         for target in targets:
             if target is self.volume_window:
                 target.show_comparison(name, data, fit, source=source)
@@ -1788,13 +1794,13 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         from xdart.gui.tabs.scattering.volume_view import VolumeProjection
         slices, fitted = box
         held = self._volume_projection
-        if held is not None and held[0] == source and held[1] is payload and held[2] == slices:
+        if held is not None and held[0] == source and held[1] is payload and held[2] == box:
             return held[3]
         names = tuple(axis_name for axis_name, _values in payload.axes)
         axes = tuple(np.asarray(values, dtype=float)[part] for (_axis_name, values), part in zip(payload.axes, slices))
         title = f'Data: the fitted box — {name}' if fitted else f'Data: the box in the rows — {name}'
         projection = VolumeProjection(np.asarray(payload.intensity)[slices], axes, _volume_labels(names), title)
-        self._volume_projection = (source, payload, slices, projection)
+        self._volume_projection = (source, payload, box, projection)
         return projection
 
     def _model_projection(self, shown, snapshot, payload, slices, data, name):
