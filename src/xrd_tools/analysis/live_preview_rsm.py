@@ -20,6 +20,7 @@ from xrd_tools.analysis.rsm_geometry_asset import (
     rsm_effective_pixel_q_map,
 )
 from xrd_tools.core.geometry.xu_runtime import xu_runtime_session
+from xrd_tools.corrections.normalization import records_transmission
 from xrd_tools.integrate.stitch_conditioning import condition_stitch_frame
 from xrd_tools.io.spec import get_energy, get_energy_and_UB, read_spec_preview_prefix
 from xrd_tools.rsm.coordinate_frame import RSMCoordinateFrame, rsm_coordinate_matrix
@@ -184,6 +185,22 @@ class RSMPreviewKernel:
             raise ValueError(f"Preview point lacks SPEC column {selector.name}")
         return np.asarray([values[selector.occurrence]], dtype=float)
 
+    @staticmethod
+    def point_divisors(policy, point):
+        """A point's divisor under ``policy``. NORMALIZATION-TRANSM-1229: under a policy naming the transmission
+        column, a point whose own ordered columns hold it (once; twice refuses) is divided by it in place of its foil
+        codes, never by a scan-start motor of that name; the other roles keep their fallback to the point's motors."""
+        column = RSMPreviewKernel._column
+        transmission = policy.transmission_selector
+        recorded = transmission is not None and records_transmission(
+            tuple(name for name, _value in point.columns), transmission.name)
+        return native.rsm_normalization_divisors(
+            policy, 1, foil_status=None if recorded else column(point, policy.foil_selector),
+            exposure_seconds=column(point, policy.exposure_selector),
+            monitor_counts=column(point, policy.monitor_selector),
+            **({} if not recorded else {"transmission": np.asarray(
+                [next(value for name, value in point.columns if name == transmission.name)], dtype=float)}))
+
     def angles(self, point):
         return tuple(self._column(point, selector) for _, selector in self.selectors)
 
@@ -240,12 +257,7 @@ class RSMPreviewKernel:
             signal[:, self.detector_mask] = np.nan
         if mask is not None:
             signal[:, mask] = np.nan
-        norm = self.options.normalization
-        divisors = native.rsm_normalization_divisors(
-            norm, 1, foil_status=self._column(point, norm.foil_selector),
-            exposure_seconds=self._column(point, norm.exposure_selector),
-            monitor_counts=self._column(point, norm.monitor_selector),
-        )
+        divisors = self.point_divisors(self.options.normalization, point)
         state = self.correction_state
         if state is None:
             signal /= divisors[:, None, None]

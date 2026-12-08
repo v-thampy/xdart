@@ -34,7 +34,7 @@ from xrd_tools.corrections.hot_pixels import (
     HOT_PIXEL_STATE_BYTES,
     BadPixelPolicy,
 )
-from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors, records_transmission
 from xrd_tools.corrections.unmasked import unmasked_extent
 from xrd_tools.analysis.module_transaction import (
     MetadataColumnSelector,
@@ -2011,16 +2011,20 @@ def _capture_preflight_facts(
             "SOURCE_IDENTITY_MISMATCH",
             "selected RSM label is outside the exact metadata table",
         ) from error
-    foil, exposure, monitor = (
+    # NORMALIZATION-TRANSM-1229: a member's effective policy names the transmission column exactly when the member
+    # records it; it then reads that column, never its foil column
+    recorded = normalization.transmission_selector is not None
+    foil, exposure, monitor, transmission = (
         None if selector is None else selected_by_key[(selector.name, selector.occurrence)][rows]
-        for selector in (normalization.foil_selector, normalization.exposure_selector,
-                         normalization.monitor_selector))
+        for selector in (None if recorded else normalization.foil_selector, normalization.exposure_selector,
+                         normalization.monitor_selector, normalization.transmission_selector))
     divisors = rsm_normalization_divisors(
         normalization,
         len(source.selected_labels),
         foil_status=foil,
         exposure_seconds=exposure,
         monitor_counts=monitor,
+        **({} if transmission is None else {"transmission": transmission}),
     )
     angles = tuple(
         np.asarray(
@@ -2991,6 +2995,7 @@ class RSMOperationPlanV2:
             for selector in (
                 self.normalization.foil_selector,
                 self.normalization.exposure_selector,
+                self.normalization.transmission_selector,
             )
             if selector is not None
         }
@@ -4760,14 +4765,41 @@ def _require_rsm_v2_memory_plan(request: RSMOperationRequestV2) -> None:
         raise RSMOperationRefused("Q_MEMORY_LIMIT_EXCEEDED")
 
 
+def _without_transmission(policy: RSMNormalizationPolicy) -> RSMNormalizationPolicy:
+    """The policy naming no transmission column: the rule before 1.2.29, for a member (or a whole group) that records
+    none, so it keeps the canonical value, identity and record it had (NORMALIZATION-TRANSM-1229)."""
+    from dataclasses import replace
+    return policy if policy.transmission_selector is None else replace(policy, transmission_selector=None)
+
+
+def _rsm_member_records_transmission(policy: RSMNormalizationPolicy, table) -> bool:
+    """Whether a member records its transmission under a policy naming the column (NORMALIZATION-TRANSM-1229), from
+    its own physical column names as its admitted table's read found them (never its joined scan-start motors);
+    False without such a policy."""
+    from xrd_tools.analysis.scan_operations import metadata_table_physical_names
+    if policy.transmission_selector is None:
+        return False
+    try:
+        return records_transmission(metadata_table_physical_names(table), policy.transmission_selector.name)
+    except BeamNormalizationRefused as error:
+        raise RSMOperationRefused(error.code, str(error)) from None
+
+
 def required_rsm_selectors_v2(
     motor_selectors: tuple[tuple[str, MetadataColumnSelector], ...],
     normalization: RSMNormalizationPolicy,
+    recorded: bool = False,
 ) -> tuple[MetadataColumnSelector, ...]:
+    """``recorded``: the member records its transmission (NORMALIZATION-TRANSM-1229), so it reads the policy's
+    transmission column in place of its foil column."""
     if type(motor_selectors) is not tuple or type(normalization) is not RSMNormalizationPolicy:
         raise TypeError("RSM v2 selector projection requires exact values")
+    if recorded and normalization.transmission_selector is None:
+        raise ValueError("a recorded transmission is read only under a policy naming its column")
     requested = [selector for _role, selector in motor_selectors]
-    requested.extend(normalization.selectors)
+    requested.extend(normalization.selectors if not recorded else (
+        *(selector for selector in normalization.selectors if selector != normalization.foil_selector),
+        normalization.transmission_selector))
     unique = {
         (selector.name, selector.occurrence): selector for selector in requested
     }
@@ -5075,6 +5107,7 @@ def prepare_rsm_operation_v2(
         )
         members: list[RSMPreflightMemberV2] = []
         captured: list[_RSMCapturedMemberFacts] = []
+        recorded_members: list[bool] = []
         for ordinal, (source, binding, form_fingerprint) in enumerate(
             zip(
                 source_group.members,
@@ -5085,9 +5118,14 @@ def prepare_rsm_operation_v2(
         ):
             if cancel_token is not None and cancel_token.is_set():
                 raise RSMOperationRefused("CANCELLED")
+            table = _fresh_table(source, cancel_token=cancel_token)
+            recorded = _rsm_member_records_transmission(normalization, table)
+            recorded_members.append(recorded)
+            member_normalization = normalization if recorded else _without_transmission(normalization)
             required = required_rsm_selectors_v2(
                 binding.motor_selectors,
                 normalization,
+                recorded=recorded,
             )
             if source.resolved_selectors != required:
                 raise RSMOperationRefused(
@@ -5100,14 +5138,14 @@ def prepare_rsm_operation_v2(
             )
             facts = _capture_preflight_facts(
                 source,
-                _fresh_table(source, cancel_token=cancel_token),
+                table,
                 root,
                 selectors=required,
                 motor_selectors=binding.motor_selectors,
                 detector_header=effective.detector_header,
                 roi=effective.roi,
                 conditioning=conditioning,
-                normalization=normalization,
+                normalization=member_normalization,
                 chunk_size=chunk_size,
                 max_frame_bytes=max_frame_bytes,
                 max_chunk_bytes=max_chunk_bytes,
@@ -5147,7 +5185,7 @@ def prepare_rsm_operation_v2(
                     ordinal=ordinal,
                     member_form_fingerprint=form_fingerprint,
                     binding=binding,
-                    normalization=normalization,
+                    normalization=member_normalization,
                     conditioning=conditioning,
                 )
             )
@@ -5160,6 +5198,8 @@ def prepare_rsm_operation_v2(
             coordinate_frame=coordinate_frame,
             grid_range=grid_range,
         )
+        if not any(recorded_members):  # the plan, identity and record it had (NORMALIZATION-TRANSM-1229)
+            normalization = _without_transmission(normalization)
         plan = _make_rsm_operation_plan_v2(
             effective,
             bindings,
@@ -5520,17 +5560,26 @@ def rsm_normalization_divisors(
     foil_status: np.ndarray | None = None,
     exposure_seconds: np.ndarray | None = None,
     monitor_counts: np.ndarray | None = None,
+    transmission: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute finite positive per-frame divisors for numerator normalization: the shared beam divisor
-    (Stitch's too) of the mode's columns, byte for byte as before for foil transmission × exposure."""
+    (Stitch's too) of the mode's columns, byte for byte as before for foil transmission × exposure.
+    ``transmission`` (NORMALIZATION-TRANSM-1229): a member's recorded transmission, given in place of its foil
+    status under a policy naming the column."""
 
     if type(policy) is not RSMNormalizationPolicy:
         raise TypeError("RSM normalization policy must be exact")
     if type(frame_count) is not int or frame_count < 1:
         raise ValueError("RSM normalization frame count must be positive")
-    given = {"foil": foil_status, "exposure": exposure_seconds, "monitor": monitor_counts}
-    wanted = {name for name, selector in (("foil", policy.foil_selector), ("exposure", policy.exposure_selector),
-                                          ("monitor", policy.monitor_selector)) if selector is not None}
+    recorded = transmission is not None
+    if recorded and policy.transmission_selector is None:
+        raise ValueError("a recorded transmission is read only under a policy naming its column")
+    given = {"foil": foil_status, "exposure": exposure_seconds, "monitor": monitor_counts,
+             "transmission": transmission}
+    wanted = {name for name, selector in (
+        ("foil", None if recorded else policy.foil_selector), ("exposure", policy.exposure_selector),
+        ("monitor", policy.monitor_selector), ("transmission", policy.transmission_selector if recorded else None))
+        if selector is not None}
     if policy.mode is RSMNormalizationMode.IDENTITY:
         if any(value is not None for value in given.values()):
             raise ValueError("identity normalization does not accept metadata arrays")
@@ -5552,9 +5601,11 @@ def rsm_normalization_divisors(
             foil=foil_status,
             exposure=exposure_seconds,
             absorption_lengths=None if foil_status is None else policy.absorption_lengths,
+            **({} if transmission is None else {"transmission": transmission}),
         )
     except BeamNormalizationRefused as error:
-        raise RSMOperationRefused(error.code, str(error)) from None
+        raise RSMOperationRefused(error.code, str(error) if transmission is None
+                                  else f"{error} (transmission {policy.transmission_selector.name!r})") from None
 
 
 def condition_rsm_images(

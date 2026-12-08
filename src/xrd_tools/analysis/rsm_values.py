@@ -63,8 +63,10 @@ from xrd_tools.analysis.scan_operations import (
     AnalysisDisposition,
     MetadataTablePlan,
     analysis_canonical_fingerprint,
+    metadata_table_physical_names,
     run_metadata_table,
 )
+from xrd_tools.corrections.normalization import BeamNormalizationRefused, records_transmission
 from xrd_tools.core.geometry import DetectorHeader, ImageOrientation
 from xrd_tools.core.geometry.xu_runtime import XuRuntimeUnsupported
 from xrd_tools.core.scan import SourceKind, SourceSpec
@@ -343,6 +345,17 @@ def _missing_role_in_table(table, motor_selectors):
         if counts.get(selector.name, 0) <= selector.occurrence:
             return role, selector
     return None
+
+
+def _member_records_transmission(normalization, names, where) -> bool:
+    """Whether a member records its transmission under a policy naming the column (NORMALIZATION-TRANSM-1229), from
+    its physical column names; False without such a policy. Two such columns (or unknown ones) refuse."""
+    if normalization.transmission_selector is None:
+        return False
+    try:
+        return records_transmission(names, normalization.transmission_selector.name)
+    except BeamNormalizationRefused as error:
+        raise RSMToolPreflightRefused(error.code, f"{where}: {error}") from None
 
 
 def _append_rsm_member_source(sources, table, member, selectors) -> None:
@@ -793,7 +806,10 @@ class RSMToolFormV2:
             raise TypeError("RSM v2 tool form is invalid")
         _validate_rsm_form_asset_pins(self)
         normalization_keys = {
-            (selector.name, selector.occurrence) for selector in self.normalization.selectors
+            (selector.name, selector.occurrence) for selector in (
+                *self.normalization.selectors,
+                *(() if self.normalization.transmission_selector is None
+                  else (self.normalization.transmission_selector,)))
         }
         for member in self.members:
             motor_keys = {
@@ -2127,7 +2143,13 @@ def _prepare_rsm_tool_v2(
                                      options={} if member.point_images is None else
                                      {"point_images": dict(member.point_images)})
             table = member_table(source_spec, ordinal)
+            recorded = False
             if table.disposition is AnalysisDisposition.COMPLETED:
+                # NORMALIZATION-TRANSM-1229: from the entry's own per-frame columns; it reads them in place of its foil
+                recorded = _member_records_transmission(
+                    form.normalization, metadata_table_physical_names(table),
+                    f"entry {member.entry} of {Path(member.nexus_path).name}")
+                selectors = required_rsm_selectors_v2(member.motor_selectors, form.normalization, recorded=recorded)
                 missing = _missing_role_in_table(table, member.motor_selectors)
                 if missing is not None:
                     role, selector = missing
@@ -2138,7 +2160,7 @@ def _prepare_rsm_tool_v2(
                         "record; map it in Angle mapping",
                     )
                 # the normalization's columns too (a whole table, not a SPEC projection that refuses them)
-                for name, selector in (("foil", form.normalization.foil_selector),
+                for name, selector in (("foil", None if recorded else form.normalization.foil_selector),
                                        ("exposure", form.normalization.exposure_selector),
                                        ("monitor", form.normalization.monitor_selector)):
                     if selector is not None and _missing_role_in_table(table, ((name, selector),)) is not None:
@@ -2162,6 +2184,13 @@ def _prepare_rsm_tool_v2(
             project,
             "image_directory",
         )
+        # NORMALIZATION-TRANSM-1229: a scan recording its transmission requests it in place of its foil column; its
+        # header chooses the projection, and the projected read's own physical names must agree
+        from xrd_tools.io.spec import read_spec_scan_labels
+        recorded = form.normalization.transmission_selector is not None and _member_records_transmission(
+            form.normalization, read_spec_scan_labels(project / spec_relative, member.scan) or (),
+            f"scan {member.scan}")
+        selectors = required_rsm_selectors_v2(member.motor_selectors, form.normalization, recorded=recorded)
         source_spec = SourceSpec(
             project / spec_relative,
             SourceKind.SPEC,
@@ -2204,6 +2233,10 @@ def _prepare_rsm_tool_v2(
                 "SPEC source could not be admitted for RSM v2",
                 diagnostics=table.diagnostics,
             )
+        if form.normalization.transmission_selector is not None and recorded != _member_records_transmission(
+                form.normalization, metadata_table_physical_names(table), f"scan {member.scan}"):
+            raise RSMToolPreflightRefused("SOURCE_REVISION_CHANGED",
+                                          f"scan {member.scan}: its columns changed while it was read")
         _append_rsm_member_source(sources, table, member, selectors)
     def prepare_native(**overrides):
         options = {

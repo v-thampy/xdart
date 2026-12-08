@@ -584,6 +584,16 @@ def read_spec_scan_counter_names(
     return tuple(str(label) for label in scan.labels if str(label) not in motors)
 
 
+def read_spec_scan_labels(spec_file: Path | str, scan: str) -> tuple[str, ...] | None:
+    """One scan's ``#L`` column names in order, repeats kept, from its header alone (the scope's captured view):
+    ``scan`` as a SPEC source takes it (``N.M``, or ``N`` for ``N.1``). None when the file has no such scan. Only to
+    choose what a read requests (NORMALIZATION-TRANSM-1229): the read's own physical names decide."""
+    spec = _spec_parser(spec_file)
+    keys = spec.keys()
+    key = str(scan) if str(scan) in keys else f"{scan}.1" if f"{scan}.1" in keys else None
+    return None if key is None else tuple(str(label) for label in spec[key].labels)
+
+
 def count_spec_scan_points(
     spec_file: Path | str, scans: tuple[str, ...] | None = None
 ) -> dict[str, int | None]:
