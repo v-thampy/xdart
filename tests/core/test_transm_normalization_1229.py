@@ -1,0 +1,573 @@
+"""NORMALIZATION-TRANSM-1229: a scan that records its transmission (the newer filter controls' ``transm`` column) uses
+it, frame by frame, as the transmission in Stitch's and RSM's two foil choices (the maintainer, 2026-12-07: "the transm
+records the transmission. so in principle we should be able to simply scale the intensity by this value"; asked
+whether xdart should use it automatically: "automatic").
+
+- Foil transmission × exposure divides by transm × exposure; Monitor × foil transmission by monitor × transm.
+- A scan without the column keeps its foil codes with the absorption values, exactly as before; Monitor and None are
+  unchanged. When a scan records both, transm wins, and its foil column is never read.
+- Each scan uses its own source, so a run may mix both kinds. A plan records the column only when one of its scans
+  used it, so every other plan keeps the identity and provenance it had; a scan's recorded columns say which source
+  it used.
+- A transm that is not finite, positive and at most 1 is refused before any integration.
+- A form without the column (one made before 1.2.29, or a notebook exported then) keeps the foil codes.
+
+Synthetic fixtures; every value is invented.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
+from xrd_tools.analysis.rsm_operation import (
+    RSMNormalizationMode,
+    RSMNormalizationPolicy,
+    RSMOperationRefused,
+    rsm_normalization_divisors,
+    rsm_output_current,
+)
+from xrd_tools.analysis.stitch_operation import (
+    StitchFoilNormalization,
+    read_stitch_contributor_view,
+    run_stitch_operation,
+    stitch_output_current,
+)
+from xrd_tools.core.scan import ScanFrame
+from xrd_tools.io.analysis_artifact import AnalysisArtifactOverwrite
+from xrd_tools.sources import MemoryFrameSource
+from tests.core.test_beam_normalization import foil_to_factor
+
+LENGTHS = (1.06, 3.04, 4.65, 9.5)
+TRANSM = MetadataColumnSelector("transm", 0)
+FOIL = MetadataColumnSelector("foil status", 0)
+SECONDS = MetadataColumnSelector("Seconds", 0)
+I0 = MetadataColumnSelector("I0", 0)
+
+
+def _codes(code) -> float:
+    """A foil code's transmission, as the notebook's ``foil_to_factor`` (bit for bit, ``test_beam_normalization``)."""
+    return float(foil_to_factor(np.asarray([code], dtype=np.float64), LENGTHS)[0])
+
+
+def _divisor(monitor, code, seconds, transm, choice, *, recorded=True) -> float:
+    """A frame's divisor under a foil choice: its transm when it records one (and ``recorded``), else its codes'."""
+    transmission = transm if transm is not None and recorded else _codes(code)
+    return transmission * seconds if choice == "fe" else monitor * transmission
+
+
+# --- the owner (corrections.normalization) ---
+
+def test_the_owner_divides_by_a_recorded_transmission_as_by_the_foils():
+    from xrd_tools.corrections.normalization import frame_divisors
+    transmission, seconds, monitor = np.array([0.5, 0.125, 1.0]), np.array([2.0, 0.5, 3.0]), np.array([3.0, 5.0, 7.0])
+    exposure = frame_divisors(3, transmission=transmission, exposure=seconds)
+    assert exposure.tobytes() == (transmission * seconds).tobytes() and not exposure.flags.writeable
+    assert frame_divisors(3, monitor=monitor, transmission=transmission).tobytes() == (monitor * transmission).tobytes()
+    assert frame_divisors(3, transmission=transmission).tobytes() == transmission.tobytes()
+    with pytest.raises(ValueError):  # one transmission per frame: the recorded one or the foils', never both
+        frame_divisors(3, transmission=transmission, foil=np.zeros(3), absorption_lengths=LENGTHS)
+
+
+@pytest.mark.parametrize("value", (np.nan, np.inf, 0.0, -0.25, 1.5))
+def test_the_owner_refuses_a_transmission_not_finite_positive_and_at_most_one(value):
+    from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+    with pytest.raises(BeamNormalizationRefused) as refused:
+        frame_divisors(2, transmission=[1.0, value], exposure=[1.0, 1.0])
+    assert refused.value.code == "TRANSMISSION_INVALID" and "transmission" in str(refused.value)
+
+
+def test_the_owner_keeps_its_refusal_order_with_a_recorded_transmission():
+    from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+    bad = [0.5, 2.0]
+    for arrays, code in ((dict(transmission=[0.5], exposure=[1.0, 1.0]), "NORMALIZATION_METADATA_SHAPE_INVALID"),
+                         (dict(transmission=bad, exposure=[1.0, 0.0]), "EXPOSURE_INVALID"),
+                         (dict(transmission=bad, monitor=[1.0, -1.0]), "INVALID_MONITOR_VALUE"),
+                         (dict(transmission=bad, monitor=[1.0, 1.0]), "TRANSMISSION_INVALID")):
+        with pytest.raises(BeamNormalizationRefused) as refused:
+            frame_divisors(2, **arrays)
+        assert refused.value.code == code, arrays
+
+
+def test_a_scan_records_its_transmission_when_its_columns_name_transm_once():
+    from xrd_tools.corrections.normalization import (
+        TRANSMISSION_COLUMN, BeamNormalizationRefused, records_transmission)
+    assert TRANSMISSION_COLUMN == "transm"
+    assert records_transmission(("eta", "Seconds", "foil status", "filters", "transm", "corrdet", "maxpix"))
+    assert not records_transmission(("eta", "Seconds", "foil status", "Transm", "filters"))
+    with pytest.raises(BeamNormalizationRefused) as refused:  # which of two is the transmission is unknown
+        records_transmission(("transm", "Seconds", "transm"))
+    assert refused.value.code == "TRANSMISSION_COLUMN_AMBIGUOUS"
+
+
+def test_the_status_names_each_scans_transmission_source_in_plain_words():
+    from xrd_tools.corrections.normalization import transmission_sources
+    assert transmission_sources((), ("scan 3",), "foil status") == ""  # no scan records transm: the status it had
+    assert transmission_sources(("scan 1", "scan 2"), (), "foil status") == "Transmission from transm: scan 1, scan 2"
+    assert transmission_sources(("scan 1",), ("scan 3",), "foil status") == (
+        "Transmission from transm: scan 1; from the foil codes in foil status: scan 3")
+
+
+# --- Stitch's two backends, frame by frame (what the operation and the live preview call) ---
+
+_FRAMES = ((3.0, 0.0, 2.0, 0.5),       # the new controls: foil status 0, transm
+           (5.0, 1101.0, 0.5, 0.25),   # both recorded: transm wins
+           (11.0, 20.0, 1.0, None))    # no transm: the foil codes
+
+
+def _frame_metadata(index, choice, extra):
+    monitor, code, seconds, transm = _FRAMES[index]
+    metadata = {"I0": monitor, "foil status": code, "Seconds": seconds, **extra,
+                "div": _divisor(monitor, code, seconds, transm, choice),
+                "divC": _divisor(monitor, code, seconds, transm, choice, recorded=False)}
+    return metadata if transm is None else {**metadata, "transm": transm}
+
+
+def _backend_keys(choice, *, transmission=True):
+    keys = (dict(foil_key="foil status", exposure_key="Seconds") if choice == "fe"
+            else dict(monitor_key="I0", foil_key="foil status"))
+    return {**keys, "absorption_lengths": LENGTHS, **(dict(transmission_key="transm") if transmission else {})}
+
+
+def _pyfai(choice, drop=()):
+    from xrd_tools.analysis import StitchPlan, run_stitch
+    from xrd_tools.core.containers import PONI
+    shape = (195, 487)
+    poni = PONI(dist=0.2, poni1=shape[0] * 172e-6 / 2.0, poni2=shape[1] * 172e-6 / 2.0, rot1=0.0, rot2=0.0,
+                rot3=0.0, wavelength=1.0e-10, detector="Pilatus100k")
+    y, x = np.mgrid[:shape[0], :shape[1]]
+    ring = 500.0 * np.exp(-((np.hypot(y - shape[0] / 2.0, x - shape[1] / 2.0) - 60.0) / 10.0) ** 2)
+    frames = []
+    for i in range(3):
+        metadata = {key: value for key, value in _frame_metadata(i, choice, {"rot1": float(5 * i)}).items()
+                    if (i, key) not in drop}
+        frames.append(ScanFrame(i, image=ring + np.random.default_rng(i).poisson(3, size=shape), metadata=metadata))
+    source = MemoryFrameSource(frames, name="transm")
+    return lambda keys: run_stitch(StitchPlan(base_poni=poni, rot1_key="rot1", mode="1d", npt_1d=200, **keys), source)
+
+
+def _xu(tmp_path, choice, drop=()):
+    from xrd_tools.integrate.xu_stitch import run_xu_hist_stitch_1d
+    from tests.core.test_xu_stitch import _receipt
+    receipt = _receipt(tmp_path)
+    rng = np.random.default_rng(5)
+    frames = []
+    for i, (delta, nu) in enumerate(((14.0, -10.0), (25.0, 20.0), (18.0, 5.0))):
+        metadata = {key: value for key, value in _frame_metadata(i, choice, {"del": delta, "nu": nu}).items()
+                    if (i, key) not in drop}
+        frames.append(ScanFrame(i, image=rng.uniform(10, 50, (195, 1475)), metadata=metadata))
+    source = MemoryFrameSource(frames)
+
+    def run(keys):
+        keys = dict(keys)
+        return run_xu_hist_stitch_1d(receipt, source, frame_indices=(0, 1, 2), npt=48,
+                                     monitor_key=keys.pop("monitor_key", None), max_frame_bytes=16 * 1024 * 1024,
+                                     **keys)
+    return run
+
+
+@pytest.mark.parametrize("choice", ("fe", "mf"))
+def test_on_pyfai_each_frame_takes_its_recorded_transmission_and_the_rest_their_foil_codes(choice):
+    run = _pyfai(choice)
+    np.testing.assert_array_equal(run(_backend_keys(choice)).payload.intensity,
+                                  run(dict(monitor_key="div")).payload.intensity)
+
+
+@pytest.mark.parametrize("choice", ("fe", "mf"))
+def test_on_xrayutilities_each_frame_takes_its_recorded_transmission_and_the_rest_their_foil_codes(tmp_path, choice):
+    run = _xu(tmp_path, choice)
+    transm, column = run(_backend_keys(choice)), run(dict(monitor_key="div"))
+    np.testing.assert_array_equal(transm.payload.intensity, column.payload.intensity)
+    np.testing.assert_array_equal(transm.diagnostics.normalization, column.diagnostics.normalization)
+
+
+@pytest.mark.parametrize("backend", ("pyfai", "xu"))
+@pytest.mark.parametrize("choice", ("fe", "mf"))
+def test_without_the_transmission_column_every_frame_keeps_its_foil_codes(tmp_path, backend, choice):
+    """The parent's rule, unchanged: a backend given no transmission column divides every frame by its foil codes,
+    transm or not (a plan made before 1.2.29 replays so)."""
+    run = _pyfai(choice) if backend == "pyfai" else _xu(tmp_path, choice)
+    np.testing.assert_array_equal(run(_backend_keys(choice, transmission=False)).payload.intensity,
+                                  run(dict(monitor_key="divC")).payload.intensity)
+
+
+@pytest.mark.parametrize("backend", ("pyfai", "xu"))
+def test_a_frame_recording_transm_never_reads_its_foil_column(tmp_path, backend):
+    """Frame 0 records transm and no foil status column at all."""
+    drop = ((0, "foil status"),)
+    run = _pyfai("fe", drop) if backend == "pyfai" else _xu(tmp_path, "fe", drop)
+    np.testing.assert_array_equal(run(_backend_keys("fe")).payload.intensity,
+                                  run(dict(monitor_key="div")).payload.intensity)
+
+
+@pytest.mark.parametrize("backend", ("pyfai", "xu"))
+def test_a_backend_refuses_a_transmission_above_one(tmp_path, backend):
+    from xrd_tools.integrate.xu_stitch import XuStitchScienceRefused
+    run = _pyfai("fe") if backend == "pyfai" else _xu(tmp_path, "fe")
+    with pytest.raises((ValueError, XuStitchScienceRefused)) as refused:
+        run(dict(_backend_keys("fe"), transmission_key="I0"))  # I0 as the transmission: 3 at frame 0
+    assert "transmission" in str(refused.value)
+    if backend == "xu":
+        assert refused.value.code == "TRANSMISSION_INVALID"
+
+
+# --- Stitch's operation: three scans, each its own source ---
+
+_SCANS = {  # per frame: I0, foil status (None: no column), Seconds, transm (None: no column)
+    1: ((3.0, 0.0, 2.0, 0.5), (5.0, 0.0, 0.5, 0.125)),      # the new controls: foil status 0, transm changing
+    2: ((3.0, 1101.0, 2.0, 0.25), (5.0, 20.0, 0.5, 1.0)),   # both recorded: transm wins (1 is admitted)
+    3: ((3.0, 1101.0, 2.0, None), (5.0, 20.0, 0.5, None)),  # no transm: its foil codes, as before
+}
+
+
+def _transm_form(root, backend, *, scans="3,[1,2,3]", rows=_SCANS):
+    """The native Stitch fixture's three scans (scan 3 given scan 1's frames), each with a monitor before the foils
+    (I0), its foil codes, its counting time and, for scans 1 and 2, transm; and as columns each frame's divisor under
+    each foil choice (divFE, divMF) and under the foil codes alone (divCE, the rule before 1.2.29)."""
+    from tests.core.test_stitch_operation import _native_form
+    root.mkdir(parents=True, exist_ok=True)
+    form = _native_form(root, backend, scans=scans)
+    for source in Path(form.image_dir).glob("*scan1_*"):
+        source.with_name(source.name.replace("scan1_", "scan3_")).write_bytes(source.read_bytes())
+    spec, out, scan, row = Path(form.spec_path), [], None, 0
+    for line in spec.read_text().splitlines():
+        first = rows[scan][0] if scan else None
+        if line.startswith("#S "):
+            scan, row = int(line.split()[1]), 0
+            out.append(line)
+        elif line.startswith("#L "):
+            names = ["I0", *(["foil status"] if first[1] is not None else []), "Seconds",
+                     *(["transm"] if first[3] is not None else []), "divFE", "divMF", "divCE"]
+            out.append(line + "  " + "  ".join(names))
+            columns = len(names)
+        elif line.startswith("#N "):
+            out.append(line)  # replaced below, once the scan's columns are known
+        elif line and (line[0].isdigit() or line[0] == "-"):
+            monitor, code, seconds, transm = rows[scan][row]
+            cells = [monitor, *([code] if code is not None else []), seconds, *([transm] if transm is not None else []),
+                     _divisor(monitor, code, seconds, transm, "fe"), _divisor(monitor, code, seconds, transm, "mf"),
+                     1.0 if code is None else _divisor(monitor, code, seconds, None, "fe")]
+            out.append(line + " " + " ".join(repr(float(value)) for value in cells))
+            row += 1
+            index = max(i for i, text in enumerate(out) if text.startswith("#N "))
+            out[index] = f"#N {len(line.split()) + columns}"
+        else:
+            out.append(line)
+    spec.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+    return replace(form, overwrite=AnalysisArtifactOverwrite.REPLACE)
+
+
+def _choice(form, choice, *, transmission=True):
+    """A foil choice; ``transmission``: the form names the transmission column, as the pages' forms do from 1.2.29."""
+    return replace(form, monitor_selector=None if choice == "fe" else I0,
+                   foil_normalization=StitchFoilNormalization(
+                       FOIL, LENGTHS, SECONDS if choice == "fe" else None,
+                       **(dict(transmission_selector=TRANSM) if transmission else {})))
+
+
+def _column(form, name):
+    """Monitor: a column holding each frame's divisor."""
+    return replace(form, monitor_selector=MetadataColumnSelector(name), foil_normalization=None)
+
+
+def _requests(form):
+    from xrd_tools.analysis.stitch_values import prepare_stitch_tool
+    return prepare_stitch_tool(form).requests
+
+
+def _stitched(form):
+    from xrd_tools.io.analysis_artifact import read_analysis_artifact
+    results = []
+    for request in _requests(form):
+        result = run_stitch_operation(request)
+        assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+        results.append((result, read_analysis_artifact(Path(request.module.output.target))))
+    return results
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+@pytest.mark.parametrize("choice", ("fe", "mf"))
+def test_each_stitched_scan_divides_by_its_own_transmission(tmp_path, backend, choice):
+    """Scan 3 alone, and scans 1–3 as one result (a run mixing both kinds): each output equals the one whose monitor
+    column holds each frame's divisor."""
+    transm = _stitched(_choice(_transm_form(tmp_path / "transm", backend), choice))
+    column = _stitched(_column(_transm_form(tmp_path / "column", backend), "divFE" if choice == "fe" else "divMF"))
+    assert len(transm) == len(column) == 2
+    for (_, made), (_, expected) in zip(transm, column, strict=True):
+        for name in ("intensity", "coverage", "normalization"):
+            np.testing.assert_array_equal(getattr(made, name), getattr(expected, name))
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_a_stitch_plan_records_the_column_only_when_one_of_its_scans_records_it(tmp_path, backend):
+    form = _transm_form(tmp_path, backend)
+    named, unnamed = _requests(_choice(form, "fe")), _requests(_choice(form, "fe", transmission=False))
+    # scan 3 records no transm: its plan, identity and provenance are the ones it had
+    assert named[0].plan.foil_normalization.transmission_selector is None
+    assert named[0].plan.fingerprint == unnamed[0].plan.fingerprint
+    assert named[0].provenance_json == unnamed[0].provenance_json
+    # scans 1 and 2 record it: the combined result's plan names the column, and its identity is another
+    record = json.loads(named[1].provenance_json)["plan"]["foil_normalization"]
+    assert record["transmission_selector"] == {"name": "transm", "occurrence": 0}
+    assert "transmission_selector" not in json.loads(unnamed[1].provenance_json)["plan"]["foil_normalization"]
+    assert named[1].plan.fingerprint != unnamed[1].plan.fingerprint
+    # each scan's recorded columns say which source it used
+    members = json.loads(named[1].provenance_json)["source"]["input_manifest"]["members"]
+    recorded = [{value["name"] for value in member["contributions"][0]["values"]} for member in members]
+    assert [("transm" in names, "foil status" in names) for names in recorded] == [
+        (True, False), (True, False), (False, True)]
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+@pytest.mark.parametrize("value", (0.0, 1.5))
+def test_a_stitch_transmission_outside_zero_to_one_is_refused_before_any_integration(tmp_path, backend, value):
+    from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused
+    rows = {**_SCANS, 1: (_SCANS[1][0], _SCANS[1][1][:3] + (value,))}
+    form = _choice(_transm_form(tmp_path, backend, rows=rows), "fe")
+    with pytest.raises(StitchToolPreflightRefused) as refused:
+        _requests(form)
+    assert refused.value.code == "TRANSMISSION_INVALID" and "transm" in str(refused.value)
+    assert not list(Path(form.output_path).parent.glob("*.nexus"))
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+@pytest.mark.parametrize("code", (None, 12.5))  # no foil status column; one holding no foil code
+def test_a_stitched_scan_recording_transm_is_never_refused_over_its_foil_column(tmp_path, backend, code):
+    rows = {**_SCANS, 1: tuple((monitor, code, seconds, transm) for monitor, _code, seconds, transm in _SCANS[1])}
+    transm = _stitched(_choice(_transm_form(tmp_path / "transm", backend, scans="1", rows=rows), "fe"))
+    column = _stitched(_column(_transm_form(tmp_path / "column", backend, scans="1", rows=rows), "divFE"))
+    np.testing.assert_array_equal(transm[0][1].intensity, column[0][1].intensity)
+
+
+def _views(result):
+    """Each saved frame's one-frame view (its I(q, χ)), replayed from the result's own plan."""
+    views = []
+    for row in result.payload.contributing_frames:
+        scan, frame = row["key"].split("/")
+        views.append(read_stitch_contributor_view(result.payload, int(frame[6:]), scan=scan[5:]).intensity_2d)
+    return views
+
+
+def _two_d(form):
+    return replace(form, mode="2d", output_path=Path(form.output_path).with_name("sample_stitch2d.nexus"))
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_a_saved_frame_replays_with_the_transmission_its_result_used(tmp_path, backend):
+    (transm, _), = _stitched(_two_d(_choice(_transm_form(tmp_path / "transm", backend, scans="[1,2,3]"), "fe")))
+    (column, _), = _stitched(_two_d(_column(_transm_form(tmp_path / "column", backend, scans="[1,2,3]"), "divFE")))
+    for made, expected in zip(_views(transm), _views(column), strict=True):
+        np.testing.assert_array_equal(made, expected)
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_a_result_made_without_the_column_replays_with_its_foil_codes(tmp_path, backend):
+    """A result made as before 1.2.29 from scans that record transm (no transmission column in its plan) replays each
+    saved frame with the foil codes it was divided by."""
+    (old, _), = _stitched(_two_d(_choice(_transm_form(tmp_path / "old", backend, scans="[1,2,3]"), "fe",
+                                         transmission=False)))
+    (column, _), = _stitched(_two_d(_column(_transm_form(tmp_path / "column", backend, scans="[1,2,3]"), "divCE")))
+    for made, expected in zip(_views(old), _views(column), strict=True):
+        np.testing.assert_array_equal(made, expected)
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_append_makes_again_a_stitch_made_without_the_column_its_scans_record(tmp_path, backend):
+    """His pick (PICKS.md §1, "Remake with transm"): Append skips a result made with these settings and frames, and
+    makes again one made before 1.2.29 from scans that record transm. Scan 3 records none: its result keeps its
+    identity, and Append skips it."""
+    old = _transm_form(tmp_path / "old", backend)
+    _stitched(_choice(old, "fe", transmission=False))
+    assert [stitch_output_current(request) for request in _requests(_choice(old, "fe"))] == [True, False]
+    new = _choice(_transm_form(tmp_path / "new", backend), "fe")
+    _stitched(new)
+    assert [stitch_output_current(request) for request in _requests(new)] == [True, True]
+
+
+def test_the_stitch_live_preview_keeps_the_column_for_its_backends(tmp_path):
+    """The live preview's frames carry each point's columns to the backends above, which decide frame by frame."""
+    from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
+    from xrd_tools.analysis.stitch_operation import _foil_backend_kwargs
+    kernel = _StitchPreviewKernel(_choice(_transm_form(tmp_path, "multigeometry", scans="1"), "fe"))
+    assert kernel.base.foil_normalization.transmission_selector == TRANSM
+    assert _foil_backend_kwargs(kernel.base)["transmission_key"] == "transm"
+
+
+# --- RSM ---
+
+_MEMBERS = (  # per frame: Seconds, the monitor (the second Seconds), foil status (None: no column), transm (None: none)
+    ((1.0, 10.0, 0.0, 0.5), (2.0, 20.0, 0.0, 0.125)),      # the new controls: foil status 0, transm changing
+    ((1.0, 10.0, 1101.0, 0.25), (2.0, 20.0, 20.0, 1.0)),   # both recorded: transm wins
+    ((1.0, 10.0, 101.0, None), (2.0, 20.0, 110.0, None)),  # no transm: its foil codes, as before
+)
+
+
+def _member(root, ordinal, rows):
+    """RSM's synthetic member (``_write_member``) with these normalization columns."""
+    from tests.core.test_rsm_operation_r2 import _write_member
+    member = _write_member(root, ordinal)
+    spec = Path(member.spec_path)
+    text = spec.read_text()
+    code, transm = rows[0][2] is not None, rows[0][3] is not None
+    names = ["eta", "Seconds", "Seconds", *(["foil status"] if code else []), *(["transm"] if transm else [])]
+    lines = [f"#N {len(names)}", "#L " + "  ".join(names)]
+    for index, (seconds, monitor, foil, value) in enumerate(rows):
+        cells = [seconds, monitor, *([foil] if code else []), *([value] if transm else [])]
+        lines.append(f"{ordinal + index}.0 " + " ".join(repr(float(cell)) for cell in cells))
+    spec.write_text(text[:text.index("#N ")] + "\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return member
+
+
+def _policy(choice, *, transmission=True):
+    kwargs = dict(transmission_selector=TRANSM) if transmission else {}
+    if choice == "fe":
+        return RSMNormalizationPolicy(RSMNormalizationMode.FOIL_TRANSMISSION_EXPOSURE, FOIL, SECONDS, LENGTHS,
+                                      **kwargs)
+    return RSMNormalizationPolicy(RSMNormalizationMode.MONITOR_FOIL_TRANSMISSION, FOIL, None, LENGTHS,
+                                  monitor_selector=MetadataColumnSelector("Seconds", 1), **kwargs)
+
+
+def _rsm_form(root, members, choice, *, transmission=True):
+    from tests.core.test_rsm_operation_r2 import _form
+    root.mkdir(parents=True, exist_ok=True)
+    built = tuple(_member(root, ordinal, rows) for ordinal, rows in members)
+    return replace(_form(root, built), normalization=_policy(choice, transmission=transmission),
+                   overwrite=AnalysisArtifactOverwrite.REPLACE)
+
+
+def _rsm_request(form):
+    from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
+    return prepare_rsm_tool_v2(form).request
+
+
+@pytest.mark.parametrize("choice", ("fe", "mf"))
+def test_each_rsm_member_divides_by_its_own_transmission(tmp_path, choice):
+    request = _rsm_request(_rsm_form(tmp_path, tuple(enumerate(_MEMBERS)), choice))
+    for member, rows in zip(request.preflight.members, _MEMBERS, strict=True):
+        assert [item.normalization_divisor for item in member.contributions] == [
+            _divisor(monitor, code, seconds, transm, choice) for seconds, monitor, code, transm in rows]
+
+
+def test_an_rsm_plan_records_the_column_only_when_a_member_records_it(tmp_path):
+    coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe")
+    named, unnamed = _rsm_request(coded), _rsm_request(replace(coded, normalization=_policy("fe", transmission=False)))
+    # no member records transm: the plan, identity and provenance it had
+    assert named.plan.normalization.transmission_selector is None
+    assert named.plan.fingerprint == unnamed.plan.fingerprint and named.provenance_json == unnamed.provenance_json
+    mixed = _rsm_form(tmp_path / "mixed", ((0, _MEMBERS[0]), (1, _MEMBERS[2])), "fe")
+    named, unnamed = _rsm_request(mixed), _rsm_request(replace(mixed, normalization=_policy("fe", transmission=False)))
+    assert named.plan.normalization.transmission_selector == TRANSM
+    assert named.plan.fingerprint != unnamed.plan.fingerprint
+    assert named.provenance["normalization"]["transmission_selector"] == {"name": "transm", "occurrence": 0}
+    assert "transmission_selector" not in unnamed.provenance["normalization"]
+    # each member's recorded columns say which source it used
+    recorded = [{name for name, _occurrence, _value in member.contributions[0].values}
+                for member in named.preflight.members]
+    assert [("transm" in names, "foil status" in names) for names in recorded] == [(True, False), (False, True)]
+
+
+@pytest.mark.parametrize("value", (0.0, 1.5))
+def test_an_rsm_transmission_outside_zero_to_one_is_refused_at_preview(tmp_path, value):
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
+    rows = (_MEMBERS[0][0], _MEMBERS[0][1][:3] + (value,))
+    form = _rsm_form(tmp_path, ((0, rows),), "fe")
+    with pytest.raises((RSMToolPreflightRefused, RSMOperationRefused)) as refused:
+        _rsm_request(form)
+    assert refused.value.code == "TRANSMISSION_INVALID" and "transm" in str(refused.value)
+    assert not Path(form.output_path).exists()
+
+
+def test_rsm_refuses_a_non_finite_transmission_with_the_shared_code():
+    with pytest.raises(RSMOperationRefused) as refused:
+        rsm_normalization_divisors(_policy("fe"), 2, transmission=np.array([np.nan, 0.5]),
+                                   exposure_seconds=np.array([1.0, 2.0]))
+    assert refused.value.code == "TRANSMISSION_INVALID"
+
+
+@pytest.mark.parametrize("code", (None, 12.5))
+def test_an_rsm_member_recording_transm_is_never_refused_over_its_foil_column(tmp_path, code):
+    rows = tuple((seconds, monitor, code, transm) for seconds, monitor, _code, transm in _MEMBERS[0])
+    member, = _rsm_request(_rsm_form(tmp_path, ((0, rows),), "fe")).preflight.members
+    assert [item.normalization_divisor for item in member.contributions] == [0.5 * 1.0, 0.125 * 2.0]
+
+
+def _gridded(monkeypatch, form):
+    import xrd_tools.analysis.rsm_operation as rsm_operation
+    from xrd_tools.analysis.rsm_operation import run_rsm_operation_v2
+    from xrd_tools.sources.spec import SpecSource
+    monkeypatch.setattr(rsm_operation, "_resolve_exact_rsm_q_bounds_active",
+                        lambda *_args, **_kwargs: ((-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)))
+    monkeypatch.setattr(SpecSource, "load_frame",
+                        lambda self, index: np.full((195, 487), 10.0 + int(index), dtype=np.float64))
+    result = run_rsm_operation_v2(_rsm_request(form))
+    assert result.terminal.disposition is ModuleDisposition.COMMITTED, result.terminal
+
+
+def test_append_makes_again_an_rsm_made_without_the_column_its_members_record(tmp_path, monkeypatch):
+    """His pick (PICKS.md §1): an RSM made before 1.2.29 from members that record transm is made again; one made with
+    transm, or from members that record none, is skipped."""
+    recorded = ((0, _MEMBERS[0]), (1, _MEMBERS[1]))
+    old = _rsm_form(tmp_path / "old", recorded, "fe", transmission=False)
+    _gridded(monkeypatch, old)
+    assert not rsm_output_current(_rsm_request(replace(old, normalization=_policy("fe"))))
+    new = _rsm_form(tmp_path / "new", recorded, "fe")
+    _gridded(monkeypatch, new)
+    assert rsm_output_current(_rsm_request(new))
+    coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe", transmission=False)
+    _gridded(monkeypatch, coded)
+    assert rsm_output_current(_rsm_request(replace(coded, normalization=_policy("fe"))))
+
+
+def test_the_rsm_live_preview_divides_each_point_by_its_own_transmission():
+    from xrd_tools.analysis.live_preview_rsm import RSMPreviewKernel
+    from xrd_tools.corrections.normalization import BeamNormalizationRefused
+
+    def point(*columns):
+        return SimpleNamespace(columns=columns, metadata={})
+    recorded = point(("Seconds", 2.0), ("Seconds", 20.0), ("foil status", 1101.0), ("transm", 0.25))
+    coded = point(("Seconds", 2.0), ("Seconds", 20.0), ("foil status", 20.0))
+    assert RSMPreviewKernel.point_divisors(_policy("fe"), recorded).tolist() == [0.25 * 2.0]
+    assert RSMPreviewKernel.point_divisors(_policy("mf"), recorded).tolist() == [20.0 * 0.25]
+    assert RSMPreviewKernel.point_divisors(_policy("fe"), coded).tolist() == [_codes(20.0) * 2.0]
+    assert RSMPreviewKernel.point_divisors(_policy("fe", transmission=False), recorded).tolist() == [
+        _codes(1101.0) * 2.0]  # a form without the column: the foil codes, as before
+    with pytest.raises((BeamNormalizationRefused, RSMOperationRefused)) as refused:
+        RSMPreviewKernel.point_divisors(_policy("fe"), point(("Seconds", 2.0), ("transm", 0.5), ("transm", 0.25)))
+    assert refused.value.code == "TRANSMISSION_COLUMN_AMBIGUOUS"
+
+
+# --- the exported notebook ---
+
+def test_a_notebook_keeps_the_column_and_one_exported_before_keeps_the_foil_codes(tmp_path):
+    from xrd_tools.notebooks.operation_replay import _restore_forms, capture_rsm_forms, capture_stitch_form
+    stitch = _choice(_transm_form(tmp_path / "stitch", "multigeometry", scans="1"), "fe")
+    rsm = _rsm_form(tmp_path / "rsm", ((0, _MEMBERS[0]),), "fe")
+    for mode, form, captured, field in (
+            ("stitch", stitch, capture_stitch_form(stitch), "foil_normalization"),
+            ("rsm", rsm, capture_rsm_forms((rsm,)), "normalization")):
+        root = Path(form.project_root)
+        restored, = _restore_forms(mode, captured, data_root=root, output_root=root / "replay")
+        assert getattr(restored, field) == getattr(form, field)
+        assert getattr(restored, field).transmission_selector == TRANSM
+        old = json.loads(json.dumps(captured))
+        _drop(old, "transmission_selector")
+        restored, = _restore_forms(mode, old, data_root=root, output_root=root / "replay")
+        assert getattr(restored, field).transmission_selector is None  # exported before 1.2.29: the foil codes
+    unnamed = _choice(stitch, "fe", transmission=False)
+    assert "transmission_selector" not in json.dumps(capture_stitch_form(unnamed))  # the payload it had
+
+
+def _drop(value, key):
+    """Remove ``key`` from every mapping in a captured payload (a notebook exported before 1.2.29)."""
+    if isinstance(value, dict):
+        value.pop(key, None)
+        for item in value.values():
+            _drop(item, key)
+    elif isinstance(value, list):
+        for item in value:
+            _drop(item, key)
