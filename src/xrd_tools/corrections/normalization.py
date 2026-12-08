@@ -332,12 +332,36 @@ def records_transmission(names, column: str = TRANSMISSION_COLUMN) -> bool:
     ``#L`` labels, a NeXus entry's per-frame columns, a live point's columns; never a scan-start
     motor's, which a flattened metadata mapping lays under them) hold ``column`` exactly once.
     Exact names, never values (a composite source pads a member's missing column with NaN). Two
-    or more refuse (``TRANSMISSION_COLUMN_AMBIGUOUS``): which one is the transmission is unknown."""
+    or more refuse (``TRANSMISSION_COLUMN_AMBIGUOUS``): which one is the transmission is unknown.
+    None (a scan whose own columns are unknown) refuses ``TRANSMISSION_COLUMNS_UNKNOWN`` rather
+    than guess from its joined names."""
+    if names is None:
+        raise BeamNormalizationRefused(
+            "TRANSMISSION_COLUMNS_UNKNOWN", f"the scan's own columns are unknown, so whether it records {column!r} is too")
     count = sum(1 for name in names if name == column)
     if count > 1:
         raise BeamNormalizationRefused(
             "TRANSMISSION_COLUMN_AMBIGUOUS", f"the scan records {count} columns named {column!r}")
     return count == 1
+
+
+def source_column_names(source):
+    """A frame source's ordered physical column names when it knows them (a SPEC scan's
+    ``physical_metadata_columns``), else None: each frame's own metadata keys then decide whether
+    it records the transmission (a generic source's; the Stitch operation's sources show a
+    scan's transm only when its own columns hold it). Read once per run: the property rebuilds
+    its columns on each access."""
+    raw = getattr(source, "physical_metadata_columns", None)
+    if raw is None:
+        return None
+    raw = raw() if callable(raw) else raw
+    return tuple(str(item[0]) for item in raw)
+
+
+def frame_records_transmission(names, metadata, column: str) -> bool:
+    """Whether one frame records its transmission: its source's physical names (``source_column_names``) when
+    known, else the frame's own metadata keys (``records_transmission``'s rule)."""
+    return records_transmission(tuple(metadata) if names is None else names, column)
 
 
 def scan_words(key) -> str:
@@ -381,8 +405,10 @@ __all__ = [
     "entry_words",
     "foil_transmission",
     "frame_divisors",
+    "frame_records_transmission",
     "records_transmission",
     "scan_words",
+    "source_column_names",
     "transmission_sources",
     "normalize_monitor",
     "normalize_stack",

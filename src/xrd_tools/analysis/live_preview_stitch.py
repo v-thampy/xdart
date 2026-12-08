@@ -28,6 +28,7 @@ from xrd_tools.core.geometry.xu_runtime import XuRuntimeUnsupported
 from xrd_tools.core.invalid import resolve_detector_saturation
 from xrd_tools.core.scan import ScanFrame
 from xrd_tools.corrections.hot_pixels import HOT_PIXEL_ADD_BYTES, HOT_PIXEL_STATE_BYTES
+from xrd_tools.corrections.normalization import records_transmission
 from xrd_tools.integrate.frame_screen import FrameScreen, FrameScreenPolicy
 from xrd_tools.integrate.stitch_stream import StitchPreviewStream
 from xrd_tools.integrate.xu_stitch import (
@@ -133,6 +134,14 @@ class _StitchPreviewKernel:
 
     def _metadata(self, point):
         row = dict(point.metadata)
+        foil = getattr(self.plan, "foil_normalization", None)
+        if foil is not None and foil.transmission_selector is not None:
+            # NORMALIZATION-TRANSM-1229: a point's transmission is its own column's (its ordered columns, before they
+            # are flattened over the scan-start motors), never a motor of that name; two such columns refuse
+            name = foil.transmission_selector.name
+            row.pop(name, None)
+            if records_transmission(tuple(column for column, _value in point.columns), name):
+                row[name] = next(value for column, value in point.columns if column == name)
         if point.policy is not None:
             row["point_images"] = point.policy.to_dict()
         return row

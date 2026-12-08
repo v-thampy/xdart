@@ -184,6 +184,21 @@ def _affine_geometry_warning(request):
     return None
 
 
+def _records_transmission(spec, table, foil) -> bool:
+    """Whether a scan records its transmission under a foil choice naming the column (NORMALIZATION-TRANSM-1229),
+    from its own physical columns as its table's read found them; False without such a choice."""
+    from xrd_tools.analysis.scan_operations import metadata_table_physical_names
+    from xrd_tools.corrections.normalization import BeamNormalizationRefused, records_transmission
+    from .stitch_values import StitchToolPreflightRefused
+    if foil is None or foil.transmission_selector is None:
+        return False
+    try:
+        return records_transmission(metadata_table_physical_names(table), foil.transmission_selector.name)
+    except BeamNormalizationRefused as error:
+        raise StitchToolPreflightRefused(error.code,
+            f"{spec.uri} (entry {spec.entry or '-'}, scan {spec.options.get('scan', '-')}): {error}") from None
+
+
 def capture_native_stitch_plan(form, project, gi):
     """Bind the native calibration, correction assets and scientific settings."""
     from .stitch_values import StitchToolPreflightRefused, read_stitch_form_calibration
@@ -493,8 +508,12 @@ def prepare_native_stitch_tool(form, project, *, live_handoff=None, cancel_token
                 selectors = tuple(MetadataColumnSelector(str(name)) for name in motors)
                 selectors += () if form.monitor_selector is None else (form.monitor_selector,)
                 foil = form.foil_normalization  # the columns a foil choice reads
-                selectors += () if foil is None else tuple(
-                    selector for selector in (foil.foil_selector, foil.exposure_selector) if selector is not None)
+                # NORMALIZATION-TRANSM-1229: a scan recording its transmission (its own columns say so) reads it, never
+                # its foil column; the others their foil column, as before
+                recorded = _records_transmission(spec, table, foil)
+                selectors += () if foil is None else tuple(selector for selector in (
+                    foil.transmission_selector if recorded else foil.foil_selector, foil.exposure_selector)
+                    if selector is not None)
                 names = tuple(column.name for column in table.columns)
                 if names.count(energy_name) > 1:
                     raise StitchToolPreflightRefused("AMBIGUOUS_METADATA_SELECTOR", "Energy must be unique")

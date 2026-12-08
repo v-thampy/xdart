@@ -31,7 +31,12 @@ from xrd_tools.corrections.frame_preparation import (
     FramePreparationRefused, correction_image, frame_valid, frame_weights, polarization_axes,
     polarization_weight, prepare_frame_signal,
 )
-from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+from xrd_tools.corrections.normalization import (
+    BeamNormalizationRefused,
+    frame_divisors,
+    frame_records_transmission,
+    source_column_names,
+)
 from xrd_tools.corrections.stack import CorrectionStack
 from xrd_tools.integrate.frame_workers import parallel_frames
 from xrd_tools.integrate.multi import StitchDiagnostics
@@ -1486,6 +1491,7 @@ def run_xu_hist_stitch_1d(
     foil_key: str | None = None,
     exposure_key: str | None = None,
     absorption_lengths: tuple[float, float, float, float] | None = None,
+    transmission_key: str | None = None,
     source_energy_key: str | None = None,
     max_frame_bytes: int,
     cancel_token: threading.Event | None = None,
@@ -1615,6 +1621,9 @@ def run_xu_hist_stitch_1d(
                                       or (exposure_key is None) is (monitor_key is None)))
         or (foil_key is None and (exposure_key is not None or absorption_lengths is not None))
         or (exposure_key is not None and (type(exposure_key) is not str or not exposure_key))
+        # NORMALIZATION-TRANSM-1229: a recorded transmission's column, only with a foil column
+        or (transmission_key is not None and (foil_key is None or type(transmission_key) is not str
+                                              or not transmission_key))
         or (
             source_energy_key is not None
             and source_energy_key != "energy"
@@ -1661,6 +1670,8 @@ def run_xu_hist_stitch_1d(
     validated_extrapolation_count = 0
     validated_domain = validation["validated_scan_domain_source_deg"]
     control_domain = validation["control_domain_source_deg"]
+    # NORMALIZATION-TRANSM-1229: the source's own column names, once (None: each frame's metadata keys decide)
+    column_names = None if transmission_key is None else source_column_names(source)
     for label in labels:
         if cancel_token is not None and cancel_token.is_set():
             raise XuStitchCancelled("CANCELLED")
@@ -1721,7 +1732,31 @@ def run_xu_hist_stitch_1d(
                 raise XuStitchScienceRefused(
                     "INVALID_MONITOR_VALUE", "monitor must be finite and positive"
                 )
-        if foil_key is not None:  # decision 4's foil choices: the shared divisor, RSM's too
+        try:
+            recorded = transmission_key is not None and frame_records_transmission(
+                column_names, metadata, transmission_key)
+        except BeamNormalizationRefused as error:
+            raise XuStitchScienceRefused(error.code, str(error)) from None
+        if recorded:  # its recorded transmission, never its foil column (NORMALIZATION-TRANSM-1229)
+            try:
+                transmission_value = float(metadata[transmission_key])
+            except (KeyError, TypeError, ValueError) as error:
+                raise XuStitchScienceRefused(
+                    "TRANSMISSION_INVALID", "the recorded transmission is unavailable"
+                ) from error
+            try:
+                exposure_value = None if exposure_key is None else float(metadata[exposure_key])
+            except (KeyError, TypeError, ValueError) as error:
+                raise XuStitchScienceRefused(
+                    "EXPOSURE_INVALID", "exposure is unavailable"
+                ) from error
+            try:
+                monitor = float(frame_divisors(
+                    1, monitor=None if monitor_key is None else [monitor], transmission=[transmission_value],
+                    exposure=None if exposure_value is None else [exposure_value])[0])
+            except BeamNormalizationRefused as error:
+                raise XuStitchScienceRefused(error.code, str(error)) from None
+        elif foil_key is not None:  # decision 4's foil choices: the shared divisor, RSM's too
             try:
                 foil_value = float(metadata[foil_key])
             except (KeyError, TypeError, ValueError) as error:

@@ -16,7 +16,12 @@ from xrd_tools.core.containers import IntegrationResult1D, IntegrationResult2D, 
 from xrd_tools.core.energy import energy_eV_to_wavelength_m
 from xrd_tools.core.roi import RoiSpec, invalid_pixel_mask, roi_reduce
 from xrd_tools.core.scan import FrameSource, MaskSpec
-from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+from xrd_tools.corrections.normalization import (
+    BeamNormalizationRefused,
+    frame_divisors,
+    frame_records_transmission,
+    source_column_names,
+)
 from xrd_tools.sources import ensure_frame_source
 from xrd_tools.integrate.stitch_conditioning import (
     StitchConditioning,
@@ -211,6 +216,11 @@ class StitchPlan:
     foil_key: str | None = None
     exposure_key: str | None = None
     absorption_lengths: tuple[float, float, float, float] | None = None
+    #: NORMALIZATION-TRANSM-1229, only with ``foil_key``: the column in which a scan records its transmission
+    #: (``transm``). A frame whose scan records it is divided by it in place of its foil codes and never reads its
+    #: foil column (``frame_records_transmission`` decides, frame by frame); the others keep their codes. None: every
+    #: frame's codes, the rule before 1.2.29.
+    transmission_key: str | None = None
     #: GI-CORRECTIONS-1222: a corrected native GI Stitch's optics energy (eV), the operation's frozen acquisition
     #: energy, kept apart from the projection wavelength (a fitted offset moves only the latter); None: each frame's
     #: wavelength's. Runtime only, never in the provenance.
@@ -248,7 +258,9 @@ class StitchPlan:
             # decision 4's foil choices, only when the plan has one
             **({} if self.foil_key is None else {
                 "foil_key": self.foil_key, "exposure_key": self.exposure_key,
-                "absorption_lengths": list(self.absorption_lengths)}),
+                "absorption_lengths": list(self.absorption_lengths),
+                # a recorded transmission's column, only when the plan names one
+                **({} if self.transmission_key is None else {"transmission_key": self.transmission_key})}),
             "streaming_multigeometry": self.streaming_multigeometry,
             "corrections": _ser(self.corrections),
             "error_model": self.error_model,
@@ -324,6 +336,7 @@ class StitchPlan:
             exposure_key=prov.get("exposure_key"),
             absorption_lengths=(None if prov.get("absorption_lengths") is None
                                 else tuple(float(value) for value in prov["absorption_lengths"])),
+            transmission_key=prov.get("transmission_key"),
             streaming_multigeometry=streaming_multigeometry,
             conditioning=(StitchConditioning(**prov["conditioning"])
                           if prov.get("conditioning") is not None else None),
@@ -703,7 +716,15 @@ def run_stitch(
             images.append(image)
         return images
 
-    if plan.foil_key is not None:  # decision 4's foil choices: the shared divisor, RSM's too
+    if plan.transmission_key is not None and plan.foil_key is None:
+        raise ValueError("a recorded transmission's column is read only with a foil correction")
+    if plan.foil_key is not None and plan.transmission_key is not None:  # NORMALIZATION-TRANSM-1229
+        try:
+            normalization = _recorded_transmission_divisors(src, labels, plan)
+        except BeamNormalizationRefused as error:
+            raise ValueError(
+                f"stitch foil correction ({plan.foil_key!r}, {plan.transmission_key!r}): {error}") from None
+    elif plan.foil_key is not None:  # decision 4's foil choices: the shared divisor, RSM's too
         try:
             normalization = frame_divisors(
                 len(labels),
@@ -1485,6 +1506,40 @@ def make_phase_fitter(
     if isinstance(result, IntegrationResult1D):
         return PhaseFitter(result.radial, result.intensity, result.sigma, **kwargs)
     return PhaseFitter(*result, **kwargs)
+
+
+def _recorded_transmission_divisors(source: FrameSource, labels: Sequence[int], plan) -> np.ndarray:
+    """Each frame's divisor under a foil choice naming a recorded transmission column (NORMALIZATION-TRANSM-1229):
+    a frame whose scan records it is divided by its transm (read by its exact name, from the frame itself, never a
+    composite's padded arrays), the others by their foil codes; the monitor and exposure as the foil-only rule reads
+    them. Each kind of frame is one ``frame_divisors`` call, so each keeps the shared refusal order."""
+    names = source_column_names(source)
+    frame_metadata = getattr(source, "metadata_for", None)
+    recorded: list[int] = []
+    values: list[float] = []
+    for position, label in enumerate(labels):
+        metadata = (frame_metadata(int(label)) if callable(frame_metadata)
+                    else source.frame_for(int(label)).metadata) or {}
+        if frame_records_transmission(names, metadata, plan.transmission_key):
+            recorded.append(position)
+            values.append(float(metadata[plan.transmission_key]))
+    taken = set(recorded)
+    coded = [position for position in range(len(labels)) if position not in taken]
+    monitor = None if plan.monitor_key is None else _metadata_series(source, labels, plan.monitor_key)
+    exposure = None if plan.exposure_key is None else _metadata_series(source, labels, plan.exposure_key)
+    divisors = np.empty(len(labels), dtype=np.float64)
+    for rows, factor in ((coded, None), (recorded, values)):
+        if not rows:
+            continue
+        index = np.asarray(rows, dtype=np.intp)
+        divisors[index] = frame_divisors(
+            len(rows), monitor=None if monitor is None else monitor[index],
+            exposure=None if exposure is None else exposure[index],
+            **(dict(foil=_metadata_series(source, [labels[row] for row in rows], plan.foil_key),
+                    absorption_lengths=plan.absorption_lengths) if factor is None
+               else dict(transmission=np.asarray(factor, dtype=np.float64))))
+    divisors.setflags(write=False)
+    return divisors
 
 
 def _metadata_series(source: FrameSource, labels: Sequence[int], key: str | None) -> np.ndarray:

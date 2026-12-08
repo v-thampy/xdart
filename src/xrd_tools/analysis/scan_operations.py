@@ -48,7 +48,7 @@ from xrd_tools.sources.selection import image_series_spec
 __all__ = [
     "AnalysisDisposition", "AnalysisSourceLeaseRefused", "AnalysisSourceReceipt", "metadata_table_answers",
     "MetadataColumn", "MetadataTablePlan",
-    "MetadataTableResult", "MetadataTableRequalificationPlan",
+    "MetadataTableResult", "MetadataTableRequalificationPlan", "metadata_table_physical_names",
     "MetadataTableRequalificationResult", "ScanPlotPlan", "ScanPlotResult", "RoiPreviewPlan",
     "RoiPreviewResult", "RoiScanPlan", "RoiScanResult", "run_metadata_table",
     "run_metadata_table_requalification", "run_scan_plot", "run_roi_preview", "run_roi_scan",
@@ -274,6 +274,10 @@ class MetadataTableResult:
     policy_fingerprint: str = ""
     table_fingerprint: str = ""
     storage_bytes: int = 0
+    #: NORMALIZATION-TRANSM-1229, in memory only (never stored, digested or compared): a SPEC scan's physical ``#L``
+    #: column names in order, repeats kept, as this read found them before any projection (never the scan-start
+    #: motors its columns are joined with); None for other kinds, whose columns join nothing
+    physical_column_names: tuple[str, ...] | None = field(default=None, compare=False)
 @dataclass(frozen=True, slots=True)
 class MetadataTableRequalificationPlan:
     receipt: AnalysisSourceReceipt
@@ -404,6 +408,7 @@ class _Snapshot:
     catalog: tuple[tuple[str, tuple[Any, ...]], ...]
     scanned: tuple[str, ...]
     revisions: tuple[tuple[Path, Path, FileRevision | None], ...]
+    physical_names: tuple[str, ...] | None = None
 def _valid_cancel(token: threading.Event | None) -> bool:
     return token is None or type(token) is threading.Event
 def _notify(callback: Callable[[int, int], None] | None, done: int, total: int) -> None:
@@ -641,14 +646,15 @@ def _physical_metadata_catalog(
     projection: object = None,
     *,
     cancel_token: threading.Event | None = None,
-) -> tuple[tuple[str, tuple[Any, ...]], ...] | None:
-    """Detach an occurrence-aware source table without collapsing names."""
+) -> tuple[tuple[tuple[str, tuple[Any, ...]], ...] | None, tuple[str, ...] | None]:
+    """Detach an occurrence-aware source table without collapsing names; with it, the source's physical column
+    names in order, before any projection (NORMALIZATION-TRANSM-1229)."""
 
     raw = getattr(source, "physical_metadata_columns", None)
     if raw is None:
         if projection is not None:
             raise _Refusal("METADATA_COLUMN_PROJECTION_UNSUPPORTED")
-        return None
+        return None, None
     raw = raw() if callable(raw) else raw
     if type(raw) is not tuple:
         raise _Refusal("INVALID_CANONICAL_VALUE")
@@ -665,6 +671,7 @@ def _physical_metadata_catalog(
             raise _Refusal("INVALID_CANONICAL_VALUE")
         physical_names.add(item[0])
         combined.append((item[0], item[1], False))
+    ordered_physical = tuple(name for name, _values, _fixed in combined)
     fixed_names: set[str] = set()
     for item in fixed:
         if cancel_token is not None and cancel_token.is_set():
@@ -747,7 +754,7 @@ def _physical_metadata_catalog(
         floor = len(labels) * (len(result) + 1) * 8 + value_floor_extra
         if len(_CANONICAL_PREFIX) + floor > _MAX_TABLE_BYTES:
             raise _Refusal("METADATA_TABLE_LIMIT_EXCEEDED")
-    return tuple(result)
+    return tuple(result), ordered_physical
 class _CursorSource:
     def __init__(self, cursor):
         self.cursor = cursor
@@ -833,7 +840,7 @@ def _snapshot(
         )
         if len(labels) > _MAX_TABLE_ROWS:
             raise _Refusal("METADATA_ROW_LIMIT_EXCEEDED")
-        physical_catalog = (
+        physical_catalog, physical_names = (
             _physical_metadata_catalog(
                 source,
                 labels,
@@ -841,7 +848,7 @@ def _snapshot(
                 cancel_token=cancel_token,
             )
             if actual_kind is SourceKind.SPEC
-            else None
+            else (None, None)
         )
         column_values: dict[str, list[Any]] = {}
         row_count = 0
@@ -1086,7 +1093,7 @@ def _snapshot(
             spec_occurrence=proof, occurrence_fingerprint=occurrence_fingerprint,
         )
         return _Snapshot(
-            source, receipt, catalog, scanned, dependency_revisions,
+            source, receipt, catalog, scanned, dependency_revisions, physical_names,
         )
     except BaseException:
         _close(source)
@@ -1455,7 +1462,7 @@ def _run_metadata_table(
             labels=snapshot.receipt.labels, columns=columns,
             declared_scanned_positioner=declared,
             selected_scanned_positioner=selected, policy_fingerprint=policy,
-            table_fingerprint=table_fp,
+            table_fingerprint=table_fp, physical_column_names=snapshot.physical_names,
         )
         charge = _canonical_charge(
             _table_storage_value(provisional), allow_missing=True,
@@ -1595,6 +1602,17 @@ def _numeric_column(table: MetadataTableResult, name: str) -> np.ndarray:
     if len(matches) != 1 or matches[0].kind != "numeric" or matches[0].numeric is None:
         raise _Refusal("SCAN_PLOT_NONNUMERIC_COLUMN")
     return matches[0].numeric
+
+
+def metadata_table_physical_names(table: MetadataTableResult) -> tuple[str, ...] | None:
+    """A completed metadata table's ordered physical column names (NORMALIZATION-TRANSM-1229): a SPEC scan's ``#L``
+    names as its read found them, before any projection and never its scan-start motors; another kind's columns,
+    which join nothing. None for a SPEC table read without them: unknown, never its joined names."""
+    if table.physical_column_names is not None:
+        return table.physical_column_names
+    if table.receipt is not None and table.receipt.resolved_kind is SourceKind.SPEC:
+        return None
+    return tuple(column.name for column in table.columns)
 
 
 def metadata_table_from_frames(frames) -> MetadataTableResult:

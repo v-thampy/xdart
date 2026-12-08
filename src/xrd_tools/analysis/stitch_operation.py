@@ -25,7 +25,7 @@ import threading
 
 import numpy as np
 
-from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors
+from xrd_tools.corrections.normalization import BeamNormalizationRefused, frame_divisors, records_transmission
 from xrd_tools.analysis.module_transaction import (
     MetadataColumnSelector,
     ModuleArtifactOutput,
@@ -56,6 +56,7 @@ from xrd_tools.analysis.scan_operations import (
     AnalysisDisposition,
     AnalysisSourceLeaseRefused,
     MetadataTablePlan,
+    metadata_table_physical_names,
     requalified_analysis_source,
     run_metadata_table,
 )
@@ -1236,11 +1237,15 @@ def _capture_input_manifest(
     table,
     project_root: str | Path,
     selectors: tuple[MetadataColumnSelector, ...],
+    member_selectors: tuple[tuple[MetadataColumnSelector, ...], ...] | None = None,
 ) -> StitchInputManifestReceipt:
+    """``member_selectors``: a group's columns member by member (NORMALIZATION-TRANSM-1229: a member recording its
+    transmission reads it in place of its foil column); None, ``selectors`` for every member."""
     if type(source) is ModuleSourceGroupReceipt:
         manifests = tuple(
-            _capture_input_manifest(member, member_table, project_root, selectors)
-            for member, member_table in zip(source.members, table, strict=True)
+            _capture_input_manifest(member, member_table, project_root,
+                                    selectors if member_selectors is None else member_selectors[index])
+            for index, (member, member_table) in enumerate(zip(source.members, table, strict=True))
         )
         proven = {}  # SPEC primary path -> whether every member reading it is bound by its occurrence
         for member, manifest in zip(source.members, manifests, strict=True):
@@ -1928,15 +1933,92 @@ def _foil_backend_kwargs(plan) -> dict:
         return {}
     return dict(foil_key=foil.foil_selector.name,
                 exposure_key=None if foil.exposure_selector is None else foil.exposure_selector.name,
-                absorption_lengths=foil.absorption_lengths)
+                absorption_lengths=foil.absorption_lengths,
+                # a recorded transmission's column, only when the plan names one (NORMALIZATION-TRANSM-1229)
+                **({} if foil.transmission_selector is None else {"transmission_key": foil.transmission_selector.name}))
 
 
-def _foil_divisors(plan, manifest) -> np.ndarray | None:
+def _foil_column_words(plan, recorded: bool) -> str:
+    """The columns a foil correction read for one member, for a refusal: its monitor, its foil (or, when it
+    records its transmission, that column), its exposure."""
+    foil = plan.foil_normalization
+    return ", ".join(f"{label} {selector.name!r}" for label, selector in (
+        ("monitor", plan.monitor_selector),
+        ("transmission", foil.transmission_selector) if recorded else ("foil", foil.foil_selector),
+        ("exposure", foil.exposure_selector)) if selector is not None)
+
+
+def _transmission_records(plan, source, tables) -> tuple[bool, ...]:
+    """NORMALIZATION-TRANSM-1229: whether each member records its transmission, from its own physical column names
+    as its admitted table's read found them (never the scan-start motors its columns are joined with); all False
+    when the plan names no transmission column."""
+    foil = plan.foil_normalization
+    if foil is None or foil.transmission_selector is None:
+        return (False,) * len(tables)
+    flags = []
+    for table in tables:
+        try:
+            flags.append(records_transmission(metadata_table_physical_names(table), foil.transmission_selector.name))
+        except BeamNormalizationRefused as error:
+            raise StitchOperationRefused(error.code, str(error)) from None
+    return tuple(flags)
+
+
+def _check_recorded_transmission(plan, member, table) -> None:
+    """A member's recorded transmission over its selected frames, before its record's generic value check (which
+    names any non-finite value) and with its exposure or monitor, so the owner's refusal order holds: an exposure that
+    is not positive is named before a transmission above 1, as before the foil codes (review event 1)."""
+    foil = plan.foil_normalization
+    if not member.selected_labels:
+        return
+    wanted = tuple(selector for selector in (plan.monitor_selector, foil.transmission_selector,
+                                             foil.exposure_selector) if selector is not None)
+    positions, columns = _manifest_numeric_lookup(table, wanted)
+    values = {(selector.name, selector.occurrence): column for selector, column in columns}
+
+    def column(selector):
+        if selector is None:
+            return None
+        try:
+            return [float(values[(selector.name, selector.occurrence)][positions[label]])
+                    for label in member.selected_labels]
+        except KeyError as error:
+            raise StitchOperationRefused("SOURCE_IDENTITY_MISMATCH",
+                                         "selected label is outside its metadata table") from error
+    try:
+        frame_divisors(len(member.selected_labels), monitor=column(plan.monitor_selector),
+                       transmission=column(foil.transmission_selector), exposure=column(foil.exposure_selector))
+    except BeamNormalizationRefused as error:
+        raise StitchOperationRefused(error.code, f"{error} ({_foil_column_words(plan, True)})") from None
+
+
+def _foil_divisors(plan, manifest, recorded=()) -> np.ndarray | None:
     """The run's per-frame divisors under its foil correction, from the exact input manifest, so a bad column
-    refuses before any integration (the backends compute each frame's again, with the same function)."""
+    refuses before any integration (the backends compute each frame's again, with the same function).
+    ``recorded``: each member's bound decision (NORMALIZATION-TRANSM-1229); when one records its transmission, each
+    member is divided by its own source, else every frame by its codes in one call, as before."""
     foil = plan.foil_normalization
     if foil is None:
         return None
+    if any(recorded):
+        members = manifest.members if type(manifest) is StitchGroupManifestReceipt else (manifest,)
+        parts = []
+        for member, flag in zip(members, recorded, strict=True):
+            member_rows = [{(name, occurrence): value for name, occurrence, value in contribution.values}
+                           for contribution in member.contributions]
+
+            def member_column(selector):
+                return None if selector is None else [row[(selector.name, selector.occurrence)]
+                                                      for row in member_rows]
+            try:
+                parts.append(frame_divisors(
+                    len(member_rows), monitor=member_column(plan.monitor_selector),
+                    exposure=member_column(foil.exposure_selector),
+                    **(dict(transmission=member_column(foil.transmission_selector)) if flag else
+                       dict(foil=member_column(foil.foil_selector), absorption_lengths=foil.absorption_lengths))))
+            except BeamNormalizationRefused as error:
+                raise StitchOperationRefused(error.code, f"{error} ({_foil_column_words(plan, flag)})") from None
+        return np.concatenate(parts)
     rows = [{(name, occurrence): value for name, occurrence, value in contribution.values}
             for contribution in manifest.contributions]
 
@@ -2023,7 +2105,10 @@ def _native_plan_fields(plan):
 def _required_stitch_selectors(
     plan: StitchOperationPlan | XuStitchOperationPlan,
     table_names: tuple[str, ...] = (),
+    recorded: bool = False,
 ) -> tuple[MetadataColumnSelector, ...]:
+    """``recorded``: the member records its transmission (NORMALIZATION-TRANSM-1229), so it reads that column in place
+    of its foil column."""
     if type(plan) is StitchOperationPlan:
         requested = tuple(
             MetadataColumnSelector(name, 0)
@@ -2049,9 +2134,10 @@ def _required_stitch_selectors(
         raise TypeError("stitch selectors require an exact Stitch plan")
     requested += (() if plan.monitor_selector is None else (plan.monitor_selector,))
     if plan.foil_normalization is not None:  # decision 4's foil choices: the foil status and any exposure
-        requested += tuple(selector for selector in (plan.foil_normalization.foil_selector,
-                                                     plan.foil_normalization.exposure_selector)
-                           if selector is not None)
+        foil = plan.foil_normalization
+        requested += tuple(selector for selector in (
+            foil.transmission_selector if recorded and foil.transmission_selector is not None else foil.foil_selector,
+            foil.exposure_selector) if selector is not None)
     if plan.gi is not None:  # the incidence (and xrayutilities' sample circles), per frame
         requested += tuple(MetadataColumnSelector(name, 0) for name in plan.gi.metadata_names())
     return tuple(
@@ -2495,12 +2581,23 @@ class StitchOperationRequest:
             return
         table = _fresh_table(self.module.source)
         table_names = _table_names(table)
-        required = _required_stitch_selectors(self.plan, table_names)
+        tables = table if type(table) is tuple else (table,)
+        recorded = _transmission_records(self.plan, self.module.source, tables)
+        foil = self.plan.foil_normalization
+        if foil is not None and foil.transmission_selector is not None and not any(recorded):
+            # a preparation strips it then (NORMALIZATION-TRANSM-1229): one identity per output
+            raise ValueError("stitch plan names a transmission column that no member records")
+        member_required = tuple(_required_stitch_selectors(self.plan, table_names, recorded=flag)
+                                for flag in recorded)
+        for member, member_table, flag in zip(_source_members(self.module.source), tables, recorded, strict=True):
+            if flag:
+                _check_recorded_transmission(self.plan, member, member_table)
         expected_manifest = _capture_input_manifest(
             self.module.source,
             table,
             self.manifest.project_root,
-            required,
+            member_required[0],
+            member_required,
         )
         if expected_manifest.fingerprint != self.manifest.fingerprint:
             raise ValueError(
@@ -2676,9 +2773,16 @@ def prepare_stitch_operation(
         plan = replace(plan, metadata_energy_eV=metadata_energy)
         preparation['energy_checks'] = checks
     names = _table_names(table)
-    required = _required_stitch_selectors(plan, names)
     tables = table if type(table) is tuple else (table,)
-    for member, member_table in zip(_source_members(source), tables, strict=True):
+    # NORMALIZATION-TRANSM-1229: each member from its own columns; an output none of whose members records its
+    # transmission keeps the plan, identity and record it had
+    recorded = _transmission_records(plan, source, tables)
+    if plan.foil_normalization is not None and plan.foil_normalization.transmission_selector is not None \
+            and not any(recorded):
+        plan = replace(plan, foil_normalization=replace(plan.foil_normalization, transmission_selector=None))
+    member_required = tuple(_required_stitch_selectors(plan, names, recorded=flag) for flag in recorded)
+    for member, member_table, required, flag in zip(_source_members(source), tables, member_required, recorded,
+                                                    strict=True):
         member_names = _table_names(member_table)
         for selector in required:
             if selector.occurrence != 0 or member_names.count(selector.name) != 1:
@@ -2690,7 +2794,9 @@ def prepare_stitch_operation(
         if dict(options.get("read_image_kwargs", {})).get("rotation", 0) != 0:
             raise StitchOperationRefused("SOURCE_ORIENTATION_CONFLICT",
                 "source rotation must be zero; Stitch owns image orientation")
-    manifest = _capture_input_manifest(source, table, project_root, required)
+        if flag:
+            _check_recorded_transmission(plan, member, member_table)
+    manifest = _capture_input_manifest(source, table, project_root, member_required[0], member_required)
     if type(plan) is StitchOperationPlan:
         _revalidate_geometry(plan.geometry)
         _refuse_pre_frame_gi_calibration(plan, project_root)
@@ -2709,7 +2815,7 @@ def prepare_stitch_operation(
                         "INVALID_MONITOR_VALUE",
                         "Stitch monitor values must be finite and strictly positive",
                     )
-        _foil_divisors(plan, manifest)
+        _foil_divisors(plan, manifest, recorded)
         geometry_relative = _relative_locator(
             plan.geometry.resolved_path,
             Path(manifest.project_root),
@@ -2737,7 +2843,7 @@ def prepare_stitch_operation(
             )
         energy_selector = _xu_energy_selector(plan, names)
         observations = _xu_observations(plan, manifest, energy_selector)
-        _foil_divisors(plan, manifest)
+        _foil_divisors(plan, manifest, recorded)
         try:
             revalidate_xu_stitch_calibration(plan.calibration)
             runtime_owner = xu_runtime_session()
@@ -2799,9 +2905,14 @@ def prepare_stitch_operation(
 
 
 class _SelectedStitchSource(BaseFrameSource):
-    def __init__(self, source, labels):
+    """One member of a grouped Stitch: its selected frames. ``suppress``: a column its frames' metadata never show
+    (NORMALIZATION-TRANSM-1229: under a plan naming the transmission column, a member that does not record it, so a
+    scan-start motor of that name never reads as its transmission); None shows them all."""
+
+    def __init__(self, source, labels, suppress=None):
         super().__init__(name=source.name, frame_indices=labels, capabilities=source.capabilities)
         self._source = source
+        self._suppress = suppress
 
     def load_frame(self, index): return self._source.load_frame(index)
     def load_native_frame(self, index):
@@ -2814,8 +2925,18 @@ class _SelectedStitchSource(BaseFrameSource):
         # CompositeFrameSource must reopen a grouped point's operands for variance and exposure as well as signal.
         return getattr(self._source, "load_point_statistics", None)
 
-    def metadata_for(self, index): return self._source.metadata_for(index)
-    def frame_for(self, index): return self._source.frame_for(index)
+    def metadata_for(self, index):
+        metadata = self._source.metadata_for(index)
+        if self._suppress is None or self._suppress not in metadata:
+            return metadata
+        return {key: value for key, value in metadata.items() if key != self._suppress}
+
+    def frame_for(self, index):
+        frame = self._source.frame_for(index)
+        if self._suppress is None or self._suppress not in frame.metadata:
+            return frame
+        return replace(frame, metadata={key: value for key, value in frame.metadata.items() if key != self._suppress})
+
     @property
     def motors(self):
         rows = [self.metadata_for(index) for index in self.frame_indices]
@@ -2824,14 +2945,39 @@ class _SelectedStitchSource(BaseFrameSource):
                 if all(not isinstance(row[key], Mapping) for row in rows)}
 
 
+def _transmission_suppression(request) -> tuple[str | None, ...] | None:
+    """NORMALIZATION-TRANSM-1229, for a group under a plan naming the transmission column: each member's column to
+    hide (None for a member that records it), from the member's bound record, whose contributions hold the column
+    exactly when it used it. None: nothing to hide (no such column, or one member, which records it by construction:
+    a preparation strips the column from an output none of whose members records it)."""
+    foil = request.plan.foil_normalization
+    if (foil is None or foil.transmission_selector is None
+            or type(request.manifest) is not StitchGroupManifestReceipt):
+        return None
+    key = (foil.transmission_selector.name, foil.transmission_selector.occurrence)
+    return tuple(None if any((name, occurrence) == key for contribution in member.contributions[:1]
+                             for name, occurrence, _value in contribution.values)
+                 else key[0] for member in request.manifest.members)
+
+
 @contextmanager
-def _requalified_stitch_source(source, *, cancel_token=None):
+def _requalified_stitch_source_for(request, *, cancel_token=None):
+    """The request's runtime source, its members showing only what they recorded."""
+    with _requalified_stitch_source(request.module.source, cancel_token=cancel_token,
+                                    suppress=_transmission_suppression(request)) as source:
+        yield source
+
+
+@contextmanager
+def _requalified_stitch_source(source, *, cancel_token=None, suppress=None):
     with ExitStack() as stack:
         opened = [stack.enter_context(requalified_analysis_source(member.analysis, cancel_token=cancel_token))
                   for member in _source_members(source)]
         if type(source) is ModuleSourceGroupReceipt:
-            yield CompositeFrameSource([_SelectedStitchSource(item, member.selected_labels)
-                                        for item, member in zip(opened, source.members, strict=True)])
+            hidden = (None,) * len(source.members) if suppress is None else suppress
+            yield CompositeFrameSource([_SelectedStitchSource(item, member.selected_labels, column)
+                                        for item, member, column in zip(opened, source.members, hidden,
+                                                                        strict=True)])
         else:
             yield opened[0]
 
@@ -3164,7 +3310,10 @@ def read_stitch_contributor_view(payload, frame_index, *, scan=None, source_root
     if saved.get("foil_normalization") is not None:
         foil = saved["foil_normalization"]
         common["foil_normalization"] = StitchFoilNormalization(selector(foil["foil_selector"]),
-            tuple(foil["absorption_lengths"]), selector(foil["exposure_selector"]))
+            tuple(foil["absorption_lengths"]), selector(foil["exposure_selector"]),
+            # the column its scans' transmission came from, only when its plan named one (NORMALIZATION-TRANSM-1229)
+            **({} if foil.get("transmission_selector") is None
+               else {"transmission_selector": selector(foil["transmission_selector"])}))
     if gi is not None:
         common["gi"] = gi
     if backend == "multigeometry":
@@ -3710,8 +3859,8 @@ class StitchOperationExecution:
             records, frame_callback = capture_callback(self.request)
             external_mask = native_mask(plan)
             self._emit("calibration", 1, total)
-            with _requalified_stitch_source(
-                self.request.module.source,
+            with _requalified_stitch_source_for(
+                self.request,
                 cancel_token=cancel_token,
             ) as source:
                 if plan.native_records:
@@ -4035,8 +4184,8 @@ class StitchOperationExecution:
                 )
             runtime_plan = _runtime_plan(self.request.plan, diffractometer, label_saturation(self.request))
             self._emit("geometry", 1, total)
-            with _requalified_stitch_source(
-                self.request.module.source,
+            with _requalified_stitch_source_for(
+                self.request,
                 cancel_token=cancel_token,
             ) as source:
                 oriented = _OrientedSource(
