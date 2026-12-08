@@ -76,6 +76,8 @@ class _Request:
     #: what the kind recorded of a single fit at admission beyond its settings (``FitKind.admission``: a region fit's
     #: automatic first seed, which its evaluation-limit status names)
     admitted: tuple = field(default=(), compare=False)
+    #: the adopted fit an export records, independently of a pending box that may be refused
+    shown_fit: object = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -838,7 +840,7 @@ class SnapshotFitHost(QtCore.QObject):
         return (f'TYPED_VALUES_MISSING: no typed value for {names}; type one for each listed result under Edit typed '
                 'values…')
 
-    def _request(self, action, inputs, destination=None, *, settings=None, quiet=False):
+    def _request(self, action, inputs, destination=None, *, settings=None, quiet=False, shown_fit=None):
         """Ask the worker for ``action`` on ``inputs`` with the kind's settings for it (``settings``: an export's
         chosen ones); ``quiet`` keeps the status (a bounds edit's read under a fit kept on screen)."""
         source = getattr(self.dialog, 'source_row', None)
@@ -876,14 +878,16 @@ class SnapshotFitHost(QtCore.QObject):
             self._trend_axis(typed)
         elif action == 'export' and typed is not None:
             xs = tuple(dict(typed[1]).get(getattr(item, 'label', None)) for item in tuple(inputs)[1:])
-        self.owner.ask(_Request(action, self.kind, self.scope(), settings, tuple(inputs),
+        scope = self.scope() if shown_fit is None else None
+        self.owner.ask(_Request(action, self.kind, scope, settings, tuple(inputs),
                                 self.trend_column, destination,
                                 self.source_root() if callable(self.source_root) else self.source_root,
                                 sequential=sequential, stream=_BatchRun() if action == 'batch' else None,
                                 adapter=self._kind, typed=typed if action in {'batch', 'export'} else None,
                                 export_settings=export_settings, export_refusal=export_refusal, xs=xs,
                                 x_label='' if typed is None or not xs else typed[0],
-                                admitted=self._kind.admission(self, settings) if action == 'fit' else ()))
+                                admitted=self._kind.admission(self, settings) if action == 'fit' else (),
+                                shown_fit=shown_fit))
 
     def _trend_axis(self, typed):
         """The trend's x label for rows of a request in typed mode (its label), else the trend's own."""
@@ -1066,14 +1070,15 @@ class SnapshotFitHost(QtCore.QObject):
             request.then(terminal.payload)
             return False
         unchanged = True  # a held export never consults the live input or settings
-        if not request.held:
+        if request.shown_fit is not None:
+            unchanged = self._shown_request is request.shown_fit
+        elif not request.held:
             try:
                 # A substrate compares by trace identity. Fit all compares only what its scope is tied to.
                 scoped = (self._pin(request.scope) == self._pin(self.scope()) if request.action == 'batch'
                           else request.scope == self.scope())
-                shown = self._shown_export() if request.action == 'export' else None
-                expected = shown[1] if shown is not None else self._request_settings(request.action)
-                unchanged = scoped and plain_settings(dict(request.settings)) == plain_settings(dict(expected))
+                unchanged = (scoped and plain_settings(dict(request.settings))
+                             == plain_settings(dict(self._request_settings(request.action))))
             except (ValueError, KeyError, OSError):
                 unchanged = False
         if not unchanged:
@@ -1385,8 +1390,8 @@ class SnapshotFitHost(QtCore.QObject):
                 self._end_stream()
                 self.owner.ask(request)
                 return
-            current, settings, targets = self._export_inputs()
-            self._request('export', (current, *targets), Path(path), settings=settings)
+            current, settings, targets, shown_fit = self._export_inputs()
+            self._request('export', (current, *targets), Path(path), settings=settings, shown_fit=shown_fit)
         except Exception as error:
             self.dialog.status.setText(str(error))
 
@@ -1400,7 +1405,7 @@ class SnapshotFitHost(QtCore.QObject):
         if targets is None:
             source = None if getattr(self.dialog, 'source_row', None) is None else self.dialog.fit_source()
             targets = (() if self.batch is None or getattr(source, 'kind', None) == 'xye' else tuple(self.batch()))
-        return current, settings, targets
+        return current, settings, targets, None if shown is None else self._shown_request
 
     def _shown_export(self):
         """The single fit shown's (input, settings, Fit all targets) as its kind exports them, or None."""
@@ -1411,7 +1416,7 @@ class SnapshotFitHost(QtCore.QObject):
         notebook (R2-F1), else the current request's."""
         if self.held_receipt is not None:
             return _write_export(self._held_export_request(path), threading.Event())
-        current, settings, inputs = self._export_inputs()
+        current, settings, inputs, _shown_fit = self._export_inputs()
         typed = self._typed_admission()
         xs = () if typed is None else tuple(dict(typed[1]).get(getattr(item, 'label', None)) for item in inputs)
         return _write_export(_Request('export', self.kind, None, settings, (current, *inputs),
