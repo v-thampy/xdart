@@ -514,6 +514,12 @@ class _PeakKind(FitKind):
     def show_details(self, host, result):
         host.dialog.table.show_rows(*peak_parameter_rows(result))
 
+    def clear_failed_comparison(self, host):
+        if host.snapshot is None:
+            host.dialog.clear_input()
+        else:
+            self.show_trace(host)
+
     def adopt(self, host, outcomes):
         """A fit's template echo on the shared row (NEXT-128-PEAK-FIT): the first completed fit of the row's file
         records its identity; else a template refusal says why."""

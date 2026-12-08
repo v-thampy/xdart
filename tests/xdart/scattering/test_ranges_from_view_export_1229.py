@@ -8,7 +8,9 @@ from tests.xdart.scattering.test_fit_tools_preservation import _close_page, _pag
 from tests.xdart.scattering.test_ranges_from_view_1229 import _region_window, _type_bounds, qapp
 from tests.xdart.scattering.test_ranges_from_view_host_1229 import _assert_replay, _export_recipe
 from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+from tests.xdart.scattering.test_snapshot_fit_host import sample
 from tests.xdart.test_fit_source_gui import _drain, _window
+from xdart.gui.analysis.snapshot_fit_host import SnapshotFitHost
 from xrd_tools.notebooks import run_recipe
 from xrd_tools.notebooks.inputs import SnapshotReference
 
@@ -66,3 +68,31 @@ def test_region_export_button_uses_the_shown_fit_when_pending_bounds_are_invalid
         assert window.status.text().startswith("Exported")
     finally:
         close(qapp, window)
+
+
+def test_hosted_peak_clears_the_shown_comparison_on_a_refused_fit_current(qapp):
+    """When a new attempt has no drawable fit, retire the old overlay and its export custody together."""
+    snapshot = sample()
+    host = SnapshotFitHost("peak", current=lambda: snapshot, scope=lambda: snapshot.key)
+    dialog = host.dialog
+    try:
+        dialog.show()
+        host.reload()
+        _drain(qapp, host)
+        dialog.fit_btn.click()
+        _drain(qapp, host)
+        assert host.shown_outcome is not None and dialog.shown_fit is not None, dialog.status.text()
+        assert dialog.fit_view.projection.lower.series and dialog.table.rowCount()
+
+        dialog.full_btn.click()
+        _type_bounds(dialog.range_row, (2.495, 2.505))  # one finite point cannot be fitted
+        dialog.fit_btn.click()
+        _drain(qapp, host)
+        assert host.shown_outcome is None and not host.outcomes[0].ok
+        assert dialog.shown_fit is None and not dialog.fit_view.projection.lower.series
+        assert not dialog.table.rowCount()
+        assert dialog.fit_view.projection.upper.series  # the raw trace is still displayed
+    finally:
+        dialog.close()
+        _drain(qapp, host)
+        host.shutdown()
