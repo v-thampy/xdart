@@ -128,8 +128,8 @@
   with no change of setting; Stitch's default stays None. A transm outside
   (0, 1], or a scan with two transm columns, is refused before
   integrating. Preview and the run bar name the scans that took
-  transm and those that took their foil codes. Monitor and None never read
-  transm, and the filters, corrdet and maxpix columns are not read.
+  transm and those that took their foil codes. Monitor and None are
+  unchanged, and the filters, corrdet and maxpix columns are not read.
 
 ### Fixes
 
@@ -165,12 +165,12 @@
 - **Live and short scans:** Live shows no hot- or dead-pixel mask for a scan
   that has fewer frames than Unchanged frames; its Run masks that scan's
   hot pixels from all of its frames.
-- **Results made before 1.2.29 from scans that record transm:** Append
-  makes such a Stitch output or RSM again, divided by transm; the others
-  stay current. In an Append Run of several RSMs, the quick check of RSMs
-  found from their image names can still skip one; Replace makes it again.
-  A notebook exported before 1.2.29 replays with the foil codes, and one
-  exported now applies transm.
+- **Results made before 1.2.29 with a foil choice, from scans that record
+  transm:** Append makes such a Stitch output or RSM again, divided by
+  transm; the others stay current. In an Append Run of several RSMs, the
+  quick check of RSMs found from their image names can still skip one;
+  Replace makes it again. A notebook exported before 1.2.29 replays with
+  the foil codes, and one exported now applies transm.
 
 ## 1.2.28 (2026-12-03)
 
