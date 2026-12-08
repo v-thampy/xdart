@@ -59,9 +59,9 @@ _EVALUATION_LIMIT = 'maximum number of function evaluations'
 #: else every one it lists
 FIT_SELECTED_OR_ALL = 'Fit selected or all'
 _BATCH_TIP = ("Fit the results selected on the RSM page, or every listed result when none is selected, at this box, "
-              "each starting from the shown fit (else from these seeds). The one box applies by coordinate to every "
-              "result, so another result's data outside it is left out. The trend plots each result against its "
-              "place or its typed value.")
+              "starting from the shown fit when it matches the current result and box, or these seeds otherwise. "
+              "The box applies by coordinate to every result. The trend plots each result against its place or its "
+              "typed value.")
 _BATCH_WAITS = ("Fit selected or all fits the results selected on the RSM page, or every listed one when none is "
                 "selected: open this window from the RSM page to list them.")
 #: Stop's tip while Fit current runs (his pick "Lock box while fitting": "a Stop button ends it early")

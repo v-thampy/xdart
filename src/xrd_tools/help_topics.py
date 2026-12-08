@@ -1428,8 +1428,8 @@ References
 xrd_tools/analysis/fitting/region_analyzers.py — weight admission.
 """),
     HelpTopic("region-fit.batch", "Region fit: Fit all and the trend", """Purpose
-Fit every listed RSM result with the shown fit's settings, and follow a value
-against a scan column or a typed value, such as temperature.
+Fit the selected RSM results, or all listed results when none are selected, and
+follow a value against a scan column or a typed value, such as temperature.
 
 Required inputs
 The RSM page's results and a valid box.
