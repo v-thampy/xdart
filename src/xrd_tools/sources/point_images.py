@@ -435,6 +435,10 @@ class PointImageSource(BaseFrameSource):
     def load_native_frame(self, index):
         return self.load_point_frame(index)
 
+    @property
+    def physical_metadata_column_names(self):
+        return self.source.physical_metadata_column_names
+
     def metadata_for(self, index):
         self._raw_indices(index)  # bounds, independently of the chosen exposure
         first = index * self.point_image_policy.images_per_point

@@ -771,6 +771,9 @@ class _CursorSource:
             raise
     def metadata_for(self, label, *, max_input_bytes=None):
         return self.provider.complete_metadata_for(label)
+    @property
+    def physical_metadata_column_names(self):
+        return self.provider.physical_column_names()
     def load_frame(self, label): return self.cursor.read_frame(label)
     def load_native_frame(self, label): return self.cursor.read_frame(label)
     def raw_locator_for(self, label): return self.path, int(label)
@@ -861,11 +864,8 @@ def _snapshot(
         grouped_aliases: set[Path] = set()
         container_graph = None
         from xrd_tools.sources.point_images import PointImageSource
-        if isinstance(source, _CursorSource):
-            physical_names = tuple(source.provider.scan_table())
-        elif isinstance(source, PointImageSource) and isinstance(source.source, NexusStackSource):
-            physical_names = source.source.physical_metadata_column_names
         if isinstance(source, (_CursorSource, PointImageSource)):
+            physical_names = source.physical_metadata_column_names
             from xrd_tools.sources.execution_graph import qualify_source_execution_graph
             container_graph = qualify_source_execution_graph(
                 SourceSpec(spec.uri, spec.kind, metadata_uri=spec.metadata_uri,

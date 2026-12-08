@@ -34,7 +34,7 @@ from xrd_tools.corrections.frame_preparation import (
 from xrd_tools.corrections.normalization import (
     BeamNormalizationRefused,
     frame_divisors,
-    frame_records_transmission,
+    frame_transmission,
     source_column_names,
 )
 from xrd_tools.corrections.stack import CorrectionStack
@@ -1732,17 +1732,11 @@ def run_xu_hist_stitch_1d(
                     "INVALID_MONITOR_VALUE", "monitor must be finite and positive"
                 )
         try:
-            recorded = names_for_frame is not None and frame_records_transmission(
-                names_for_frame(label), metadata, transmission_key)
+            transmission_value = None if names_for_frame is None else frame_transmission(
+                source, label, names_for_frame(label), metadata, transmission_key)
         except BeamNormalizationRefused as error:
             raise XuStitchScienceRefused(error.code, str(error)) from None
-        if recorded:  # its recorded transmission, never its foil column (NORMALIZATION-TRANSM-1229)
-            try:
-                transmission_value = float(metadata[transmission_key])
-            except (KeyError, TypeError, ValueError) as error:
-                raise XuStitchScienceRefused(
-                    "TRANSMISSION_INVALID", "the recorded transmission is unavailable"
-                ) from error
+        if transmission_value is not None:
             try:
                 exposure_value = None if exposure_key is None else float(metadata[exposure_key])
             except (KeyError, TypeError, ValueError) as error:

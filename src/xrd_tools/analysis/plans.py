@@ -19,7 +19,7 @@ from xrd_tools.core.scan import FrameSource, MaskSpec
 from xrd_tools.corrections.normalization import (
     BeamNormalizationRefused,
     frame_divisors,
-    frame_records_transmission,
+    frame_transmission,
     source_column_names,
 )
 from xrd_tools.sources import ensure_frame_source
@@ -218,7 +218,7 @@ class StitchPlan:
     absorption_lengths: tuple[float, float, float, float] | None = None
     #: NORMALIZATION-TRANSM-1229, only with ``foil_key``: the column in which a scan records its transmission
     #: (``transm``). A frame whose scan records it is divided by it in place of its foil codes and never reads its
-    #: foil column (``frame_records_transmission`` decides, frame by frame); the others keep their codes. None: every
+    #: foil column (``frame_transmission`` decides, frame by frame); the others keep their codes. None: every
     #: frame's codes, the rule before 1.2.29.
     transmission_key: str | None = None
     #: GI-CORRECTIONS-1222: a corrected native GI Stitch's optics energy (eV), the operation's frozen acquisition
@@ -1520,9 +1520,10 @@ def _recorded_transmission_divisors(source: FrameSource, labels: Sequence[int], 
     for position, label in enumerate(labels):
         metadata = (frame_metadata(int(label)) if callable(frame_metadata)
                     else source.frame_for(int(label)).metadata) or {}
-        if frame_records_transmission(names_for_frame(int(label)), metadata, plan.transmission_key):
+        value = frame_transmission(source, int(label), names_for_frame(int(label)), metadata, plan.transmission_key)
+        if value is not None:
             recorded.append(position)
-            values.append(float(metadata[plan.transmission_key]))
+            values.append(value)
     taken = set(recorded)
     coded = [position for position in range(len(labels)) if position not in taken]
     monitor = None if plan.monitor_key is None else _metadata_series(source, labels, plan.monitor_key)

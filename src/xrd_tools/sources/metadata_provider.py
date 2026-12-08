@@ -93,6 +93,10 @@ class MetadataProvider:
     def scan_table(self) -> dict[str, np.ndarray]:
         return {}
 
+    def physical_column_names(self) -> tuple[str, ...]:
+        """Names supplied per frame, before adding fixed positions."""
+        return tuple(self.scan_table())
+
     def constants(self) -> dict[str, float]:
         return {}
 
@@ -148,6 +152,9 @@ class RowsMetadataProvider(MetadataProvider):
 
     def motors(self) -> dict[str, np.ndarray]:
         return {name: np.asarray([row[name] for row in self._rows]) for name in self._columns}
+
+    def physical_column_names(self) -> tuple[str, ...]:
+        return self._columns
 
     def metadata_for(self, frame_index: int) -> Mapping[str, Any]:
         if not 0 <= int(frame_index) < len(self._rows):

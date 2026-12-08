@@ -186,14 +186,19 @@ class RSMPreviewKernel:
         return np.asarray([values[selector.occurrence]], dtype=float)
 
     @staticmethod
+    def _records_transmission(policy, point):
+        selector = policy.transmission_selector
+        return selector is not None and records_transmission(
+            tuple(name for name, _value in point.columns), selector.name)
+
+    @staticmethod
     def point_divisors(policy, point):
         """A point's divisor under ``policy``. NORMALIZATION-TRANSM-1229: under a policy naming the transmission
         column, a point whose own ordered columns hold it (once; twice refuses) is divided by it in place of its foil
         codes, never by a scan-start motor of that name; the other roles keep their fallback to the point's motors."""
         column = RSMPreviewKernel._column
         transmission = policy.transmission_selector
-        recorded = transmission is not None and records_transmission(
-            tuple(name for name, _value in point.columns), transmission.name)
+        recorded = RSMPreviewKernel._records_transmission(policy, point)
         return native.rsm_normalization_divisors(
             policy, 1, foil_status=None if recorded else column(point, policy.foil_selector),
             exposure_seconds=column(point, policy.exposure_selector),
@@ -202,6 +207,10 @@ class RSMPreviewKernel:
                 [next(value for name, value in point.columns if name == transmission.name)], dtype=float)}))
 
     def angles(self, point):
+        policy = self.options.normalization
+        if any(selector == policy.transmission_selector for _, selector in self.selectors) \
+                and self._records_transmission(policy, point):
+            raise ValueError("RSM normalization selectors must be disjoint from motor selectors")
         return tuple(self._column(point, selector) for _, selector in self.selectors)
 
     def footprint(self, angles, coordinates, session):

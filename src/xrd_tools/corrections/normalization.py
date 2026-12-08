@@ -360,16 +360,29 @@ def source_column_names(source):
 
         return names_for_frame
 
-    raw = getattr(source, "physical_metadata_columns", None)
-    raw = raw() if callable(raw) else raw
-    names = None if raw is None else tuple(str(item[0]) for item in raw)
+    names = getattr(source, "physical_metadata_column_names", None)
+    if names is None:
+        raw = getattr(source, "physical_metadata_columns", None)
+        raw = raw() if callable(raw) else raw
+        names = None if raw is None else tuple(str(item[0]) for item in raw)
     return lambda _label: names
 
 
-def frame_records_transmission(names, metadata, column: str) -> bool:
-    """Whether one frame records its transmission: its source's physical names (``source_column_names``) when
-    known, else the frame's own metadata keys (``records_transmission``'s rule)."""
-    return records_transmission(tuple(metadata) if names is None else names, column)
+def frame_transmission(source, label, names, metadata, column: str) -> float | None:
+    """Read the frame's recorded value, including a NeXus scanned positioner.
+
+    A known physical inventory takes precedence over the flattened row.
+    Raw NeXus sources include scanned positioners in their complete frame row.
+    """
+    if not records_transmission(tuple(metadata) if names is None else names, column):
+        return None
+    try:
+        if column not in metadata:
+            metadata = source.frame_for(label).metadata
+        return float(metadata[column])
+    except (KeyError, TypeError, ValueError) as error:
+        raise BeamNormalizationRefused("TRANSMISSION_INVALID",
+                                       f"recorded transmission {column!r} is unavailable") from error
 
 
 def scan_words(key) -> str:
@@ -431,7 +444,7 @@ __all__ = [
     "entry_words",
     "foil_transmission",
     "frame_divisors",
-    "frame_records_transmission",
+    "frame_transmission",
     "records_transmission",
     "scan_words",
     "source_column_names",
