@@ -341,6 +341,10 @@ class FitKind:
         return snapshot
 
     keep_batch_on_fit = True
+    #: whether a finished single fit is compared through the host's ``pin`` as Fit all is (a region window's: the
+    #: page's live result list, which only Fit all fits, changing meanwhile keeps it; RSM-3D-REGION-WINDOW-1229);
+    #: otherwise its whole scope must be unchanged
+    pins_single_fit = False
 
     def drawable(self, outcome):
         """Whether ``outcome`` can be shown (worker and GUI): the stream keeps the last such outcome."""
@@ -1047,6 +1051,17 @@ class SnapshotFitHost(QtCore.QObject):
         self.dialog.status.setText(status)
         self.owner.ask(_Request('prepare', self.kind, None, (), (compute,), adapter=self._kind, then=then))
 
+    def stop_fit(self, request):
+        """Drop ``request``, a window's running single fit (a region window's Stop of Fit current; RSM-3D-REGION-WINDOW-
+        1229): its job's cancel event is set, so a region solve stops at its next evaluation, and the fit shown, its
+        rows, the input read and the status stay with the window. Whether it was still running. A Fit all stops
+        through ``_batch``, and no other window calls this."""
+        if request is None or request.action != 'fit' or self.owner.wanted is not request:
+            return False
+        self.owner.ask(None)
+        self._end_stream()
+        return True
+
     def _pause(self):
         """Pause or Resume a running Fit all (item 14: "add a Pause/Resume button in addition to Cancel"): paused, it
         waits after the frame being fitted until Resume, Stop or the window closing."""
@@ -1080,8 +1095,10 @@ class SnapshotFitHost(QtCore.QObject):
             unchanged = self._shown_request is request.shown_fit
         elif not request.held:
             try:
-                # A substrate compares by trace identity. Fit all compares only what its scope is tied to.
-                scoped = (self._pin(request.scope) == self._pin(self.scope()) if request.action == 'batch'
+                # A substrate compares by trace identity. Fit all compares only what its scope is tied to, and so does
+                # a kind's single fit that opts in (``FitKind.pins_single_fit``).
+                pinned = request.action == 'batch' or (request.action == 'fit' and self._kind.pins_single_fit)
+                scoped = (self._pin(request.scope) == self._pin(self.scope()) if pinned
                           else request.scope == self.scope())
                 unchanged = (scoped and plain_settings(dict(request.settings))
                              == plain_settings(dict(self._request_settings(request.action))))

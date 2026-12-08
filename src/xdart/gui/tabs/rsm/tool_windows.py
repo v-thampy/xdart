@@ -44,8 +44,9 @@ class RSMVolumeWindow(QtWidgets.QDialog):
 
     With ``compare`` (a 3-D region fit's; RSM-FIT-WINDOWS-UI-1229 D2, his "a button on top that shows the full 3d data
     volume as well as the 3d fit using the same 3d viewer", his pick "Data and fit side by side"): a second view
-    beside the first, the data's whole volume beside the fitted model on its box (``show_comparison``), the shared
-    ``VolumeComparison`` that a 3-D region fit also shows in its own window."""
+    beside the first, the data in the region window's box beside the fitted model in the same box, on the data side's
+    controls and one camera (``show_comparison``; RSM-3D-REGION-WINDOW-1229), the shared ``VolumeComparison`` that a
+    3-D region fit also shows in its own window."""
 
     #: closed (not minimised): the views have let their volumes go, and a host lets go of what it read for them
     closed = QtCore.Signal()

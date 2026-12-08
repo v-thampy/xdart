@@ -78,7 +78,10 @@ CENTRE_AT_BOX_EDGE = "FIT_CENTRE_AT_BOX_EDGE"
 _SHAPE_BOUND = 4.0
 #: Principal directions whose eigenvalues differ by less than this fraction are unidentifiable.
 IDENTIFIABLE_RELATIVE_GAP = 1e-2
-#: Jacobians up to this many elements (8 MiB) use the exact trust-region solver, larger ones LSMR.
+#: Jacobians up to this many elements (8 MiB) use the exact trust-region solver, larger ones LSMR. One component
+#: takes the exact solver at any admissible size (at most ``MAX_POINTS`` x 15 parameters, about 12 MiB): LSMR, started
+#: from the first point's column norms, could stop at the evaluation limit on a large one-peak box that the exact
+#: solver fits in a few dozen evaluations (RSM-3D-REGION-WINDOW-1229).
 _EXACT_SOLVER_ELEMENTS = 1 << 20
 
 _PROFILES = {
@@ -618,7 +621,7 @@ def _fit_region(
         return jac if weights is None else jac * weights[:, None]
 
     final_jacobian = dense_jacobian
-    if t.shape[0] * layout.size <= _EXACT_SOLVER_ELEMENTS:
+    if layout.n_components == 1 or t.shape[0] * layout.size <= _EXACT_SOLVER_ELEMENTS:
         options = dict(jac=dense_jacobian, x_scale="jac", tr_solver="exact")
     else:
         # A large Jacobian (the 128 MiB workspace target, measured): SciPy's least_squares copies every array

@@ -237,6 +237,22 @@ def _is_readonly_array(values: np.ndarray) -> bool:
     return not values.flags.writeable
 
 
+class _FollowSwitch(QtWidgets.QPushButton):
+    """Follow view's switch: a toggle on the keyed row; beside Slices in a host's 3-D view, a click leaves it on (no
+    off-and-on signal pair) and the view brings up the slices (RSM-3D-REGION-WINDOW-1229, his picks "Switch in both
+    views" and "Bring up the slices")."""
+
+    def __init__(self, text: str, parent: QtWidgets.QWidget, *, stays_on) -> None:
+        super().__init__(text, parent)
+        self._stays_on = stays_on
+
+    def nextCheckState(self) -> None:
+        if self._stays_on():
+            self.setChecked(True)
+        else:
+            super().nextCheckState()
+
+
 class _CompactMenuButton(QtWidgets.QPushButton):
     """A menu button with one compact text indicator and no native duplicate."""
 
@@ -585,6 +601,10 @@ class _KeyedImagePanel:
 SLICES_TOOLTIP = ("Show the slices (the data, model and residual maps) in place of the 3-D view: the box is drawn and "
                   "edited there, Follow view follows a zoom and Surface draws a slice. Off: the data and the fitted "
                   "model in 3-D.")
+#: the Follow view switch beside Slices while a host's 3-D view shows (RSM-3D-REGION-WINDOW-1229)
+FOLLOW_VIEW_3D_TIP = ("Follow view: a click brings up the slices with Follow view on, where a zoom or pan sets the "
+                      "box's ranges to what the plot shows once the view settles. Turn it off there to zoom only the "
+                      "view.")
 #: the top bar's Surface toggle (RSM-FIT-WINDOWS-UI-1229 S2)
 SURFACE_TOOLTIP = ("Show the data as a 3-D surface you can turn, coloured as the 3D Viewer colours it, with the fitted "
                    "model as a wire mesh on it; off, the data, model and residual maps again. The surface's own tip "
@@ -1686,7 +1706,7 @@ class ScientificView(QtWidgets.QFrame):
         self.share_axis.setToolTip(SHARE_AXIS_TOOLTIP)
         # Follow view (RSM-RANGES-FROM-VIEW-1229): on the keyed row right after Share Axis, built hidden until a host
         # offers it (``offer_follow_view``); its gestures are FollowGestures', bound to the keyed panels' views
-        self.follow_view = QtWidgets.QPushButton("Follow view", self)
+        self.follow_view = _FollowSwitch("Follow view", self, stays_on=lambda: self._volume_shown)
         self.follow_view.setObjectName("e7FollowView")
         self.follow_view.setCheckable(True)
         self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
@@ -1699,6 +1719,7 @@ class ScientificView(QtWidgets.QFrame):
         self._follow = FollowGestures(self, identity=lambda: self._follow_generation)
         self._follow.settled.connect(self.keyedViewSettled)
         self.follow_view.toggled.connect(lambda _on: self._update_follow())
+        self.follow_view.clicked.connect(self._follow_clicked)
         # the footer's frame navigation: the one shared owner (NEXT-128-WINDOW-POLISH item 14), which the keyed image
         # panels and the fit windows' Source card mount too; its < and > step the selector, whose choice
         # ``_frame_selected`` sends
@@ -4795,8 +4816,9 @@ class ScientificView(QtWidgets.QFrame):
 
     def offer_follow_view(self, on: bool) -> None:
         """Offer Follow view, the host's opt-in (as ``set_hidden_tools`` hides tools): its switch shows on the keyed
-        row right after Share Axis (hidden with that row while Surface or a volume display shows), checked as ``on``.
-        While it is
+        row right after Share Axis (hidden with that row while Surface shows), checked as ``on``; while a host's volume
+        display shows, it sits in the top bar beside Slices, where a click leaves it on and brings up the slices
+        (RSM-3D-REGION-WINDOW-1229). While it is
         checked, the keyed panels drawn and not locked (``set_regions_locked``), each settled zoom or pan of a keyed
         panel, and each View all there, emits ``keyedViewSettled`` once (``FollowGestures``); a program's view change
         emits nothing."""
@@ -4820,6 +4842,27 @@ class ScientificView(QtWidgets.QFrame):
     def settle_follow(self) -> None:
         """Apply the last finished zoom or pan before fitting its visible range."""
         self._follow.settle_pending()
+
+    def _follow_clicked(self) -> None:
+        """Follow view clicked in a host's 3-D view: the slices come up, the switch on (``_FollowSwitch``)."""
+        if self._volume_shown and self.slices_toggle is not None:
+            self.slices_toggle.setChecked(True)
+
+    def _place_follow_view(self) -> None:
+        """Follow view's switch where the keyed layout shows it: beside Slices in the top bar while the host's volume
+        display shows (the keyed row is hidden then), else on the keyed row after Share Axis."""
+        if self._layout_mode != "keyed" or not self._follow_offered:
+            return
+        self.viewer_intensity_row_layout.removeWidget(self.follow_view)
+        self._top_bar_row.removeWidget(self.follow_view)
+        if self._volume_shown:
+            self._top_bar_row.insertWidget(self._top_bar_row.indexOf(self.slices_toggle) + 1, self.follow_view)
+            self.follow_view.setToolTip(FOLLOW_VIEW_3D_TIP)
+        else:
+            at = self.viewer_intensity_row_layout.indexOf(self.share_axis) + 1
+            self.viewer_intensity_row_layout.insertWidget(at, self.follow_view)
+            self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
+        self.follow_view.setVisible(True)
 
     def _update_follow(self) -> None:
         self._follow.set_enabled(self._follow_offered and self.follow_view.isChecked() and not self.regions_locked
@@ -4850,15 +4893,17 @@ class ScientificView(QtWidgets.QFrame):
         widgets = self._keyed_panels[key]
         return widgets.regions.get(str(name)) if name else widgets.region
 
-    def clear_keyed(self, detail: str = "") -> None:
-        """Empty every keyed panel, keeping the layout (and the surface panel, shown or not)."""
+    def clear_keyed(self, detail: str = "", *, keep_title: bool = False) -> None:
+        """Empty every keyed panel, keeping the layout (and the surface panel, shown or not). ``keep_title``: the host
+        reads the input it names again (a box edit), so the title stays (RSM-3D-REGION-WINDOW-1229)."""
         self.cancel_follow()
         for widgets in self._keyed_panels.values():
             widgets.clear()
         if self.keyed_surface is not None:
             self.keyed_surface.clear()
         if self._layout_mode == "keyed":
-            self.title.setText("")
+            if not keep_title:
+                self.title.setText("")
             self._set_status_text(str(detail))
             self._refresh_keyed_intensity()
         self._keyed_shown = None
@@ -5019,6 +5064,8 @@ class ScientificView(QtWidgets.QFrame):
         if changed:
             self.color_map.setVisible(not shown)
             self.log_scale.setVisible(not shown)
+        if keyed:
+            self._place_follow_view()
         self._update_follow()
 
     def _keyed_axes(self, state: KeyedPanelsProjection) -> dict[tuple[str, str], tuple[tuple[pg.ViewBox, int], ...]]:
@@ -5270,6 +5317,8 @@ class ScientificView(QtWidgets.QFrame):
         options_layout, options_index = self._options_home
         options_layout.insertWidget(options_index, self.options)
         self.viewer_intensity_row_layout.removeWidget(self.follow_view)  # Int's own modes have no Follow view
+        self._top_bar_row.removeWidget(self.follow_view)  # nor the switch a volume display put beside Slices
+        self.follow_view.setToolTip(FOLLOW_VIEW_TIP)
         self.follow_view.setVisible(False)
         self.cancel_follow()
         self._follow.set_enabled(False)  # entering keyed again decides (``_update_follow``)

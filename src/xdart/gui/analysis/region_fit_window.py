@@ -8,6 +8,7 @@ Only admitted RSM payloads enter it, every fit and every brightest-spot search o
 worker, and display Log never enters a request.
 """
 import math
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from pyqtgraph.Qt import QtCore, QtWidgets
 
 from xdart.gui.analysis.fit_export import FitExportActions, next_fit_note, strip_next_fit_note
 from xdart.gui.analysis.peak_fit_dialog import (
-    FIT_ALL, FIT_CURRENT, STOP_TIP, pause_button, show_run, show_run_paused, show_run_stopping,
+    FIT_CURRENT, STOP_TIP, pause_button, show_run, show_run_paused, show_run_stopping,
 )
 from xdart.gui.analysis.snapshot_fit_host import FitKind, FitTarget, SnapshotFitHost
 from xdart.gui.pages.operation_owner import OperationCancelled
@@ -54,21 +55,49 @@ BRIGHTEST, MAIN_VIEW = 'Brightest spot', 'Main view'
 _PROFILES = (('Gaussian', 'gaussian'), ('Lorentzian²', 'lorentzian2'), ('pseudo-Voigt', 'pseudovoigt'))
 #: scipy's words for a solve that stopped at its evaluation budget (FIT_EVALUATION_LIMIT)
 _EVALUATION_LIMIT = 'maximum number of function evaluations'
-_BATCH_TIP = ("Fit every result the RSM page lists at this box, each starting from the shown fit (else from these "
-              "seeds). The one box applies by coordinate to every result, so another result's data outside it is "
-              "left out. The trend plots each result against its place or its typed value.")
-_BATCH_WAITS = "Fit all fits the RSM page's listed results: open this window from the RSM page to list them."
+#: the Fit all button between runs (his pick "Name what Fit all fits"): it fits the results selected on the RSM page,
+#: else every one it lists
+FIT_SELECTED_OR_ALL = 'Fit selected or all'
+_BATCH_TIP = ("Fit the results selected on the RSM page, or every listed result when none is selected, at this box, "
+              "each starting from the shown fit (else from these seeds). The one box applies by coordinate to every "
+              "result, so another result's data outside it is left out. The trend plots each result against its "
+              "place or its typed value.")
+_BATCH_WAITS = ("Fit selected or all fits the results selected on the RSM page, or every listed one when none is "
+                "selected: open this window from the RSM page to list them.")
+#: Stop's tip while Fit current runs (his pick "Lock box while fitting": "a Stop button ends it early")
+_STOP_FIT_TIP = "Stop Fit current now: the box, the options and any fit shown before it stay."
+#: the status while Fit current runs and after Stop (the same pick: "the message shows how long it has run")
+_FIT_RUNNING = 'Fitting for {elapsed}. Stop ends the fit.'
+_FIT_STOPPED = 'Fit stopped after {elapsed}.'
+#: the notebook buttons' tip while Fit current runs: an export would replace the fit on the shared worker
+_EXPORT_WAITS = 'Export waits until Fit current ends or you press Stop.'
 _STATUS_TIP = "Region fit status: the box loaded, a refusal with its next step, and the fit's result."
 #: the 3D Viewer's fit side with no fit shown (D1)
 _NO_FIT = "No fit shown: Fit current draws the fitted model on its box here."
-_VOLUME_TIP = ("The whole recorded volume in 3-D beside the fitted model on its box, in their own window; it follows "
-               "the fit shown")
+#: the fit side while the data it is placed on is read
+_MODEL_WAITS = "The fitted model draws in the box once the data is read."
+_VOLUME_TIP = ("The box in the rows in 3-D beside the fitted model in the same box, in their own window, on one set of "
+               "controls; it follows the box and the fit shown")
 
 
 def _inside(values, low, high):
     """The bins of ``values`` within [low, high], as ``rsm_region_snapshot`` selects them."""
     values = np.asarray(values)
     return np.flatnonzero((values >= low) & (values <= high))
+
+
+def _placement(axis, fitted):
+    """The first bin of ``axis`` (a result's bin centres) where ``fitted`` (a box's, cut from that grid) starts, or
+    None when ``fitted`` is not a run of ``axis``'s centres: the native axes a model is placed by."""
+    axis, fitted = np.asarray(axis, dtype=float), np.asarray(fitted, dtype=float)
+    if not 0 < fitted.size <= axis.size:
+        return None
+    start = int(np.argmin(np.abs(axis - fitted[0])))
+    run = axis[start:start + fitted.size]
+    step = float(np.median(np.abs(np.diff(axis)))) if axis.size > 1 else 1.0
+    if run.shape != fitted.shape or not np.allclose(run, fitted, rtol=0.0, atol=1e-6 * step):
+        return None
+    return start
 
 
 def _finite_spans(crop):
@@ -177,6 +206,8 @@ class _RegionKind(FitKind):
     thread."""
 
     keep_batch_on_fit = False
+    #: the page's live result list is Fit all's alone: a selection change during Fit current keeps its fit
+    pins_single_fit = True
 
     def __init__(self, ndim):
         self.tool = f'region{ndim}d'
@@ -236,8 +267,9 @@ class _RegionKind(FitKind):
 
     def outcome_status(self, outcome, request=None):
         """A fit's status (item 9): a refusal or an unconverged solve leads with its code and next step; a fit without
-        the result's metric says which values are missing and how to get them. An evaluation limit from an automatic
-        first seed also names where that seed was admitted (``request.admitted``; review 1 F), never a later search."""
+        the result's metric says in words which values are missing and how to get them (RSM-3D-REGION-WINDOW-1229). An
+        evaluation limit from an automatic first seed also names where that seed was admitted (``request.admitted``;
+        review 1 F), never a later search."""
         payload = getattr(getattr(outcome, 'result', None), 'payload', None)
         if payload is None:
             return _explained(outcome.message or 'Fit refused')
@@ -256,9 +288,10 @@ class _RegionKind(FitKind):
         text = 'Fit complete' if outcome.ok else f'Fit did not converge: {message}'
         reason = str(payload.physical_reason or '')
         if reason:
+            # in words, with its next step (his pick "Status codes in words"): a fit that ran is no refusal, so no code
             code = reason.split(':', 1)[0].strip()
             words = diagnostic_words(code)
-            text += f'. {code}: {words}' if words != code else f'. {reason}'
+            text += f'. {words}' if words != code else f'. {reason}'
         return text
 
     def explain(self, message):
@@ -308,6 +341,15 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         #: the Surface toggle (S3, his pick "Toggle, in this lane"): the data as a surface, the model as its wire
         self._surface = False
         self._running = False
+        #: the running Fit current's request (its run state: Stop, the locks, the clock), else None
+        self._fit_request = None
+        self._fit_started = 0.0
+        #: the status's clock while Fit current runs, once a second
+        self._fit_clock = QtCore.QTimer(self)
+        self._fit_clock.setInterval(1000)
+        self._fit_clock.timeout.connect(self._fit_tick)
+        #: the window clears its panels for an edit of the result it shows, which keeps its name (item 5)
+        self._keep_title = False
         #: a Fit all's seeds, frozen from the shown fit when it started (his "From the current fit")
         self._run_seeds = None
         self._crop_spot_cache = (None, None)
@@ -332,7 +374,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._build_displays()
         # the options and panels above, the actions and the status below, on a splitter whose handle gives the status
         # more height (his "the bottom message panel is fixed and can't be expanded"); the status keeps its text's
-        # height (a compact card's), so a longer message makes room for itself
+        # height (a compact card's), so a longer message makes room for itself, up to a few lines past which the
+        # wheel scrolls it (RSM-3D-REGION-WINDOW-1229, his "i still can't scroll in the message window at the bottom")
         self.bottom_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical, self)
         self.bottom_split.setObjectName(f'region{ndim}dFitBottom')
         self.bottom_split.setChildrenCollapsible(False)
@@ -351,7 +394,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.fit_button.setObjectName(f'region{ndim}dFitGo')
         self.fit_button.setToolTip('Fit the box of the shown result with these settings.')
         self.fit_button.clicked.connect(self.fit)
-        self.batch_btn = QtWidgets.QPushButton(FIT_ALL)
+        self.batch_btn = QtWidgets.QPushButton(FIT_SELECTED_OR_ALL)
         self.batch_btn.clicked.connect(self._batch_clicked)
         self.pause_btn = pause_button(self)
         for button in (self.advanced_btn, self.fit_button, self.batch_btn):
@@ -362,7 +405,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         actions.addWidget(self.pause_btn)
         actions.addWidget(self.batch_btn)
         bottom_layout.addLayout(actions)
-        status_card = SectionCard('', compact=True, collapsible=False)
+        status_card = SectionCard('', compact=True, collapsible=False, scrollable=True)
         self.status = status_card.status
         self.status.setWordWrap(True)
         status_card.set_status_text('Select a recorded RSM result to fit.', tooltip=_STATUS_TIP)
@@ -406,9 +449,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                                    value=MAIN_VIEW if self.ndim == 2 else BRIGHTEST, kind='combo',
                                    choices=(BRIGHTEST, MAIN_VIEW)), 'region-fit.start', start_tip)
         plane_tip = ("The axis normal to the fitted plane; Slice index chooses the plane." if self.ndim == 2 else
-                     "The axis normal to the slice the panels show (presentation only: the fit is the whole box).")
-        self._add('plane', FormRow(label='Plane normal', path=('region', 'plane'), value='', kind='combo',
-                                   choices=()), 'region-fit.box', plane_tip)
+                     "The axis the panels' slices are normal to, when Slices shows them (presentation only: the fit is "
+                     "the whole box). Hidden while the 3-D view shows the whole box.")
+        # his pick "Plane normal in 3-D": the 3-D window's row names the slices the panels show
+        self._add('plane', FormRow(label='Plane normal' if self.ndim == 2 else 'Slices normal to',
+                                   path=('region', 'plane'), value='', kind='combo', choices=()),
+                  'region-fit.box', plane_tip)
         if self.ndim == 2:
             self._add('index', FormRow(label='Slice index', path=('region', 'index'), value='0', kind='int',
                                        minimum=0), 'region-fit.box',
@@ -478,7 +524,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.view.set_hidden_tools('norm', 'background', 'raw', 'raw_pane', 'slice', 'phases')
         # the view's Surface toggle (S) and the 3D Viewer (D) open the results topic, which says how to use them
         bind_topic(self.view.surface_toggle, 'region-fit.results')
-        if self.ndim == 3:  # D1: the whole volume beside the fitted model, in their own window
+        if self.ndim == 3:  # D1: the box in the rows beside the fitted model, in their own window (item 3)
             self.view.set_page_tools(('volume', '3D Viewer', _VOLUME_TIP))
             bind_topic(self.view.page_tool('volume'), 'region-fit.results')
             # H5 (RSM-RANGES-FROM-VIEW-1229, his pick "3-D view inside"): the window opens on the data and the model in
@@ -490,6 +536,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self.comparison.setObjectName('region3dFitVolumes')
             self.view.offer_volume_display(self.comparison, shown=opengl_available())
             self.view.slices_toggle.toggled.connect(self._slices_toggled)
+            self.rows['plane'].setVisible(self.view.slices_toggle.isChecked())  # shown with the slices (item 9)
             bind_topic(self.view.slices_toggle, 'region-fit.results')
         self.view.commandRequested.connect(self._view_command)
         self.view.keyedRegionChanged.connect(self._region_changed)
@@ -1128,6 +1175,51 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.view.settle_follow()
         if not self._await_mean_for_fit(self.fit):
             self.host._action('fit', None)
+            self._begin_fit_run()
+
+    def _begin_fit_run(self):
+        """Fit current admitted (his picks "Lock box while fitting" and "Hold all, as Fit all"): until its fit ends or
+        Stop, the window holds what Fit all holds (the options, box, rectangle and seeds; a Follow view zoom moves only
+        the view; the page's changes wait), the notebook buttons wait (an export would replace the fit on the worker),
+        the Fit all button reads Stop and the status counts the time the fit has run. A refused fit asked for
+        nothing."""
+        request = self.host.owner.wanted
+        if self._running or request is None or request.action != 'fit':
+            return
+        self._fit_request, self._fit_started = request, time.monotonic()
+        self.set_batch_running(True)
+        self.export_actions.set_running(_EXPORT_WAITS)
+        self._fit_tick()
+        self._fit_clock.start()
+
+    def _fit_elapsed(self):
+        seconds = max(0, int(time.monotonic() - self._fit_started))
+        return f'{seconds // 60}:{seconds % 60:02d}'
+
+    def _fit_tick(self):
+        request = self._fit_request
+        if request is None:
+            return
+        if self.host.owner.wanted is not request:  # it ended without reaching the window (a foreign invalidate)
+            self.set_batch_running(False)
+            return
+        self.status.setText(_FIT_RUNNING.format(elapsed=self._fit_elapsed()))
+
+    def _end_fit_run(self):
+        """Fit current's run state goes: the clock stops and the notebook buttons are the owner's again."""
+        if self._fit_request is None:
+            return
+        self._fit_request = None
+        self._fit_clock.stop()
+        self.export_actions.set_running('')
+
+    def _stop_fit(self):
+        """Stop pressed during Fit current: its fit goes now, and the window keeps the box, its options and any fit
+        shown before it; what the page sent meanwhile is taken next."""
+        elapsed = self._fit_elapsed()
+        self.host.stop_fit(self._fit_request)
+        self.set_batch_running(False)
+        self.status.setText(_FIT_STOPPED.format(elapsed=elapsed))
 
     def _await_mean_for_fit(self, fit):
         """Continue the click after its new mean map is read, so the automatic seed uses that same map."""
@@ -1186,20 +1278,29 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def _input_changed(self, *, from_follow=False):
         """The box, the slice or a setting changed: the shown fit goes (a held Fit all keeps its rows, R2-F3) and the
-        box is read again."""
-        if self._payload is None or not self._ready:
+        box is read again. Fit current or a Fit all holds the box it admitted: a row committing as the run locks it (its
+        focus leaving) changes nothing."""
+        if self._payload is None or not self._ready or self._running:
             return
         if not from_follow:
             self.view.cancel_follow()
         self._fit_after_read = None
-        self.host.forget_input()
-        self.host.follow_input()
+        self._keep_title = True  # the result shown is read again: the file name beside 3D Viewer stays (item 5)
+        try:
+            self.host.forget_input()
+            self.host.follow_input()
+        finally:
+            self._keep_title = False
 
     def _draft_changed(self, *_args):
-        if self._payload is not None and self._ready:
+        if self._payload is not None and self._ready and not self._running:
             self.view.cancel_follow()
             self._fit_after_read = None
-            self.host.forget_input()
+            self._keep_title = True
+            try:
+                self.host.forget_input()
+            finally:
+                self._keep_title = False
 
     def _box_edited(self):
         """A bounds edit (RSM-RANGES-FROM-VIEW-1229, his pick "Keep for every box edit"): a Follow view zoom, a typed
@@ -1207,8 +1308,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         the new box read; the fit shown stays, with its table, trend and status, until Fit current, the status adding
         the "Next fit" note. What is fitted still clears it (``_input_changed``). With no fit shown there is nothing to
         keep: it is any input change, which first drops a read still computing, also when the new box is refused. So is
-        a fit of another result (``_keeps_shown_fit``)."""
-        if self._payload is None or not self._ready:
+        a fit of another result (``_keeps_shown_fit``). A run holds the box it admitted (``_input_changed``)."""
+        if self._payload is None or not self._ready or self._running:
             return
         self._fit_after_read = None
         if not self._keeps_shown_fit():
@@ -1217,6 +1318,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.host.follow_input(keep_shown=True)
         if self.outcome is not None:
             self._sync_next_fit_note()
+        self._schedule_volume()  # the 3-D view shows the box in the rows also when its read is refused (item 3)
 
     def _keeps_shown_fit(self):
         """Whether a bounds edit keeps the fit shown: one is shown and it is of the result this window reads (review 1
@@ -1303,6 +1405,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     # ---- the run surface (FitRunSurface) ----
 
     def _batch_clicked(self):
+        if self._fit_request is not None:  # Fit current's Stop; never Fit all's (a single fit is no run to stop)
+            self._stop_fit()
+            return
         if not self._running:  # Fit all starts from the shown fit of this box (his "From the current fit"); a fit kept
             # of another box seeds nothing, so the box's own seeds are used (review 1 C)
             self.view.settle_follow()
@@ -1317,7 +1422,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _sync_batch_button(self):
         if self._running:
             self.batch_btn.setEnabled(not getattr(self, '_stopping', False))
-            self.batch_btn.setToolTip(STOP_TIP)
+            self.batch_btn.setToolTip(STOP_TIP if self._fit_request is None else _STOP_FIT_TIP)
             return
         available = self._batch_provider is not None
         self.batch_btn.setEnabled(available)
@@ -1331,9 +1436,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 row.setEnabled(not locked)
 
     def set_batch_running(self, running):
+        """A Fit all, or Fit current (``_begin_fit_run``), starting or ending: the host ends either at its terminal."""
         self._running = bool(running)
+        if not running:
+            self._end_fit_run()
         self.fit_button.setEnabled(not running)
-        show_run(self, running, self._lock_inputs)
+        show_run(self, running, self._lock_inputs, idle=FIT_SELECTED_OR_ALL, pausable=self._fit_request is None)
         self._sync_batch_button()
         if not running:  # after the host has held the run's rows and receipt
             self._taking = True
@@ -1371,7 +1479,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.batch_card.add_row(row)
 
     def clear_input(self):
-        self.view.clear_keyed()
+        if self._fit_request is not None and self.host.owner.wanted is not self._fit_request:
+            self.set_batch_running(False)  # its fit dropped with the input (the host's ``invalidate``)
+        self.view.clear_keyed(keep_title=self._keep_title)
         self.table.clear_rows()
         self._display_index = -1
         self._schedule_volume()  # the fit shown went: the 3D Viewer's model goes with it
@@ -1513,8 +1623,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def show_volume(self):
         """The 3D Viewer (D1, his "a button on top that shows the full 3d data volume as well as the 3d fit using the
-        same 3d viewer like that in the main window", his pick "Data and fit side by side"): the whole volume beside
-        the fitted model on its box, in their own window, which follows the fit shown."""
+        same 3d viewer like that in the main window", his pick "Data and fit side by side"): the box in the rows beside
+        the fitted model in the same box (RSM-3D-REGION-WINDOW-1229, his picks "The box" and "Mirror there too"), in
+        their own window, which follows the box and the fit shown."""
         if self.volume_window is None:
             from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow  # region windows are RSM's tools (D3)
             self.volume_window = RSMVolumeWindow(self, compare=True)
@@ -1532,7 +1643,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _slices_toggled(self, slices):
         """Slices (H5): the panels again, and the 3-D view lets its volumes go, as closing the 3D Viewer does (the
         window's read goes too unless the 3D Viewer still shows it); off, the 3-D view draws them again from what the
-        window holds."""
+        window holds. The slices' normal shows only with them (item 9)."""
+        self.rows['plane'].setVisible(bool(slices))
         if slices:
             self.comparison.release()
             if self.volume_window is None or not self.volume_window.isVisible():
@@ -1566,9 +1678,12 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         QtCore.QTimer.singleShot(0, self, self._update_volume)
 
     def _update_volume(self):
-        """Keep the 3-D displays (``_volume_targets``) on the fit shown (D, event 1): the whole volume of the result
-        that fit was made on (its identity and fingerprint: a Fit all may end on another result than this window's)
-        beside the model on the fitted box; with no fit shown, this window's result beside no model."""
+        """Keep the 3-D displays (``_volume_targets``) on the box in the rows (RSM-3D-REGION-WINDOW-1229, his picks
+        "The box", "The box in the rows" and "The box, fit side empty"): the data in that box, on the grid of the
+        result the fit shown was made on (its identity and fingerprint: a Fit all may end on another result than this
+        window's; with no fit shown, this window's result), beside the shown fit's model on the same frame where the
+        fitted box overlaps it and blank elsewhere; with no fit shown, no model. While the rows make no box, the fit
+        shown keeps its fitted box; with no fit, the data side says why."""
         self._volume_due = False
         targets = self._volume_targets()
         if not targets:
@@ -1578,22 +1693,52 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             key = snapshot.key
             source = (key.result_identity, key.path, key.fingerprint)
         elif self._payload is not None:
-            shown, source = None, (self._name, self._name, self._payload.result_fingerprint)
+            shown, snapshot = None, None
+            source = (self._name, self._name, self._payload.result_fingerprint)
         else:
-            self._volume_data = self._volume_projection = None
+            self._volume_data = self._volume_projection = self._volume_model = None
             self._show_volumes(targets, '', 'Select a recorded RSM result to fit.', _NO_FIT, None)
             return
         name = Path(source[0]).name
-        fit = _NO_FIT if shown is None else self._model_projection(shown, snapshot, name)
         payload = self._volume_payload(source)
-        if payload is not None:
-            data = self._data_projection(source, payload, name)
-        elif self._volume_failed is not None:
-            data = f'VOLUME_SOURCE_UNAVAILABLE: {name} could not be read and verified ({self._volume_failed[1]}).'
-            fit = "No comparison: the fitted result's volume is unavailable."
-        else:
-            data = f'Reading {name}…'
+        if payload is None:
+            if self._volume_failed is not None:
+                data = (f'VOLUME_SOURCE_UNAVAILABLE: {name} could not be read and verified '
+                        f'({self._volume_failed[1]}).')
+                fit = "No comparison: the fitted result's volume is unavailable."
+            else:
+                data, fit = f'Reading {name}…', _NO_FIT if shown is None else _MODEL_WAITS
+            self._show_volumes(targets, name, data, fit, source)
+            return
+        box = self._volume_box(payload, snapshot, name)
+        if isinstance(box, str):
+            self._show_volumes(targets, name, box, _NO_FIT, source)
+            return
+        data = self._data_projection(source, payload, box, name)
+        fit = _NO_FIT if shown is None else self._model_projection(shown, snapshot, payload, box[0], data, name)
         self._show_volumes(targets, name, data, fit, source)
+
+    def _volume_box(self, payload, snapshot, name):
+        """The box the 3-D displays show, as ``(slices, fitted)``: one slice per axis of ``payload``'s grid holding the
+        bins ``rsm_region_snapshot`` selects for the box in the rows, or while the rows make no box, for the fitted box
+        of the fit shown (``snapshot``; ``fitted`` True); else why there is none."""
+        try:
+            bounds, fitted = dict(dict(self.selection())['bounds']), False
+        except ValueError as error:
+            if snapshot is None:
+                return str(error)
+            bounds = {axis.name: (float(np.min(axis.values)), float(np.max(axis.values))) for axis in snapshot.axes}
+            fitted = True
+        slices = []
+        for axis_name, values in payload.axes:
+            if axis_name not in bounds:  # an axis the box does not bound: all of it
+                slices.append(slice(0, len(values)))
+                continue
+            bins = _inside(values, *bounds[axis_name])
+            if not bins.size:
+                return f'No {axis_name} bin of {name} lies in the box: its {axis_name} range is outside the result.'
+            slices.append(slice(int(bins[0]), int(bins[-1]) + 1))
+        return tuple(slices), fitted
 
     def _volume_payload(self, source):
         """The admitted payload of ``source`` (identity, path, fingerprint): this window's, the one read for it, or the
@@ -1637,29 +1782,59 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._update_volume()
         return payload is not None and self._volume_failed is None
 
-    def _data_projection(self, source, payload, name):
-        """The data side's projection of ``payload`` (its recorded buffer, not copied), made once per payload."""
+    def _data_projection(self, source, payload, box, name):
+        """The data side's projection: ``payload``'s recorded buffer in ``box`` (a view of it, not a copy), made once
+        per payload and box."""
         from xdart.gui.tabs.scattering.volume_view import VolumeProjection
-        if self._volume_projection is not None and self._volume_projection[:2] == (source, payload):
-            return self._volume_projection[2]
-        names = tuple(name for name, _values in payload.axes)
-        projection = VolumeProjection(np.asarray(payload.intensity),
-                                      tuple(np.asarray(values, dtype=float) for _name, values in payload.axes),
-                                      _volume_labels(names), f'Data: whole volume — {name}')
-        self._volume_projection = (source, payload, projection)
+        slices, fitted = box
+        held = self._volume_projection
+        if held is not None and held[0] == source and held[1] is payload and held[2] == slices:
+            return held[3]
+        names = tuple(axis_name for axis_name, _values in payload.axes)
+        axes = tuple(np.asarray(values, dtype=float)[part] for (_axis_name, values), part in zip(payload.axes, slices))
+        title = f'Data: the fitted box — {name}' if fitted else f'Data: the box in the rows — {name}'
+        projection = VolumeProjection(np.asarray(payload.intensity)[slices], axes, _volume_labels(names), title)
+        self._volume_projection = (source, payload, slices, projection)
         return projection
 
-    def _model_projection(self, shown, snapshot, name):
-        """The fit side's projection: ``shown``'s model on the fitted box (float32, under the point cap), computed once
-        per shown fit."""
+    def _model_projection(self, shown, snapshot, payload, slices, data, name):
+        """The fit side's projection: ``shown``'s model on the data side's frame (``data``, the box ``slices`` of
+        ``payload``'s grid), placed by the fitted box's native axes where that box overlaps the frame and blank (NaN)
+        elsewhere: all blank when they do not overlap (REVIEW-1). The frame is made only within the 3D Viewer's size
+        limit; made once per shown fit and frame."""
         from xdart.gui.tabs.scattering.volume_view import VolumeProjection
-        if self._volume_model is not None and self._volume_model[0] is shown:
-            return self._volume_model[1]
-        projection = VolumeProjection(np.ascontiguousarray(shown.model(), dtype=np.float32),
-                                      tuple(np.asarray(axis.values, dtype=float) for axis in snapshot.axes),
-                                      _volume_labels(tuple(axis.name for axis in snapshot.axes)),
-                                      f'Fit: model on the fitted box — {name}')
-        self._volume_model = (shown, projection)
+        from xrd_tools.rsm.volume_render import VolumeRenderRefused, check_render_size
+        held = self._volume_model
+        if held is not None and held[0] is shown and held[1] is data:
+            return held[2]
+        try:
+            check_render_size(data.values.shape)  # before the frame is made (REVIEW-1)
+        except VolumeRenderRefused as refused:
+            return f'{refused}. The fitted model draws in a box within the limit.'
+        names = [axis_name for axis_name, _values in payload.axes]
+        fitted_names = [axis.name for axis in snapshot.axes]
+        model = np.asarray(shown.model(), dtype=np.float32)
+        if sorted(fitted_names) != sorted(names) or model.ndim != len(names):
+            return "No comparison: the fitted box's axes are not this result's."
+        model = np.transpose(model, [fitted_names.index(axis_name) for axis_name in names])
+        fitted_axes = {axis.name: axis.values for axis in snapshot.axes}
+        frame = np.full(data.values.shape, np.nan, dtype=np.float32)
+        into, out_of, same = [], [], True
+        for (axis_name, values), part, size in zip(payload.axes, slices, model.shape):
+            start = _placement(values, fitted_axes[axis_name])
+            if start is None:
+                return "No comparison: the fitted box is not on this result's grid."
+            low, high = max(part.start, start), min(part.stop, start + size)
+            same = same and (part.start, part.stop) == (start, start + size)
+            into.append(slice(low - part.start, high - part.start))
+            out_of.append(slice(low - start, high - start))
+        overlap = all(part.stop > part.start for part in into)
+        if overlap:
+            frame[tuple(into)] = model[tuple(out_of)]
+        title = ('Fit: model on the fitted box' if same else 'Fit: model where the fitted box overlaps this one'
+                 if overlap else 'Fit: the fitted box lies outside this one')
+        projection = VolumeProjection(frame, data.axes, data.labels, f'{title} — {name}')
+        self._volume_model = (shown, data, projection)
         return projection
 
     def _volume_busy(self):
@@ -1687,6 +1862,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def release(self):
         self._pending.clear()
+        if self._fit_request is not None:  # a Fit current dropped by closing: its Stop, locks and clock go with it
+            self.set_batch_running(False)
+            self.status.setText('')
         self._fit_after_read = None
         self._payload, self._spot, self._ready = None, None, False
         self._mean_input = None

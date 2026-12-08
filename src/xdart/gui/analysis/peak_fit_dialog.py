@@ -146,16 +146,18 @@ def pause_button(parent=None):
     return button
 
 
-def show_run(dialog, running, lock_inputs=None):
+def show_run(dialog, running, lock_inputs=None, *, idle=FIT_ALL, pausable=True):
     """A window as its Fit all starts or ends (every fit window): Fit all reads Stop and Pause shows, unpaused; the
     run's options, the fit range on the plot and Reload are locked until it ends (the maintainer's "Lock during a run
     (Recommended)": an option changed mid-run would make the run's results unadoptable). A window whose inputs are not
-    a fit range and Reload (a region window's rectangle) locks them with its own ``lock_inputs(running)``."""
+    a fit range and Reload (a region window's rectangle) locks them with its own ``lock_inputs(running)``. ``idle`` is
+    the button's text between runs (a region window's own); a run with no frames to pause between (a region window's
+    Fit current) passes ``pausable=False``, and Pause stays hidden."""
     running = bool(running)
     dialog._stopping = False
-    dialog.batch_btn.setText(STOP if running else FIT_ALL)
-    dialog.pause_btn.setVisible(running)
-    dialog.pause_btn.setEnabled(running)
+    dialog.batch_btn.setText(STOP if running else idle)
+    dialog.pause_btn.setVisible(running and pausable)
+    dialog.pause_btn.setEnabled(running and pausable)
     show_run_paused(dialog, False)
     dialog.split.set_options_locked(running)
     if lock_inputs is not None:

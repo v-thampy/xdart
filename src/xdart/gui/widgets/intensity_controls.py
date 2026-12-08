@@ -220,6 +220,20 @@ class IntensityControls(QtWidgets.QFrame):
         if emit:
             self.rangeChanged.emit(*pair)
 
+    def mirror(self, other):
+        """Take ``other``'s choice without emitting: its mode, percentiles, limits, domain and Autoscale, so a hidden
+        copy reads as the controls shown (a mirrored 3-D view's; RSM-3D-REGION-WINDOW-1229)."""
+        self._mode, self._percentile_defaults, self._percentiles = (other._mode, other._percentile_defaults,
+                                                                    other._percentiles)
+        self._domain, self._current = other._domain, other._current
+        blocker = QtCore.QSignalBlocker(self.autoscale)
+        self.autoscale.setChecked(other.autoscale.isChecked())
+        del blocker
+        if other.slider.has_valid_domain():
+            low, high = other.slider.values()
+            self.slider.setDomain(*other.slider.domain(), lower=low, upper=high, emit=False)
+        self.slider.setEnabled(other.slider.isEnabled())
+
     def set_percentile_defaults(self, pair):
         """Enable percentile entry; update automatic defaults while retaining manual choices.
 

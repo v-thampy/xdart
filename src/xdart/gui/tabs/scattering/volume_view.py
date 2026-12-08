@@ -48,7 +48,7 @@ from xdart.gui.widgets.intensity_controls import IntensityControls
 from xdart.gui.widgets.latest_request import LatestRequestOwner
 from xrd_tools.rsm.volume_render import (
     MAX_RENDER_VOXELS, VolumeRenderRefused, check_render_size, color_table, colour_volume, downsample_volume_2x,
-    log_transform, volume_index, volume_levels,
+    finite_minimum, log_transform, volume_index, volume_levels,
 )
 
 from .shell_widgets import TitleLabel, color_map_combo, log_toggle, set_combo_value
@@ -90,7 +90,9 @@ class _DrawRequest:
     """One draw asked for: the volume drawn (shared, not copied) and its axes, Log, the levels (``automatic``:
     Int's percentiles of this draw; else the typed ``levels``), ``reset`` (the intensity controls go back to
     automatic) and the colour table. With ``index`` and ``alpha`` (a colour-map change), only the table is applied
-    to that index, coloured at ``levels``."""
+    to that index, coloured at ``levels``. In a mirrored comparison (``VolumeView.follow``): the shown side's draw
+    takes Log's minimum over its volume and the other side's (``partner``); the other side's ``follows`` it, coloured
+    at its ``levels`` and Log minimum (``log_minimum``), drawn empty when it has no finite voxel."""
 
     values: np.ndarray
     axes: tuple
@@ -103,18 +105,24 @@ class _DrawRequest:
     index: np.ndarray | None = None
     alpha: np.ndarray | None = None
     percentiles: tuple[float, float] | None = None
+    log_minimum: float | None = None
+    partner: np.ndarray | None = None
+    follows: bool = False
 
     def matches(self, other) -> bool:
         """The same draw: the same volume, index and settings."""
         return (other is not None and other.values is self.values and other.index is self.index
-                and (other.log, other.automatic, other.reset, other.levels, other.color_map, other.percentiles)
-                == (self.log, self.automatic, self.reset, self.levels, self.color_map, self.percentiles))
+                and other.partner is self.partner
+                and (other.log, other.automatic, other.reset, other.levels, other.color_map, other.percentiles,
+                     other.log_minimum, other.follows)
+                == (self.log, self.automatic, self.reset, self.levels, self.color_map, self.percentiles,
+                    self.log_minimum, self.follows))
 
 
 @dataclass(eq=False)
 class _Drawn:
-    """A draw's result: the RGBA, the index and opacity it was coloured from at ``levels``, and (a full draw) the
-    domain and automatic levels the intensity controls take."""
+    """A draw's result: the RGBA, the index and opacity it was coloured from at ``levels``, (a full draw) the
+    domain and automatic levels the intensity controls take, and the finite minimum its Log shifted by."""
 
     rgba: np.ndarray
     index: np.ndarray
@@ -122,6 +130,7 @@ class _Drawn:
     levels: tuple[float, float]
     domain: tuple[float, float] | None = None
     auto: tuple[float, float] | None = None
+    log_minimum: float | None = None
 
 
 #: the axis arrows' colours, in the projection's axis order: the usual x, y, z red, green and blue
@@ -193,17 +202,24 @@ def _draw_volume(request: _DrawRequest, cancel, _progress):
     if request.index is not None:  # a colour-map change: the new table on the index kept
         return _Drawn(colour_volume(request.table, request.index, request.alpha), request.index, request.alpha,
                       request.levels)
-    shown = log_transform(request.values) if request.log else request.values
+    minimum = request.log_minimum
+    if request.log and request.partner is not None:  # one Log for both sides: their common finite minimum
+        minima = [each for each in (finite_minimum(request.values), finite_minimum(request.partner))
+                  if each is not None]
+        minimum = min(minima) if minima else None
+    shown = log_transform(request.values, minimum=minimum) if request.log else request.values
     check()
     finite = np.isfinite(shown)
-    if not finite.any():
+    domain = None
+    if finite.any():
+        domain = (float(np.min(shown, where=finite, initial=np.inf)),
+                  float(np.max(shown, where=finite, initial=-np.inf)))
+    elif not request.follows:  # a mirrored side with no model voxel in the box draws empty, at the shown side's levels
         return VolumeRenderRefused("VOLUME_EMPTY", "The volume holds no finite value to draw.")
-    domain = (float(np.min(shown, where=finite, initial=np.inf)),
-              float(np.max(shown, where=finite, initial=-np.inf)))
     del finite
     check()
-    auto = volume_levels(shown, log=request.log, percentiles=request.percentiles)
-    levels = auto if request.automatic or request.percentiles is not None else request.levels
+    auto = None if request.follows else volume_levels(shown, log=request.log, percentiles=request.percentiles)
+    levels = auto if not request.follows and (request.automatic or request.percentiles is not None) else request.levels
     try:
         index, alpha = volume_index(shown, levels)
     except VolumeRenderRefused as refused:
@@ -211,7 +227,7 @@ def _draw_volume(request: _DrawRequest, cancel, _progress):
     del shown  # the Log copy goes before the RGBA is made
     check()
     return _Drawn(colour_volume(request.table, index, alpha), index, alpha, tuple(float(v) for v in levels), domain,
-                  auto)
+                  auto, minimum if request.log else None)
 
 
 class VolumeView(QtWidgets.QFrame):
@@ -287,6 +303,16 @@ class VolumeView(QtWidgets.QFrame):
         self._index = self._alpha = self._index_values = self._index_log = None
         self._index_levels = self._index_auto = self._index_domain = self._drawn_map = None
         self._index_percentiles = None
+        #: Log's minimum for the drawn index and the other side's volume it took in (a mirrored comparison's)
+        self._index_log_minimum = self._index_partner = None
+        #: a mirrored comparison (``follow``): the shown side this one follows, or the side following this one
+        self._leader: VolumeView | None = None
+        self._follower: VolumeView | None = None
+        #: a comparison sets both sides before the side following draws (``VolumeComparison.show_comparison``)
+        self._suspended = False
+        self._asking_leader = False
+        #: a mirrored view's camera has its pose, kept through redraws (``take_pose``)
+        self._posed = False
         # the draws, on the shared latest-request owner (the job bound late, so a test can hold its result); a draw
         # that would show the image shown is one whose index is the kept one, under the drawn colour map
         self._requests = LatestRequestOwner(
@@ -362,16 +388,23 @@ class VolumeView(QtWidgets.QFrame):
         self._range_settings[tuple(path)] = text
         self._apply_ranges()
 
-    def _apply_ranges(self, *, reset_levels=False) -> None:
-        """Select existing bin centres with array views; never read or regrid the source."""
+    def _range_source(self) -> dict:
+        """The Display ranges this view crops by: its own, or its leader's (a mirrored side's: one card for both)."""
+        return self._range_settings if self._leader is None else self._leader._range_settings
+
+    def _apply_ranges(self, *, reset_levels=False, draw=True) -> None:
+        """Select existing bin centres with array views; never read or regrid the source. A mirrored comparison's shown
+        side crops the side following it alike first, so its draw takes that side's volume (``draw=False``: the crop
+        alone)."""
         if self._projection is None:
             return
+        settings = self._range_source()
         slices = []
         try:
             for index, (axis, label) in enumerate(zip(self._projection.axes, self._projection.labels, strict=True)):
                 bounds = []
                 for side, default in (("low", np.min(axis)), ("high", np.max(axis))):
-                    text = self._range_settings.get(("volume_range", str(index), side), "")
+                    text = settings.get(("volume_range", str(index), side), "")
                     try:
                         value = float(text) if text else float(default)
                     except ValueError:
@@ -387,6 +420,8 @@ class VolumeView(QtWidgets.QFrame):
                 slices.append(slice(int(selected[0]), int(selected[-1]) + 1))
         except ValueError as error:
             self._range_refusal = True
+            if self._follower is not None:
+                self._follower._apply_ranges(draw=False)
             self._ask(None)  # an earlier draw cannot clear this refusal when it returns
             self._show_notice(str(error), offer_half=False)
             return
@@ -394,7 +429,10 @@ class VolumeView(QtWidgets.QFrame):
         key = tuple((selection.start, selection.stop) for selection in slices)
         if key == self._crop_key:
             self._show_notice("", offer_half=False)
-            self._draw()
+            if self._follower is not None:
+                self._follower._apply_ranges(draw=False)
+            if draw:
+                self._draw()
             return
         self._crop_key = key
         full = all(selection.start == 0 and selection.stop == size
@@ -402,7 +440,10 @@ class VolumeView(QtWidgets.QFrame):
         self._display = (self._projection.values if full else self._projection.values[tuple(slices)],
                          tuple(axis[selection] for axis, selection in zip(self._projection.axes, slices, strict=True)))
         self._half = None
-        self._draw(reset_levels=reset_levels)
+        if self._follower is not None:
+            self._follower._apply_ranges(draw=False)
+        if draw:
+            self._draw(reset_levels=reset_levels)
 
     def show_half_view(self) -> None:
         """Draw the 2× view (2×2×2 block means) of a volume above the 3D Viewer's limit."""
@@ -426,6 +467,7 @@ class VolumeView(QtWidgets.QFrame):
         self.range_card.setEnabled(False)
         self.title.setText("")
         self.title.setToolTip("")
+        self._posed = False
         self._clear_draw()
         self._show_notice("", offer_half=False)
         self.intensity.sync(None, None, reset=True)
@@ -450,15 +492,18 @@ class VolumeView(QtWidgets.QFrame):
         """Ask for a draw of the volume shown under the controls now (the size check here, the colouring on the
         worker): a new index for a new volume, Log or levels, the kept index under another colour map, nothing
         when the image shown is already this draw."""
-        if self._projection is None or self._range_refusal:
+        if self._projection is None or self._range_refusal or self._suspended:
             return
         values, axes = self._drawn()
         try:
             check_render_size(values.shape, self.max_voxels)
         except VolumeRenderRefused as refused:
-            self._ask(None)
             self._clear_draw()
+            self._ask(None)
             self._show_notice(str(refused), offer_half=self._half is None)
+            return
+        if self._leader is not None:
+            self._draw_mirrored(values, axes)
             return
         wanted = self._requests.wanted
         if wanted is not None and wanted.reset:
@@ -470,8 +515,9 @@ class VolumeView(QtWidgets.QFrame):
         if percentiles is not None and reset_levels:
             percentiles = (0.1, 99.9) if log else (0.5, 99.5)
         levels = None if automatic or percentiles is not None else tuple(float(v) for v in self.intensity.values())
+        partner = self._partner() if log else None
         kept = (self._index is not None and self._index_values is values and self._index_log == log
-                and self._index_percentiles == percentiles
+                and self._index_percentiles == percentiles and self._index_partner is partner
                 and (percentiles is not None or self._index_levels == (self._index_auto if automatic else levels)))
         if kept and reset_levels:
             # Log on and off can return to the image already drawn. Reset the controls even if the
@@ -488,15 +534,96 @@ class VolumeView(QtWidgets.QFrame):
             return
         index = (self._index, self._alpha) if kept else (None, None)
         self._ask(_DrawRequest(values, axes, log, automatic, reset_levels,
-                               self._index_levels if kept else levels, name, table, *index, percentiles))
+                               self._index_levels if kept else levels, name, table, *index, percentiles,
+                               partner=partner))
+
+    def _partner(self):
+        """The other side's volume drawn in a mirrored comparison (Log's minimum takes it in), else None."""
+        follower = self._follower
+        if follower is None or follower._projection is None or follower._range_refusal or follower._display is None:
+            return None
+        return follower._drawn()[0]
+
+    def _draw_mirrored(self, values, axes) -> None:
+        """A mirrored side's draw (``follow``): coloured as the leader's drawn image, at its levels under its colour map
+        and Log minimum, once the leader's draw in hand is done; under Log, a volume the leader's minimum did not take
+        in has the leader draw again first."""
+        leader = self._leader
+        log = leader.log_scale.isChecked()
+        if leader.computing or (leader.rgba is not None and leader._index_log != log):
+            self._ask(None)  # drawn after the leader's draw in hand
+            self._show_notice(_DRAWING, offer_half=False)
+            return
+        if leader.rgba is None:  # nothing drawn on the data side: no scale to colour this side at
+            self._ask(None)
+            self._clear_draw()
+            self._show_notice(_NO_LEADER_DRAW, offer_half=False)
+            return
+        if log and leader._index_partner is not values:
+            if not self._asking_leader:
+                self._asking_leader = True
+                try:
+                    leader._draw()
+                finally:
+                    self._asking_leader = False
+            return
+        levels, minimum, name = leader._index_levels, leader._index_log_minimum, leader._drawn_map
+        try:
+            table = color_table(name)
+        except VolumeRenderRefused as refused:
+            self._apply(None, refused)
+            self._ask(None)
+            return
+        kept = (self._index is not None and self._index_values is values and self._index_log == log
+                and self._index_levels == levels and self._index_log_minimum == minimum)
+        index = (self._index, self._alpha) if kept else (None, None)
+        self._ask(_DrawRequest(values, axes, log, False, False, levels, name, table, *index,
+                               log_minimum=minimum if log else None, follows=True))
+
+    def follow(self, leader: VolumeView) -> None:
+        """Mirror ``leader``, a comparison's data side (RSM-3D-REGION-WINDOW-1229, his picks "One shared scale" and
+        "Mirror there too"): this side shows no colour map, Log, intensity or Display ranges controls of its own (they
+        read as the leader's); it crops by the leader's ranges and colours at the leader's drawn levels under the
+        leader's colour map and one Log for both (their common finite minimum), each draw after the leader's. A volume
+        with no finite voxel (no model in the box) draws empty, not refused. It offers no 2× view of its own: above the
+        3D Viewer's limit it says so (a region window gives it no frame there)."""
+        self._leader, leader._follower = leader, self
+        for widget in (self.intensity, self.color_map, self.log_scale, self.range_card, self.half_view):
+            widget.setVisible(False)
+        for signal in (leader.color_map.currentTextChanged, leader.log_scale.toggled, leader.intensity.rangeChanged,
+                       leader.intensity.autoToggled):
+            signal.connect(lambda *_args: self._mirror_controls())
+
+    def _mirror_controls(self) -> None:
+        """A mirrored side's hidden colour map, Log and intensity controls read as the leader's (no signal)."""
+        leader = self._leader
+        if leader is None:
+            return
+        blockers = [QtCore.QSignalBlocker(widget) for widget in (self.color_map, self.log_scale, self.intensity)]
+        set_combo_value(self.color_map, leader.color_map.currentText(), fallback="Default")
+        self.log_scale.setChecked(leader.log_scale.isChecked())
+        self.intensity.mirror(leader.intensity)
+        del blockers
+
+    def take_pose(self, other: VolumeView) -> None:
+        """Turn this view's camera to ``other``'s: a mirrored comparison keeps one pose (``VolumeComparison``)."""
+        if self.gl is None or other.gl is None or not other._posed:
+            return
+        params = dict(other.gl.cameraParams())
+        params["center"] = QtGui.QVector3D(params["center"])
+        if params != self.gl.cameraParams():
+            self.gl.setCameraParams(**params)
+        self._posed = True
 
     def _ask(self, request: _DrawRequest | None) -> None:
         """Ask the shared owner for ``request`` (None: none; the latest wins), the notice saying a draw is on its
-        way while the image shown stays."""
+        way while the image shown stays. A mirrored comparison's other side draws after this draw."""
         if self._requests.ask(request):
             self._show_notice(_DRAWING, offer_half=False)
         elif self.notice.text() == _DRAWING:
             self._show_notice("", offer_half=False)
+        if self._follower is not None:
+            self._follower._draw()
 
     def _done(self, request: _DrawRequest, terminal) -> bool:
         """The draw asked for returned (the shared owner's ``done``): drawn, or its refusal or failure named;
@@ -513,20 +640,29 @@ class VolumeView(QtWidgets.QFrame):
         if isinstance(drawn, VolumeRenderRefused):
             self._clear_draw()
             self._show_notice(str(drawn), offer_half=False)
+            if self._follower is not None:
+                self._follower._draw()
             return False
-        if drawn.domain is not None:  # a full draw: the controls take its domain and automatic levels
+        if self._leader is not None:  # a mirrored side: its hidden controls read as the leader's
+            self._mirror_controls()
+            self._index_auto = None
+        elif drawn.domain is not None:  # a full draw: the controls take its domain and automatic levels
             domain = drawn.domain
             blocker = QtCore.QSignalBlocker(self.intensity)
             self._index_domain = domain if domain[1] > domain[0] else (domain[0], domain[0] + 1.0)
             self.intensity.sync(self._index_domain, drawn.levels, reset=request.reset)
             del blocker
             self._index_auto = drawn.auto
+        if request.index is None:  # a full draw: Log's minimum and the other side's volume it took in
+            self._index_log_minimum, self._index_partner = drawn.log_minimum, request.partner
         self.rgba = drawn.rgba
         self._index, self._alpha, self._index_levels = drawn.index, drawn.alpha, drawn.levels
         self._index_values, self._index_log, self._drawn_map = request.values, request.log, request.color_map
         self._index_percentiles = request.percentiles
         self._show_notice("", offer_half=False)
         self._draw_items(request.axes)
+        if self._follower is not None:
+            self._follower._draw()
         return True
 
     def _clear_draw(self) -> None:
@@ -539,11 +675,12 @@ class VolumeView(QtWidgets.QFrame):
         self._index = self._alpha = self._index_values = self._index_log = None
         self._index_levels = self._index_auto = self._index_domain = self._drawn_map = None
         self._index_percentiles = None
+        self._index_log_minimum = self._index_partner = None
 
     def _show_notice(self, text: str, *, offer_half: bool) -> None:
         self.notice.setText(text)
         self.notice.setVisible(bool(text))
-        self.half_view.setVisible(offer_half)
+        self.half_view.setVisible(offer_half and self._leader is None)  # a mirrored side's comes with its leader's
 
     def _clear_items(self, *, keep_volume=False) -> None:
         if self.gl is None:
@@ -613,6 +750,18 @@ class VolumeView(QtWidgets.QFrame):
             f"{labels[0]}, {labels[1]} and {labels[2]}, each labeled with the range drawn.")
         for item in (self._box, *self._axis_items):
             self.gl.addItem(item)
+        partner = self._leader or self._follower
+        if partner is None:  # a lone view frames each draw
+            self._frame(nx, ny, nz)
+        elif not self._posed:  # a mirrored view keeps one pose through redraws, box changes and a late fit's draw
+            if partner._posed:
+                self.take_pose(partner)
+            else:
+                self._frame(nx, ny, nz)
+                self._posed = True
+                partner.take_pose(self)  # a side drawing nothing yet takes it too: one pose for both, always
+
+    def _frame(self, nx, ny, nz) -> None:
         self.gl.opts["center"] = QtGui.QVector3D(nx / 2.0, ny / 2.0, nz / 2.0)
         # GLViewWidget uses a fixed horizontal field of view. Wider viewports
         # need more distance to leave room above the volume for the labels.
@@ -625,7 +774,13 @@ class VolumeComparison(QtWidgets.QSplitter):
     (RSM-FIT-WINDOWS-UI-1229 D2, his pick "Data and fit side by side"), and a 3-D region fit's own 3-D view, one above
     the other (RSM-RANGES-FROM-VIEW-1229, his pick "3-D view inside"; side by side they need about 1,620 px beside the
     window's options). ``show_comparison`` draws each side or shows its notice; the full ``source`` key decides whether
-    a side redrawn keeps its controls."""
+    a side redrawn keeps its controls.
+
+    The two mirror each other (RSM-3D-REGION-WINDOW-1229, his picks "One shared scale" and "Mirror there too"): the
+    data side's colour map, Log, intensity row and Display ranges card are the only ones shown and draw both sides
+    (``VolumeView.follow``), so equal colours are equal intensities, and the two cameras keep one pose: a turn, pan or
+    zoom in either is given to the other. First shown, it splits its room so both drawings have the same size (the
+    data side's controls take their own room beside it); the handle moves the split after that."""
 
     def __init__(self, orientation=QtCore.Qt.Orientation.Horizontal, parent=None):
         super().__init__(orientation, parent)
@@ -636,19 +791,66 @@ class VolumeComparison(QtWidgets.QSplitter):
         self.views = (self.view, self.fit_view)
         for view in self.views:
             self.addWidget(view)
+        self.fit_view.follow(self.view)
+        for view in self.views:
+            if view.gl is not None:
+                view.gl.installEventFilter(self)
         self._source = None
+        self._balanced = False
 
     def show_comparison(self, data, fit, *, source) -> None:
         """Draw each side (a ``VolumeProjection``) or show its notice (text). The full ``source`` key governs control
-        retention."""
+        retention. The fit side is set first and draws last, after the data side's draw has taken it in."""
         same_source = source == self._source
-        for view, side in zip(self.views, (data, fit), strict=True):
-            if isinstance(side, str):
-                if view.projection is not None or view.notice.text() != side:
-                    view.clear(side)
-            elif side is not view.projection or not same_source:
-                view.reconcile(side, clear_previous_draw=True, preserve_controls=same_source)
+        self.fit_view._suspended = True
+        try:
+            for view, side in ((self.fit_view, fit), (self.view, data)):
+                if isinstance(side, str):
+                    if view.projection is not None or view.notice.text() != side:
+                        view.clear(side)
+                elif side is not view.projection or not same_source:
+                    view.reconcile(side, clear_previous_draw=True, preserve_controls=same_source)
+        finally:
+            self.fit_view._suspended = False
         self._source = source
+        if self.fit_view.projection is not None:
+            self.fit_view._apply_ranges()  # cropped by the data side's ranges, drawn after its draw
+        elif self.view.log_scale.isChecked() and self.view._index_partner is not None:
+            self.view._draw()  # no model now: the data's Log takes its own minimum again
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._balanced:
+            QtCore.QTimer.singleShot(0, self, self._balance)  # once laid out
+
+    def _balance(self) -> None:
+        """Split the room once so both drawings have the same size along the split: with one camera pose for both,
+        unequal drawings would show the two volumes at different scales or crop one."""
+        if self._balanced or not self.isVisible() or any(view.gl is None for view in self.views):
+            return
+        vertical = self.orientation() == QtCore.Qt.Orientation.Vertical
+
+        def length(widget):
+            return widget.height() if vertical else widget.width()
+
+        drawings = [length(view.gl) for view in self.views]
+        total = sum(length(view) for view in self.views)
+        if min(drawings) <= 0 or total <= 0:
+            return
+        self._balanced = True
+        first = round((total + (length(self.view) - drawings[0]) - (length(self.fit_view) - drawings[1])) / 2)
+        if 0 < first < total:
+            self.setSizes([first, total - first])
+
+    def eventFilter(self, watched, event) -> bool:
+        """One camera pose (his pick "One shared scale"): a turn, pan or zoom in either view is given to the other once
+        that view has taken it; the copy is no input event, so it comes back to neither."""
+        kind = event.type()
+        if kind in _CAMERA_EVENTS and (kind != QtCore.QEvent.Type.MouseMove or event.buttons()):
+            for source, target in ((self.view, self.fit_view), (self.fit_view, self.view)):
+                if watched is source.gl:
+                    QtCore.QTimer.singleShot(0, self, lambda source=source, target=target: target.take_pose(source))
+        return super().eventFilter(watched, event)
 
     @property
     def computing(self) -> bool:
@@ -669,6 +871,11 @@ class VolumeComparison(QtWidgets.QSplitter):
 
 
 _DRAWING = "Drawing the 3D view…"
+#: a mirrored side with no image on the data side to take its scale from (the data side's notice says why)
+_NO_LEADER_DRAW = "Drawn on the data's scale once the data side draws."
+#: what turns, pans or zooms a 3-D view's camera (pyqtgraph's mouse, wheel and arrow keys)
+_CAMERA_EVENTS = (QtCore.QEvent.Type.MouseMove, QtCore.QEvent.Type.MouseButtonRelease, QtCore.QEvent.Type.Wheel,
+                  QtCore.QEvent.Type.KeyPress, QtCore.QEvent.Type.KeyRelease)
 
 __all__ = ["ARROW_COLOURS", "AxisArrow", "VolumeComparison", "VolumeProjection", "VolumeView", "arrow_head",
            "axis_arrows", "opengl_available"]

@@ -94,6 +94,7 @@ class FitExportActions(QtCore.QObject):
         self.held = None
         self.source_root = None
         self._unavailable_reason = ''
+        self._running_reason = ''
         row = QtWidgets.QHBoxLayout()
         self.buttons = {}
         for format, label in (('jupyter', 'Export Jupyter…'), ('marimo', 'Export marimo…')):
@@ -114,10 +115,18 @@ class FitExportActions(QtCore.QObject):
         self._unavailable_reason = '' if available else str(reason)
         self.refresh()
 
+    def set_running(self, reason):
+        """A fit an export would replace on the shared worker is running (a region window's Fit current): the buttons
+        wait, their tip saying why; '' when it ends (RSM-3D-REGION-WINDOW-1229)."""
+        self._running_reason = str(reason)
+        self.refresh()
+
     def refresh(self):
-        """The buttons for a held run (its own refusal), else for the current options."""
+        """The buttons for a held run (its own refusal), else for the current options; neither while a fit they would
+        replace runs (``set_running``)."""
         held = None if self.held is None else self.held()
         reason = self._unavailable_reason if held is None else held.refusal
+        reason = self._running_reason or reason
         for format, button in self.buttons.items():
             button.setEnabled(not reason)
             button.setToolTip(reason or (f"Export the Fit all run as a {format} notebook: its inputs and settings as "

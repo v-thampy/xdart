@@ -7,7 +7,8 @@ shared GUI component; this module is its headless half (hard invariant 7: no Qt,
   called on the volume (matplotlib's call returns float64 RGBA: 256 MB at 200³). "Default" is viridis, as
   Int's colour-map list draws it (``image_widget.py``: ``'viridis' if cmap == 'Default'``).
 - Log: Int's image pane's convention (``image_widget.py`` ``setImage``): when the finite minimum is below 1, every
-  value is shifted so that minimum becomes 1, then ``log10``.
+  value is shifted so that minimum becomes 1, then ``log10``. A comparison of two volumes on one scale takes that
+  minimum over both (``log_transform``'s ``minimum``), so equal values have equal colours on either side.
 - Levels: by default the percentiles Int's non-detector image pane uses: (0.5, 99.5) linear
   (``shell_widgets.py``, the cake pane's ``linear_percentiles``), (0.1, 99.9) on Log (``image_widget.py``),
   taken in the displayed (post-Log) space. Above ``_LEVEL_SAMPLE`` finite voxels they are taken on a
@@ -59,12 +60,14 @@ def color_table(name: str = "Default") -> np.ndarray:
     return table
 
 
-def log_transform(values: np.ndarray) -> np.ndarray:
+def log_transform(values: np.ndarray, *, minimum: float | None = None) -> np.ndarray:
     """Int's Log, as a float32 copy: shifted so the finite minimum becomes 1 when it is below 1, then log10.
-    Non-finite voxels stay NaN; a volume with no finite voxel is all NaN."""
+    Non-finite voxels stay NaN; a volume with no finite voxel is all NaN. ``minimum``: the finite minimum to shift by
+    instead of this volume's own, at or below it (two volumes' common one, so both share one Log;
+    RSM-3D-REGION-WINDOW-1229)."""
     source = np.asarray(values)
     out = np.empty(source.shape, dtype=np.float32)
-    finite_min = _finite_minimum(source)
+    finite_min = _finite_minimum(source) if minimum is None else float(minimum)
     shift = 0.0 if finite_min is None or finite_min >= 1.0 else finite_min - 1.0
     flat_in, flat_out = source.reshape(-1), out.reshape(-1)
     for start in range(0, flat_in.size, _SLAB_VOXELS):
@@ -238,6 +241,11 @@ def downsample_volume_2x(axes, values: np.ndarray) -> DownsampledVolume:
         padded_axis = np.append(axis, axis[-1]) if axis.size % 2 else axis
         pairs.append(padded_axis.reshape(-1, 2).mean(axis=1))
     return DownsampledVolume(tuple(pairs), out)
+
+
+def finite_minimum(values: np.ndarray) -> float | None:
+    """The smallest finite value of ``values`` (None: none), a slab at a time: the minimum Log shifts by."""
+    return _finite_minimum(np.asarray(values))
 
 
 def _finite_minimum(values: np.ndarray) -> float | None:

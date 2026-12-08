@@ -283,10 +283,39 @@ class _TextHeightLabel(QtWidgets.QLabel):
         super().resizeEvent(event)
         self._fit_height()
 
+    #: the scroll area holding it (a scrollable compact card's), told its text's height
+    scroll = None
+
     def _fit_height(self):
         height = max(0, self.heightForWidth(self.width())) if self.wordWrap() else 0
         if height != self.minimumHeight():
             self.setMinimumHeight(height)
+        if self.scroll is not None:
+            self.scroll.fit_text(height if self.isVisibleTo(self.scroll) else 0)
+
+
+#: the lines a scrollable compact card's status grows to before it scrolls
+STATUS_SCROLL_LINES = 12
+
+
+class _StatusScroll(QtWidgets.QScrollArea):
+    """A scrollable compact card's status (a region fit window's message box, RSM-3D-REGION-WINDOW-1229, his "i still
+    can't scroll in the message window at the bottom"): it grows with its text as the status alone did, up to
+    ``STATUS_SCROLL_LINES`` lines, and the wheel scrolls a longer one; the splitter above it gives it more height."""
+
+    def __init__(self, label: QtWidgets.QLabel) -> None:
+        super().__init__()
+        self.setObjectName("controlsSectionStatusScroll")
+        self.setWidgetResizable(True)
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(label)
+        label.scroll = self
+
+    def fit_text(self, height: int) -> None:
+        wanted = min(int(height), STATUS_SCROLL_LINES * self.fontMetrics().lineSpacing())
+        if wanted != self.minimumHeight():
+            self.setMinimumHeight(wanted)
 
 
 class SectionCard(QtWidgets.QFrame):
@@ -301,7 +330,10 @@ class SectionCard(QtWidgets.QFrame):
         accent: str = "neutral",
         collapsible: bool = True,
         compact: bool = False,
+        scrollable: bool = False,
     ):
+        """``scrollable`` (a compact card's): its status scrolls once it is taller than ``STATUS_SCROLL_LINES``
+        lines (``_StatusScroll``); every other card's status, and every card header's, does not."""
         super().__init__(parent)
         self.setObjectName("controlsSectionCard")
         self.setProperty("accent", accent)
@@ -346,7 +378,9 @@ class SectionCard(QtWidgets.QFrame):
                                   QtWidgets.QSizePolicy.Policy.Preferred)
         self.status.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.status.hide()
-        header_lay.addWidget(self.status, 1)
+        #: a scrollable compact card's scroll area around its status (else None)
+        self.status_scroll = _StatusScroll(self.status) if self._compact and scrollable else None
+        header_lay.addWidget(self.status if self.status_scroll is None else self.status_scroll, 1)
         self.valid_marker = QtWidgets.QLabel("✓")
         self.valid_marker.setObjectName("controlsSectionTick")
         self.valid_marker.setProperty("accent", accent)
@@ -375,7 +409,7 @@ class SectionCard(QtWidgets.QFrame):
             self.header.setObjectName("controlsInlineReadinessHeader")
             for widget in (self.toggle, self.chip, self.title, self.body):
                 widget.hide()
-            header_lay.setStretchFactor(self.status, 1)
+            header_lay.setStretchFactor(self.status if self.status_scroll is None else self.status_scroll, 1)
             self.status.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)  # a taller card: the room below it
         self._apply_spacing(current_spacing_tokens())
 
@@ -443,6 +477,8 @@ class SectionCard(QtWidgets.QFrame):
             return
         self.status.setText(text)
         self.status.setVisible(bool(text))
+        if self.status_scroll is not None:  # the box's height follows the text it shows (``_StatusScroll``)
+            self.status._fit_height()
 
     def set_valid_marker(self, visible: bool, tooltip: str = "") -> None:
         visible = bool(visible)
