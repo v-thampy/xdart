@@ -447,7 +447,9 @@ def test_m2_after_a_fit_both_show_the_box_in_the_rows_and_the_model_where_its_ow
         _cropped(window, axes, payload, data_view)
         _same_frame(data_view, fit_view)
         np.testing.assert_allclose(fit_view.projection.values, fitted.model(), rtol=1e-6)
-        _type_bounds(window.range_rows["h"], (f"{h[5]:.6g}", f"{h[18]:.6g}"))
+        # amended at implementation, its red recorded first: the lower bound lies midway between bins 4 and 5, as h[5]'s
+        # six-digit text lies above its centre and the box selects centres exactly, as the fit does
+        _type_bounds(window.range_rows["h"], (f"{(h[4] + h[5]) / 2:.6g}", f"{h[18]:.6g}"))
         settle(qapp, window)
         _settled(data_view)
         _settled(fit_view)
