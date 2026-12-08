@@ -572,8 +572,9 @@ def test_m5_the_rsm_pages_one_view_3d_viewer_keeps_its_own_controls_and_the_whol
         viewer.deleteLater()
 
 
-def test_m6_mirrored_log_assigns_equal_colors_to_equal_intensities_on_both_sides(qapp):
-    """One shared Log scale applies one offset even when the two finite minima differ."""
+@pytest.mark.parametrize("log", [False, True], ids=["linear", "log"])
+def test_m6_mirrored_autoscale_assigns_equal_colors_to_equal_intensities_on_both_sides(qapp, log):
+    """One shared scale uses the data's levels and, under Log, the same offset on unequal finite minima."""
     from tests.xdart.scattering.test_volume_view import _settled
     from xdart.gui.tabs.rsm.tool_windows import RSMVolumeWindow
     from xdart.gui.tabs.scattering.volume_view import VolumeProjection
@@ -594,15 +595,18 @@ def test_m6_mirrored_log_assigns_equal_colors_to_equal_intensities_on_both_sides
         data_view, fit_view = viewer.views
         _settled(data_view)
         _settled(fit_view)
-        data_view.log_scale.click()
+        data_view.color_map.setCurrentText("magma")
+        if log:
+            data_view.log_scale.click()
         _settled(data_view)
         _settled(fit_view)
         assert 0 < data_view.rgba[reference][3] < 255, "the reference is visible and within the scale"
         np.testing.assert_array_equal(fit_view.rgba[reference], data_view.rgba[reference],
-                                      err_msg="equal intensity has equal color in both Log views")
-        levels = volume_levels(log_transform(data), log=True)
-        shown_model = np.log10(model.astype(np.float64) - float(data.min()) + 1.0).astype(np.float32)
-        np.testing.assert_array_equal(fit_view.rgba, volume_rgba(shown_model, levels=levels))
+                                      err_msg="equal intensity has equal color in both views")
+        levels = volume_levels(log_transform(data) if log else data, log=log)
+        shown_model = (np.log10(model.astype(np.float64) - float(data.min()) + 1.0).astype(np.float32)
+                       if log else model)
+        np.testing.assert_array_equal(fit_view.rgba, volume_rgba(shown_model, colormap="magma", levels=levels))
     finally:
         viewer.shutdown()
         viewer.close()
