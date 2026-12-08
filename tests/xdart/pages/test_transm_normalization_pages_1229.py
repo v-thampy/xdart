@@ -51,32 +51,39 @@ def _rsm_scan(number, mu, transm):
             + "\n".join(rows) + "\n")
 
 
+def _set_rsm_source(page, root, scans):
+    from tests.xdart.pages.test_rsm_page import _spec_file, _synthetic_source
+
+    _synthetic_source(root)
+    source = root / "source" / "RSM_synth"
+    _spec_file(source, [_rsm_scan(1, 10, (0.5, 0.125)), _rsm_scan(2, 11, None)])
+    page.set_field("project_root", str(root))
+    page.set_field("geometry_path", "calibration/rsm_canonical.json")
+    page.set_sources([str(source)])
+    page.set_field("scan", scans)
+    page.set_field("image_dir", "source/images")
+    page.set_field("adv_dtype", "uint16")
+    page.set_field("offset", "0")
+    page._threshold_edited(THRESHOLD_ENABLED, False)
+    page.set_field("hot_pixels", "Off")
+    page.set_field("dead_pixels", "Off")
+    page.resolve_source()
+
+
 def test_the_rsm_pages_default_divides_a_transm_scan_by_it_and_names_it(qapp, tmp_path, monkeypatch):  # noqa: F811
     """Scan 1 records transm, scan 2 only its foil codes; one RSM of both, on the page's default Normalization (Foil
     transmission × exposure, foil status, Seconds), no setting changed."""
     import numpy as np
     from tests.core.test_beam_normalization import foil_to_factor
     from tests.xdart.pages.test_rsm_page import (
-        _close, _commit_instead_of_gridding, _page, _spec_file, _synthetic_source, _values, _wait)
+        _close, _commit_instead_of_gridding, _page, _values, _wait)
     from xrd_tools.analysis.rsm_values import prepare_rsm_tool_v2
 
     qt = qapp
     sources = "Transmission from transm: scan 1; from the foil codes in foil status: scan 2"
-    _synthetic_source(tmp_path)
-    _spec_file(tmp_path / "source" / "RSM_synth", [_rsm_scan(1, 10, (0.5, 0.125)), _rsm_scan(2, 11, None)])
     page = _page(qt)
     try:
-        page.set_field("project_root", str(tmp_path))
-        page.set_field("geometry_path", "calibration/rsm_canonical.json")
-        page.set_sources([str(tmp_path / "source" / "RSM_synth")])
-        page.set_field("scan", "[1-2]")
-        page.set_field("image_dir", "source/images")
-        page.set_field("adv_dtype", "uint16")
-        page.set_field("offset", "0")
-        page._threshold_edited(THRESHOLD_ENABLED, False)
-        page.set_field("hot_pixels", "Off")
-        page.set_field("dead_pixels", "Off")
-        page.resolve_source()
+        _set_rsm_source(page, tmp_path, "[1-2]")
         form = page.build_form()
         first, second = prepare_rsm_tool_v2(form).request.preflight.members
         assert [item.normalization_divisor for item in first.contributions] == [0.5 * 1.0, 0.125 * 2.0]
@@ -95,24 +102,55 @@ def test_the_rsm_pages_default_divides_a_transm_scan_by_it_and_names_it(qapp, tm
         _close(page, qt)
 
 
-def test_the_stitch_pages_foil_choice_divides_transm_scans_by_it_and_names_them(qapp, tmp_path):  # noqa: F811
+def test_a_queued_rsm_preview_and_run_name_the_sources_across_outputs(qapp, tmp_path, monkeypatch):  # noqa: F811
+    from tests.xdart.pages.test_rsm_page import _close, _commit_instead_of_gridding, _page, _values, _wait
+
+    page = _page(qapp)
+    try:
+        _set_rsm_source(page, tmp_path, "1,2")
+        sources = "Transmission from transm: scan 1; from the foil codes in foil status: scan 2"
+        label = page.run_bar.readinessLabel
+        page.begin_preview()
+        _wait(page, qapp, lambda: "Preview ready · 2 RSMs" in label.full_text())
+        preview_status = label.full_text()
+        preview = page.preview_text.toPlainText()
+        _commit_instead_of_gridding(monkeypatch, _values())
+        page.begin_run()
+        _wait(page, qapp, lambda: "Saved 2 of 2 RSMs" in label.full_text())
+        assert sources in preview_status
+        assert sources in label.full_text()
+        assert "Transmission from transm: scan 1" in preview
+    finally:
+        _close(page, qapp)
+
+
+@pytest.mark.parametrize("scans", ("[1,2,3]", "1,2,3"))
+def test_the_stitch_pages_foil_choice_divides_transm_scans_by_it_and_names_them(qapp, tmp_path, scans):  # noqa: F811
     from tests.core.test_transm_normalization_1229 import _transm_form
     page = StitchPage(empty_host_services(_Status()))
     try:
-        page.load_form(_transm_form(tmp_path, "multigeometry", scans="[1,2,3]"))
+        page.load_form(_transm_form(tmp_path, "multigeometry", scans=scans))
         for key, value in (("normalization", "Foil transmission × exposure"), ("foil_column", "foil status"),
                            ("exposure_column", "Seconds"), ("foil_lengths", LENGTHS)):
             page.set_field(key, value)
         page.begin_preview()
         _stitch_wait(page, qapp)
         sources = "Transmission from transm: scan 1, scan 2; from the foil codes in foil status: scan 3"
-        assert sources in page.preview_text.toPlainText()
-        assert sources in page.run_bar.readinessLabel.full_text()
-        assert page.build_form().foil_normalization.transmission_selector == TRANSM
+        preview = page.preview_text.toPlainText()
+        preview_status = page.run_bar.readinessLabel.full_text()
         page.preview_dialog.close()
         page.begin_run()
         _stitch_wait(page, qapp)
-        assert sources in page.run_bar.readinessLabel.full_text()
+        run_status = page.run_bar.readinessLabel.full_text()
+        assert run_status.startswith("Complete"), run_status
+        assert sources in preview_status
+        assert sources in run_status
+        if scans.startswith("["):
+            assert sources in preview
+        else:
+            assert "Transmission from transm: scan 1" in preview
+            assert "Transmission from transm: scan 2" in preview
+        assert page.build_form().foil_normalization.transmission_selector == TRANSM
     finally:
         page.preview_dialog.close()
         _stitch_close(page, qapp)

@@ -20,7 +20,6 @@ import json
 import math
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -306,6 +305,29 @@ def _column(form, name):
     return replace(form, monitor_selector=MetadataColumnSelector(name), foil_normalization=None)
 
 
+def _fixed_transmission(spec):
+    """Add a scan-start motor that must never substitute for a point column."""
+    path = Path(spec)
+    lines = [line + ("  transm" if line.startswith("#O0 ") else " 0.875" if line.startswith("#P0 ") else "")
+             for line in path.read_text().splitlines()]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+def _duplicate_transmission(spec):
+    """Add another physical column with a different value under the same name."""
+    path = Path(spec)
+    lines = []
+    for line in path.read_text().splitlines():
+        if line.startswith("#N "):
+            line = f"#N {int(line.split()[1]) + 1}"
+        elif line.startswith("#L "):
+            line += "  transm"
+        elif line and (line[0].isdigit() or line[0] == "-"):
+            line += " 0.875"
+        lines.append(line)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
 def _requests(form):
     from xrd_tools.analysis.stitch_values import prepare_stitch_tool
     return prepare_stitch_tool(form).requests
@@ -326,7 +348,9 @@ def _stitched(form):
 def test_each_stitched_scan_divides_by_its_own_transmission(tmp_path, backend, choice):
     """Scan 3 alone, and scans 1–3 as one result (a run mixing both kinds): each output equals the one whose monitor
     column holds each frame's divisor."""
-    transm = _stitched(_choice(_transm_form(tmp_path / "transm", backend), choice))
+    form = _transm_form(tmp_path / "transm", backend)
+    _fixed_transmission(form.spec_path)
+    transm = _stitched(_choice(form, choice))
     column = _stitched(_column(_transm_form(tmp_path / "column", backend), "divFE" if choice == "fe" else "divMF"))
     assert len(transm) == len(column) == 2
     for (_, made), (_, expected) in zip(transm, column, strict=True):
@@ -336,8 +360,17 @@ def test_each_stitched_scan_divides_by_its_own_transmission(tmp_path, backend, c
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
 def test_a_stitch_plan_records_the_column_only_when_one_of_its_scans_records_it(tmp_path, backend):
+    from xrd_tools.analysis.stitch_operation import StitchOperationRequest, _REQUEST_FACTORY
     form = _transm_form(tmp_path, backend)
-    named, unnamed = _requests(_choice(form, "fe")), _requests(_choice(form, "fe", transmission=False))
+    _fixed_transmission(form.spec_path)
+
+    def checked(request):
+        return StitchOperationRequest(
+            request.module, request.plan, request.manifest, request.provenance_json, _REQUEST_FACTORY)
+
+    unnamed = _requests(_choice(form, "fe", transmission=False))
+    assert checked(unnamed[1]).manifest.fingerprint == unnamed[1].manifest.fingerprint
+    named = _requests(_choice(form, "fe"))
     # scan 3 records no transm: its plan, identity and provenance are the ones it had
     assert named[0].plan.foil_normalization.transmission_selector is None
     assert named[0].plan.fingerprint == unnamed[0].plan.fingerprint
@@ -352,6 +385,20 @@ def test_a_stitch_plan_records_the_column_only_when_one_of_its_scans_records_it(
     recorded = [{value["name"] for value in member["contributions"][0]["values"]} for member in members]
     assert [("transm" in names, "foil status" in names) for names in recorded] == [
         (True, False), (True, False), (False, True)]
+    # The stricter request constructor independently requalifies the same mixed projection.
+    assert checked(named[1]).manifest.fingerprint == named[1].manifest.fingerprint
+
+
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+def test_stitch_preflight_refuses_duplicate_physical_transmission_columns(tmp_path, backend):
+    from xrd_tools.analysis.stitch_values import StitchToolPreflightRefused
+    form = _transm_form(tmp_path, backend, scans="1")
+    _duplicate_transmission(form.spec_path)
+    assert len(_requests(_choice(form, "fe", transmission=False))) == 1
+    with pytest.raises(StitchToolPreflightRefused) as refused:
+        _requests(_choice(form, "fe"))
+    assert refused.value.code == "TRANSMISSION_COLUMN_AMBIGUOUS"
+    assert "'transm'" in str(refused.value)
 
 
 @pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
@@ -422,13 +469,38 @@ def test_append_makes_again_a_stitch_made_without_the_column_its_scans_record(tm
     assert [stitch_output_current(request) for request in _requests(new)] == [True, True]
 
 
-def test_the_stitch_live_preview_keeps_the_column_for_its_backends(tmp_path):
-    """The live preview's frames carry each point's columns to the backends above, which decide frame by frame."""
-    from xrd_tools.analysis.live_preview_stitch import _StitchPreviewKernel
-    from xrd_tools.analysis.stitch_operation import _foil_backend_kwargs
-    kernel = _StitchPreviewKernel(_choice(_transm_form(tmp_path, "multigeometry", scans="1"), "fe"))
-    assert kernel.base.foil_normalization.transmission_selector == TRANSM
-    assert _foil_backend_kwargs(kernel.base)["transmission_key"] == "transm"
+@pytest.mark.parametrize("backend", ("multigeometry", "xu_hist"))
+@pytest.mark.parametrize("mode", ("1d", "2d"))
+def test_the_stitch_live_preview_integrates_each_scans_own_transmission(tmp_path, backend, mode):
+    from xrd_tools.analysis.live_preview import PreviewGroup
+    from xrd_tools.analysis.live_preview_stitch import StitchPreviewWork
+    from xrd_tools.analysis.stitch_native_values import _read_options
+    from xrd_tools.analysis.stitch_sources import list_planned_stitch_groups
+    from xrd_tools.sources.live_preview import observe_spec_member
+
+    form = _transm_form(tmp_path, backend, scans="[1,2,3]")
+    if mode == "2d":
+        form = _two_d(form)
+    _fixed_transmission(form.spec_path)
+    planned, = list_planned_stitch_groups(form.source_selection)
+    members = tuple(observe_spec_member(member, form.source_selection, _read_options(form))
+                    for member in planned.members)
+    assert [len(member.points) for member in members] == [2, 2, 2]
+    points = tuple((member, point) for member in members for point in member.points)
+    assert points[-1][1].metadata["transm"] == 0.875
+    assert "transm" not in dict(points[-1][1].columns)
+    group = PreviewGroup(planned, (0,), members, points, ended=True)
+
+    def snapshot(configured):
+        result = StitchPreviewWork(configured).run(group, lambda: False, lambda: False, lambda *_: None)
+        assert result is not None
+        assert result.intensity.ndim == int(mode[0]) and np.isfinite(result.intensity).any()
+        return result
+
+    expected = snapshot(_column(form, "divFE"))
+    actual = snapshot(_choice(form, "fe"))
+    np.testing.assert_array_equal(actual.intensity, expected.intensity)
+    np.testing.assert_array_equal(actual.normalization, expected.normalization)
 
 
 def _recorded_names(provenance_json):
@@ -512,15 +584,18 @@ def _rsm_request(form):
 
 @pytest.mark.parametrize("choice", ("fe", "mf"))
 def test_each_rsm_member_divides_by_its_own_transmission(tmp_path, choice):
-    request = _rsm_request(_rsm_form(tmp_path, tuple(enumerate(_MEMBERS)), choice))
+    form = _rsm_form(tmp_path, tuple(enumerate(_MEMBERS)), choice, transmission=False)
+    _fixed_transmission(form.members[-1].spec_path)
+    request = _rsm_request(replace(form, normalization=_policy(choice)))
     for member, rows in zip(request.preflight.members, _MEMBERS, strict=True):
         assert [item.normalization_divisor for item in member.contributions] == [
             _divisor(monitor, code, seconds, transm, choice) for seconds, monitor, code, transm in rows]
 
 
 def test_an_rsm_plan_records_the_column_only_when_a_member_records_it(tmp_path):
-    coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe")
-    named, unnamed = _rsm_request(coded), _rsm_request(replace(coded, normalization=_policy("fe", transmission=False)))
+    coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe", transmission=False)
+    _fixed_transmission(coded.members[0].spec_path)
+    named, unnamed = _rsm_request(replace(coded, normalization=_policy("fe"))), _rsm_request(coded)
     # no member records transm: the plan, identity and provenance it had
     assert named.plan.normalization.transmission_selector is None
     assert named.plan.fingerprint == unnamed.plan.fingerprint and named.provenance_json == unnamed.provenance_json
@@ -534,6 +609,56 @@ def test_an_rsm_plan_records_the_column_only_when_a_member_records_it(tmp_path):
     recorded = [{name for name, _occurrence, _value in member.contributions[0].values}
                 for member in named.preflight.members]
     assert [("transm" in names, "foil status" in names) for names in recorded] == [(True, False), (False, True)]
+
+
+def test_rsm_preflight_refuses_duplicate_physical_transmission_columns(tmp_path):
+    from xrd_tools.analysis.rsm_values import RSMToolPreflightRefused
+    form = _rsm_form(tmp_path, ((0, _MEMBERS[0]),), "fe", transmission=False)
+    _duplicate_transmission(form.members[0].spec_path)
+    assert len(_rsm_request(form).preflight.members) == 1
+    with pytest.raises((RSMToolPreflightRefused, RSMOperationRefused)) as refused:
+        _rsm_request(replace(form, normalization=_policy("fe")))
+    assert refused.value.code == "TRANSMISSION_COLUMN_AMBIGUOUS"
+    assert "'transm'" in str(refused.value)
+
+
+def test_an_rsm_nexus_member_uses_its_recorded_transmission_without_a_foil_column(tmp_path):
+    import h5py
+    from tests.core.test_rsm_nexus_members import _form, _write_rsm_nexus
+    from xrd_tools.analysis.rsm_geometry_asset import install_canonical_rsm_geometry_asset
+    from xrd_tools.analysis.rsm_operation import RSMCoordinateFrame
+
+    install_canonical_rsm_geometry_asset(project_root=tmp_path)
+    source = _write_rsm_nexus(tmp_path / "member.nxs", ub=False)
+    times, transmissions = ([2.0, 0.5, 3.0, 1.0, 4.0], [0.125, 0.25, 0.5, 1.0, 0.0625])
+    with h5py.File(source, "r+") as stream:
+        for name, values in (("Seconds", times), ("transm", transmissions)):
+            stream["entry/data"].create_dataset(name, data=values)
+            group = stream["entry/instrument/positioners"].create_group(name)
+            group.attrs["NX_class"] = "NXpositioner"
+            group.create_dataset("value", data=values)
+    form = _form(tmp_path, source.name, frame=RSMCoordinateFrame.Q_SAMPLE_CARTESIAN_XU)
+    baseline, = _rsm_request(form).preflight.members
+    assert len(baseline.contributions) == 5
+    member, = _rsm_request(replace(form, normalization=_policy("fe"))).preflight.members
+    assert [item.normalization_divisor for item in member.contributions] == [
+        value * time for value, time in zip(transmissions, times, strict=True)]
+    assert all("foil status" not in {name for name, _, _ in item.values} for item in member.contributions)
+
+
+def test_the_rsm_preset_keeps_its_existing_unnamed_policy():
+    from xrd_tools.analysis.rsm_values import rsm_tool_preset
+    preset = rsm_tool_preset()
+    assert getattr(preset.normalization, "transmission_selector", None) is None
+    assert preset.plan().normalization is preset.normalization
+
+
+def test_an_rsm_v1_plan_refuses_an_explicit_recorded_transmission_policy():
+    from xrd_tools.analysis.rsm_values import rsm_tool_preset
+    plan = rsm_tool_preset().plan()
+    policy = _policy("fe")
+    with pytest.raises(ValueError, match="recorded transmission requires RSM v2"):
+        replace(plan, normalization=policy)
 
 
 @pytest.mark.parametrize("value", (0.0, 1.5, "1e400"))  # 1e400: a token the SPEC reader admits, read as inf
@@ -600,27 +725,66 @@ def test_append_makes_again_an_rsm_made_without_the_column_its_members_record(tm
     coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe", transmission=False)
     _gridded(monkeypatch, coded)  # made before 1.2.29 from a member that records no transm: still current
     assert rsm_output_current(_rsm_request(replace(coded, normalization=_policy("fe"))))
-    coded = _rsm_form(tmp_path / "coded", ((0, _MEMBERS[2]),), "fe", transmission=False)
-    _gridded(monkeypatch, coded)
-    assert rsm_output_current(_rsm_request(replace(coded, normalization=_policy("fe"))))
+
+
+def _preview_point(*columns, fixed=None):
+    from types import MappingProxyType
+    from xrd_tools.sources.live_preview import PreviewPoint
+
+    metadata = {} if fixed is None else {"transm": fixed}
+    metadata.update(dict(columns))
+    return PreviewPoint(0, MappingProxyType(metadata), columns, (), None, (), (9, 13), "uint16", 0, 0, 234)
 
 
 def test_the_rsm_live_preview_divides_each_point_by_its_own_transmission():
     from xrd_tools.analysis.live_preview_rsm import RSMPreviewKernel
     from xrd_tools.corrections.normalization import BeamNormalizationRefused
 
-    def point(*columns):
-        return SimpleNamespace(columns=columns, metadata={})
-    recorded = point(("Seconds", 2.0), ("Seconds", 20.0), ("foil status", 1101.0), ("transm", 0.25))
-    coded = point(("Seconds", 2.0), ("Seconds", 20.0), ("foil status", 20.0))
+    recorded = _preview_point(("Seconds", 2.0), ("Seconds", 20.0), ("foil status", 1101.0), ("transm", 0.25))
+    coded = _preview_point(("Seconds", 2.0), ("Seconds", 20.0), ("foil status", 20.0), fixed=0.875)
     assert RSMPreviewKernel.point_divisors(_policy("fe"), recorded).tolist() == [0.25 * 2.0]
     assert RSMPreviewKernel.point_divisors(_policy("mf"), recorded).tolist() == [20.0 * 0.25]
     assert RSMPreviewKernel.point_divisors(_policy("fe"), coded).tolist() == [_codes(20.0) * 2.0]
     assert RSMPreviewKernel.point_divisors(_policy("fe", transmission=False), recorded).tolist() == [
         _codes(1101.0) * 2.0]  # a form without the column: the foil codes, as before
     with pytest.raises((BeamNormalizationRefused, RSMOperationRefused)) as refused:
-        RSMPreviewKernel.point_divisors(_policy("fe"), point(("Seconds", 2.0), ("transm", 0.5), ("transm", 0.25)))
+        RSMPreviewKernel.point_divisors(
+            _policy("fe"), _preview_point(("Seconds", 2.0), ("transm", 0.5), ("transm", 0.25)))
     assert refused.value.code == "TRANSMISSION_COLUMN_AMBIGUOUS"
+
+
+def test_the_rsm_live_grid_applies_the_recorded_divisor(tmp_path):
+    from tests.core.test_rsm_fourc_1230 import _synthetic_fourc_form
+    from xrd_tools.analysis.live_preview_rsm import RSMPreviewKernel, RSMPreviewOptions, _MemberCoordinates
+    from xrd_tools.analysis.rsm_operation import RSMFrameCorrections, _rsm_v2_contribution_angles
+
+    form = _synthetic_fourc_form(tmp_path, "vertical", RSMFrameCorrections())
+    source, = form.members
+    member, = _rsm_request(form).preflight.members
+    angles = _rsm_v2_contribution_angles(member, member.contributions[:1])
+    coordinates = _MemberCoordinates(member.energy_eV, np.asarray(member.ub))
+    options = RSMPreviewOptions(
+        project_root=form.project_root, geometry_asset=form.geometry_asset,
+        coordinate_frame=form.coordinate_frame, conditioning=form.conditioning, normalization=form.normalization,
+        bins=form.bins, max_frame_bytes=form.max_frame_bytes, max_chunk_bytes=form.max_chunk_bytes,
+        corrections=form.corrections, ub=form.ub, motor_selectors=source.motor_selectors,
+        detector_shape=source.detector_shape, raw_dtype=source.raw_dtype)
+    image = np.full(source.detector_shape, 20, dtype=np.uint16)
+    point = _preview_point(("Seconds", 2.0), ("transm", 0.125), ("divisor", 0.25))
+
+    def volume(normalization):
+        kernel = RSMPreviewKernel(replace(options, normalization=normalization), difference=False)
+        with kernel.runtime() as session:
+            grid = kernel.new_grid(kernel.footprint(angles, coordinates, session), session)
+            kernel.add(grid, point, kernel.condition(point, (image,)), angles, coordinates, None, session)
+            return kernel.volume(grid, session)
+
+    monitor = RSMNormalizationPolicy(
+        RSMNormalizationMode.MONITOR, None, None, (0.0,) * 4,
+        monitor_selector=MetadataColumnSelector("divisor"))
+    expected = volume(monitor)
+    assert np.any(expected.intensity > 0)
+    np.testing.assert_array_equal(volume(_policy("fe")).intensity, expected.intensity)
 
 
 # --- the exported notebook ---
@@ -642,6 +806,8 @@ def test_a_notebook_keeps_the_column_and_one_exported_before_keeps_the_foil_code
         assert getattr(restored, field).transmission_selector is None  # exported before 1.2.29: the foil codes
     unnamed = _choice(stitch, "fe", transmission=False)
     assert "transmission_selector" not in json.dumps(capture_stitch_form(unnamed))  # the payload it had
+    unnamed_rsm = replace(rsm, normalization=_policy("fe", transmission=False))
+    assert "transmission_selector" not in json.dumps(capture_rsm_forms((unnamed_rsm,)))
 
 
 def _drop(value, key):
