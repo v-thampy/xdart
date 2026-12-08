@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from pathlib import PurePath
 
 import numpy as np
 
@@ -398,6 +399,21 @@ def transmission_sources(recorded, coded, foil_column) -> str:
     return text + (f"; from the foil codes in {foil_column}: " + ", ".join(coded) if coded else "")
 
 
+def transmission_phrase(members) -> str:
+    """``transmission_sources`` over a run's members, one owner for Stitch's and RSM's status: each
+    ``(source path, words, recorded, foil column)`` member (an output's ``stitch_transmission_members`` or
+    ``rsm_transmission_members``) once per distinct source path and words, in first order, its file named only
+    when another file has a member of the same words. Empty when none recorded its transmission."""
+    distinct: dict[tuple[str, str], tuple[bool, str]] = {}
+    for source, words, recorded, foil_column in members:
+        distinct.setdefault((str(source), str(words)), (bool(recorded), str(foil_column)))
+    keys = tuple(distinct)
+    named = distinct_words((PurePath(source).name, words) for source, words in keys)
+    coded = tuple((name, distinct[key][1]) for name, key in zip(named, keys) if not distinct[key][0])
+    return transmission_sources((name for name, key in zip(named, keys) if distinct[key][0]),
+                                (name for name, _foil in coded), coded[0][1] if coded else "")
+
+
 __all__ = [
     "BeamNormalizationRefused",
     "TRANSMISSION_COLUMN",
@@ -409,6 +425,7 @@ __all__ = [
     "records_transmission",
     "scan_words",
     "source_column_names",
+    "transmission_phrase",
     "transmission_sources",
     "normalize_monitor",
     "normalize_stack",

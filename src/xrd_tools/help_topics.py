@@ -291,6 +291,9 @@ Steps
    already includes attenuation. A monitor before foils uses monitor × foil
    transmission; counting time without a monitor uses exposure × transmission.
    Never divide by both exposure and a monitor that already counts over it.
+   Under either foil choice, a scan that records transm is divided by it in
+   place of its foil codes; the Foil and Foil abs rows apply only to scans
+   without transm. The filters, corrdet and maxpix columns are not read.
 5. Keep the selected PONI sensor authoritative unless the exposed override is
    explicitly enabled. Check material, thickness and positive wavelength before
    enabling a supported parallax path. Read backend refusals; support is not universal.

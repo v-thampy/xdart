@@ -59,7 +59,9 @@ from xrd_tools.analysis.angular_support import AngularSupportPolicy, DEFAULT_REC
 from xrd_tools.core.angular_support import AngularSupportProfile, SupportReason
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
 from xrd_tools.analysis.stitch_native import native_ceilings
-from xrd_tools.analysis.stitch_operation import StitchFoilNormalization, StitchGeometryKind
+from xrd_tools.analysis.stitch_operation import (
+    StitchFoilNormalization, StitchGeometryKind, stitch_transmission_members)
+from xrd_tools.corrections.normalization import transmission_phrase
 from xrd_tools.core.geometry import ImageOrientation
 from xrd_tools.core.geometry.stacked_arm import TURNED_DETECTOR_KEY
 from xrd_tools.analysis.stitch_sources import StitchSourceSelection
@@ -521,6 +523,7 @@ class StitchPage(QtWidgets.QWidget):
         self._job_ceilings = set()
         self._job_notes = []  # a committed output's finalization notes (XYE_EXPORT_FAILED, ...)
         self._preview_lines = []
+        self._job_transmission = []  # each output's members as Preview checked or Run saved it (NORMALIZATION-TRANSM-1229)
         self._output_targets = ()  # each output's target, as the last Preview or Run checked them, in order
         self._plan_skipped = ()
         self._last_committed = None  # (target, status text) of the queue's latest saved output
@@ -2676,7 +2679,8 @@ class StitchPage(QtWidgets.QWidget):
         monitor = chosen.monitor or ""
         foil_normalization = None if chosen.foil is None else StitchFoilNormalization(
             MetadataColumnSelector(chosen.foil), chosen.lengths,
-            None if chosen.exposure is None else MetadataColumnSelector(chosen.exposure))
+            None if chosen.exposure is None else MetadataColumnSelector(chosen.exposure),
+            None if chosen.transmission is None else MetadataColumnSelector(chosen.transmission))
         selection = self._source_selection()
         conditioning = StitchConditioning(self._threshold_mode,
             value("threshold_min") if self._threshold_mode == "manual" else None,
@@ -2996,6 +3000,7 @@ class StitchPage(QtWidgets.QWidget):
         self._job_completed = 0
         self._job_failures, self._job_refusals, self._job_kept, self._pending_exports = [], [], [], []
         self._job_warnings, self._job_notes, self._preview_lines = [], [], []
+        self._job_transmission = []
         self._job_ceilings = set()
         self._last_committed = None
         self._job_stopping = False
@@ -3082,6 +3087,8 @@ class StitchPage(QtWidgets.QWidget):
         action, total = self._job_action, self._job_total
         problems = [*(f"Refused: {name}: {reason}" for name, reason in self._job_refusals),
                     *(f"Failed: {name}: {reason}" for name, reason in self._job_failures)]
+        sources = transmission_phrase(self._job_transmission)  # where each scan's transmission came from
+        sources_note, sources_lines = (f" · {sources}", [sources]) if sources else ("", [])
         if action == "preview":
             done = len(self._job_kept)
             lines = [f"{total} stitched outputs"
@@ -3102,7 +3109,8 @@ class StitchPage(QtWidgets.QWidget):
             self._clear_outputs()
             self.preview_dialog.show()
             self._status(f"Ready · {self._mode} · {total} outputs" + (f" · {done} already stitched" if done else "")
-                         + self._prepared_notes, ready=bool(admitted) and not problems, tooltip="\n".join(problems))
+                         + self._prepared_notes + sources_note, ready=bool(admitted) and not problems,
+                         tooltip="\n".join([*problems, *sources_lines] if problems else ()))
             return
         notes = self._queue_notes()
         if not total:
@@ -3114,8 +3122,9 @@ class StitchPage(QtWidgets.QWidget):
         if problems:
             text = (f"Complete · {self._job_completed} of {total} outputs · {elapsed:.2f} s{self._skip_note()} · "
                     + " · ".join(f"{kind}: {'; '.join(f'{n}: {r}' for n, r in items)}" for kind, items in (
-                        ("Refused", self._job_refusals), ("Failed", self._job_failures)) if items))
-            ready, tooltip = False, "\n".join([f"{self._job_completed} of {total} outputs saved", *problems])
+                        ("Refused", self._job_refusals), ("Failed", self._job_failures)) if items) + sources_note)
+            ready, tooltip = False, "\n".join([f"{self._job_completed} of {total} outputs saved", *problems,
+                                               *sources_lines])
         elif last is None and kept:  # every output already stitched with these settings
             text = (f"Up to date · {len(kept)} {'output' if len(kept) == 1 else 'outputs'} already stitched "
                     "with these settings (Replace ⇄ stitches again)" + notes)
@@ -3125,7 +3134,8 @@ class StitchPage(QtWidgets.QWidget):
                              completion_message=text, export_paths=kept)
             return
         else:
-            text, ready, tooltip = last[1] + self._skip_note() + notes, "XYE_EXPORT_FAILED" not in notes, ""
+            text, ready, tooltip = (last[1] + self._skip_note() + notes + sources_note, "XYE_EXPORT_FAILED" not in notes,
+                                    "")
         self._clear_outputs()
         if pending:  # outputs kept after the last saved one (or with none saved): their XYE companions now
             self.open_result(last[0] if last is not None else pending[-1], completion_message=text,
@@ -3449,6 +3459,7 @@ class StitchPage(QtWidgets.QWidget):
                     self._status(complete + (f" · {warning}" if warning else ""), ready=not warning)
                     return
                 self._job_completed += 1
+                self._job_transmission.extend(stitch_transmission_members(result.request))
                 self._pending_exports.clear()  # only a committed Run exports kept companions
                 if outcome.finalization_message:
                     self._job_notes.append(outcome.finalization_message)
@@ -3505,6 +3516,11 @@ class StitchPage(QtWidgets.QWidget):
             for member in preflight.preview_members[0]:
                 identity = member["identity"]
                 self._preview_lines.append(f"  {identity['scan_id']}-{identity['frame_index']} · {member['source_path']}")
+            members = stitch_transmission_members(request)
+            self._job_transmission.extend(members)
+            sources = transmission_phrase(members)  # where this output's transmission came from
+            if sources:
+                self._preview_lines.append(f"  {sources}")
             if current:
                 self._job_kept.append(target)
             self._prepare_next_output()

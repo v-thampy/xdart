@@ -72,7 +72,7 @@ from xdart.gui.tools.rsm_owner import (
 )
 from xdart.gui.tools.rsm_values import (
     MAX_RSM_MEMBERS, RSMToolFormV2, format_rsm_angle_mapping, parse_rsm_angle_mapping, parse_rsm_ub_rows, rsm_frame_selector,
-    rsm_preflight_summary_lines, rsm_tool_preset,
+    rsm_preflight_summary_lines, rsm_tool_preset, rsm_transmission_members,
 )
 from xdart.gui.tools import normalization_values as normalization
 from xdart.gui.tools.correction_values import bad_pixel_values, correction_rows
@@ -85,6 +85,7 @@ from xdart.gui.widgets.live_scan_watcher import LiveScanWatcher
 from xdart.gui.widgets.live_preview import LivePreviewOwner
 from xrd_tools.analysis.live_scans import LiveScanHandoff, LiveScanObserver, require_current_handoff
 from xrd_tools.analysis.module_transaction import MetadataColumnSelector, ModuleDisposition
+from xrd_tools.corrections.normalization import transmission_phrase
 from xrd_tools.analysis.rsm_geometry_asset import (
     RSMGeometryAssetRefused, capture_rsm_calibration_geometry, rsm_calibration_geometry_input,
     rsm_calibration_project_file, _FOURC_ROLES, _PSIC_ROLES,
@@ -593,6 +594,7 @@ class RSMPage(QtWidgets.QWidget):
         self._job_lines = []  # the Preview's lines, every RSM's
         self._job_skipped = 0  # Append's up-to-date RSMs, skipped
         self._job_refusals = []  # (output name, "CODE: reason") of each RSM refused and skipped
+        self._job_transmission = []  # each RSM's members as Preview prepared or Run saved it (NORMALIZATION-TRANSM-1229)
         self._job_ub_refusals = {}  # id(form) of each RSM a queue skips for want of a UB: the warning naming it
         self._search_target = None  # (Project, Save Path folder) as a queued Run's scan search began
         self._job_turn = None  # the refused RSM whose own search runs at its turn
@@ -1125,7 +1127,8 @@ class RSMPage(QtWidgets.QWidget):
         return RSMNormalizationPolicy(
             mode, column(chosen.foil, "adv_foil_occurrence"), column(chosen.exposure, "adv_exposure_occurrence"),
             chosen.lengths or (0.0, 0.0, 0.0, 0.0),
-            monitor_selector=column(chosen.monitor, "adv_monitor_occurrence"))
+            monitor_selector=column(chosen.monitor, "adv_monitor_occurrence"),
+            transmission_selector=None if chosen.transmission is None else MetadataColumnSelector(chosen.transmission))
 
     def _correction_values(self):
         """Advanced Corrections' solid angle, polarization factor and flat cutoff (a fraction), read as Stitch's
@@ -3237,6 +3240,8 @@ class RSMPage(QtWidgets.QWidget):
         total, skipped, last_form = self._job_total, self._job_skipped, self._job_form
         action, lines, warned = self._job_action, self._job_lines, len(self._job_warnings)
         failures, refusals = tuple(self._job_failures), tuple(self._job_refusals)
+        sources = transmission_phrase(self._job_transmission)  # where each scan's transmission came from
+        sources_note = f" · {sources}" if sources else ""
         if self._append_found is not None:  # RSM-APPEND-FAST-SKIP-1228: one beamline Run shows why the fast path missed
             outputs, named = self._append_found
             reasons = ", ".join(f"{reason} {count}" for reason, count in sorted(self._append_reasons.items()))
@@ -3255,13 +3260,13 @@ class RSMPage(QtWidgets.QWidget):
                 (len(refusals), "refused"), (len(failures), "failed"),
                 (warned, "warning" if warned == 1 else "warnings")) if count]
             self._status(f"Preview ready · {total} RSMs" + (
-                f" · {', '.join(notes)} (Preview lists them)" if notes else ""),
-                ready=not problems, tooltip="\n".join(problems))
+                f" · {', '.join(notes)} (Preview lists them)" if notes else "") + sources_note,
+                ready=not problems, tooltip="\n".join([*problems, sources] if problems and sources else problems))
             self.preview_dialog.show()
             return
         gridded = total - skipped - len(failures) - len(refusals)
         message = f"Saved {gridded} of {total} RSMs" + (
-            f" · {skipped} already gridded with these settings, skipped" if skipped else "")
+            f" · {skipped} already gridded with these settings, skipped" if skipped else "") + sources_note
         if refusals:
             message += " · Refused: " + "; ".join(f"{name}: {reason}" for name, reason in refusals)
         if failures:
@@ -3269,7 +3274,8 @@ class RSMPage(QtWidgets.QWidget):
         if not gridded and not problems:
             self.reopen(last_form.output_path, completion_message=message)
         else:
-            self._status(message, ready=not problems, tooltip="\n".join([f"Saved {gridded} of {total} RSMs", *problems]))
+            self._status(message, ready=not problems, tooltip="\n".join(
+                [f"Saved {gridded} of {total} RSMs", *problems, *((sources,) if sources else ())]))
 
     def _skipped_lines(self):
         """What the Source skipped (Stitch's skips), as the Preview lists it."""
@@ -3287,6 +3293,7 @@ class RSMPage(QtWidgets.QWidget):
         self._job_total, self._job_failures, self._job_lines, self._job_skipped, self._job_warnings = 0, [], [], 0, {}
         self._ranges_fresh = True  # a queue starts here: its first Preview's range replaces the grid ranges' hint
         self._job_refusals, self._job_ub_refusals, self._job_turn = [], {}, None
+        self._job_transmission = []
         self._job_folders, self._job_selection, self._append_reference, self._append_counts = None, None, None, [0, 0]
         self._append_reasons, self._append_found = Counter(), None
         self._append_shared = ((), ())
@@ -3467,6 +3474,8 @@ class RSMPage(QtWidgets.QWidget):
                         self._append_reference, self._append_shared = None, ((), ())
                         self._append_request = None
                 self._job_warnings.update(dict.fromkeys(summary.detector_image_warnings))
+                if not self._run_requested:  # a Run's RSM counts once saved
+                    self._job_transmission.extend(rsm_transmission_members(preflight.request))
                 self._job_lines.extend([f"RSM {self._job_position()} · {Path(current.output_path).name}",
                                         *lines, ""])
                 if self._run_requested:
@@ -3481,7 +3490,8 @@ class RSMPage(QtWidgets.QWidget):
             else:
                 warned = len(summary.detector_image_warnings)
                 self._status(f"Preview ready · {summary.total_selected_frames} frames" + (
-                    f" · {warned} {'warning' if warned == 1 else 'warnings'} (Preview lists them)" if warned else ""),
+                    f" · {warned} {'warning' if warned == 1 else 'warnings'} (Preview lists them)" if warned else "")
+                    + (f" · {summary.transmission_sources}" if summary.transmission_sources else ""),
                     ready=True)
                 self.preview_dialog.show()
             return
@@ -3518,7 +3528,9 @@ class RSMPage(QtWidgets.QWidget):
             self._add_result(target, result.payload, show=current)
             queued = self._job_form is not None
             position = self._job_position()
+            sources = transmission_phrase(rsm_transmission_members(result.request))
             if queued and current:  # the queue's next RSM, on the same inputs
+                self._job_transmission.extend(rsm_transmission_members(result.request))
                 self._status(f"Saved {Path(target).name} · RSM {position}", ready=True)
                 self._edited()  # the next Run checks again: in Append it finds this output up to date
                 self._next_job()
@@ -3526,7 +3538,7 @@ class RSMPage(QtWidgets.QWidget):
             self._clear_jobs()
             self._edited()  # the next Run checks again: in Append it finds this output up to date
             if current:
-                self._status(f"Saved {Path(target).name}", ready=True)
+                self._status(f"Saved {Path(target).name}" + (f" · {sources}" if sources else ""), ready=True)
             else:
                 self._notice(f"Saved {Path(target).name}, but the inputs changed: listed, not shown")
             return

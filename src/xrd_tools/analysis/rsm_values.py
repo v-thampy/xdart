@@ -66,7 +66,13 @@ from xrd_tools.analysis.scan_operations import (
     metadata_table_physical_names,
     run_metadata_table,
 )
-from xrd_tools.corrections.normalization import BeamNormalizationRefused, records_transmission
+from xrd_tools.corrections.normalization import (
+    BeamNormalizationRefused,
+    entry_words,
+    records_transmission,
+    scan_words,
+    transmission_phrase,
+)
 from xrd_tools.core.geometry import DetectorHeader, ImageOrientation
 from xrd_tools.core.geometry.xu_runtime import XuRuntimeUnsupported
 from xrd_tools.core.scan import SourceKind, SourceSpec
@@ -345,6 +351,21 @@ def _missing_role_in_table(table, motor_selectors):
         if counts.get(selector.name, 0) <= selector.occurrence:
             return role, selector
     return None
+
+
+def rsm_transmission_members(request) -> tuple[tuple[str, str, bool, str], ...]:
+    """One RSM's members for the status's phrase (``corrections.normalization.transmission_phrase``), under a foil
+    mode (NORMALIZATION-TRANSM-1229): each one's ``(source path, words, recorded, foil column)``, recorded when its
+    own policy names the transmission column, so when it was divided by it. () under the other modes."""
+    foil = request.plan.normalization.foil_selector
+    if foil is None:
+        return ()
+    return tuple((
+        item.source_relative_path,
+        scan_words(item.source_scan) if item.source_scan
+        else entry_words(json.loads(item.source_options_json).get("entry")),
+        item.normalization_policy.transmission_selector is not None,
+        foil.name) for item in request.preflight.members)
 
 
 def _member_records_transmission(normalization, names, where) -> bool:
@@ -1804,6 +1825,8 @@ class RSMToolPreflightSummaryV2:
     grid_range: tuple[tuple[float, float] | None, ...] | None = None
     detector_crop: tuple[int, int, int, int] | None = None
     scattering_plane: str | None = None
+    #: where each member's transmission came from (NORMALIZATION-TRANSM-1229), empty when none records it
+    transmission_sources: str = ""
     fingerprint: str = field(init=False)
     _claim: InitVar[object] = None
 
@@ -2390,6 +2413,7 @@ def _prepare_rsm_tool_v2(
         detector_crop=(None if request.plan.effective_geometry.roi == (0, -1, 0, -1)
                        else request.plan.effective_geometry.roi),
         scattering_plane=request.plan.effective_geometry.scattering_plane,
+        transmission_sources=transmission_phrase(rsm_transmission_members(request)),
         _claim=_PREFLIGHT_V2_FACTORY,
     )
     target = request.module.output.target
@@ -2554,6 +2578,7 @@ def rsm_preflight_summary_lines(summary: RSMToolPreflightSummaryV2) -> list[str]
             f"{summary.normalization_divisor_range[0]:.12g}.."
             f"{summary.normalization_divisor_range[1]:.12g}"
         ),
+        *(() if not summary.transmission_sources else (summary.transmission_sources,)),
         f"Mask intent: {summary.mask_intent}",
         f"Solid angle: {summary.solid_angle or 'off'}",
         ("Detector mask: none" if summary.detector_mask is None else
@@ -2643,4 +2668,5 @@ __all__ = [
     "rsm_member_source_ub",
     "rsm_preflight_summary_lines",
     "rsm_tool_preset",
+    "rsm_transmission_members",
 ]

@@ -2960,6 +2960,27 @@ def _transmission_suppression(request) -> tuple[str | None, ...] | None:
                  else key[0] for member in request.manifest.members)
 
 
+def stitch_transmission_members(request) -> tuple[tuple[str, str, bool, str], ...]:
+    """One output's members for the status's phrase (``corrections.normalization.transmission_phrase``), under a
+    foil choice (NORMALIZATION-TRANSM-1229): each one's ``(source path, words, recorded, foil column)``, recorded
+    when its bound record holds the transmission column, so when it was divided by it. () under Monitor and None."""
+    from xrd_tools.corrections.normalization import entry_words, scan_words
+    foil = request.plan.foil_normalization
+    if foil is None:
+        return ()
+    manifest = request.manifest
+    members = manifest.members if type(manifest) is StitchGroupManifestReceipt else (manifest,)
+    key = None if foil.transmission_selector is None else (
+        foil.transmission_selector.name, foil.transmission_selector.occurrence)
+    return tuple((
+        str(Path(member.project_root) / member.source_relative_path),
+        scan_words(member.source_scan) if member.source_scan else entry_words(member.source_entry)
+        if member.source_entry else Path(member.source_relative_path).name,
+        key is not None and any((name, occurrence) == key for contribution in member.contributions[:1]
+                                for name, occurrence, _value in contribution.values),
+        foil.foil_selector.name) for member in members)
+
+
 @contextmanager
 def _requalified_stitch_source_for(request, *, cancel_token=None):
     """The request's runtime source, its members showing only what they recorded."""
@@ -4554,4 +4575,5 @@ __all__ = [
     "read_stitch_contributor_view",
     "run_stitch_operation",
     "stitch_output_current",
+    "stitch_transmission_members",
 ]

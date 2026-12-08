@@ -10,6 +10,10 @@ Four choices, one divisor per frame (``xrd_tools.corrections.normalization.frame
 
 Exposure is never combined with a monitor, which already counts over the exposure. Qt-free: the rows are
 the shared ``FormRow`` s Int's processing composer lays out; a page maps the selection onto its plan.
+
+NORMALIZATION-TRANSM-1229: the two foil choices also name the column in which a scan records its transmission
+(``transm``). A scan that records it is divided by it in place of its foil codes; the Foil and Foil abs rows apply
+only to scans without it. No row is added.
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from dataclasses import dataclass, replace
 import functools
 import math
 
+from xrd_tools.corrections.normalization import TRANSMISSION_COLUMN
 from xrd_tools.session.readiness import ControlFieldKind, ControlFormField
 
 NONE, MONITOR, FOIL_EXPOSURE, MONITOR_FOIL = (
@@ -34,14 +39,15 @@ TIPS = {
     "normalization": (
         "Each frame's divisor. Monitor: a monitor after the foils (its counts include their attenuation). "
         "Foil transmission × exposure: the foils' transmission and the counting time. Monitor × foil "
-        "transmission: a monitor before the foils, which does not see them."),
+        "transmission: a monitor before the foils, which does not see them. Under the two foil choices, a scan "
+        f"that records {TRANSMISSION_COLUMN} is divided by it in place of its foil codes."),
     "monitor": "The beam monitor column (for a monitor before the foils, choose Monitor × foil transmission).",
-    "foil_column": ("The column of foil codes: up to four digits, each the number of that foil in the beam "
-                    "(the example notebook's foil_to_factor)."),
+    "foil_column": (f"Only for scans without {TRANSMISSION_COLUMN}. The column of foil codes: up to four digits, "
+                    "each the number of that foil in the beam (the example notebook's foil_to_factor)."),
     "exposure_column": "The counting time column (seconds), for Foil transmission × exposure.",
     "foil_lengths": (
-        "Each foil's absorption (μ·t), four numbers, first foil first: the transmission is "
-        "exp(−Σ count × length). They depend on the energy; the example notebook uses "
+        f"Only for scans without {TRANSMISSION_COLUMN}. Each foil's absorption (μ·t), four numbers, first foil "
+        "first: the transmission is exp(−Σ count × length). They depend on the energy; the example notebook uses "
         "(1.06, 3.04, 4.64, 13.22) and (1.06, 3.04, 4.65, 9.5)."),
 }
 
@@ -88,13 +94,16 @@ def parse_foil_lengths(text) -> tuple[float, float, float, float]:
 
 @dataclass(frozen=True, slots=True)
 class NormalizationSelection:
-    """A complete choice: the monitor, foil and exposure columns it reads (None when unused) and the lengths."""
+    """A complete choice: the monitor, foil and exposure columns it reads (None when unused) and the lengths.
+    ``transmission``: under the two foil choices, the column in which a scan records its transmission, read in place
+    of its foil codes when the scan records it (NORMALIZATION-TRANSM-1229); None under Monitor and None."""
 
     choice: str
     monitor: str | None = None
     foil: str | None = None
     exposure: str | None = None
     lengths: tuple[float, float, float, float] | None = None
+    transmission: str | None = None
 
 
 def _column(value) -> str | None:
@@ -116,6 +125,11 @@ def normalization_selection(choice, monitor=None, foil=None, exposure=None, leng
         if use[{"monitor": "monitor", "foil": "foil_column", "exposure": "exposure_column"}[key]] \
                 and picked[key] is None:
             raise ValueError(label)
+    if use["foil_column"]:  # a foil choice: transm is each scan's own transmission, never another role
+        for key, label in (("monitor", "a monitor column"), ("foil", "a foil column"),
+                           ("exposure", "an exposure column")):
+            if picked[key] == TRANSMISSION_COLUMN:
+                raise ValueError(f"{label} other than {TRANSMISSION_COLUMN}")
     if picked["foil"] is not None and picked["foil"] == picked["exposure"]:
         raise ValueError("distinct foil and exposure columns")
     parsed = None
@@ -124,7 +138,8 @@ def normalization_selection(choice, monitor=None, foil=None, exposure=None, leng
             parsed = parse_foil_lengths(lengths)
         except ValueError as error:
             raise ValueError(f"Foil absorption: {error}") from None
-    return NormalizationSelection(choice, picked["monitor"], picked["foil"], picked["exposure"], parsed)
+    return NormalizationSelection(choice, picked["monitor"], picked["foil"], picked["exposure"], parsed,
+                                  TRANSMISSION_COLUMN if use["foil_column"] else None)
 
 
 def choice_from(monitor, foil=None, exposure=None) -> str:
