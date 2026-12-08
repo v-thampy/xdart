@@ -991,6 +991,9 @@ class SnapshotFitHost(QtCore.QObject):
             self.dialog.set_batch_running(False)
             self.dialog.status.setText('Fit cancelled')
             return
+        fit_view = getattr(self.dialog, 'fit_view', None)
+        if fit_view is not None:
+            fit_view.settle_follow()
         refusal = self.dialog.fit_refusal()  # both windows name why their options cannot fit (item 14)
         if refusal:
             self.dialog.status.setText(refusal)

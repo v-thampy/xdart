@@ -279,6 +279,11 @@ class FollowGestures(QtCore.QObject):
         self._pending = None
         self._timer.stop()
 
+    def settle_pending(self):
+        """Apply a finished gesture immediately before a command reads its range."""
+        if self._pending is not None:
+            self._timeout()
+
     def _entry(self, box):
         return next(((key, spans) for watched, key, spans, _connections, _widget in self._watched if watched is box),
                     None)

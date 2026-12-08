@@ -588,7 +588,10 @@ class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog)
 
     def _follow_range(self):
         """Follow view on: the plot shows the typed range, or Full's whole trace (a program's view, never followed)."""
-        if self._writing_view or self._x is None or not self.fit_view.following:
+        if self._writing_view:
+            return
+        self.fit_view.cancel_follow()
+        if self._x is None or not self.fit_view.following:
             return
         if self.whole_trace():
             self.fit_view.show_whole_x()
@@ -765,6 +768,8 @@ class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog)
         """Draw the raw pattern and the fit range (kept across reloads, clamped to the data); set _x / _y.
         ``clear_fit``: the last fit goes too (its residual and rows), in the same one redraw. ``x_unit``: the axis's
         unit, labelled as Int labels it."""
+        if clear_fit:
+            self.fit_view.cancel_follow()
         self._x = np.asarray(x, dtype=float)
         self._y = np.asarray(y, dtype=float)
         self._x_label, self._x_unit = x_label or "q", x_unit or ""
@@ -1040,6 +1045,7 @@ class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog)
         return True
 
     def _do_fit(self):
+        self.fit_view.settle_follow()
         refusal = self._refusal()
         if refusal:
             self.status.setText(refusal)
@@ -1089,6 +1095,7 @@ class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog)
 
     def clear_input(self):
         """Release a detached displayed input when its host changes scope or closes."""
+        self.fit_view.cancel_follow()
         self._x = self._y = self._export_trace = self._fitted = None
         self._clear_shown_fit()
         self._sync_range_hints()

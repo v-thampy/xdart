@@ -4817,6 +4817,10 @@ class ScientificView(QtWidgets.QFrame):
         self._follow_generation += 1
         self._follow.cancel()
 
+    def settle_follow(self) -> None:
+        """Apply the last finished zoom or pan before fitting its visible range."""
+        self._follow.settle_pending()
+
     def _update_follow(self) -> None:
         self._follow.set_enabled(self._follow_offered and self.follow_view.isChecked() and not self.regions_locked
                                  and self._layout_mode == "keyed" and not self._surface_on and not self._volume_shown)

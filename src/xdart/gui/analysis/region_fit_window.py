@@ -283,6 +283,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._payload, self._name, self._generation = None, '', 0
         #: the shown result's brightest voxel (indices), found on the worker; whether the box is set for the result
         self._spot, self._ready = None, False
+        self._fit_after_read = None
         #: the RSM page's Main view: ({axis: (low, high)}, its slice indices or None, the result it shows or None, its
         #: map mode: True Mean over range, False Single plane, None an older caller's plane)
         self._main_view = None
@@ -739,6 +740,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         key = self._main_key(self._main_view)
         if (self._payload is not None and self._start() == MAIN_VIEW and result in (None, self._name)
                 and key != self._applied_main):
+            self.view.cancel_follow()
             bounds_only = (self.outcome is not None and key is not None and self._applied_main is not None
                            and key[1] == self._applied_main[1])
             index = self._display_index
@@ -1081,6 +1083,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if self._running:  # a running Fit all goes on; the window moves to the page's result when it ends
             self._pending['result'] = (name, payload)
             return
+        self.view.cancel_follow()
+        self._fit_after_read = None
         self.host.forget_input()  # another result: a held Fit all keeps its rows (R2-F3)
         self._payload, self._name = payload, str(name)
         self._generation += 1
@@ -1109,7 +1113,18 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 or self._volume_busy())
 
     def fit(self):
-        self.host._action('fit', None)
+        self.view.settle_follow()
+        if not self._await_mean_for_fit(self.fit):
+            self.host._action('fit', None)
+
+    def _await_mean_for_fit(self, fit):
+        """Continue the click after its new mean map is read, so the automatic seed uses that same map."""
+        request = self.host.owner.wanted
+        if (request is None or request.action != 'reload' or not self._mean_map()
+                or self.seed_rows[0][0].editor.text().strip()):
+            return False
+        self._fit_after_read = request.scope, fit
+        return True
 
     def export_to(self, path):
         """Export the notebook now: a held Fit all run's, else the current box's (scripts and tests; the buttons
@@ -1136,6 +1151,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if name == 'plane':
             self._sync_plane()
             if self.ndim == 3:  # presentation only: the fit and its input stay
+                self.view.cancel_follow()
                 self._display_index = -1
                 self._repaint()
                 return
@@ -1146,6 +1162,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _start_changed(self):
         if self._payload is None:
             return
+        self.view.cancel_follow()
         self._note = ''
         if self._start() == BRIGHTEST and self._spot is None:
             self.host.forget_input()
@@ -1155,16 +1172,21 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._apply_start()
         self._input_changed()
 
-    def _input_changed(self):
+    def _input_changed(self, *, from_follow=False):
         """The box, the slice or a setting changed: the shown fit goes (a held Fit all keeps its rows, R2-F3) and the
         box is read again."""
         if self._payload is None or not self._ready:
             return
+        if not from_follow:
+            self.view.cancel_follow()
+        self._fit_after_read = None
         self.host.forget_input()
         self.host.follow_input()
 
     def _draft_changed(self, *_args):
         if self._payload is not None and self._ready:
+            self.view.cancel_follow()
+            self._fit_after_read = None
             self.host.forget_input()
 
     def _box_edited(self):
@@ -1176,8 +1198,9 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         a fit of another result (``_keeps_shown_fit``)."""
         if self._payload is None or not self._ready:
             return
+        self._fit_after_read = None
         if not self._keeps_shown_fit():
-            self._input_changed()
+            self._input_changed(from_follow=True)
             return
         self.host.follow_input(keep_shown=True)
         if self.outcome is not None:
@@ -1196,6 +1219,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def _box_row_edited(self):
         """A typed box row: a bounds edit, the box no longer the one a start or Follow view set (its note goes)."""
+        self.view.cancel_follow()
         self._note = ''
         self._box_edited()
 
@@ -1251,6 +1275,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
                 self.show_volume()
             return
         if command.kind is ShellCommandKind.SET_PANEL_INDEX and self.ndim == 3:
+            self.view.cancel_follow()
             self._display_index = int(command.value)
         elif command.kind is ShellCommandKind.SET_LOG_SCALE:
             self._log_scale = bool(command.value)
@@ -1267,7 +1292,10 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
     def _batch_clicked(self):
         if not self._running:  # Fit all starts from the shown fit of this box (his "From the current fit"); a fit kept
             # of another box seeds nothing, so the box's own seeds are used (review 1 C)
+            self.view.settle_follow()
             self._run_seeds = self._shown_seeds() if self._shows_current_box() else None
+            if self._run_seeds is None and self._await_mean_for_fit(self._batch_clicked):
+                return
         try:
             self.host._batch()
         except ValueError as error:
@@ -1350,11 +1378,14 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.paint(shown)
         if shown is not None:  # a bounds edit kept the fit (his pick "Keep for every box edit"): its status stays
             self._sync_next_fit_note()
-            return
-        shape = ' × '.join(str(axis.values.size) for axis in snapshot.axes)
-        text = self._note or f'{Path(snapshot.key.result_identity).name}: {shape} bins in the box. Fit current fits them.'
-        note = _mean_note(snapshot.key.selection)  # what a mean map is (E8)
-        self.status.setText(f'{text}\n{note}' if note else text)
+        else:
+            shape = ' × '.join(str(axis.values.size) for axis in snapshot.axes)
+            text = self._note or f'{Path(snapshot.key.result_identity).name}: {shape} bins in the box. Fit current fits them.'
+            note = _mean_note(snapshot.key.selection)  # what a mean map is (E8)
+            self.status.setText(f'{text}\n{note}' if note else text)
+        pending, self._fit_after_read = self._fit_after_read, None
+        if pending is not None and self._cached_mean(key) is not None and pending[0] == self.scope():
+            pending[1]()
 
     def _default_slice(self, snapshot, normal):
         """A box's slice through its first seed, else its middle."""
@@ -1643,6 +1674,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
 
     def release(self):
         self._pending.clear()
+        self._fit_after_read = None
         self._payload, self._spot, self._ready = None, None, False
         self._mean_input = None
         self._generation += 1

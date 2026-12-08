@@ -741,6 +741,7 @@ class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog
         self._vnext_submit("reload", None)
 
     def _do_fit(self):
+        self.fit_view.settle_follow()
         refusal = self.fit_refusal()
         if refusal:
             self.status.setText(refusal)
@@ -755,6 +756,8 @@ class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog
 
     def _show_pattern(self, x, y, x_label, *, clear_fit=False):
         """Draw the pattern; ``clear_fit``: the last fit goes too (its residual and rows), in the same redraw."""
+        if clear_fit:
+            self.fit_view.cancel_follow()
         self._x = np.asarray(x, dtype=float)
         self._y = np.asarray(y, dtype=float)
         self._x_label = x_label or "q"
@@ -799,6 +802,7 @@ class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog
 
     def clear_input(self):
         """Release a detached displayed input when its host changes scope or closes."""
+        self.fit_view.cancel_follow()
         self._x = self._y = self._export_trace = None
         self._clear_shown_fit()
         self._sync_range_hints()
@@ -921,7 +925,10 @@ class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog
 
     def _follow_range(self):
         """Follow view on: the plot shows the typed range, or Full's whole trace (a program's view, never followed)."""
-        if self._writing_view or self._x is None or self._range_reason or not self.fit_view.following:
+        if self._writing_view:
+            return
+        self.fit_view.cancel_follow()
+        if self._x is None or self._range_reason or not self.fit_view.following:
             return
         bounds = self._fit_range()
         if bounds is None:

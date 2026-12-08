@@ -380,6 +380,10 @@ class FitView(QtWidgets.QWidget):
         """Drop a pending Follow view report: its window shows another trace or input."""
         self._follow.cancel()
 
+    def settle_follow(self) -> None:
+        """Apply the last finished zoom or pan before fitting its visible range."""
+        self._follow.settle_pending()
+
     def show_x_range(self, low: float, high: float) -> None:
         """Show x from ``low`` to ``high`` on the upper panel (and the residuals linked to it): a program's view, which
         Follow view never reports."""

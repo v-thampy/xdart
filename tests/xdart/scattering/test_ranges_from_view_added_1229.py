@@ -35,6 +35,7 @@ window's own rule, and without it the window opens on its slices (A12).
 from dataclasses import replace
 from threading import Event
 
+import pytest
 from pyqtgraph.Qt import QtCore, QtWidgets
 
 from tests.xdart.scattering.test_ranges_from_view_1229 import (
@@ -44,6 +45,116 @@ from tests.xdart.scattering.test_ranges_from_view_host_1229 import _phase_patter
 from tests.xdart.test_fit_source_gui import _drain
 
 __all__ = ("qapp",)
+
+
+@pytest.mark.parametrize("start", ["Brightest spot", "Main view"])
+def test_fit_current_commits_the_pending_region_zoom_before_admitting_the_fit(qapp, tmp_path, start):
+    """A quick Fit current fits the box in view even before the settle interval expires."""
+    from tests.xdart.scattering.test_ranges_from_view_1229 import _bounds, _data_parts, _data_point
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+
+    window, _axes, _payload = _region_window(qapp, tmp_path, 2, start=start)
+    try:
+        before = _bounds(window)
+        widget, box = _data_parts(window)
+        _notches(widget, _data_point(widget, box, 0.5, -0.6), count=3)
+        assert _bounds(window) == before, "the gesture is still pending at the click"
+        window.fit_button.click()
+        assert _bounds(window) != before, "Fit current commits the zoom before admission"
+        settle(qapp, window)
+        _quiet(qapp)
+        assert window.outcome is not None, window.status.text()
+        assert window.host.shown_snapshot.key.selection == window.selection()
+        assert "Next fit:" not in window.status.text()
+    finally:
+        close(qapp, window)
+
+
+def test_fit_current_uses_a_pending_lineout_zoom(qapp, tmp_path):
+    """Peak Fit current reads the visible x span at the click, even before the debounce expires."""
+    from tests.xdart.scattering.test_ranges_from_view_1229 import _lineout_window
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+
+    window, _axes = _lineout_window(qapp, tmp_path)
+    try:
+        dialog = window.fit_dialog
+        shown = window.host.shown_outcome
+        dialog.fit_view.follow_view.setChecked(True)
+        widget, box = _plot_parts(dialog.fit_view)
+        _notches(widget, _point(widget, box, (0.55, 0.5)), count=2)
+        x_span = tuple(box.viewRange()[0])
+        assert dialog.full_btn.isChecked()
+        dialog.fit_btn.click()
+        assert not dialog.full_btn.isChecked(), "Fit current applies the pending x range"
+        settle(qapp, window)
+        _quiet(qapp)
+        assert window.host.shown_outcome is not shown and window.host.shown_outcome.ok, dialog.status.text()
+        assert dialog.shown_fit.bounds == pytest.approx(x_span, rel=1e-3)
+        assert "Next fit:" not in dialog.status.text()
+    finally:
+        close(qapp, window)
+
+
+def test_a_typed_region_box_supersedes_an_unsettled_zoom(qapp, tmp_path):
+    """A replacement range edit cancels the previous gesture, including before the timer fires."""
+    from tests.xdart.scattering.test_ranges_from_view_1229 import _bounds, _data_parts, _data_point
+    from tests.xdart.scattering.test_rsm_fit_windows_1230 import close, settle
+
+    window, axes, _payload = _region_window(qapp, tmp_path, 2, start="Brightest spot")
+    try:
+        window.fit_button.click()
+        settle(qapp, window)
+        assert window.outcome is not None, window.status.text()
+        widget, box = _data_parts(window)
+        _notches(widget, _data_point(widget, box, 0.5, -0.6), count=3)
+        typed = (float(axes[0][2]), float(axes[0][-3]))
+        _type_bounds(window.range_rows["h"], typed)
+        assert _bounds(window)["h"] == pytest.approx(typed)
+        _quiet(qapp)
+        settle(qapp, window)
+        assert _bounds(window)["h"] == pytest.approx(typed), "the zoom cannot replace a later typed range"
+    finally:
+        close(qapp, window)
+
+
+def test_a_typed_lineout_range_supersedes_an_unsettled_zoom(qapp):
+    """Typing a new one-dimensional range replaces the pending view command."""
+    from tests.xdart.scattering.test_ranges_from_view_1229 import _peak_dialog
+
+    dialog, _axis = _peak_dialog(qapp)
+    try:
+        dialog.fit_view.follow_view.setChecked(True)
+        dialog.full_btn.click()
+        widget, box = _plot_parts(dialog.fit_view)
+        _notches(widget, _point(widget, box), count=3)
+        typed = (-0.4, 0.25)
+        _type_bounds(dialog.range_row, typed)
+        assert dialog.vnext_fit_values()["fit_bounds"] == pytest.approx(typed)
+        _quiet(qapp)
+        assert dialog.vnext_fit_values()["fit_bounds"] == pytest.approx(typed), "the typed range takes precedence"
+    finally:
+        _close(qapp, dialog)
+
+
+def test_an_explicit_rsm_slice_step_supersedes_an_unsettled_zoom(qapp, tmp_path, monkeypatch):
+    """A gesture of the old drawn map cannot update the new explicit slice."""
+    from tests.xdart.pages.test_ranges_from_view_page_1229 import _key, _ranges, _shown_page
+    from tests.xdart.pages.test_rsm_fit_host import dispose
+
+    page, _axes, values, model, _redraws = _shown_page(qapp, tmp_path, monkeypatch)
+    try:
+        key = _key(values, 2)
+        widget, box = _image_parts(page.view, key)
+        before = _ranges(model, values)
+        _notches(widget, _point(widget, box), count=3)
+        index = model.current_snapshot.state.axis_indices[2]
+        page._step_slice(key.instance, index + 1)
+        assert not model.current_snapshot.state.projection
+        assert model.current_snapshot.state.axis_indices[2] == index + 1
+        _quiet(qapp)
+        assert _ranges(model, values) == before, "the replaced projection's zoom is no longer pending"
+    finally:
+        dispose(page, qapp)
 
 
 def test_a1_a_hidden_view_drops_its_pending_report_and_a_drag_lost_with_it_cannot_block_the_next_gesture(qapp):

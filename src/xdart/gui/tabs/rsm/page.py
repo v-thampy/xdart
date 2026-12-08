@@ -3904,6 +3904,7 @@ class RSMPage(QtWidgets.QWidget):
         return self._shown
 
     def _show_empty_view(self):
+        self.view.cancel_follow()
         self.view.reconcile_keyed(replace(rsm_empty_projection(_FRAMES[self._value("coordinates")]),
                                          color_map=self._color_map, log_scale=self._log_scale,
                                          share_axis=self._share_axis, plot_modes=RSM_PLOT_MODES,
@@ -4314,6 +4315,7 @@ class RSMPage(QtWidgets.QWidget):
         normal = rsm_slice_normals(values).get(instance)
         if normal is None:
             return
+        self.view.cancel_follow()
         indices = list(model.current_snapshot.state.axis_indices)
         indices[normal] = index
         try:
