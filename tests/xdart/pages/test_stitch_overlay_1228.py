@@ -11,11 +11,10 @@ import numpy as np
 from pyqtgraph.Qt import QtCore, QtTest
 
 from xdart.gui.pages.services import empty_host_services
-from xdart.gui.pages.values import PageCleanup
 from xdart.gui.tabs.scattering.shell_values import ShellCommand, ShellCommandKind
 from xdart.gui.tabs.stitch.page import StitchPage
 from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, read_analysis_artifact
-from tests.xdart.pages.test_stitch_page import _Status, _wait, qapp  # noqa: F401
+from tests.xdart.pages.test_stitch_page import _Status, _dispose, _wait, qapp  # noqa: F401
 from tests.xdart.tools.test_stitch_native_values import _native_form
 
 
@@ -67,6 +66,5 @@ def test_stitch_2d_overlay_draws_every_chosen_curve_and_the_last_chosen_map(qapp
         click(0)  # revisiting a member: the map follows it, the curves stay
         shown([0, 1, 2], 0)
     finally:
-        assert page.shutdown().status is PageCleanup.CLEAN
-        page.deleteLater()
+        _dispose(page, qapp)  # shutdown stays pending while the result browser closes; retried until clean
         qapp.processEvents()
