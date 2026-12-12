@@ -187,13 +187,13 @@ def test_clear_and_single_keep_the_shown_result_and_drop_the_other_curves(qapp, 
         for path in (one, two, three):
             _visit(page, qapp, path)
         _assert_overlay(page, values, "three", ["one", "two"])
-        page.view.clear.click()  # Int's Clear: the shown result stays, the other curves go
+        page.view.clear.click()  # Int's Clear: the shown result stays, the other curves go, the highlight empties
         qapp.processEvents()
-        assert page.browser.selected_results() == (three,) and page.browser.current_result() == three
+        assert page.browser.selected_results() == () and page.browser.current_result() == three
         _assert_overlay(page, values, "three", [])
-        for path in (one, two):
+        for path in (one, two):  # with nothing highlighted, an Overlay click starts a new overlay
             _visit(page, qapp, path)
-        _assert_overlay(page, values, "two", ["one", "three"])
+        _assert_overlay(page, values, "two", ["one"])
         page.view.plot_mode.setCurrentText("Single")
         qapp.processEvents()
         assert page.browser.selected_results() == (two,)
@@ -213,15 +213,18 @@ def test_a_selected_result_no_longer_in_memory_is_read_again_and_joins(qapp, tmp
         assert page._results[paths[0]] is None and page._results[paths[1]] is None  # five kept, as before
         _visit(page, qapp, paths[6])
         before = len(reads)
-        # Select All in Single (Int's list, its own key): the current result stays, nothing is read for Single
+        # Select All in Single (Int's list, its own key): the current result stays, and the highlighted results are
+        # drawn over it as an Overlay draws them (RSM-SELECTION-PARITY-1230): the two no longer in memory are read,
+        # one at a time
         QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
-        _wait(page, qapp, lambda: not page.active())
-        assert set(page.browser.selected_results()) == set(paths) and reads[before:] == []
-        _assert_overlay(page, values, "seven", [])
-        page.view.plot_mode.setCurrentText("Overlay")  # the two no longer in memory are read, one at a time
         _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6)
+        assert set(page.browser.selected_results()) == set(paths)
         assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]
         assert page.browser.current_result() == paths[6]
+        _assert_overlay(page, values, "seven", ["one", "two", "three", "four", "five", "six"])
+        page.view.plot_mode.setCurrentText("Overlay")  # the same curves; nothing is read again
+        _wait(page, qapp, lambda: not page.active())
+        assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]
         _assert_overlay(page, values, "seven", ["one", "two", "three", "four", "five", "six"])
         assert all(page._results[path] is not None for path in page.browser.selected_results())
     finally:
@@ -355,9 +358,9 @@ def test_an_overlay_past_its_allowance_reads_in_list_order_and_settles(qapp, tmp
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
     try:
         _visit(page, qapp, paths[6])
+        before = len(reads)  # before the select-all: Single reads the highlighted results too
         QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         _wait(page, qapp, lambda: not page.active())
-        before = len(reads)
         page.view.plot_mode.setCurrentText("Overlay")
         _wait(page, qapp, lambda: not page.active())
         _pump(qapp)  # nothing more is read, and the page's timer has stopped
@@ -496,8 +499,8 @@ def test_clear_releases_old_overlay_residency(qapp, tmp_path):
         QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         page.view.plot_mode.setCurrentText("Overlay")
         _wait_events(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == len(paths) - 1)
-        page.view.clear.click()
-        assert page.browser.selected_results() == (paths[-1],)
+        page.view.clear.click()  # the highlight empties; the shown result stays current
+        assert page.browser.selected_results() == () and page.browser.current_result() == paths[-1]
         assert _drawn(page)[0] == [[], [], []]
         assert sum(payload is not None for payload in page._results.values()) == page_module._RESIDENT_RESULTS
         assert set(page._viewers) <= {path for path, payload in page._results.items() if payload is not None}
@@ -512,8 +515,8 @@ def test_clear_keeps_the_shown_result_after_the_current_read_fails(qapp, tmp_pat
         Path(paths[0]).unlink()
         _visit(page, qapp, paths[0])
         assert page.browser.current_result() == paths[0] and page._shown_path == paths[-1]
-        page.view.clear.click()
-        assert page.browser.selected_results() == (paths[-1],)
+        page.view.clear.click()  # the highlight empties; the shown result stays current
+        assert page.browser.selected_results() == ()
         assert page.browser.current_result() == page._shown_path == paths[-1]
     finally:
         _close(page, qapp)
@@ -631,10 +634,11 @@ def test_no_overlay_read_starts_between_a_queues_rsms(qapp, tmp_path, monkeypatc
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
     try:
         _visit(page, qapp, paths[6])
-        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         _wait(page, qapp, lambda: not page.active())
         before = len(reads)
         page._job_form = SimpleNamespace(output_path=str(tmp_path / "queued_rsm.nexus"))  # a queue between RSMs
+        # set before the select-all: Single reads the highlighted results too (RSM-SELECTION-PARITY-1230)
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         page.view.plot_mode.setCurrentText("Overlay")
         _pump(qapp)  # several timer ticks
         assert reads[before:] == [] and page._reading is None
@@ -656,10 +660,10 @@ def test_an_overlay_read_that_fails_is_said_and_not_tried_again(qapp, tmp_path, 
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values, failing)
     try:
         _visit(page, qapp, paths[6])
-        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         _wait(page, qapp, lambda: not page.active())
         before = len(reads)
-        failing.add("one_rsm.nexus")
+        failing.add("one_rsm.nexus")  # before the select-all: Single reads the highlighted results too
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         page.view.plot_mode.setCurrentText("Overlay")
         _wait(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 5)
         _pump(qapp)
@@ -702,10 +706,10 @@ def test_an_overlay_read_the_selection_moves_past_still_joins(qapp, tmp_path, mo
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values, gates=gates)
     try:
         _visit(page, qapp, paths[6])
-        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         _wait(page, qapp, lambda: not page.active())
         before = len(reads)
-        gates["one_rsm.nexus"] = threading.Event()
+        gates["one_rsm.nexus"] = threading.Event()  # before the select-all: Single reads the highlighted results too
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         page.view.plot_mode.setCurrentText("Overlay")
         _wait(page, qapp, lambda: reads[before:] == ["one_rsm.nexus"])  # in flight, held
         scans = page.browser.scans
@@ -732,10 +736,11 @@ def test_an_overlay_read_the_reader_refuses_is_said_and_the_timer_stops(qapp, tm
     page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
     try:
         _visit(page, qapp, paths[6])
-        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         _wait(page, qapp, lambda: not page.active())
         before = len(reads)
+        # the reader refuses from before the select-all: Single reads the highlighted results too
         monkeypatch.setattr(page._reader, "begin", lambda *_args, **_kwargs: None)
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         page.view.plot_mode.setCurrentText("Overlay")
         _pump(qapp)
         assert reads[before:] == [] and not page._timer.isActive()
@@ -751,9 +756,10 @@ def test_a_failure_while_an_overlay_read_waits_does_not_keep_the_timer_running(q
     page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
     try:
         _visit(page, qapp, paths[6])
-        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         _wait(page, qapp, lambda: not page.active())
-        page._job_form = SimpleNamespace(output_path=str(tmp_path / "queued_rsm.nexus"))  # the read waits
+        # the read waits, from before the select-all: Single reads the highlighted results too
+        page._job_form = SimpleNamespace(output_path=str(tmp_path / "queued_rsm.nexus"))
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
         page.view.plot_mode.setCurrentText("Overlay")
         _pump(qapp)
         assert page._timer.isActive()

@@ -141,7 +141,8 @@ def test_listed_order_and_the_lineout_batch_hold_when_the_catalog_lands(qapp, tm
                                    page.browser.selected_results())
         resident = dict(page._results)
         batch = [target.label for target in page._fit_targets(())]
-        assert current == results[1].inspection.path and batch == list(selected) == [current]
+        # one highlighted result counts as none: Fit all fits every listed result (FIT-ALL-SELECTION-1230)
+        assert current == results[1].inspection.path and selected == (current,) and batch == list(held)
         release.set()
         catalog(page, qapp)
         assert {entry.artifact for entry in page._result_browser._owner.catalog} >= set(held)  # it landed
@@ -155,3 +156,46 @@ def test_listed_order_and_the_lineout_batch_hold_when_the_catalog_lands(qapp, tm
     finally:
         release.set()
         dispose(page, qapp)
+
+
+def test_a_form_edit_keeps_what_the_fit_windows_say_fit_all_fits(qapp, tmp_path):
+    """Every edit of the RSM form configures the open lineout and region windows again (their notebook root): they
+    keep saying what Fit all fits as the list and the highlight change (FIT-ALL-SELECTION-1230), and an edit during
+    a run is applied when it ends."""
+    from pyqtgraph.Qt import QtCore, QtTest
+    from tests.xdart.pages.test_fit_all_selection_1230 import _CMD, _click, _rsm, _rsm_button, _rsm_windows, _until
+    with _rsm(qapp, tmp_path) as (page, _paths):
+        windows = _rsm_windows(page, qapp, ("lineout", "fit2d"))
+        scan = page._rows["scan"].editor
+
+        def edit(text):  # typed, then Return: the form's edit
+            scan.setText(text)
+            QtTest.QTest.keyClick(scan, QtCore.Qt.Key.Key_Return)
+
+        def words():
+            return {name: _rsm_button(name, window).text() for name, window in windows.items()}
+        assert _until(qapp, lambda: set(words().values()) == {"Fit all (3)"}), words()
+        revision = page._form_revision
+        edit("12")  # this first edit also moves the results folder to the Project's: its list is empty
+        catalog(page, qapp)
+        assert page._form_revision > revision and page.browser.listed_results() == ()
+        assert set(words().values()) == {"Fit all"}, words()
+        folder = Path(page._result_browser.directory)
+        folder.mkdir(parents=True, exist_ok=True)  # the Project's results folder, made by its first Run
+        for name in ("one", "two", "three"):
+            payload(folder, name=f"{name}_rsm.nexus")
+        page._result_browser.refresh()
+        catalog(page, qapp)
+        listed = page.browser.listed_results()
+        assert len(listed) == 3, listed
+        assert _until(qapp, lambda: set(words().values()) == {"Fit all (3)"}), words()
+        _click(page, listed[0])
+        _click(page, listed[1], _CMD)
+        assert _until(qapp, lambda: set(words().values()) == {"Fit 2 selected"}), words()
+        _click(page, listed[1], _CMD)
+        assert _until(qapp, lambda: set(words().values()) == {"Fit all (3)"}), words()
+        region = windows["fit2d"]
+        region.set_batch_running(True)  # an edit while it runs is applied when it ends
+        edit("13")
+        region.set_batch_running(False)
+        assert _until(qapp, lambda: region.batch_btn.text() == "Fit all (3)"), region.batch_btn.text()

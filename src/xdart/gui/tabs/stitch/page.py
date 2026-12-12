@@ -23,6 +23,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 
+from xdart.gui.analysis.fit_scope import RULE, fit_all_words
 from xdart.gui.pages.handle import AppMenuHosts, PageHandle, RunBarWriteMode
 from xdart.gui.pages.operation_owner import OperationTerminalStatus
 from xdart.gui.pages.values import (
@@ -93,6 +94,18 @@ _FRAME_CHECKS = {"Exclude empty frames": "empty", "Exclude empty and partial fra
 _SAMPLE_POSITIONS = {"As calibrated": "calibrated", "On rotation axis": "rotation_axis"}
 #: A GI result's cut: its plot-axis key (Int's) and axis label and unit.
 _CUT_AXES = {"q_ip": ("Qᵢₚ", "Å⁻¹"), "q_oop": ("Qₒₒₚ", "Å⁻¹")}
+#: what a result not drawn cannot give Fit all (FIT-ALL-SELECTION-1230: "results not in the overlay are skipped with
+#: a reason")
+_FIT_ALL_SKIPS = ("With a slice or a display background on, a result not drawn in the Overlay is skipped, and the run "
+                  "names it.")
+#: the Peak Fitting tool's tip when it can open, and each fit window's own sentence after Fit all's words
+_PEAK_FIT_TOOL_TIP = "Fit the current linear trace. {rule} " + _FIT_ALL_SKIPS
+_FIT_ALL_DETAIL = {
+    "peak": "Each result is fitted with these settings; the trend follows its values against the result order, a "
+            "scan column or a typed value. " + _FIT_ALL_SKIPS,
+    "phase": "Each result is fitted with these settings; the trend follows fractions and lattice against the result "
+             "order or a scan column. " + _FIT_ALL_SKIPS,
+}
 #: The Axis choices: Q and 2θ, and in Grazing the GI cuts (named as Int's GI axes). A GI axis writes
 #: I(q) and both cuts, which one pass gives (maintainer, 2026-09-29: "it will be good to save both by
 #: default along with I(q)"); the choice is the cut a result opens on.
@@ -647,16 +660,15 @@ class StitchPage(QtWidgets.QWidget):
             results=True, result_selection="extended", result_frames=True, nexpy_double_click=True,
         ))
         self.browser.commandRequested.connect(self._browser_command)
+        self.browser.fitAllScopeChanged.connect(self._refresh_fit_words)
         self._listed = []  # the results listed, in the order they came
         self._result_browser = ResultDirectoryBrowser(self.browser, processing_mode=self._mode)
         self._result_browser.changed.connect(lambda: self._publish_results(self.browser.current_result()))
         self._result_browser.notice.connect(lambda text: self._status(text, ready=False))
         self.tools = ToolsView(page_tools=(
-            ("peak_fit", "∧ Peak Fitting", "Fit the current linear trace. Batch fits selected results, or all "
-             "listed results when none are selected. Overlay selects displayed slices for a slice batch."),
+            ("peak_fit", "∧ Peak Fitting", _PEAK_FIT_TOOL_TIP.format(rule=RULE)),
             ("phase_analysis", "≈ Phase Analysis", PHASE_ANALYSIS_TOOLTIP + " Fit uses radial Intensity in Q or "
-             "2θ with its recorded wavelength; Batch fits selected results, or all listed results when none are "
-             "selected."),
+             f"2θ with its recorded wavelength. {RULE} {_FIT_ALL_SKIPS}"),
         ), external_viewers=False)
         self.tools.commandRequested.connect(self._view_command)
         self.splitter.addWidget(BrowserToolsColumn(self.browser, self.tools))
@@ -4146,13 +4158,20 @@ class StitchPage(QtWidgets.QWidget):
         self._sync_fit_tools()
 
     def _navigation(self):
-        """Every result's key, the current result's and the selected results' (the view's footer)."""
+        """Every result's key, the current result's and the selected results' (the view's footer). With nothing
+        highlighted the current result is the one drawn (FIT-ALL-SELECTION-1230: Clear keeps it shown, with its
+        curve); a highlighted result still being read is not "nothing highlighted"."""
         from xdart.gui.tabs.scattering.shell_values import FrameNavigationProjection
         keys = tuple(self._result_key(path) for path in self.browser.listed_results())
         current = self.browser.current_result()
+        if current is None:
+            selected = ()
+        elif self.browser.selected_results():
+            selected = tuple(self._result_key(path) for path, _ in self._selected())
+        else:
+            selected = (self._result_key(current),)
         return keys, FrameNavigationProjection(
-            frames=keys, current=None if current is None else self._result_key(current),
-            selected=() if current is None else tuple(self._result_key(path) for path, _ in self._selected()))
+            frames=keys, current=None if current is None else self._result_key(current), selected=selected)
 
     def _display_payload(self, path, payload, with_map=True):
         """A result as Int's frame (``StandardDisplayPayload``), through Int's conversion
@@ -4334,9 +4353,7 @@ class StitchPage(QtWidgets.QWidget):
         if reason:
             button.setToolTip(reason)
         else:
-            button.setToolTip("Fit the current linear trace. Batch fits selected results, or all listed "
-                              "results when none are selected. Overlay selects displayed slices for a "
-                              "slice batch; uncaptured slices or backgrounds fail explicitly.")
+            button.setToolTip(_PEAK_FIT_TOOL_TIP.format(rule=RULE))
         # Phase Analysis opens whenever asked, as Reference Phases did: Fit and Batch carry the reason instead
         host = self._fit_hosts.get("phase")
         if host is not None:
@@ -4344,7 +4361,7 @@ class StitchPage(QtWidgets.QWidget):
 
     def _fit_target(self, path, kind, *, current=False):
         """Capture immutable selectors/references now; copies, source reads and trend means run in the host."""
-        from xdart.gui.analysis.snapshot_fit_host import FitTarget
+        from xdart.gui.analysis.snapshot_fit_host import FitTarget, FitTargetRefused
         from xdart.gui.tabs.scattering.analysis_mount import displayed_trace_input
         from xdart.gui.tabs.scattering.context_projection import followed_traces
         from xdart.gui.tabs.scattering.scientific_axes import plot_axis_choice
@@ -4403,8 +4420,8 @@ class StitchPage(QtWidgets.QWidget):
             if projection is None:
                 if (background_active or not native
                         or (coordinate in _CUT_AXES and coordinate not in dict(source.gi))):
-                    raise ValueError("FIT_BATCH_SELECTION_UNAVAILABLE: select this result in Overlay to "
-                                     "capture its displayed slice/background")
+                    raise FitTargetRefused("FIT_BATCH_SELECTION_UNAVAILABLE: select this result in Overlay to "
+                                           "capture its displayed slice/background")
                 return stitch_fit_snapshot(source, admitted, coordinate=coordinate,
                                            diagnostic=dict(selection)["diagnostic"])
             if dict(selection)["diagnostic"] != "Intensity":
@@ -4436,8 +4453,19 @@ class StitchPage(QtWidgets.QWidget):
         return self._fit_target(self.browser.current_result(), kind, current=True)
 
     def _fit_batch(self, kind):
-        paths = tuple(self.browser.selected_results()) or self.browser.listed_results()
-        return tuple(self._fit_target(path, kind) for path in paths)
+        """Fit all's results by the browser's rule (FIT-ALL-SELECTION-1230): two or more highlighted, else every
+        listed one."""
+        return tuple(self._fit_target(path, kind) for path in self.browser.fit_all_scope().results)
+
+    def _fit_words(self, kind):
+        """Fit all's words in the Peak Fit and Phase Analysis windows: what it will fit, and the window's sentence."""
+        results, selected = self.browser.fit_all_scope()
+        return fit_all_words(len(results), selected, "Stitch", _FIT_ALL_DETAIL[kind])
+
+    def _refresh_fit_words(self):
+        """The highlight or the list changed: each open fit window says what Fit all now fits."""
+        for host in getattr(self, "_fit_hosts", {}).values():
+            host.refresh_batch_words()
 
     def _open_fit(self, kind):
         if kind == "peak" and (self._fit_reason(kind) or self._authoring_active()):
@@ -4447,7 +4475,8 @@ class StitchPage(QtWidgets.QWidget):
             from xdart.gui.analysis.snapshot_fit_host import SnapshotFitHost
             host = SnapshotFitHost(kind=kind, parent=self, current=lambda: self._fit_current(kind),
                                    scope=self._fit_scope, batch=lambda: self._fit_batch(kind),
-                                   source_root=lambda: str(self._value("project_root")) or None)
+                                   source_root=lambda: str(self._value("project_root")) or None,
+                                   batch_words=lambda: self._fit_words(kind))
             self._fit_hosts[kind] = host
             if kind == "phase":  # an ordinary close detaches its list; opening it again reattaches it
                 host.dialog.finished.connect(
@@ -4612,10 +4641,17 @@ class StitchPage(QtWidgets.QWidget):
             self._draw()
 
     def clear_plot(self):
+        """Int's Clear (FIT-ALL-SELECTION-1230, the maintainer's "shown stays", "the same should apply to stitch as
+        well"): the highlight empties, the overlaid curves and the slice pins go, and the current result stays shown
+        with its map and curve. Open fit windows read its trace again (Codex's review 1, finding 3)."""
         self._view_revision += 1
         self._set_view(slice_pins=())
-        self.browser.clear_result_selection()
+        self.browser.clear_result_highlight(self.browser.current_result())
+        self._update_residency()
         self._draw()
+        for host in self._fit_hosts.values():
+            if host.dialog is not None and host.dialog.isVisible():
+                host.reload()
 
     def _show_metadata(self):
         if getattr(self, "_live_watcher", None) is not None and self._live_watcher.busy:

@@ -131,6 +131,8 @@ class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog
         self._allow_batch = bool(allow_batch)
         self._batch_reason = '' if allow_batch else diagnostic_text("P3_7_BATCH_DISPLAY_PROJECTION_UNAVAILABLE")
         self._batch_tip = _BATCH_TIP
+        #: Fit all's words between runs: "Fit all", or a results page's (``set_batch_words``)
+        self.batch_idle = 'Fit all'
         self._fit_reason = ''
         self._running = False
         self._stopping = False  # Stop pressed on a running Fit all (``show_run_stopping``)
@@ -210,6 +212,14 @@ class PhaseFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog
     def fit_source(self):
         """The Source card's file (a ``BackgroundTemplateSource``), or None: Int's display, or a host with no card."""
         return None if self.source_row is None else self.source_row.source
+
+    def set_batch_words(self, text, tip):
+        """A results page's Fit all words (FIT-ALL-SELECTION-1230), as the Peak Fitter shows them: what it will fit and
+        its tip; a running Fit all keeps its Stop and Stop's tip, and the run's end shows these."""
+        self.batch_idle, self._batch_tip = str(text), str(tip)
+        if not self._running:
+            self.batch_btn.setText(self.batch_idle)
+        self._sync_actions()
 
     def set_batch_reason(self, reason="", tooltip=""):
         """The host's Batch (NEXT-128-WINDOW-POLISH item 11): enabled when ``reason`` is "", its tooltip then saying

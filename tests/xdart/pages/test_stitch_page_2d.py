@@ -85,9 +85,13 @@ def test_saved_stitch_2d_navigation_keeps_the_requested_curves(qapp, tmp_path, p
             _wait(page, qapp)
             shown([0, 2])  # revisiting a member never duplicates it
         assert all(page._result_keys[path] is key for path, key in keys.items())
+        current = page.browser.current_result()
+        # Int's Clear (FIT-ALL-SELECTION-1230, "the same should apply to stitch as well"): the highlight empties, and
+        # the current result stays shown, with its map and curve
         _command(page, ShellCommandKind.CLEAR_1D)
-        assert page.browser.current_result() is None and page.browser.selected_results() == ()
-        assert page._last_map_state.traces == () and page.curve.listDataItems() == []
+        assert page.browser.current_result() == current and page.browser.selected_results() == ()
+        traces = page._last_map_state.traces
+        assert len(traces) == 1 == len(page.curve.listDataItems()) and traces[0].frame is keys[current]
         assert page._view.plot_mode == plot_mode
     finally:
         assert page.shutdown().status is PageCleanup.CLEAN
@@ -113,7 +117,8 @@ def test_the_rows_a_run_lists_keep_their_order_when_the_catalog_lands(qapp, tmp_
         held, keys = page.browser.listed_results(), dict(page._result_keys)
         current, selected = page.browser.current_result(), page.browser.selected_results()
         batch = [target.label for target in page._fit_batch("peak")]  # the run selected its result
-        assert current and selected and batch == [Path(path).name for path in selected]
+        # one highlighted result counts as none: Fit all fits every listed result (FIT-ALL-SELECTION-1230)
+        assert current and len(selected) == 1 and batch == [Path(path).name for path in held]
         release.set()
         _wait(page, qapp, catalog=True)
         assert {entry.artifact for entry in page._result_browser._owner.catalog} >= set(held)  # it landed
@@ -131,8 +136,9 @@ def test_the_rows_a_run_lists_keep_their_order_when_the_catalog_lands(qapp, tmp_
         _wait(page, qapp)
         expected = {held[1]} if plot_mode == "Single" else {held[0], held[1]}
         assert page.browser.current_result() == held[1] and set(page.browser.selected_results()) == expected
+        batched = held if plot_mode == "Single" else page.browser.selected_results()  # one highlighted counts as none
         assert [target.label for target in page._fit_batch("peak")] == [
-            Path(path).name for path in page.browser.selected_results()]  # a selection batches in its own order
+            Path(path).name for path in batched]  # two or more highlighted batch in their own order
         traces = page._last_map_state.traces
         assert len(traces) == len(expected)
         for trace in traces:

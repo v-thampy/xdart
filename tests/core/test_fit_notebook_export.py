@@ -203,6 +203,55 @@ def test_trend_column_is_metadata_and_old_recipes_remain_readable(tmp_path):
     assert "TREND_COLUMN = recipe.trend_column" in marimo and "elapsed seconds" in marimo
 
 
+def test_a_fit_alls_skipped_inputs_are_recorded_in_their_places(tmp_path):
+    """FIT-ALL-SELECTION-1230, the maintainer's "Record the skips": an input its window's Fit all skipped is written
+    with its name and reason in its place; a replay reports it there, the notebooks' pickers and the viewer do not
+    offer it, and a recipe without skips is written as before."""
+    import importlib.util
+    from dataclasses import replace
+    from xrd_tools.gui.widgets import PeakFitViewer
+    from xrd_tools.notebooks import (FitNotebookRecipe, NotebookInputError, SkippedReference, load_snapshot,
+                                     recipe_from_json, recipe_to_json, render_notebook, run_recipe_batch)
+    from xrd_tools.notebooks.recipe import loadable_inputs
+    recipe, captured = recipe_bundle(tmp_path)
+    assert '"skipped"' not in recipe_to_json(replace(recipe, batch=(captured.reference,)))
+    reason = "FIT_BATCH_SELECTION_UNAVAILABLE: select this result in Overlay to capture its displayed slice/background"
+    skipped = replace(recipe, batch=(SkippedReference("first", reason), captured.reference,
+                                     SkippedReference("last", reason)))
+    text = recipe_to_json(skipped)
+    assert [item["kind"] for item in json.loads(text)["batch"]] == ["skipped", "snapshot", "skipped"]
+    assert recipe_from_json(text) == skipped
+    with pytest.raises(NotebookInputError, match="FIT_BATCH_SELECTION_UNAVAILABLE"):
+        load_snapshot(skipped.batch[0], bundle_root=tmp_path)
+    outcomes = run_recipe_batch(skipped, bundle_root=tmp_path)
+    assert [(each.label, each.ok) for each in outcomes] == [
+        ("first", False), (captured.reference.label, True), ("last", False)]
+    assert outcomes[0].message == reason == outcomes[2].message
+    assert [place for place, _reference in loadable_inputs(skipped)] == [0, 2]
+    with pytest.raises(TypeError):
+        FitNotebookRecipe("peak", SkippedReference("first", reason), settings=recipe.settings)
+    with pytest.raises(TypeError):
+        SkippedReference("first", "")
+    jupyter = json.loads(render_notebook(skipped, format="jupyter", bundle_root=str(tmp_path)))
+    assert "Fit all skipped 2 of the batch's 3 inputs" in jupyter["cells"][0]["source"]
+    assert "first, last: FIT_BATCH_SELECTION_UNAVAILABLE" in jupyter["cells"][0]["source"]
+    path = tmp_path / "skipped.py"
+    path.write_text(render_notebook(skipped, format="marimo", bundle_root=str(tmp_path)), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("skipped_inputs_marimo", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _, definitions = module.app.run()
+    assert sorted(definitions["input_selector"].options.values()) == [0, 2]
+    assert sorted(definitions["comparison_selector"].options.values()) == [0, 2]
+    viewer = PeakFitViewer.from_recipe(skipped, bundle_root=tmp_path)
+    try:
+        assert [label for label, _index in viewer.selector.selection.options] == [recipe.input.label] * 2
+        viewer.selector.selection.value = 1
+        assert viewer.snapshot.key.result_identity == captured.reference.label
+    finally:
+        viewer.dispose()
+
+
 def test_safe_recipe_literals_settings_and_region_extension(tmp_path):
     from xrd_tools.notebooks import FitNotebookRecipe, recipe_from_json, recipe_to_json, render_notebook
     recipe, _ = recipe_bundle(tmp_path)

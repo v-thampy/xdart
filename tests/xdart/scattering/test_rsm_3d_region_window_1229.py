@@ -686,16 +686,16 @@ def test_w1_a_completed_fit_without_a_usable_ub_says_so_in_words(qapp, tmp_path,
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_l1_the_fit_all_button_says_it_fits_the_listed_results(qapp, tmp_path, ndim):
     from tests.xdart.scattering.test_rsm_fit_windows_1230 import _provider, close, settle
-    from xdart.gui.analysis.peak_fit_dialog import STOP
+    from xdart.gui.analysis.peak_fit_dialog import FIT_ALL, STOP
     window, _axes, payload = _region_window(qapp, tmp_path, ndim)
     gate = threading.Event()
     try:
         window.configure_batch(_provider([(payload, None)]), source_root=tmp_path)
         settle(qapp, window)
-        idle = window.batch_btn.text()
-        assert "selected" in idle.lower() and "all" in idle.lower(), idle
+        idle = window.batch_btn.text()  # with no page's words, the rule (FIT-ALL-SELECTION-1230) is in its tip
+        assert idle == FIT_ALL, idle
         tip = window.batch_btn.toolTip().lower()
-        assert "selected" in tip and "listed" in tip, tip
+        assert "listed" in tip and "one highlighted result counts as none" in tip, tip
         gate = _start_held_fit(qapp, window)
         assert window.batch_btn.text() == STOP
         gate.set()

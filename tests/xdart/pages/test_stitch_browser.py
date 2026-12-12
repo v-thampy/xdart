@@ -158,9 +158,11 @@ def test_stitch_overlay_selection_stepping_and_read_back_live_in_ints_browser(qa
         _wait(page, qapp)  # Single: the current result alone, read back if it was let go
         assert page.browser.selected_results() == (paths[1],) and page.browser.current_result() == paths[1]
         assert set(page._payloads) == {paths[1]} and len(page.curve.listDataItems()) == 1
-        page.clear_plot()
-        assert page.browser.current_result() is None and page.browser.selected_results() == ()
-        assert page.frames.count() == 0 and not page.raw_button.isEnabled()
+        frames, raw = page.frames.count(), page.raw_button.isEnabled()
+        page.clear_plot()  # Int's Clear (FIT-ALL-SELECTION-1230): the highlight empties, the result shown stays
+        assert page.browser.current_result() == paths[1] and page.browser.selected_results() == ()
+        assert len(page.curve.listDataItems()) == 1
+        assert page.frames.count() == frames and page.raw_button.isEnabled() == raw
     finally:
         _close(page, qapp)
 

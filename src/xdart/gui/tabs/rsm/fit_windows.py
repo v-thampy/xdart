@@ -12,6 +12,12 @@ from xrd_tools.analysis.fit_sources import rsm_brightest_spot, rsm_lineout_snaps
 from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, AnalysisArtifactPayload
 from xrd_tools.notebooks.inputs import SourceReference
 
+#: the lineout's own sentence after Fit all's words, which say what it fits ("Fit all (12)", "Fit 3 selected":
+#: ``fit_scope.fit_all_words``, FIT-ALL-SELECTION-1230)
+LINEOUT_BATCH_DETAIL = ("Each result's lineout is read along this axis, through this point and at these widths, and "
+                        "fitted with these settings; the trend follows its values against the result order, a scan "
+                        "column or a typed value.")
+
 
 class RSMLineoutWindow(QtWidgets.QDialog):
     """Select a native axis, through point and full bandwidths; extraction/fit runs on the shared host worker.
@@ -41,18 +47,23 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self._spot = None
         self.host = self.fit_dialog = None
         self._batch_provider, self._source_root = None, None
+        #: the page's Fit all words (``words()``: the button's text and tip, FIT-ALL-SELECTION-1230), None: none
+        self._batch_words = None
         #: the page's typed values, shared by its fit windows (item 11), applied when the host is built
         self._typed_store = None
         # the fit's display gets the width Int's own Peak Fit gives it (G3): no margins of this window's own
         self._layout.setContentsMargins(0, 0, 0, 0)
 
-    def configure_batch(self, provider, source_root=None):
+    def configure_batch(self, provider, source_root=None, words=None):
         if self.host is not None and (provider is None) != (self.host.batch is None):
             raise RuntimeError('Batch availability is chosen before the first show_result')
         changed = source_root != self._source_root
         self._batch_provider, self._source_root = provider, source_root
+        self._batch_words = None if provider is None else words
         if self.host is not None:
             self.host.batch = None if provider is None else self.batch
+            self.host.batch_words = self._batch_words
+            self.host.refresh_batch_words()
             self.host.source_root = source_root
             self.fit_dialog.export_actions.source_root = source_root
             if changed:  # a held Fit all keeps its rows and its admitted Project (R1-F1, R2-F3)
@@ -65,7 +76,8 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         if self.host is not None:
             return
         self.host = SnapshotFitHost('peak', self, current=self.current, scope=self.scope,
-            batch=None if self._batch_provider is None else self.batch, source_root=self._source_root)
+            batch=None if self._batch_provider is None else self.batch, source_root=self._source_root,
+            batch_words=self._batch_words)
         if self._typed_store is not None:
             self.host.use_typed_store(self._typed_store)
         self.fit_dialog = self.host.dialog
@@ -82,6 +94,11 @@ class RSMLineoutWindow(QtWidgets.QDialog):
         self._typed_store = store
         if self.host is not None:
             self.host.use_typed_store(store)
+
+    def refresh_batch_words(self):
+        """The page's highlight or list changed: Fit all says what it now fits (FIT-ALL-SELECTION-1230)."""
+        if self.host is not None:
+            self.host.refresh_batch_words()
 
     def show_result(self, name, payload):
         if type(payload) is not AnalysisArtifactPayload or payload.kind is not AnalysisArtifactKind.RSM:

@@ -120,8 +120,8 @@ def test_saved_stitch_coverage_follows_options_diagnostic_and_mode(qapp, tmp_pat
         assert overlay.image is None and not dialog.show_coverage_holes.isEnabled()
         page.run_bar.modeCombo.setCurrentText("Stitch 2D")
         assert overlay.isVisible()
-        page.clear_plot()
-        assert overlay.image is None and not dialog.show_coverage_holes.isEnabled()
+        page.clear_plot()  # Int's Clear (FIT-ALL-SELECTION-1230): the shown map stays, with its coverage
+        assert overlay.isVisible() and dialog.show_coverage_holes.isEnabled()
         page.open_result(target)
         _wait(page, qapp)
         assert overlay.isVisible()

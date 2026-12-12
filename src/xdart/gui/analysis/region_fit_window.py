@@ -16,8 +16,9 @@ import numpy as np
 from pyqtgraph.Qt import QtCore, QtWidgets
 
 from xdart.gui.analysis.fit_export import FitExportActions, next_fit_note, strip_next_fit_note
+from xdart.gui.analysis.fit_scope import RULE, fit_all_words
 from xdart.gui.analysis.peak_fit_dialog import (
-    FIT_CURRENT, STOP_TIP, pause_button, show_run, show_run_paused, show_run_stopping,
+    FIT_ALL, FIT_CURRENT, STOP_TIP, pause_button, show_run, show_run_paused, show_run_stopping,
 )
 from xdart.gui.analysis.snapshot_fit_host import FitKind, FitTarget, SnapshotFitHost
 from xdart.gui.pages.operation_owner import OperationCancelled
@@ -55,15 +56,13 @@ BRIGHTEST, MAIN_VIEW = 'Brightest spot', 'Main view'
 _PROFILES = (('Gaussian', 'gaussian'), ('Lorentzian²', 'lorentzian2'), ('pseudo-Voigt', 'pseudovoigt'))
 #: scipy's words for a solve that stopped at its evaluation budget (FIT_EVALUATION_LIMIT)
 _EVALUATION_LIMIT = 'maximum number of function evaluations'
-#: the Fit all button between runs (his pick "Name what Fit all fits"): it fits the results selected on the RSM page,
-#: else every one it lists
-FIT_SELECTED_OR_ALL = 'Fit selected or all'
-_BATCH_TIP = ("Fit the results selected on the RSM page, or every listed result when none is selected, at this box, "
-              "starting from the shown fit when it matches the current result and box, or these seeds otherwise. "
-              "The box applies by coordinate to every result. The trend plots each result against its place or its "
-              "typed value.")
-_BATCH_WAITS = ("Fit selected or all fits the results selected on the RSM page, or every listed one when none is "
-                "selected: open this window from the RSM page to list them.")
+#: the Fit all button's own sentence after the RSM page's words, which say what it fits ("Fit all (12)", "Fit 3
+#: selected": ``fit_scope.fit_all_words``, FIT-ALL-SELECTION-1230, his pick "Your rule + count (Recommended)")
+BATCH_DETAIL = ("Each result is fitted at this box, starting from the shown fit when it matches the current result "
+                "and box, or these seeds otherwise. The box applies by coordinate to every result. The trend plots "
+                "each result against its place or its typed value.")
+#: why a window with no RSM page has nothing to fit
+_BATCH_WAITS = "Open this window from the RSM page to list them."
 #: Stop's tip while Fit current runs (his pick "Lock box while fitting": "a Stop button ends it early")
 _STOP_FIT_TIP = "Stop Fit current now: the box, the options and any fit shown before it stay."
 #: the status while Fit current runs and after Stop (the same pick: "the message shows how long it has run")
@@ -365,6 +364,8 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self._volume_due = False
         self._payloads = None
         self._batch_provider = None
+        #: Fit all's words between runs: "Fit all", or the RSM page's (``set_batch_words``), and their tip
+        self.batch_idle, self._batch_words = FIT_ALL, None
         #: the host's Source card: a region window has none
         self.source_row = None
         self.rows, self.range_rows, self.seed_rows = {}, {}, []
@@ -394,7 +395,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         self.fit_button.setObjectName(f'region{ndim}dFitGo')
         self.fit_button.setToolTip('Fit the box of the shown result with these settings.')
         self.fit_button.clicked.connect(self.fit)
-        self.batch_btn = QtWidgets.QPushButton(FIT_SELECTED_OR_ALL)
+        self.batch_btn = QtWidgets.QPushButton(FIT_ALL)
         self.batch_btn.clicked.connect(self._batch_clicked)
         self.pause_btn = pause_button(self)
         for button in (self.advanced_btn, self.fit_button, self.batch_btn):
@@ -1110,17 +1111,23 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         """Share the page's typed values (one store for its fit windows, item 11)."""
         self.host.use_typed_store(store)
 
-    def configure_batch(self, provider, source_root=None):
-        """The RSM page's results for Fit all (``provider(selection)`` returns cheap ``FitTarget``s, None: no Fit all)
-        and its Project, the notebooks' data root. During a Fit all, taken once the run ends."""
+    def configure_batch(self, provider, source_root=None, words=None):
+        """The RSM page's results for Fit all (``provider(selection)`` returns cheap ``FitTarget``s, None: no Fit all),
+        its Project, the notebooks' data root, and its words for them (``words()`` returns the button's text and tip,
+        FIT-ALL-SELECTION-1230). During a Fit all, taken once the run ends."""
         if self._running:
-            self._pending['batch'] = (provider, source_root)
+            self._pending['batch'] = (provider, source_root, words)
             return
         changed = source_root != self.host.source_root
         self._batch_provider = provider
         self.host.batch = None if provider is None else self.batch
+        self.host.batch_words = None if provider is None else words
         self.source_root = source_root
-        self._sync_batch_button()
+        if self.host.batch_words is None:
+            self._batch_words = None
+            self._sync_batch_button()
+        else:
+            self.host.refresh_batch_words()
         if changed and self._ready:  # a held Fit all keeps its rows and its admitted Project (R1-F1, R2-F3)
             self._input_changed()
 
@@ -1427,8 +1434,26 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
             self.batch_btn.setToolTip(STOP_TIP if self._fit_request is None else _STOP_FIT_TIP)
             return
         available = self._batch_provider is not None
+        if self._batch_words is not None:
+            text, tip = self._batch_words
+        elif available:  # a page that says no words: what Fit all fits, uncounted
+            text, tip = FIT_ALL, f"Fit all fits the results listed on the RSM page. {RULE} {BATCH_DETAIL}"
+        else:
+            text, tip = fit_all_words(0, False, 'RSM', BATCH_DETAIL, waiting=_BATCH_WAITS)
+        self.batch_idle = text
+        self.batch_btn.setText(text)
         self.batch_btn.setEnabled(available)
-        self.batch_btn.setToolTip(_BATCH_TIP if available else _BATCH_WAITS)
+        self.batch_btn.setToolTip(tip)
+
+    def set_batch_words(self, text, tip):
+        """The RSM page's Fit all words (FIT-ALL-SELECTION-1230): what it will fit, "Fit all (12)" or "Fit 3
+        selected", and its tip. A run in flight keeps its Stop; its end shows these."""
+        self._batch_words = (str(text), str(tip))
+        self._sync_batch_button()
+
+    def refresh_batch_words(self):
+        """The page's highlight or list changed: Fit all says what it now fits."""
+        self.host.refresh_batch_words()
 
     def _lock_inputs(self, locked):
         """A Fit all keeps the box it admitted (R2-F5): the rectangle and the seeds are locked with the options."""
@@ -1443,7 +1468,7 @@ class RegionFitWindow(RetainedDialogKeyPolicy, QtWidgets.QDialog):
         if not running:
             self._end_fit_run()
         self.fit_button.setEnabled(not running)
-        show_run(self, running, self._lock_inputs, idle=FIT_SELECTED_OR_ALL, pausable=self._fit_request is None)
+        show_run(self, running, self._lock_inputs, pausable=self._fit_request is None)
         self._sync_batch_button()
         if not running:  # after the host has held the run's rows and receipt
             self._taking = True

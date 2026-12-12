@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from .inputs import SnapshotReference, SourceReference, load_snapshot
+from .inputs import SkippedReference, SnapshotReference, SourceReference, load_snapshot
 
 
 def _plain(value):
@@ -24,7 +24,8 @@ class FitNotebookRecipe:
     tool: str
     input: SnapshotReference | SourceReference
     settings: tuple[tuple[str, object], ...] = ()
-    batch: tuple[SnapshotReference | SourceReference, ...] = ()
+    #: Fit all's inputs in its order; one it skipped is a ``SkippedReference`` in its place (FIT-ALL-SELECTION-1230)
+    batch: tuple[SnapshotReference | SourceReference | SkippedReference, ...] = ()
     title: str = "Exported current fit request"
     # Native->Cartesian transform for HKL region fits, explicit primitive rows; no inferred lattice metric.
     reciprocal_transform: tuple[tuple[float, ...], ...] | None = None
@@ -54,10 +55,18 @@ class FitNotebookRecipe:
             raise ValueError("each notebook setting has one text name")
         object.__setattr__(self, "settings", settings)
         batch = tuple(self.batch)
-        if any(type(item) not in {SnapshotReference, SourceReference} for item in batch):
+        if any(type(item) not in {SnapshotReference, SourceReference, SkippedReference} for item in batch):
             raise TypeError("a notebook batch keeps cheap input references, not hydrated arrays")
         object.__setattr__(self, "batch", batch)
         object.__setattr__(self, "reciprocal_transform", _plain(self.reciprocal_transform))
+
+
+def loadable_inputs(recipe: FitNotebookRecipe) -> tuple[tuple[int, SnapshotReference | SourceReference], ...]:
+    """``(place, reference)`` for the recipe's input (place 0) and each batch input that can be read, places counting
+    the input then the batch, as the notebooks' pickers index them: a skipped one (``SkippedReference``) is left
+    out."""
+    return tuple((place, reference) for place, reference in enumerate((recipe.input, *recipe.batch))
+                 if type(reference) is not SkippedReference)
 
 
 def recipe_to_json(recipe: FitNotebookRecipe) -> str:
@@ -68,6 +77,8 @@ def recipe_to_json(recipe: FitNotebookRecipe) -> str:
             if not item.metric_sha256:
                 del values["metric_sha256"]
             return {"kind": "source", **values}
+        if type(item) is SkippedReference:  # written only in a batch that skipped one: other recipes are unchanged
+            return {"kind": "skipped", **values}
         return {"kind": "snapshot", **values}
     value = {"schema": "fit-notebook-recipe-v1", "tool": recipe.tool, "input": reference(recipe.input),
              "settings": dict(recipe.settings), "batch": [reference(item) for item in recipe.batch],
@@ -88,6 +99,8 @@ def recipe_from_json(text: str) -> FitNotebookRecipe:
             item["selection"] = tuple((name, _plain(setting)) for name, setting in item["selection"])
             item["file_facts"] = None if item["file_facts"] is None else tuple(item["file_facts"])
             return SourceReference(**item)
+        if kind == "skipped":
+            return SkippedReference(**item)
         if kind != "snapshot":
             raise ValueError("unsupported notebook input reference")
         return SnapshotReference(**item)
@@ -288,6 +301,8 @@ def run_recipe_batch(recipe: FitNotebookRecipe, references=None, *, bundle_root:
     analyzer = RecipeAnalyzer()
     def descriptor(reference):
         def load():
+            if type(reference) is SkippedReference:  # skipped by the window's Fit all: reported in its place
+                raise ValueError(reference.reason)
             kwargs = {"data_root": data_root} if loader is load_snapshot else {}
             snapshot = loader(reference, bundle_root=bundle_root, **kwargs)
             return snapshot

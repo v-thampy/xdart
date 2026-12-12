@@ -1,5 +1,28 @@
 # Release notes
 
+## 1.2.30 (unreleased)
+
+### Changes
+
+- **Fit all fits every listed result unless two or more are highlighted:**
+  in Stitch's Peak Fit and Phase Analysis, the RSM lineout and both RSM
+  region windows, Fit all fits every result the page lists, and its button
+  says how many: "Fit all (12)". Highlight two or more results to fit just
+  those, in the list's order, and the button reads "Fit 3 selected".
+  One highlighted result counts as none, so Fit all fits every listed
+  result, in Single and in Overlay. The button follows the highlight and
+  the list while the window is open, and reads Stop during a run. On
+  Stitch, with a slice or a display background on, a result not drawn in
+  the Overlay is skipped and the run goes on: the status names it, and
+  the notebook records it skipped with its reason. A notebook without
+  skips is unchanged; one with skips needs xdart 1.2.30 or later to open.
+  Int's Fit all is unchanged.
+- **RSM draws highlighted results in Single:** results highlighted with
+  Cmd-click (Ctrl-click on Windows and Linux) or Shift-click are drawn
+  over the shown one in Single as in Overlay. On RSM and Stitch,
+  Clear empties the highlight, and the result shown stays shown, with its
+  map and curve.
+
 ## 1.2.29 (2026-12-08)
 
 ### Changes

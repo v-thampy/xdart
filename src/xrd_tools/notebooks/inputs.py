@@ -27,6 +27,19 @@ class NotebookInputError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedReference:
+    """A batch input its window's Fit all skipped (FIT-ALL-SELECTION-1230, the maintainer's "Record the skips"): its
+    label and why, in its place in the batch. Loading it raises that reason, so a replay reports it where the window
+    did. A notebook's input is never one."""
+    label: str
+    reason: str
+
+    def __post_init__(self):
+        if type(self.label) is not str or type(self.reason) is not str or not self.reason:
+            raise TypeError("a skipped input has a text label and a reason")
+
+
+@dataclass(frozen=True, slots=True)
 class SnapshotReference:
     path: str
     sha256: str
@@ -136,7 +149,10 @@ def capture_snapshot(snapshot: FitInputSnapshot, path: str) -> CapturedInput:
 
 def load_snapshot(reference: SnapshotReference | SourceReference, *, bundle_root: str | Path,
                   data_root: str | Path | None = None) -> FitInputSnapshot:
-    """Read the exact captured input using an explicit bundle root (independent of the kernel's cwd)."""
+    """Read the exact captured input using an explicit bundle root (independent of the kernel's cwd). A skipped input
+    raises its reason."""
+    if type(reference) is SkippedReference:
+        raise NotebookInputError(reference.reason)
     if type(reference) is SourceReference:
         snapshot = _load_source(reference, data_root=bundle_root if data_root is None else data_root)
         if reference.metric_sha256 and snapshot_metric_digest(snapshot) != reference.metric_sha256:

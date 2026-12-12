@@ -20,7 +20,7 @@ from xdart.gui.pages.values import PageCleanup
 from xrd_tools.analysis.fit_snapshot import FitInputKey, FitInputSnapshot
 from xrd_tools.analysis.fit_sources import phase_fit_snapshot
 from xrd_tools.analysis.runner import DisplayedPeakFitAnalyzer, DisplayedPhaseFitAnalyzer, run_batch
-from xrd_tools.notebooks.inputs import SourceReference, load_snapshot, snapshot_metric_digest
+from xrd_tools.notebooks.inputs import SkippedReference, SourceReference, load_snapshot, snapshot_metric_digest
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,18 @@ class FitTarget:
     column_names: tuple[str, ...] = ()
     reference: object = None
     x: float | None = None
+
+
+class FitTargetRefused(ValueError):
+    """A ``FitTarget`` its page cannot give Fit all (a Stitch result not drawn, whose slice or background is not
+    captured): the run goes on, and its notebook records it skipped with this reason (FIT-ALL-SELECTION-1230, the
+    maintainer's "Record the skips")."""
+
+
+@dataclass(frozen=True)
+class _Refused:
+    """The worker's record of an input its page refused (``FitTargetRefused``): its reason."""
+    reason: str
 
 
 def _reference(target):
@@ -97,8 +109,9 @@ class _BoundInput:
 @dataclass(frozen=True)
 class _RunReceipt:
     """A held Fit all run (R1-F1, bound by R2-F2): its admitted request (inputs, settings, trend mode, typed values,
-    data root and notebook settings), each input its run reached with the identity its fit read (None: its load failed),
-    in order, and the input its notebook's current fit is (the shown fit's)."""
+    data root and notebook settings), each input its run reached with the identity its fit read (None: its load failed;
+    one its page refused is a ``SkippedReference`` among the request's inputs, FIT-ALL-SELECTION-1230), in order, and
+    the input its notebook's current fit is (the shown fit's)."""
     request: _Request
     bound: tuple
     primary: int
@@ -236,7 +249,12 @@ def _job(request, cancel, progress):
         if typed is not None and isinstance(target, FitTarget):
             # A refused load still owns its admitted coordinate in the CSV.
             xs[target.label] = typed.get(target.label)
-        snapshot = _snapshot(target, request.settings)
+        try:
+            snapshot = _snapshot(target, request.settings)
+        except FitTargetRefused as refused:
+            if stream is not None:
+                reached[index] = _Refused(str(refused))
+            raise
         if stream is not None:
             reached[index] = _bind_input(target, snapshot)
         # Only the shown final input survives; the runner retains scalar rows for earlier fits.
@@ -290,7 +308,7 @@ def _write_export(request, cancel):
     def reference(index, item):
         if not request.held:
             return _reference(item)
-        if isinstance(item, SourceReference):
+        if isinstance(item, (SourceReference, SkippedReference)):  # a skip is recorded as the run made it
             return item
         if request.bound[index] is None:
             name = Path(str(getattr(item, 'label', item))).name
@@ -322,7 +340,12 @@ def _write_export(request, cancel):
             if cancel.is_set():
                 raise ValueError('CANCELLED: notebook export cancelled')
             made = reference(index, item)
-            yield made if made is not None else snapshot(index, item)
+            if made is None:
+                try:
+                    made = snapshot(index, item)
+                except FitTargetRefused as refused:  # skipped, as Fit all skips it
+                    made = SkippedReference(str(getattr(item, 'label', index)), str(refused))
+            yield made
     return write_fit_notebook(request.destination, current, request.kind, dict(request.settings),
                               batch_inputs=batch_inputs(), data_root=request.data_root, trend_column=request.column,
                               reference=primary_reference, batch_x=request.xs, x_label=request.x_label)
@@ -630,6 +653,18 @@ _RUN_WAITS = "Fit all is running; try again when it is done, or Stop it."
 BATCH_OTHER = "Int now shows another result: the trend keeps this Fit all's rows until Fit current, Reload or Fit all."
 
 
+def _not_fitted(outcomes):
+    """The results a results page's Fit all did not fit, grouped by reason, three names a reason, then "and N more"
+    (FIT-ALL-SELECTION-1230: "results not in the overlay are skipped with a reason"). Save CSV keeps every name and
+    reason; a result a Stop left unreached has no outcome and is not named."""
+    groups = {}
+    for outcome in outcomes:
+        if not outcome.ok:
+            groups.setdefault(outcome.message or 'not fitted', []).append(Path(str(outcome.label)).name)
+    return '\n'.join(f"Not fitted: {', '.join(names[:3])}{f' and {len(names) - 3} more' if len(names) > 3 else ''}: "
+                     f"{reason}" for reason, names in groups.items())
+
+
 class SnapshotFitHost(QtCore.QObject):
     """Mount Int's fit dialogs with explicit Batch capability, never unholding Int's own profile."""
 
@@ -637,11 +672,15 @@ class SnapshotFitHost(QtCore.QObject):
     typedValuesChanged = QtCore.Signal(str, object)
 
     def __init__(self, kind, parent=None, *, current, scope, batch=None, source_root=None, dialog=None,
-                 owns_phase_source=True, pin=None, adapter=None, trend_columns=False):
+                 owns_phase_source=True, pin=None, adapter=None, trend_columns=False, batch_words=None):
         super().__init__(parent)
         from .peak_fit_dialog import PeakFitDialog
         from .phase_fit_dialog import PhaseFitDialog
         self.kind, self.current, self.scope, self.batch, self.source_root = kind, current, scope, batch, source_root
+        #: a results page's Fit all words, ``batch_words()`` giving the button's text and tip ("Fit all (12)", "Fit 3
+        #: selected", FIT-ALL-SELECTION-1230); None (Int's page): the window's own words. Set, the run's end also
+        #: names the results it did not fit.
+        self.batch_words = batch_words
         #: the kind's adapter (``FitKind``): Peak Fit's and Phase Analysis's own, or a window's (``adapter``)
         self._kind = adapter if adapter is not None else _KINDS[kind]
         self.outcomes, self.snapshot, self._keys = (), None, {}
@@ -713,10 +752,17 @@ class SnapshotFitHost(QtCore.QObject):
         self.dialog.add_batch_row(self.column_row)
         self.column_row.setVisible(batch is not None)
         self._kind.mount(self)
+        self.refresh_batch_words()
 
     @property
     def computing(self):
         return self.owner.computing
+
+    def refresh_batch_words(self):
+        """Show the results page's Fit all words as they stand (FIT-ALL-SELECTION-1230): when the window opens, and
+        when the page's highlight or list changes. A run in flight keeps its Stop; its end shows the latest words."""
+        if self.batch_words is not None and self.dialog is not None:
+            self.dialog.set_batch_words(*self.batch_words())
 
     def _build_column_row(self):
         """The Trend column row: Result order, Typed values (with its editor's button) or a scan column."""
@@ -1186,6 +1232,8 @@ class SnapshotFitHost(QtCore.QObject):
         if request.action == 'batch':  # where the run stands at its end (item 14), a stopped one's frames kept
             fitted = sum(1 for each in self.outcomes if each.ok)
             status = (_STOPPED if stopped else _DONE).format(fitted=fitted, total=len(request.inputs))
+            if self.batch_words is not None and (skipped := _not_fitted(self.outcomes)):
+                status = f'{status}\n{skipped}'  # a results page names the results it did not fit
         elif self._kind.says_outcome(outcome):
             status = self._kind.outcome_status(outcome, request)
         if status is not None:
@@ -1214,6 +1262,8 @@ class SnapshotFitHost(QtCore.QObject):
     def _run_receipt(self, request, reached, outcomes, latest):
         """Bind the adopted run to its reached inputs. Prefer the shown fit's identity, or the last outcome's
         identity when no fit can be shown. Fall back to the first reached input if the identity has no binding."""
+        refused = {index: binding.reason for index, binding in reached if isinstance(binding, _Refused)}
+        reached = tuple((index, None if index in refused else binding) for index, binding in reached)
         shown = latest[0].label if latest is not None else outcomes[-1].label if outcomes else None
         primary = next((index for index, binding in reversed(reached) if binding is not None
                         and binding.key.result_identity == shown), reached[0][0] if reached else 0)
@@ -1223,6 +1273,8 @@ class SnapshotFitHost(QtCore.QObject):
             if binding is not None:
                 # Release source-backed loaders and their closures. Sidecar fallback is checked against its binding.
                 inputs[index] = binding.reference if binding.reference is not None else target
+            elif index in refused:  # its notebook records it skipped, with its reason
+                inputs[index] = SkippedReference(str(getattr(target, 'label', index)), refused[index])
             else:
                 reference = getattr(target, 'reference', None)
                 inputs[index] = reference if isinstance(reference, SourceReference) else str(getattr(target, 'label', index))

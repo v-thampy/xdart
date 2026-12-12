@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
@@ -26,6 +27,13 @@ from .shell_values import (
     ShellCommandKind,
     build_browser_scan_index,
 )
+
+
+class FitAllScope(NamedTuple):
+    """What a results page's Fit all fits (FIT-ALL-SELECTION-1230): ``results`` in order, and whether they are the
+    highlighted results (two or more) rather than every listed one."""
+    results: tuple[str, ...]
+    selected: bool
 
 
 _USER_ROLE = int(QtCore.Qt.ItemDataRole.UserRole)
@@ -574,6 +582,9 @@ class BrowserView(QtWidgets.QFrame):
     checksChanged = QtCore.Signal(object)
     #: A user committed a row's number (a ``result_values`` profile): its identity and value; projection is silent.
     resultValueChanged = QtCore.Signal(str, float)
+    #: What a results profile's Fit all fits (``fit_all_scope``) changed: its results or whether they are the
+    #: highlighted ones. Said once per change, after the list has settled (FIT-ALL-SELECTION-1230).
+    fitAllScopeChanged = QtCore.Signal()
 
     def __init__(
         self,
@@ -613,6 +624,8 @@ class BrowserView(QtWidgets.QFrame):
         #: never rebuilt inside its own selection signal
         self._viewed_refilter = Coalescer(0, mode="throttle", parent=self)
         self._viewed_refilter.triggered.connect(self._refilter_viewed_results)
+        #: the Fit all scope last said (``fitAllScopeChanged``)
+        self._fit_scope_said = None
         self.setObjectName("e3BrowserView")
         self.setMinimumWidth(255 if self.profile.heading else 0)
         self._scans = ()
@@ -786,6 +799,7 @@ class BrowserView(QtWidgets.QFrame):
         if self.profile.results:  # after the page has heard of the change
             self.scans.currentItemChanged.connect(self._viewed_result_changed)
             self.scans.itemSelectionChanged.connect(self._viewed_result_changed)
+            self.scans.itemSelectionChanged.connect(self._notify_fit_scope)
         if self.profile.result_checks:
             self.scans.itemChanged.connect(lambda _item: self.checksChanged.emit(self.checked_results()))
         if self.profile.result_values is not None:
@@ -1125,6 +1139,7 @@ class BrowserView(QtWidgets.QFrame):
             else:
                 self.scans.setCurrentItem(target)
         del blocker
+        self._notify_fit_scope()  # the rebuild and the current row emitted nothing
 
     def _result_selected(self, current, _previous) -> None:
         if self._source_results is not None:
@@ -1272,6 +1287,40 @@ class BrowserView(QtWidgets.QFrame):
         self.scans.setCurrentRow(-1)
         if self._source_results is not None:
             self._source_results = self._source_results[0], None
+
+    def clear_result_highlight(self, current: str | None) -> None:
+        """Int's Clear on a results page (FIT-ALL-SELECTION-1230, the maintainer's "shown stays"): no entry
+        highlighted, and ``current``, the result the page shows, the current row without being highlighted. None, or
+        an entry not listed: no current row. Nothing is emitted; the page draws what is left."""
+        row = next((index for index in range(self.scans.count())
+                    if self.scans.item(index).data(_USER_ROLE) == current), -1)
+        blocker = QtCore.QSignalBlocker(self.scans)
+        self.scans.setCurrentRow(row, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.scans.clearSelection()
+        del blocker
+        if self._source_results is not None:
+            self._source_results = self._source_results[0], current
+        self._viewed_result_changed()  # a row the filter kept only while it was highlighted goes
+        self._notify_fit_scope()
+
+    def fit_all_scope(self) -> FitAllScope:
+        """What a results page's Fit all fits (FIT-ALL-SELECTION-1230, the maintainer's rule): two or more highlighted
+        results, in the order Qt reports them; otherwise, since one highlighted result counts as none, every listed
+        result. The same in Single and Overlay, so an Overlay of one counts as none."""
+        selected = self.selected_results()
+        if len(selected) >= 2:
+            return FitAllScope(selected, True)
+        return FitAllScope(self.listed_results(), False)
+
+    def _notify_fit_scope(self) -> None:
+        """Say ``fitAllScopeChanged`` when the scope differs from the one last said: a visit, a rebuild under a
+        signal blocker, a Clear or Qt's own selection change, each once it has settled."""
+        if not self.profile.results:
+            return
+        scope = self.fit_all_scope()
+        if scope != self._fit_scope_said:
+            self._fit_scope_said = scope
+            self.fitAllScopeChanged.emit()
 
     def reconcile_result_frames(
         self, entries: tuple[BrowserResult, ...], current: str | None,
@@ -1593,6 +1642,7 @@ class BrowserView(QtWidgets.QFrame):
                 artifacts=self.selected_results(), intent=intent,
             ))
             self._viewed_result_changed()
+            self._notify_fit_scope()  # the visit changed the selection under a blocker
         elif intent is FrameSelectionIntent.VISIT:
             self._scan_selected(intent)
         else:

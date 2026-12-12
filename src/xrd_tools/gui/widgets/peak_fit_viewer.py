@@ -131,16 +131,18 @@ class PeakFitViewer:
     @classmethod
     def from_recipe(cls, recipe, *, bundle_root, data_root=None, outcome=None):
         from xrd_tools.notebooks import load_snapshot, run_recipe_batch
-        from xrd_tools.notebooks.recipe import analyze_recipe_snapshot
+        from xrd_tools.notebooks.recipe import analyze_recipe_snapshot, loadable_inputs
         references = (recipe.input, *recipe.batch)
+        # an input its window's Fit all skipped is not offered: its batch row reports it (FIT-ALL-SELECTION-1230)
+        offered = tuple(reference for _place, reference in loadable_inputs(recipe))
         def load(index):
-            return load_snapshot(references[index], bundle_root=bundle_root, data_root=data_root)
+            return load_snapshot(offered[index], bundle_root=bundle_root, data_root=data_root)
         def fit(snapshot, settings):
             current = replace(recipe, settings=settings)
             return analyze_recipe_snapshot(current, snapshot, data_root=bundle_root if data_root is None else data_root)
         def batch(settings):
             return run_recipe_batch(replace(recipe, settings=settings), bundle_root=bundle_root, data_root=data_root)
-        return cls([ref.label for ref in references], load, fit, settings=dict(recipe.settings), tool=recipe.tool,
+        return cls([ref.label for ref in offered], load, fit, settings=dict(recipe.settings), tool=recipe.tool,
                    outcome=outcome, batch_fit=batch if recipe.batch else None, contexts={ref.label: ref for ref in references})
 
     def select(self, index):

@@ -146,15 +146,17 @@ def pause_button(parent=None):
     return button
 
 
-def show_run(dialog, running, lock_inputs=None, *, idle=FIT_ALL, pausable=True):
+def show_run(dialog, running, lock_inputs=None, *, idle=None, pausable=True):
     """A window as its Fit all starts or ends (every fit window): Fit all reads Stop and Pause shows, unpaused; the
     run's options, the fit range on the plot and Reload are locked until it ends (the maintainer's "Lock during a run
     (Recommended)": an option changed mid-run would make the run's results unadoptable). A window whose inputs are not
     a fit range and Reload (a region window's rectangle) locks them with its own ``lock_inputs(running)``. ``idle`` is
-    the button's text between runs (a region window's own); a run with no frames to pause between (a region window's
-    Fit current) passes ``pausable=False``, and Pause stays hidden."""
+    the button's text between runs, by default the window's ``batch_idle``: "Fit all", or a results page's words
+    (``set_batch_words``, FIT-ALL-SELECTION-1230) as they stand when the run ends. A run with no frames to pause
+    between (a region window's Fit current) passes ``pausable=False``, and Pause stays hidden."""
     running = bool(running)
     dialog._stopping = False
+    idle = getattr(dialog, 'batch_idle', FIT_ALL) if idle is None else idle
     dialog.batch_btn.setText(STOP if running else idle)
     dialog.pause_btn.setVisible(running and pausable)
     dialog.pause_btn.setEnabled(running and pausable)
@@ -222,6 +224,8 @@ class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog)
         #: Int's windows choose their input in a Source card (NEXT-128-WINDOW-POLISH item 11); other hosts have none
         self._source_enabled = bool(source)
         self._batch_reason, self._batch_tip = "", _BATCH_TIP
+        #: Fit all's words between runs: "Fit all", or a results page's (``set_batch_words``)
+        self.batch_idle = FIT_ALL
         self._stopping = False  # Stop pressed on a running Fit all (``show_run_stopping``)
         #: a host's numbering of a trace's frame as Int numbers it (Int's page; None: the trace's own label)
         self.frame_number = None
@@ -733,6 +737,14 @@ class PeakFitDialog(ShownFitDisplay, RetainedDialogKeyPolicy, QtWidgets.QDialog)
                                               if running else '')
         if self.source_row is not None:  # a step would change the source under the batch (item 14)
             self.source_row.set_busy(_FRAMES_WAIT if running else '')
+
+    def set_batch_words(self, text, tip):
+        """A results page's Fit all words (FIT-ALL-SELECTION-1230): what it will fit, "Fit all (12)" or "Fit 3
+        selected", and its tip. A running Fit all keeps its Stop and Stop's tip; the run's end shows these."""
+        self.batch_idle, self._batch_tip = str(text), str(tip)
+        if self.batch_btn.text() != STOP:
+            self.batch_btn.setText(self.batch_idle)
+            self.batch_btn.setToolTip(self._batch_reason or self._batch_tip)
 
     def set_batch_reason(self, reason="", tooltip=""):
         """The host's Batch (NEXT-128-WINDOW-POLISH item 11): enabled when ``reason`` is "", its tooltip then saying

@@ -699,6 +699,7 @@ class RSMPage(QtWidgets.QWidget):
         self._result_browser.changed.connect(self._catalog_changed)
         self._result_browser.notice.connect(self._notice)
         self.browser.commandRequested.connect(self._browser_command)
+        self.browser.fitAllScopeChanged.connect(self._refresh_fit_words)
         from xdart.gui.tabs.scattering.tools_view import BrowserToolsColumn, ToolsView
         self.tools = ToolsView(page_tools=(
             ("lineout", "Lineout / Peak Fit", "Fit a native-axis lineout, or compare fits across results"),
@@ -2243,10 +2244,7 @@ class RSMPage(QtWidgets.QWidget):
         self._show_readiness()
         self._sync_actions()
         for name, window in self._tool_windows.items():
-            if name == "lineout":
-                window.configure_batch(self._fit_targets, source_root=project)
-            elif name in {"fit2d", "fit3d"}:
-                window.configure_batch(self._region_targets, source_root=project)
+            self._configure_batch(name, window, project)
 
     def _readiness_now(self):
         """("Needs …", False) or ("Ready · RSM · …", True), from committed values; the disk is asked only
@@ -3604,9 +3602,9 @@ class RSMPage(QtWidgets.QWidget):
             self._show_metadata()
 
     def _catalog_changed(self):
-        prior = self._overlay_paths() if self._plot_mode == "Overlay" else ()
+        prior = self._overlay_paths()
         self._publish_results()
-        if self._plot_mode == "Overlay" and (current := self._overlay_paths()) != prior:
+        if (current := self._overlay_paths()) != prior:
             if set(current) != set(prior):
                 self._overlay_skipped.clear()
             self._selection_changed()
@@ -3786,15 +3784,17 @@ class RSMPage(QtWidgets.QWidget):
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
 
     def _selection_changed(self):
-        """The Results list's selection changed (Int's native gestures, Select All): an Overlay draws it."""
-        if self._plot_mode == "Overlay" and self._live_volume is None:
+        """The Results list's selection changed (Int's native gestures, Select All): the highlighted results are drawn
+        over the shown one, in Single as in Overlay (RSM-SELECTION-PARITY-1230, the maintainer's "selecting multiple
+        results in single mode using modifier keys should work like overlay")."""
+        if self._live_volume is None:
             self._trim_results()
             self._redraw()
             self._read_next_overlay()
 
     def _overlay_paths(self, shown=None):
-        """The other selected results an Overlay draws over the shown one (``shown``, else the result shown now),
-        in the Results list's order."""
+        """The other selected results drawn over the shown one (``shown``, else the result shown now), in the Results
+        list's order: an Overlay's, and Single's highlighted results (RSM-SELECTION-PARITY-1230)."""
         shown = self._shown_path if shown is None else shown
         selected = set(self.browser.selected_results())
         return tuple(path for path in self.browser.listed_results() if path in selected and path != shown)
@@ -3805,10 +3805,8 @@ class RSMPage(QtWidgets.QWidget):
         return 0 if payload is None else int(self._viewer(path, payload)[1].intensity.nbytes)
 
     def _overlay_kept(self, shown=None):
-        """The selected results kept in memory for an Overlay (Single: none): in the Results list's order, those
-        within its allowance; the first past it ends them."""
-        if self._plot_mode != "Overlay":
-            return []
+        """The selected results kept in memory to be drawn over the shown one: in the Results list's order, those
+        within the Overlay allowance; the first past it ends them."""
         kept, used = [], 0
         for path in self._overlay_paths(shown):
             if self._results.get(path) is None:
@@ -3823,8 +3821,7 @@ class RSMPage(QtWidgets.QWidget):
         """The selected result an Overlay reads next, or None: the first not in memory in the Results list's order,
         within the Overlay's allowance, and not skipped (its read did not return it, or it did not fit once read)
         until the selection changes. None during Live: its own result, shown when it ends, reads the rest."""
-        if (self._plot_mode != "Overlay" or self._closing or self._live_volume is not None
-                or self._live_watcher.busy):
+        if self._closing or self._live_volume is not None or self._live_watcher.busy:
             return None
         used = 0
         for path in self._overlay_paths(shown):
@@ -3861,11 +3858,8 @@ class RSMPage(QtWidgets.QWidget):
         self._sync_actions()
 
     def _overlay_curves(self, values, bounds, shown):
-        """An Overlay's other results' 1-D products at the display ranges of ``shown`` (the result drawn, whose
-        values are ``values``), and what is left out. Single: none."""
-        if self._plot_mode != "Overlay":
-            self._overlay_traces.clear()
-            return (), ""
+        """The other highlighted results' 1-D products at the display ranges of ``shown`` (the result drawn, whose
+        values are ``values``), and what is left out, in Overlay and Single alike."""
         curves, left, used, keys = [], [], 0, set()
         reading = None if self._reading is None else self._reading[1]
         for path in self._overlay_paths(shown):
@@ -3939,8 +3933,7 @@ class RSMPage(QtWidgets.QWidget):
         _payload, values, model = self._viewer(path, payload)
         self._draw(values, model.current_snapshot, path)
         self._shown_path = path
-        if self._plot_mode == "Overlay":
-            self._trim_results()
+        self._trim_results()
         self._follow_tools()
 
     def _present_live_preview(self, preview):
@@ -4166,8 +4159,12 @@ class RSMPage(QtWidgets.QWidget):
         if kind is ShellCommandKind.SET_PLOT_MODE:
             self._set_plot_mode(str(command.value))
         elif kind is ShellCommandKind.CLEAR_1D:
-            # Int's Clear: the shown result stays, the other curves go
-            self.browser.set_current_result(self._shown_path, keep_selection=False)
+            # Int's Clear (FIT-ALL-SELECTION-1230, the maintainer's "shown stays"): the highlight empties and the other
+            # curves go; the shown result stays current and drawn, and a read still in flight is not shown when it
+            # lands (Codex's review 1, finding 2)
+            self._requested = self._shown_path
+            self._overlay_skipped.clear()
+            self.browser.clear_result_highlight(self._shown_path)
             self._trim_results()
             self._redraw()
         elif kind is ShellCommandKind.SET_COLOR_MAP:
@@ -4243,10 +4240,7 @@ class RSMPage(QtWidgets.QWidget):
                 window.use_typed_store(self._typed_store)
             if name == "fit3d":  # its 3D Viewer shows a fitted result the page holds from that buffer (D)
                 window.use_payloads(self._results.get)
-        if name == "lineout":
-            window.configure_batch(self._fit_targets, source_root=self._value("project_root"))
-        elif name in {"fit2d", "fit3d"}:
-            window.configure_batch(self._region_targets, source_root=self._value("project_root"))
+        self._configure_batch(name, window, self._value("project_root"))
         window.show()
         window.raise_()
         window.activateWindow()
@@ -4260,10 +4254,8 @@ class RSMPage(QtWidgets.QWidget):
         for name, window in self._tool_windows.items():
             if window.isVisible():
                 try:
-                    if name == "lineout":
-                        window.configure_batch(self._fit_targets, source_root=self._value("project_root"))
-                    elif name in {"fit2d", "fit3d"}:
-                        window.configure_batch(self._region_targets, source_root=self._value("project_root"))
+                    self._configure_batch(name, window, self._value("project_root"))
+                    if name in {"fit2d", "fit3d"}:
                         # before the result: a window on Main view opens it at the page's box, read once
                         self._send_main_view(window, self._shown_path, viewer[1], viewer[2].current_snapshot)
                     native = name in {"lineout", "fit2d", "fit3d"}
@@ -4290,15 +4282,37 @@ class RSMPage(QtWidgets.QWidget):
             payload, key, bounds=selected["bounds"], plane=selected.get("plane"), coordinate=selected.get("coordinate"),
             mean=bool(selected.get("mean"))))
 
+    def _configure_batch(self, name, window, source_root):
+        """A lineout or region window's Fit all: its results, its notebooks' Project and its words, which follow the
+        highlight and the list (FIT-ALL-SELECTION-1230). Other tool windows have none."""
+        if name in {"lineout", "fit2d", "fit3d"}:
+            window.configure_batch(self._fit_targets if name == "lineout" else self._region_targets,
+                                   source_root=source_root, words=lambda: self._fit_words(name))
+
+    def _fit_words(self, name):
+        """Fit all's words in the lineout and region windows: what it will fit, and the window's own sentence."""
+        from xdart.gui.analysis.fit_scope import fit_all_words
+        from xdart.gui.analysis.region_fit_window import BATCH_DETAIL
+        from xdart.gui.tabs.rsm.fit_windows import LINEOUT_BATCH_DETAIL
+        results, selected = self.browser.fit_all_scope()
+        return fit_all_words(len(results), selected, "RSM", LINEOUT_BATCH_DETAIL if name == "lineout" else BATCH_DETAIL)
+
+    def _refresh_fit_words(self):
+        """The highlight or the list changed: each open fit window says what Fit all now fits."""
+        for name, window in getattr(self, "_tool_windows", {}).items():
+            if name in {"lineout", "fit2d", "fit3d"}:
+                window.refresh_batch_words()
+
     def _result_targets(self, selection, reader, referenced, snapshot):
-        """The selected (else listed) results as cheap ``FitTarget``s: ``snapshot(payload, key)`` reads one on the fit
-        worker, with its trend columns; a resident result's notebook source is its ``reader`` at ``referenced``."""
+        """Fit all's results by the browser's rule (two or more highlighted, else every listed one,
+        FIT-ALL-SELECTION-1230) as cheap ``FitTarget``s: ``snapshot(payload, key)`` reads one on the fit worker, with
+        its trend columns; a resident result's notebook source is its ``reader`` at ``referenced``."""
         from xdart.gui.analysis.snapshot_fit_host import FitTarget
         from xrd_tools.analysis.fit_snapshot import FitInputKey
         from xrd_tools.analysis.trend_values import read_trend_values
         from xrd_tools.io.analysis_artifact import AnalysisArtifactKind, read_analysis_artifact
         from xrd_tools.notebooks.inputs import SourceReference
-        paths = self.browser.selected_results() or self.browser.listed_results()
+        paths = self.browser.fit_all_scope().results
         root = self._value("project_root")
         generation = self._form_revision
         targets = []

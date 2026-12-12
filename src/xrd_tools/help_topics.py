@@ -604,9 +604,13 @@ Results for Fit all (Int's frames, a chosen NeXus result's frames, or Stitch
 results), and a writable folder for saved settings.
 
 Steps
-1. Fit all fits the selected results, or all listed results, as one batch and
-   plots the trend; the Batch card holds its options. Pause and Stop work as in
-   the source's help (Stop keeps the results fitted).
+1. Fit all fits the results as one batch and plots the trend; the Batch card holds
+   its options. On Stitch it fits every listed result, and its button says how
+   many: Fit all (12), or Fit 3 selected while two or more are highlighted.
+   One highlighted result counts as none, so Fit all fits every listed result.
+   A result not drawn in the Overlay, with a slice or a display background on,
+   is skipped and named. Pause and Stop work as in the source's help (Stop keeps
+   the results fitted).
 2. Sequential seeds each fit from the previous fit's values; a fit whose reflections
    differ starts fresh, and a refused fit leaves the seed as it was.
 3. The Trend column plots a scan column instead of the result order.
@@ -1428,18 +1432,20 @@ References
 xrd_tools/analysis/fitting/region_analyzers.py — weight admission.
 """),
     HelpTopic("region-fit.batch", "Region fit: Fit all and the trend", """Purpose
-Fit the selected RSM results, or all listed results when none are selected, and
-follow a value against a scan column or a typed value, such as temperature.
+Fit every listed RSM result, or the two or more highlighted, and follow a value
+against a scan column or a typed value, such as temperature.
 
 Required inputs
 The RSM page's results and a valid box.
 
 Steps
-1. Fit selected or all (Fit all): the results selected on the
-   RSM page, or every listed one when none is, are each fitted with the same
-   box, and the same plane or mean, by coordinate, seeded from the shown fit
-   when it matches the current result and box. Otherwise the box's own seeds
-   are used. A result's data outside the box is left out.
+1. Fit all (12) fits every result the RSM page lists; Fit 3 selected fits the
+   two or more highlighted, in the list's order. In Single and in Overlay,
+   one highlighted result counts as none, so Fit all fits every listed result.
+   Each is fitted with the same box, and the same plane or mean, by coordinate,
+   seeded from the shown fit when it matches the current result and box.
+   Otherwise the box's own seeds are used. A result's data outside the box is
+   left out.
    Pause, Resume and Stop control the run; while it runs, as while Fit current
    runs, a zoom changes only the view.
 2. Trend column: a scan column, or Typed values; Edit typed values… sets one x per
@@ -1526,16 +1532,20 @@ xdart/gui/tabs/rsm/tool_windows.py — the 3D Viewer.
 """),
     # RSM-FIT-WINDOWS-UI-1229 A3 (2026-12-06): Peak Fit's Fit all card (Stitch and the RSM lineout), appended.
     HelpTopic("peak-fit.batch", "Peak Fitter: Fit all and the trend", """Purpose
-Fit every listed result with the shown fit's settings, and follow a fitted value
-against a scan column or a typed value, such as temperature.
+Fit every listed result, or the two or more highlighted, with the shown fit's
+settings, and follow a fitted value against a scan column or a typed value, such as
+temperature.
 
 Required inputs
 A window whose page lists results (Stitch's Peak Fit or the RSM lineout).
 
 Steps
-1. Fit all runs on the selected results, or on all listed results when none
-   are selected. Pause, Resume and Stop control the run, and the options are
-   locked until it ends.
+1. Fit all fits every result the page lists, and its button says how many:
+   Fit all (12). Highlight two or more to fit just those, in the list's order:
+   Fit 3 selected. In Single and in Overlay alike,
+   one highlighted result counts as none, so Fit all fits every listed result.
+   Pause, Resume and Stop control the run, and the options are locked until it
+   ends.
 2. Trend column: Result order, a scan column, or Typed values; Edit typed values…
    sets one x per result and its label, such as Temperature (K).
 3. Read the trend; CSV and the notebook export the run as it was admitted.
@@ -1550,12 +1560,16 @@ Every result holds the same peaks inside the fitted range.
 
 Expected observations
 The rows and the export stay with the run until Fit current, Reload or the next
-Fit all. A result that cannot be fitted is refused and the run goes on.
+Fit all. A result that cannot be fitted is refused and the run goes on. On Stitch,
+with a slice or a display background on, a result not drawn in the Overlay is
+skipped: the status names it, and the notebook records it skipped with its reason.
 
 Diagnostics
 Fit all with Typed values refuses to start while a result has no value, and names
 it. INVALID_PEAK_PLAN (invalid fit bounds): the admitted range reaches past a
-result's native axis.
+result's native axis. FIT_BATCH_SELECTION_UNAVAILABLE: a Stitch result not drawn
+in the Overlay has no displayed slice or background to fit; draw it, or fit
+without the slice and background.
 
 Common mistakes and corrective actions
 A typed range that misses a later result's peak: use Full, or widen the range.
