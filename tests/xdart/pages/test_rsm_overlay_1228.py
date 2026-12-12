@@ -833,3 +833,21 @@ def test_a_cmd_click_that_leaves_one_other_result_highlighted_in_single_draws_it
         _assert_overlay(page, values, "three", ["two"])
     finally:
         _close(page, qapp)
+
+
+def test_cmd_and_an_arrow_in_single_draws_the_highlight_left_over_the_result_it_moves_to(qapp, tmp_path, monkeypatch):
+    """RSM-SELECTION-PARITY-1230 at the terminal gate: Cmd and an arrow move the current result without the highlight
+    (Qt's own gesture), so the result left stays highlighted, and Single draws it over the result now shown as Overlay
+    does, once the gesture ends."""
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    page, _paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        assert page.plot_mode == "Single"
+        listed = page.browser.listed_results()
+        _visit(page, qapp, listed[0])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_Down, QtCore.Qt.KeyboardModifier.ControlModifier)
+        _wait(page, qapp, lambda: not page.active())
+        assert page.browser.current_result() == listed[1] and page.browser.selected_results() == (listed[0],)
+        _assert_overlay(page, values, Path(listed[1]).name.split("_")[0], [Path(listed[0]).name.split("_")[0]])
+    finally:
+        _close(page, qapp)

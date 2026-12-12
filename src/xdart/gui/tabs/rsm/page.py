@@ -641,6 +641,9 @@ class RSMPage(QtWidgets.QWidget):
         #: the result shown when a click made another current, while the page shows that one: Qt highlights the
         #: clicked result just after, so a highlight still on this one alone is not drawn over the result clicked
         self._leaving = None
+        #: a highlight left undrawn that way, checked at the next poll: a gesture that moves the current result
+        #: alone (Cmd and an arrow) leaves it on the result left, and it is then drawn as Overlay draws it
+        self._settle_highlight = False
         #: selected results an Overlay does not read again until the selection changes, with why: a read that
         #: failed, or one that did not fit the allowance once read
         self._overlay_skipped = {}
@@ -3395,6 +3398,10 @@ class RSMPage(QtWidgets.QWidget):
             self._poll_resolver()
             self._poll_metadata()
             self._live_watcher.pump()
+            if self._settle_highlight:  # the gesture that made a result current left the highlight where it was
+                self._settle_highlight = False
+                if not self._closing and not self._overlaid and self._overlay_paths():
+                    self._selection_changed()
             self._read_next_overlay()  # one waiting for a Run, a queue or a Preview to end
             waiting = self._reading is None and self._next_overlay_read() is not None
         except Exception as error:  # a failure here never keeps the timer running
@@ -3783,7 +3790,7 @@ class RSMPage(QtWidgets.QWidget):
             if self._reading is None:  # else it is read once the read in flight returns (_poll_reader)
                 self.reopen(path)
             return
-        self._leaving = self._shown_path
+        left = self._leaving = self._shown_path
         try:
             self._show(path, payload)
         except Exception as error:  # the prior six stay
@@ -3791,6 +3798,9 @@ class RSMPage(QtWidgets.QWidget):
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
         finally:
             self._leaving = None
+        if self._plot_mode != "Overlay" and left != path and self.browser.selected_results() == (left,):
+            self._settle_highlight = True
+            self._timer.start()
 
     def _selection_changed(self):
         """The Results list's selection changed (Int's native gestures, Select All): the highlighted results are drawn
