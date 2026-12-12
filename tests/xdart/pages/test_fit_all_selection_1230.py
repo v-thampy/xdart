@@ -194,6 +194,31 @@ def test_f8_stitch_slice_notebook_includes_the_whole_fit_all_inventory(qapp, tmp
         assert all("FIT_BATCH_SELECTION_UNAVAILABLE" in outcome.message for outcome in (outcomes[0], outcomes[2]))
 
 
+def test_f8_stitch_a_held_fit_alls_notebook_records_its_skips(qapp, tmp_path, monkeypatch):
+    """His pick after review event 1, "Record the skips (Recommended)": "The notebook lists all three in order, each
+    skipped result written with its name and reason. Its batch replay fits the one and reports the two as skipped
+    ("1 of 3"), as the window does." Here for the notebook of a Fit all already run, whose rows it keeps."""
+    from xrd_tools.notebooks import run_recipe_batch
+
+    with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
+        _click(page, paths[1])
+        _wait(page, qapp)
+        _set_stitch_slice(page, qapp, paths[1])
+        _command(page, qapp, ShellCommandKind.SET_PLOT_MODE, "Overlay")
+        host = _open_stitch_tool(page, qapp, "peak_fit")
+        assert _until(qapp, lambda: not host.computing)  # a click during the window's own fit cancels that fit
+        host.dialog.batch_btn.click()
+        assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop", 60.0)
+        assert host.held_receipt is not None, host.dialog.status.text()
+        destination = tmp_path / "held.ipynb"
+        host.export_to(destination)
+        recipe = _recipe(destination)
+        assert _names(item.label for item in recipe.batch) == _names(paths), recipe.batch
+        outcomes = run_recipe_batch(recipe, bundle_root=tmp_path)
+        assert [outcome.ok for outcome in outcomes] == [False, True, False]
+        assert all("FIT_BATCH_SELECTION_UNAVAILABLE" in outcome.message for outcome in (outcomes[0], outcomes[2]))
+
+
 def test_f7_f8_stitch_typed_values_and_the_export_follow_the_rule(qapp, tmp_path, monkeypatch):
     with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
         _click(page, paths[0])
