@@ -126,37 +126,72 @@ def test_f1_f3_stitch_fit_all_counts_one_highlighted_result_as_none(qapp, tmp_pa
         assert _until(qapp, lambda: scope() == every), scope()  # F3: none highlighted
 
 
-def test_f4_stitch_an_overlay_of_one_counts_as_none(qapp, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tool", ("peak_fit", "phase_analysis"))
+def test_f4_stitch_an_overlay_of_one_counts_as_none(qapp, tmp_path, monkeypatch, tool):
     with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
         _click(page, paths[1])
         _wait(page, qapp)
         _command(page, qapp, ShellCommandKind.SET_PLOT_MODE, "Overlay")
         assert page.browser.selected_results() == (paths[1],)
-        host = _open_stitch_tool(page, qapp, "peak_fit")
+        host = _open_stitch_tool(page, qapp, tool)
         assert _labels(host.batch()) == _names(paths)
         assert _until(qapp, lambda: host.dialog.batch_btn.text() == "Fit all (3)"), host.dialog.batch_btn.text()
 
 
-def test_f6_stitch_slice_skips_results_outside_the_overlay_by_name_and_the_run_goes_on(qapp, tmp_path, monkeypatch):
+def _set_stitch_slice(page, qapp, path):
+    chi = page._payloads[path].axis("chi")
+    for kind, value in ((ShellCommandKind.SET_SLICE_CENTER, float(chi[len(chi) // 2])),
+                        (ShellCommandKind.SET_SLICE_WIDTH, 20.0), (ShellCommandKind.SET_SLICE_ENABLED, True)):
+        _command(page, qapp, kind, value)
+
+
+@pytest.mark.parametrize("presentation", ("slice", "background"))
+def test_f6_stitch_skips_results_outside_the_overlay_by_name_and_the_run_goes_on(
+        qapp, tmp_path, monkeypatch, presentation):
     with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
-        _click(page, paths[0])
+        first, displayed, last = paths
+        _click(page, last)
         _wait(page, qapp)
+        if presentation == "background":
+            page.scientific.background.click()
+            assert page._background.phase == "ACTIVE"
+        _click(page, displayed)
+        _wait(page, qapp)
+        if presentation == "slice":
+            _set_stitch_slice(page, qapp, displayed)
+        _command(page, qapp, ShellCommandKind.SET_PLOT_MODE, "Overlay")
         host = _open_stitch_tool(page, qapp, "peak_fit")
-        chi = page._payloads[paths[0]].axis("chi")  # a slice inside the map, as the slice row sets it
-        for kind, value in ((ShellCommandKind.SET_SLICE_CENTER, float(chi[len(chi) // 2])),
-                            (ShellCommandKind.SET_SLICE_WIDTH, 20.0), (ShellCommandKind.SET_SLICE_ENABLED, True),
-                            (ShellCommandKind.SET_PLOT_MODE, "Overlay")):
-            _command(page, qapp, kind, value)
-        assert page.browser.selected_results() == (paths[0],)  # an overlay of one: its slice is the one displayed
+        assert page.browser.selected_results() == (displayed,)
         assert _until(qapp, lambda: not host.computing)  # a click during the window's own fit cancels that fit
         host.dialog.batch_btn.click()
         assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop", 60.0)
         status = host.dialog.status.text()
-        assert status.startswith("Done: 1 of 3"), status  # the run went on past the two it skipped
-        assert all(name in status for name in _names(paths[1:])), status
+        assert status.startswith("Done: 1 of 3"), status
+        assert all(name in status for name in _names((first, last))), status
         assert "FIT_BATCH_SELECTION_UNAVAILABLE" in status, status
-        assert [Path(label).name for label in host.dialog.trend.table()[0]] == _names(paths[:1])
+        assert [Path(label).name for label in host.dialog.trend.table()[0]] == _names((displayed,))
         assert _until(qapp, lambda: host.dialog.batch_btn.text() == "Fit all (3)"), host.dialog.batch_btn.text()
+
+
+def test_f8_stitch_slice_notebook_includes_the_whole_fit_all_inventory(qapp, tmp_path, monkeypatch):
+    from xrd_tools.notebooks import run_recipe_batch
+
+    with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
+        _click(page, paths[1])
+        _wait(page, qapp)
+        _set_stitch_slice(page, qapp, paths[1])
+        _command(page, qapp, ShellCommandKind.SET_PLOT_MODE, "Overlay")
+        host = _open_stitch_tool(page, qapp, "peak_fit")
+        assert _until(qapp, lambda: not host.computing)
+        destination = tmp_path / "slice.ipynb"
+        host.export_to(destination)
+        recipe = _recipe(destination)
+        assert Path(recipe.input.label).name == Path(paths[1]).name
+        assert _names(item.label for item in recipe.batch) == _names(paths)
+        outcomes = run_recipe_batch(recipe, bundle_root=tmp_path)
+        assert _names(outcome.label for outcome in outcomes) == _names(paths)
+        assert [outcome.ok for outcome in outcomes] == [False, True, False]
+        assert all("FIT_BATCH_SELECTION_UNAVAILABLE" in outcome.message for outcome in (outcomes[0], outcomes[2]))
 
 
 def test_f7_f8_stitch_typed_values_and_the_export_follow_the_rule(qapp, tmp_path, monkeypatch):
@@ -327,6 +362,23 @@ def test_f5_a_region_window_with_no_page_waits_and_says_why(qapp):
         qapp.processEvents()
 
 
+def test_f5_the_words_follow_highlight_when_the_targets_are_identical(qapp, tmp_path):
+    with _rsm(qapp, tmp_path) as (page, paths):
+        _click(page, paths[0])
+        _rsm_settle(page, qapp)
+        page.browser.filename_filter.setText(Path(paths[1]).stem)
+        _rsm_settle(page, qapp)
+        listed = page.browser.listed_results()
+        assert set(listed) == {paths[0], paths[1]}
+        window = _rsm_windows(page, qapp, ("lineout",))["lineout"]
+        button = window.fit_dialog.batch_btn
+        all_words = button.text()
+        _click(page, paths[1], _CMD)
+        _rsm_settle(page, qapp)
+        assert set(page.browser.selected_results()) == set(listed)
+        assert (all_words, button.text()) == ("Fit all (2)", "Fit 2 selected")
+
+
 def test_f7_f8_rsm_typed_values_and_the_export_follow_the_rule(qapp, tmp_path):
     with _rsm(qapp, tmp_path) as (page, paths):
         _click(page, paths[0])
@@ -356,6 +408,33 @@ def test_f7_f8_rsm_typed_values_and_the_export_follow_the_rule(qapp, tmp_path):
         refused = ("TYPED_VALUES_MISSING" in status and all(name in status for name in _names(paths[1:]))
                    and host.outcomes == before)
         assert (exported, rows, refused) == (sorted(_names(paths)), sorted(paths), True), status
+
+
+def test_f8_rsm_region_export_uses_the_fitted_box_and_live_batch_scope(qapp, tmp_path):
+    from tests.xdart.scattering.test_ranges_from_view_1229 import _type_bounds
+    from tests.xdart.scattering.test_rsm_fit_windows import settle
+
+    with _rsm(qapp, tmp_path) as (page, paths):
+        _click(page, paths[0])
+        _rsm_settle(page, qapp)
+        window = _rsm_windows(page, qapp, ("fit2d",))["fit2d"]
+        settle(qapp, window)
+        window.fit_btn.click()
+        settle(qapp, window)
+        snapshot = window.host.shown_snapshot
+        assert window.outcome is not None and snapshot is not None, window.status.text()
+        lower, upper = dict(dict(snapshot.key.selection)["bounds"])["h"]
+        _type_bounds(window.range_rows["h"], (lower, lower + 0.75 * (upper - lower)))
+        settle(qapp, window)
+        assert window.selection() != snapshot.key.selection and window.host.shown_snapshot is snapshot
+        destination = tmp_path / "region.ipynb"
+        window.export_to(destination)
+        settle(qapp, window)
+        recipe = _recipe(destination)
+        assert recipe.input.selection == snapshot.key.selection
+        assert dict(recipe.settings)["seeds"] == dict(snapshot.key.settings)["seeds"]
+        assert all(item.selection == snapshot.key.selection for item in recipe.batch)
+        assert _names(item.label for item in recipe.batch) == _names(paths)
 
 
 # ---- Guards: steps the rows above reach only on the new code, which pass on the parent -------------------------------

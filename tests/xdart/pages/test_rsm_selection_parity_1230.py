@@ -16,12 +16,19 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from threading import Event
 
+import numpy as np
+import pytest
 from pyqtgraph.Qt import QtCore, QtTest
 
+from xdart.gui.pages.operation_owner import SingleWorkerOwner
+from xdart.gui.tabs.rsm import page as rsm_module
 from xdart.gui.tabs.scattering.shell_values import ShellCommandKind
 from tests.xdart.pages.test_fit_all_selection_1230 import _command, _stitch, _until
-from tests.xdart.pages.test_rsm_overlay_1228 import _assert_overlay, _click, _drawn, _overlay_page, _visit
+from tests.xdart.pages.test_rsm_overlay_1228 import (
+    _assert_overlay, _click, _click_result, _drawn, _open_saved_results, _overlay_page, _visit, _wait_events,
+)
 from tests.xdart.pages.test_rsm_page import _close, _grid_values, _q_values, _wait, qapp  # noqa: F401
 
 _CMD = QtCore.Qt.KeyboardModifier.ControlModifier
@@ -114,19 +121,25 @@ def test_p9_rsm_single_leaves_out_a_result_in_the_other_frame_and_says_so(qapp, 
         _close(page, qapp)
 
 
-def test_p10_rsm_single_reads_highlighted_results_no_longer_in_memory(qapp, tmp_path, monkeypatch):
-    names = ("one", "two", "three", "four", "five", "six", "seven")
-    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(names)}
-    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+def test_p10_rsm_single_reads_highlighted_results_no_longer_in_memory(qapp, tmp_path):
+    reads = []
+
+    def read(path, cancel, progress):
+        reads.append(path)
+        return rsm_module._read_rsm_record(path, cancel, progress)
+
+    page, paths = _open_saved_results(qapp, tmp_path, 7, reader=SingleWorkerOwner(read))
     try:
         assert page._results[paths[0]] is None and page._results[paths[1]] is None  # five kept in memory
-        _visit(page, qapp, paths[6])
+        shown = page.shown[0]
         before = len(reads)
         QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, _CMD)  # Select All, in Single
-        assert _settles(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6), _overlay_names(page)
-        assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]  # read, one at a time
+        assert set(page.browser.selected_results()) == set(paths)
+        assert _settles(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6, 3), _overlay_names(page)
+        assert reads[before:] == paths[:2]
         assert page.browser.current_result() == paths[6]
-        _assert_overlay(page, values, "seven", ["one", "two", "three", "four", "five", "six"])
+        assert page.shown[0] is shown
+        assert _overlay_names(page) == [[Path(path).name for path in paths[:6]]] * 3
     finally:
         _close(page, qapp)
 
@@ -166,6 +179,42 @@ def test_p5_rsm_clear_empties_the_highlight_and_the_shown_result_stays(qapp, tmp
         assert page.browser.selected_results() == (by_name["one"],)
         _assert_overlay(page, values, "one", [])
     finally:
+        _close(page, qapp)
+
+
+@pytest.mark.parametrize("read_fails", (False, True), ids=("late-read", "failed-read"))
+def test_p5_rsm_clear_keeps_the_shown_result_when_a_different_result_is_unread(qapp, tmp_path, read_fails):
+    started, release = Event(), Event()
+    revisit = None
+
+    def read(path, cancel, progress):
+        if path == revisit:
+            started.set()
+            assert release.wait(10)
+        return rsm_module._read_rsm_record(path, cancel, progress)
+
+    page, paths = _open_saved_results(qapp, tmp_path, 7, reader=SingleWorkerOwner(read))
+    try:
+        page.view.plot_mode.setCurrentText("Overlay")
+        revisit, shown = paths[0], paths[-1]
+        shown_values = page.shown[0]
+        assert page._results[revisit] is None
+        _click_result(page, revisit)
+        assert started.wait(3)
+        assert page.browser.current_result() == revisit and page._shown_path == shown
+        if read_fails:
+            Path(revisit).unlink()
+            release.set()
+            _wait_events(page, qapp, lambda: not page.active())
+        page.view.clear.click()
+        release.set()
+        _wait_events(page, qapp, lambda: not page.active())
+        page._publish_results()
+        assert (page.browser.current_result(), page.browser.selected_results(), page._shown_path) == (shown, (), shown)
+        assert page.shown[0] is shown_values
+        assert _drawn(page)[0] == [[], [], []]
+    finally:
+        release.set()
         _close(page, qapp)
 
 
@@ -242,6 +291,26 @@ def test_p6_stitch_clear_empties_the_highlight_and_the_shown_result_stays(qapp, 
         _command(page, qapp, ShellCommandKind.CLEAR_1D)
         assert page.browser.selected_results() == () and page.browser.current_result() == paths[1]
         assert _map_path(page) == paths[1] and _curves(page) == [Path(paths[1]).name]
+
+
+def test_p6_stitch_clear_keeps_the_input_in_open_fit_windows(qapp, tmp_path, monkeypatch):
+    from tests.xdart.pages.test_fit_all_selection_1230 import _open_stitch_tool
+    from tests.xdart.pages.test_stitch_page import _wait as _stitch_wait
+
+    with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
+        _click_stitch(page, paths[0])
+        _click_stitch(page, paths[2], _CMD)
+        _stitch_wait(page, qapp)
+        tools = {kind: _open_stitch_tool(page, qapp, tool) for kind, tool in
+                 (("peak", "peak_fit"), ("phase", "phase_analysis"))}
+        assert _until(qapp, lambda: all(not host.computing and host.snapshot is not None for host in tools.values()))
+        assert all(host.snapshot.key.path == paths[2] for host in tools.values())
+        _command(page, qapp, ShellCommandKind.CLEAR_1D)
+        assert _until(qapp, lambda: all(not host.computing and host.snapshot is not None for host in tools.values()), 3)
+        for kind, host in tools.items():
+            current = page._fit_current(kind).load()
+            assert host.snapshot.key.path == current.key.path == paths[2]
+            np.testing.assert_array_equal(host.snapshot.values, current.values)
 
 
 def test_p7_stitch_draws_the_shown_results_curve_when_nothing_is_highlighted(qapp, tmp_path, monkeypatch):
