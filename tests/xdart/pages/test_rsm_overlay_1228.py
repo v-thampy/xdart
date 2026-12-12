@@ -806,3 +806,30 @@ def test_a_plain_click_or_an_arrow_in_single_draws_once_and_slices_no_other_resu
         assert drawn == [by_name["two"], by_name["one"], by_name["three"], reached]
     finally:
         _close(page, qapp)
+
+
+def test_a_cmd_click_that_leaves_one_other_result_highlighted_in_single_draws_it_over_the_shown_one(
+        qapp, tmp_path, monkeypatch):
+    """RSM-SELECTION-PARITY-1230 at the terminal gate: Cmd-clicking one of two highlighted results off leaves the other
+    highlighted, and Single draws it over the shown result as Overlay does, whether the result clicked off was not shown
+    (Qt makes it current, so it is shown) or was (it stays shown). Only a plain click's or an arrow's own highlight is
+    left undrawn."""
+    cmd = QtCore.Qt.KeyboardModifier.ControlModifier
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        assert page.plot_mode == "Single"
+        by_name = {Path(path).name.split("_")[0]: path for path in paths}
+        _visit(page, qapp, by_name["one"])
+        _click(page, qapp, by_name["two"], cmd)
+        _assert_overlay(page, values, "two", ["one"])
+        _click(page, qapp, by_name["one"], cmd)  # the other result off: Qt makes it current, so it is shown
+        assert page.browser.selected_results() == (by_name["two"],)
+        _assert_overlay(page, values, "one", ["two"])
+        _click(page, qapp, by_name["three"], cmd)
+        _assert_overlay(page, values, "three", ["two"])
+        _click(page, qapp, by_name["three"], cmd)  # the shown result off: it stays shown
+        assert page.browser.selected_results() == (by_name["two"],)
+        _assert_overlay(page, values, "three", ["two"])
+    finally:
+        _close(page, qapp)

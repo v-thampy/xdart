@@ -638,6 +638,9 @@ class RSMPage(QtWidgets.QWidget):
         #: whether the last drawing showed other results' curves or said which were left out (Single's selection
         #: changes redraw only to add or drop them)
         self._overlaid = False
+        #: the result shown when a click made another current, while the page shows that one: Qt highlights the
+        #: clicked result just after, so a highlight still on this one alone is not drawn over the result clicked
+        self._leaving = None
         #: selected results an Overlay does not read again until the selection changes, with why: a read that
         #: failed, or one that did not fit the allowance once read
         self._overlay_skipped = {}
@@ -3780,17 +3783,20 @@ class RSMPage(QtWidgets.QWidget):
             if self._reading is None:  # else it is read once the read in flight returns (_poll_reader)
                 self.reopen(path)
             return
+        self._leaving = self._shown_path
         try:
             self._show(path, payload)
         except Exception as error:  # the prior six stay
             _LOG.exception("RSM result presentation failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
+        finally:
+            self._leaving = None
 
     def _selection_changed(self):
         """The Results list's selection changed (Int's native gestures, Select All): the highlighted results are drawn
-        over the shown one, in Overlay, and in Single once two or more are highlighted (RSM-SELECTION-PARITY-1230, the
-        maintainer's "selecting multiple results in single mode using modifier keys should work like overlay"). Single
-        redraws only to add or drop them, so a plain click or an arrow draws its result once, as before."""
+        over the shown one, in Single as in Overlay (RSM-SELECTION-PARITY-1230, the maintainer's "selecting multiple
+        results in single mode using modifier keys should work like overlay"). Single redraws only to add or drop them,
+        so a plain click or an arrow draws its result once, as before."""
         if self._live_volume is None:
             self._trim_results()
             if self._plot_mode == "Overlay" or self._overlaid or self._overlay_paths():
@@ -3799,13 +3805,15 @@ class RSMPage(QtWidgets.QWidget):
 
     def _overlay_paths(self, shown=None):
         """The other selected results drawn over the shown one (``shown``, else the result shown now), in the Results
-        list's order: an Overlay's, and Single's once two or more are highlighted (RSM-SELECTION-PARITY-1230). In Single
-        one highlighted result counts as none, as in Fit all: Qt moves a plain click's or an arrow's current result and
-        highlight one signal apart, and neither the result left nor the one reached is read, kept or sliced to be drawn
-        over the other."""
+        list's order: an Overlay's, and Single's highlighted results (RSM-SELECTION-PARITY-1230). Qt moves a plain
+        click's or an arrow's current result and highlight one signal apart, so in Single a highlight on one result
+        alone that is the current result (an arrow: the highlight first) or the result being left (a click: the
+        current result first) is that gesture's, and neither result is read, kept or sliced to be drawn over the
+        other."""
         shown = self._shown_path if shown is None else shown
         selected = self.browser.selected_results()
-        if self._plot_mode != "Overlay" and len(selected) < 2:
+        if (self._plot_mode != "Overlay" and len(selected) == 1
+                and selected[0] in {self.browser.current_result(), self._leaving}):
             return ()
         selected = set(selected)
         return tuple(path for path in self.browser.listed_results() if path in selected and path != shown)
