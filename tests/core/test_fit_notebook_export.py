@@ -129,7 +129,7 @@ def test_documents_literal_and_ordinary_fit_executes_without_ui(tmp_path, format
     assert "50.0," not in document  # numerical arrays live only in the sidecar
 
 
-def test_marimo_comparison_inputs_use_native_controls_and_semantic_coordinates(tmp_path):
+def test_marimo_comparison_inputs_use_native_controls_and_semantic_coordinates(tmp_path, monkeypatch):
     import importlib.util
     from dataclasses import replace
     import marimo as mo
@@ -153,6 +153,9 @@ def test_marimo_comparison_inputs_use_native_controls_and_semantic_coordinates(t
     recipe = replace(recipe, batch=tuple(references))
     path = tmp_path / "comparison.py"
     path.write_text(render_notebook(recipe, format="marimo", bundle_root=str(tmp_path)))
+    # Skip-free exports must also open on releases before this helper existed.
+    import xrd_tools.notebooks.recipe as recipe_module
+    monkeypatch.delattr(recipe_module, "loadable_inputs")
     spec = importlib.util.spec_from_file_location("native_comparison_inputs", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

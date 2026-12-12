@@ -476,6 +476,31 @@ def _open_saved_results(qapp, folder, count, *, reader=None):
     return page, paths
 
 
+def test_single_plain_click_does_not_retry_the_unreadable_result_it_leaves(qapp, tmp_path):
+    reads = []
+
+    def read(path, cancel, progress):
+        reads.append(path)
+        return page_module._read_rsm_record(path, cancel, progress)
+
+    page, paths = _open_saved_results(qapp, tmp_path, len(_SEVEN), reader=SingleWorkerOwner(read))
+    try:
+        unreadable, next_result, shown = paths[0], paths[-2], paths[-1]
+        assert page._results[unreadable] is None
+        Path(unreadable).unlink()
+        _visit(page, qapp, unreadable)
+        assert page.browser.selected_results() == (unreadable,)
+        assert page._shown_path == shown and reads.count(unreadable) == 2
+
+        before = len(reads)
+        _click_result(page, next_result)
+        _wait_events(page, qapp, lambda: not page.active() and not page._timer.isActive())
+        assert page.browser.selected_results() == (next_result,) and page._shown_path == next_result
+        assert reads[before:] == []
+    finally:
+        _close(page, qapp)
+
+
 def test_directory_change_drops_unlisted_overlay_curves(qapp, tmp_path):
     page, paths = _open_saved_results(qapp, tmp_path, 2)
     try:
@@ -849,5 +874,24 @@ def test_cmd_and_an_arrow_in_single_draws_the_highlight_left_over_the_result_it_
         _wait(page, qapp, lambda: not page.active())
         assert page.browser.current_result() == listed[1] and page.browser.selected_results() == (listed[0],)
         _assert_overlay(page, values, Path(listed[1]).name.split("_")[0], [Path(listed[0]).name.split("_")[0]])
+    finally:
+        _close(page, qapp)
+
+
+def test_single_shift_arrow_draws_the_range_and_clear_drops_it(qapp, tmp_path, monkeypatch):
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    page, _paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        first, second, _third = page.browser.listed_results()
+        _visit(page, qapp, first)
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_Down, QtCore.Qt.KeyboardModifier.ShiftModifier)
+        _wait_events(page, qapp, lambda: not page.active() and not page._timer.isActive())
+        assert page.browser.current_result() == second and set(page.browser.selected_results()) == {first, second}
+        shown, overlay = (Path(p).name.split("_")[0] for p in (second, first))
+        _assert_overlay(page, values, shown, [overlay])
+        page.view.clear.click()
+        _wait_events(page, qapp, lambda: not page.active() and not page._timer.isActive())
+        assert page.browser.current_result() == second and page.browser.selected_results() == ()
+        _assert_overlay(page, values, shown, [])
     finally:
         _close(page, qapp)

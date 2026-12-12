@@ -91,15 +91,18 @@ def render_notebook(recipe, *, format: str, bundle_root: str = ".", data_root: s
                           ensure_ascii=False, indent=1) + "\n"
     if format != "marimo":
         raise ValueError("notebook format is jupyter or marimo")
+    # Keep the original template's imports and pickers for notebooks that older xdart can open.
+    picker_import = "from xrd_tools.notebooks.recipe import loadable_inputs as _loadable_inputs\n" if skipped else ""
+    picker_inputs = "_loadable_inputs(recipe)" if skipped else "enumerate((recipe.input, *recipe.batch))"
     # Native marimo cells: controls and .value consumers have separate owners. Persist the applied outcome in
     # mo.state; the run_button resetting on another control edit must not revert the visible successful fit.
     cells = [
         ("", "import marimo as mo\nfrom pathlib import Path\nimport json\nfrom dataclasses import replace\n"
          "from xrd_tools.notebooks import recipe_from_json, run_recipe, run_recipe_batch, load_snapshot\n"
-         "from xrd_tools.notebooks.recipe import native_fit_range, apply_native_fit_range, loadable_inputs\n"
+         "from xrd_tools.notebooks.recipe import native_fit_range, apply_native_fit_range\n"
          "from xrd_tools.analysis.fit_table import outcomes_table, table_csv\n"
          "from xrd_tools.viz.plotly import plot_analysis_outcome\n"
-         "return mo, Path, json, replace, recipe_from_json, run_recipe, run_recipe_batch, load_snapshot, outcomes_table, table_csv, plot_analysis_outcome, native_fit_range, apply_native_fit_range, loadable_inputs"),
+         "return mo, Path, json, replace, recipe_from_json, run_recipe, run_recipe_batch, load_snapshot, outcomes_table, table_csv, plot_analysis_outcome, native_fit_range, apply_native_fit_range"),
         ("Path, recipe_from_json", f"BUNDLE_ROOT = Path({bundle_root!r}).expanduser()\n"
          f"DATA_ROOT = Path({(bundle_root if data_root is None else data_root)!r}).expanduser()\n"
          f"recipe = recipe_from_json({recipe_to_json(recipe)!r})\nnotebook_description = {header!r}\n"
@@ -111,10 +114,11 @@ def render_notebook(recipe, *, format: str, bundle_root: str = ".", data_root: s
          "csv_text = table_csv(results_table)\nreturn outcome, results_table, csv_text"),
         ("mo, recipe, outcome", "get_committed, set_committed = mo.state((recipe, outcome))\n"
          "get_batch, set_batch = mo.state([])\nreturn get_committed, set_committed, get_batch, set_batch"),
-        ("mo, recipe, loadable_inputs",
-         "input_selector = mo.ui.dropdown(options={r.label + ' [' + str(i) + ']': i for i, r in loadable_inputs(recipe)}, value=recipe.input.label + ' [0]', label='Input')\n"
+        ("mo, recipe",
+         picker_import +
+         f"input_selector = mo.ui.dropdown(options={{r.label + ' [' + str(i) + ']': i for i, r in {picker_inputs}}}, value=recipe.input.label + ' [0]', label='Input')\n"
          "overlay_selector = mo.ui.multiselect(options=['fit', 'background', 'residual', 'components'], value=['fit', 'background', 'residual'], label='Overlays')\n"
-         "comparison_selector = mo.ui.multiselect(options={r.label + ' [' + str(i) + ']': i for i, r in loadable_inputs(recipe)}, value=[], max_selections=4, label='Comparison inputs') if recipe.tool in ('peak', 'phase') else None\n"
+         f"comparison_selector = mo.ui.multiselect(options={{r.label + ' [' + str(i) + ']': i for i, r in {picker_inputs}}}, value=[], max_selections=4, label='Comparison inputs') if recipe.tool in ('peak', 'phase') else None\n"
          "log_display = mo.ui.switch(value=False, label='Log intensity')\n"
          "mo.hstack([w for w in [input_selector, overlay_selector, comparison_selector, log_display] if w is not None])\nreturn input_selector, overlay_selector, comparison_selector, log_display"),
         ("mo, recipe, BUNDLE_ROOT, DATA_ROOT, load_snapshot, json, input_selector, native_fit_range",

@@ -287,3 +287,34 @@ def test_reopen_invalidates_same_path_and_close_waits_for_real_worker(qapp, tmp_
     finally:
         release.set()
         _dispose(page, qapp)
+
+
+def test_held_stitch_export_uses_the_loaded_slice_when_no_fit_can_be_drawn(qapp, tmp_path, monkeypatch):
+    from tests.xdart.pages.test_fit_all_selection_1230 import (
+        _click, _names, _open_stitch_tool, _recipe, _set_stitch_slice, _stitch, _until,
+    )
+    from xrd_tools.notebooks import SkippedReference, run_recipe_batch
+
+    with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
+        _click(page, paths[1])
+        _wait(page, qapp)
+        _set_stitch_slice(page, qapp, paths[1])
+        _command(page, ShellCommandKind.SET_PLOT_MODE, "Overlay")
+        host = _open_stitch_tool(page, qapp, "peak_fit")
+        assert _until(qapp, lambda: not host.computing and host.snapshot is not None)
+        lo, hi = sorted(map(float, host.snapshot.axes[0].values[:2]))
+        host.dialog._region_to_fields(lo, hi)
+        host.dialog.batch_btn.click()
+        assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop")
+        assert host.held_receipt is not None, host.dialog.status.text()
+        assert host.dialog.status.text().startswith("Done: 0 of 3"), host.dialog.status.text()
+        assert host.shown_outcome is None
+        destination = tmp_path / "held-refusals.ipynb"
+        host.export_to(destination)
+        recipe = _recipe(destination)
+        assert Path(recipe.input.label).name == Path(paths[1]).name
+        assert _names(item.label for item in recipe.batch) == _names(paths)
+        assert [isinstance(item, SkippedReference) for item in recipe.batch] == [True, False, True]
+        replay = run_recipe_batch(recipe, bundle_root=tmp_path)
+        assert [outcome.ok for outcome in replay] == [False, False, False]
+        assert [outcome.message for outcome in replay] == [outcome.message for outcome in host.outcomes]

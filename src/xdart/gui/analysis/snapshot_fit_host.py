@@ -1261,12 +1261,16 @@ class SnapshotFitHost(QtCore.QObject):
 
     def _run_receipt(self, request, reached, outcomes, latest):
         """Bind the adopted run to its reached inputs. Prefer the shown fit's identity, or the last outcome's
-        identity when no fit can be shown. Fall back to the first reached input if the identity has no binding."""
+        identity when no fit can be shown. Fall back to the first reached input, or the last bound input if the
+        first was explicitly skipped and cannot be a notebook's current input."""
         refused = {index: binding.reason for index, binding in reached if isinstance(binding, _Refused)}
         reached = tuple((index, None if index in refused else binding) for index, binding in reached)
         shown = latest[0].label if latest is not None else outcomes[-1].label if outcomes else None
+        fallback = reached[0][0] if reached else 0
+        if fallback in refused:
+            fallback = next((index for index, binding in reversed(reached) if binding is not None), fallback)
         primary = next((index for index, binding in reversed(reached) if binding is not None
-                        and binding.key.result_identity == shown), reached[0][0] if reached else 0)
+                        and binding.key.result_identity == shown), fallback)
         inputs = [None] * len(request.inputs)
         for index, binding in reached:
             target = request.inputs[index]

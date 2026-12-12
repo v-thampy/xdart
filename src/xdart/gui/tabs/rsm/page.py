@@ -638,11 +638,8 @@ class RSMPage(QtWidgets.QWidget):
         #: whether the last drawing showed other results' curves or said which were left out (Single's selection
         #: changes redraw only to add or drop them)
         self._overlaid = False
-        #: the result shown when a click made another current, while the page shows that one: Qt highlights the
-        #: clicked result just after, so a highlight still on this one alone is not drawn over the result clicked
-        self._leaving = None
-        #: a highlight left undrawn that way, checked at the next poll: a gesture that moves the current result
-        #: alone (Cmd and an arrow) leaves it on the result left, and it is then drawn as Overlay draws it
+        #: In Single, the current-result signal can arrive before Qt finishes changing the highlights. Hold the
+        #: overlay until the selection signal, or until the next poll if the gesture only moved the current row.
         self._settle_highlight = False
         #: selected results an Overlay does not read again until the selection changes, with why: a read that
         #: failed, or one that did not fit the allowance once read
@@ -3400,7 +3397,7 @@ class RSMPage(QtWidgets.QWidget):
             self._live_watcher.pump()
             if self._settle_highlight:  # the gesture that made a result current left the highlight where it was
                 self._settle_highlight = False
-                if not self._closing and not self._overlaid and self._overlay_paths():
+                if not self._closing:
                     self._selection_changed()
             self._read_next_overlay()  # one waiting for a Run, a queue or a Preview to end
             waiting = self._reading is None and self._next_overlay_read() is not None
@@ -3604,6 +3601,7 @@ class RSMPage(QtWidgets.QWidget):
             if command.value is not None and command.value == self.browser.current_result():
                 self._result_selected(command.value)
         elif command.kind is ShellCommandKind.SELECT_RESULTS:
+            self._settle_highlight = False
             self._overlay_skipped.clear()
             self._selection_changed()
         elif command.kind is ShellCommandKind.OPEN_RESULT or (
@@ -3790,17 +3788,15 @@ class RSMPage(QtWidgets.QWidget):
             if self._reading is None:  # else it is read once the read in flight returns (_poll_reader)
                 self.reopen(path)
             return
-        left = self._leaving = self._shown_path
+        self._settle_highlight = self._plot_mode == "Single" and any(
+            selected != path for selected in self.browser.selected_results())
+        if self._settle_highlight:
+            self._timer.start()
         try:
             self._show(path, payload)
         except Exception as error:  # the prior six stay
             _LOG.exception("RSM result presentation failed")
             self._notice(f"RSM_VIEW_PRESENTATION_FAILED: {error}")
-        finally:
-            self._leaving = None
-        if self._plot_mode != "Overlay" and left != path and self.browser.selected_results() == (left,):
-            self._settle_highlight = True
-            self._timer.start()
 
     def _selection_changed(self):
         """The Results list's selection changed (Int's native gestures, Select All): the highlighted results are drawn
@@ -3815,15 +3811,12 @@ class RSMPage(QtWidgets.QWidget):
 
     def _overlay_paths(self, shown=None):
         """The other selected results drawn over the shown one (``shown``, else the result shown now), in the Results
-        list's order: an Overlay's, and Single's highlighted results (RSM-SELECTION-PARITY-1230). Qt moves a plain
-        click's or an arrow's current result and highlight one signal apart, so in Single a highlight on one result
-        alone that is the current result (an arrow: the highlight first) or the result being left (a click: the
-        current result first) is that gesture's, and neither result is read, kept or sliced to be drawn over the
-        other."""
+        list's order. In Single, the current-result signal can precede the final highlight (a click), and the new
+        current row alone can be highlighted before the page shows it (an arrow). In either state, wait for the
+        gesture to settle before reading or slicing overlays."""
         shown = self._shown_path if shown is None else shown
         selected = self.browser.selected_results()
-        if (self._plot_mode != "Overlay" and len(selected) == 1
-                and selected[0] in {self.browser.current_result(), self._leaving}):
+        if self._plot_mode == "Single" and (self._settle_highlight or selected == (self.browser.current_result(),)):
             return ()
         selected = set(selected)
         return tuple(path for path in self.browser.listed_results() if path in selected and path != shown)
@@ -3963,7 +3956,8 @@ class RSMPage(QtWidgets.QWidget):
         _payload, values, model = self._viewer(path, payload)
         self._draw(values, model.current_snapshot, path)
         self._shown_path = path
-        self._trim_results()
+        if not self._settle_highlight:  # keep selected residents until we know which highlights survive the gesture
+            self._trim_results()
         self._follow_tools()
 
     def _present_live_preview(self, preview):
@@ -4193,6 +4187,7 @@ class RSMPage(QtWidgets.QWidget):
             # curves go; the shown result stays current and drawn, and a read still in flight is not shown when it
             # lands (Codex's review 1, finding 2)
             self._requested = self._shown_path
+            self._settle_highlight = False
             self._overlay_skipped.clear()
             self.browser.clear_result_highlight(self._shown_path)
             self._trim_results()
@@ -4218,6 +4213,7 @@ class RSMPage(QtWidgets.QWidget):
         shown."""
         if mode not in RSM_PLOT_MODES or mode == self._plot_mode:
             return
+        self._settle_highlight = False
         self._plot_mode = mode
         self.browser.set_result_plot_mode(mode)
         if mode == "Single":
@@ -4517,6 +4513,7 @@ class RSMPage(QtWidgets.QWidget):
         """Close the owner, the reader, the finder, the authoring windows and the tool windows' workers; PENDING
         while any still has a worker."""
         self._closing = True
+        self._settle_highlight = False
         self._grouping_question = None
         self._timer.stop()
         self._authoring_timer.stop()
