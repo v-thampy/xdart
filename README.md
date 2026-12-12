@@ -150,10 +150,12 @@ It is a finite workflow with **Preview**, **Run**, and **Stop**.
    **Append** skips unchanged completed results; **Replace/Overwrite**
    recomputes them. **Stop** cancels the current calculation and remaining queue.
 7. Inspect the saved map's three planes and profiles, **3D Viewer**, or
-   **Custom Slice**. Tools provide lineout, 2D, and 3D peak fits. The region
-   fits report S/B and ξ, with a rotatable **Surface**; the 3D fit shows the
-   box's data in 3-D next to its fitted model. Display Log and background
-   controls do not rewrite the scientific fit inputs.
+   **Custom Slice**. Tools provide lineout, 2D, and 3D peak fits. **Fit all**
+   fits every listed result, or only the highlighted ones when two or more are
+   highlighted. The region fits report S/B and ξ, with a rotatable
+   **Surface**; the 3D fit shows the box's data in 3-D next to its fitted
+   model. Display Log and background controls do not rewrite the scientific
+   fit inputs.
 
 Opening a saved result does not rerun the calculation or restore a complete
 processing setup. Preserve raw data and calibration for processing replay.
