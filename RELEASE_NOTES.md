@@ -17,9 +17,11 @@
   the notebook records it skipped with its reason. A notebook without
   skips is unchanged; one with skips needs xdart 1.2.30 or later to open.
   Int's Fit all is unchanged.
-- **RSM draws highlighted results in Single:** results highlighted with
-  Cmd-click (Ctrl-click on Windows and Linux) or Shift-click are drawn
-  over the shown one in Single as in Overlay. On RSM and Stitch,
+- **RSM draws highlighted results in Single:** two or more results
+  highlighted with Cmd-click (Ctrl-click on Windows and Linux) or
+  Shift-click are drawn over the shown one in Single as in Overlay.
+  As in Fit all, one highlighted result counts as none, so a plain click
+  or an arrow shows just its result. On RSM and Stitch,
   Clear empties the highlight, and the result shown stays shown, with its
   map and curve.
 

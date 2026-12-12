@@ -635,6 +635,9 @@ class RSMPage(QtWidgets.QWidget):
         self._plot_mode = "Single"
         #: an Overlay's other results' 1-D products, by (path, the display ranges): (their viewer values, products)
         self._overlay_traces = {}
+        #: whether the last drawing showed other results' curves or said which were left out (Single's selection
+        #: changes redraw only to add or drop them)
+        self._overlaid = False
         #: selected results an Overlay does not read again until the selection changes, with why: a read that
         #: failed, or one that did not fit the allowance once read
         self._overlay_skipped = {}
@@ -3785,18 +3788,26 @@ class RSMPage(QtWidgets.QWidget):
 
     def _selection_changed(self):
         """The Results list's selection changed (Int's native gestures, Select All): the highlighted results are drawn
-        over the shown one, in Single as in Overlay (RSM-SELECTION-PARITY-1230, the maintainer's "selecting multiple
-        results in single mode using modifier keys should work like overlay")."""
+        over the shown one, in Overlay, and in Single once two or more are highlighted (RSM-SELECTION-PARITY-1230, the
+        maintainer's "selecting multiple results in single mode using modifier keys should work like overlay"). Single
+        redraws only to add or drop them, so a plain click or an arrow draws its result once, as before."""
         if self._live_volume is None:
             self._trim_results()
-            self._redraw()
+            if self._plot_mode == "Overlay" or self._overlaid or self._overlay_paths():
+                self._redraw()
             self._read_next_overlay()
 
     def _overlay_paths(self, shown=None):
         """The other selected results drawn over the shown one (``shown``, else the result shown now), in the Results
-        list's order: an Overlay's, and Single's highlighted results (RSM-SELECTION-PARITY-1230)."""
+        list's order: an Overlay's, and Single's once two or more are highlighted (RSM-SELECTION-PARITY-1230). In Single
+        one highlighted result counts as none, as in Fit all: Qt moves a plain click's or an arrow's current result and
+        highlight one signal apart, and neither the result left nor the one reached is read, kept or sliced to be drawn
+        over the other."""
         shown = self._shown_path if shown is None else shown
-        selected = set(self.browser.selected_results())
+        selected = self.browser.selected_results()
+        if self._plot_mode != "Overlay" and len(selected) < 2:
+            return ()
+        selected = set(selected)
         return tuple(path for path in self.browser.listed_results() if path in selected and path != shown)
 
     def _result_bytes(self, path):
@@ -3859,7 +3870,7 @@ class RSMPage(QtWidgets.QWidget):
 
     def _overlay_curves(self, values, bounds, shown):
         """The other highlighted results' 1-D products at the display ranges of ``shown`` (the result drawn, whose
-        values are ``values``), and what is left out, in Overlay and Single alike."""
+        values are ``values``), and what is left out, in Overlay and in Single alike (``_overlay_paths``)."""
         curves, left, used, keys = [], [], 0, set()
         reading = None if self._reading is None else self._reading[1]
         for path in self._overlay_paths(shown):
@@ -3897,6 +3908,7 @@ class RSMPage(QtWidgets.QWidget):
             curves.append((name, products))
         for key in [key for key in self._overlay_traces if key not in keys]:
             del self._overlay_traces[key]
+        self._overlaid = bool(curves or left)
         return tuple(curves), (f"Not overlaid: {'; '.join(left)}" if left else "")
 
     @property

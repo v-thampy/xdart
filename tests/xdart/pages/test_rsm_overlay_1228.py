@@ -772,3 +772,37 @@ def test_a_failure_while_an_overlay_read_waits_does_not_keep_the_timer_running(q
     finally:
         page._job_form = None
         _close(page, qapp)
+
+
+def test_a_plain_click_or_an_arrow_in_single_draws_once_and_slices_no_other_result(qapp, tmp_path, monkeypatch):
+    """FIT-ALL-SELECTION-1230's terminal gate (``test_rsm_page``'s resident-result row, in Qt's other signal order): a
+    real plain click moves the current result before the highlight, an arrow the highlight first. In Single one
+    highlighted result counts as none, so each draws the result once and slices no other result as an overlay, as Single
+    did before it drew highlighted results."""
+    values = {name: _grid_values(scale) for name, scale in (("one", 1.0), ("two", 2.0), ("three", 3.0))}
+    page, paths, _reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    sliced, drawn = [], []
+    snapshot, draw = RSMViewerModel.snapshot, page._draw
+
+    def counting(self, *args, **kwargs):
+        sliced.append(kwargs)
+        return snapshot(self, *args, **kwargs)
+    monkeypatch.setattr(RSMViewerModel, "snapshot", counting)
+    monkeypatch.setattr(page, "_draw", lambda *args, **kwargs: drawn.append(page.browser.current_result()) or draw(
+        *args, **kwargs))
+    try:
+        assert page.plot_mode == "Single"
+        by_name = {Path(path).name.split("_")[0]: path for path in paths}
+        for name in ("two", "one", "three"):
+            _visit(page, qapp, by_name[name])
+            assert page.shown[0] is values[name] and page.browser.selected_results() == (by_name[name],)
+        listed = page.browser.listed_results()
+        row = listed.index(by_name["three"])
+        key, reached = (QtCore.Qt.Key.Key_Up, listed[row - 1]) if row else (QtCore.Qt.Key.Key_Down, listed[1])
+        QtTest.QTest.keyClick(page.browser.scans, key)
+        _wait(page, qapp, lambda: not page.active())
+        assert page.browser.selected_results() == (reached,) and page.shown[0] is values[Path(reached).name.split("_")[0]]
+        assert sliced == []
+        assert drawn == [by_name["two"], by_name["one"], by_name["three"], reached]
+    finally:
+        _close(page, qapp)
