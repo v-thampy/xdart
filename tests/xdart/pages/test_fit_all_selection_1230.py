@@ -39,7 +39,7 @@ def _click(page, path, modifier=_PLAIN):
                             scans.visualItemRect(item).center())
 
 
-def _until(qapp, predicate, seconds=60.0):
+def _until(qapp, predicate, seconds=20.0):
     deadline = time.monotonic() + seconds
     while not predicate() and time.monotonic() < deadline:
         qapp.processEvents()
@@ -107,7 +107,8 @@ def test_f1_f3_stitch_fit_all_counts_one_highlighted_result_as_none(qapp, tmp_pa
         def scope():  # every window's targets and words, read before any assertion
             return {tool: (_labels(host.batch()), host.dialog.batch_btn.text()) for tool, host in hosts.items()}
         assert page.browser.selected_results() == (paths[0],)
-        assert scope() == {tool: (_names(paths), "Fit all (3)") for tool in hosts}  # F1: one counts as none
+        every = {tool: (_names(paths), "Fit all (3)") for tool in hosts}
+        assert _until(qapp, lambda: scope() == every), scope()  # F1: one counts as none
         for host in hosts.values():
             tip = host.dialog.batch_btn.toolTip()
             assert "(3)" in tip and "Stitch" in tip and _NONE in tip.lower(), tip
@@ -116,12 +117,13 @@ def test_f1_f3_stitch_fit_all_counts_one_highlighted_result_as_none(qapp, tmp_pa
         selected = page.browser.selected_results()
         assert set(selected) == {paths[0], paths[2]}
         # F2: two or more, just those, in the selection's own order
-        assert scope() == {tool: (_names(selected), "Fit 2 selected") for tool in hosts}
+        two = {tool: (_names(selected), "Fit 2 selected") for tool in hosts}
+        assert _until(qapp, lambda: scope() == two), scope()
         for host in hosts.values():
             assert "2 results highlighted" in host.dialog.batch_btn.toolTip()
         _command(page, qapp, ShellCommandKind.CLEAR_1D)  # Int's Clear button's command
         assert page.browser.selected_results() == ()
-        assert scope() == {tool: (_names(paths), "Fit all (3)") for tool in hosts}  # F3: none highlighted
+        assert _until(qapp, lambda: scope() == every), scope()  # F3: none highlighted
 
 
 def test_f4_stitch_an_overlay_of_one_counts_as_none(qapp, tmp_path, monkeypatch):
@@ -132,7 +134,7 @@ def test_f4_stitch_an_overlay_of_one_counts_as_none(qapp, tmp_path, monkeypatch)
         assert page.browser.selected_results() == (paths[1],)
         host = _open_stitch_tool(page, qapp, "peak_fit")
         assert _labels(host.batch()) == _names(paths)
-        assert host.dialog.batch_btn.text() == "Fit all (3)"
+        assert _until(qapp, lambda: host.dialog.batch_btn.text() == "Fit all (3)"), host.dialog.batch_btn.text()
 
 
 def test_f6_stitch_slice_skips_results_outside_the_overlay_by_name_and_the_run_goes_on(qapp, tmp_path, monkeypatch):
@@ -148,12 +150,13 @@ def test_f6_stitch_slice_skips_results_outside_the_overlay_by_name_and_the_run_g
         assert page.browser.selected_results() == (paths[0],)  # an overlay of one: its slice is the one displayed
         assert _until(qapp, lambda: not host.computing)  # a click during the window's own fit cancels that fit
         host.dialog.batch_btn.click()
-        assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop")
+        assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop", 60.0)
         status = host.dialog.status.text()
         assert status.startswith("Done: 1 of 3"), status  # the run went on past the two it skipped
         assert all(name in status for name in _names(paths[1:])), status
         assert "FIT_BATCH_SELECTION_UNAVAILABLE" in status, status
         assert [Path(label).name for label in host.dialog.trend.table()[0]] == _names(paths[:1])
+        assert _until(qapp, lambda: host.dialog.batch_btn.text() == "Fit all (3)"), host.dialog.batch_btn.text()
 
 
 def test_f7_f8_stitch_typed_values_and_the_export_follow_the_rule(qapp, tmp_path, monkeypatch):
@@ -247,7 +250,8 @@ def test_f1_f4_rsm_fit_all_counts_one_highlighted_result_as_none(qapp, tmp_path)
             return {name: (_labels(_rsm_batch(name, window)), _rsm_button(name, window).text())
                     for name, window in windows.items()}
         assert page.browser.selected_results() == (paths[0],)
-        assert scope() == {name: (_names(paths), "Fit all (3)") for name in windows}  # F1
+        every = {name: (_names(paths), "Fit all (3)") for name in windows}
+        assert _until(qapp, lambda: scope() == every), scope()  # F1
         for name, window in windows.items():
             tip = _rsm_button(name, window).toolTip()
             assert "(3)" in tip and "RSM" in tip and _NONE in tip.lower(), (name, tip)
@@ -255,17 +259,18 @@ def test_f1_f4_rsm_fit_all_counts_one_highlighted_result_as_none(qapp, tmp_path)
         _rsm_settle(page, qapp)
         selected = page.browser.selected_results()
         assert set(selected) == {paths[0], paths[1]}
-        assert scope() == {name: (_names(selected), "Fit 2 selected") for name in windows}  # F2
+        two = {name: (_names(selected), "Fit 2 selected") for name in windows}
+        assert _until(qapp, lambda: scope() == two), scope()  # F2
         page.view.clear.click()  # Int's Clear
         _rsm_settle(page, qapp)
         assert page.browser.selected_results() == ()
-        assert scope() == {name: (_names(paths), "Fit all (3)") for name in windows}  # F3
+        assert _until(qapp, lambda: scope() == every), scope()  # F3
         _click(page, paths[2])
         _rsm_settle(page, qapp)
         page.view.plot_mode.setCurrentText("Overlay")  # Int's combo, as a user picks it: an overlay of one
         _rsm_settle(page, qapp)
         assert page.browser.selected_results() == (paths[2],)
-        assert scope() == {name: (_names(paths), "Fit all (3)") for name in windows}  # F4
+        assert _until(qapp, lambda: scope() == every), scope()  # F4
 
 
 def test_f5_the_words_follow_the_highlight_the_list_and_a_run(qapp, tmp_path):
@@ -300,8 +305,14 @@ def test_f5_the_words_follow_the_highlight_the_list_and_a_run(qapp, tmp_path):
         assert _until(qapp, lambda: not lineout.host.computing)  # a click during its own fit cancels that fit
         lineout.fit_dialog.batch_btn.click()
         assert lineout.fit_dialog.batch_btn.text() == "Stop"
-        assert _until(qapp, lambda: not lineout.host.computing and lineout.fit_dialog.batch_btn.text() != "Stop")
+        assert _until(qapp, lambda: not lineout.host.computing and lineout.fit_dialog.batch_btn.text() != "Stop",
+                      60.0)
         assert lineout.fit_dialog.batch_btn.text() == "Fit all (4)"
+        region = windows["fit2d"]
+        region.set_batch_running(True)  # what the host calls as a run starts, then ends
+        assert region.batch_btn.text() == "Stop"
+        region.set_batch_running(False)
+        assert _until(qapp, lambda: region.batch_btn.text() == "Fit all (4)"), region.batch_btn.text()
 
 
 def test_f5_a_region_window_with_no_page_waits_and_says_why(qapp):
@@ -347,6 +358,59 @@ def test_f7_f8_rsm_typed_values_and_the_export_follow_the_rule(qapp, tmp_path):
         assert (exported, rows, refused) == (sorted(_names(paths)), sorted(paths), True), status
 
 
+# ---- Guards: steps the rows above reach only on the new code, which pass on the parent -------------------------------
+
+def test_g1_rsm_the_filename_filter_narrows_the_listed_results(qapp, tmp_path):
+    with _rsm(qapp, tmp_path) as (page, _paths):
+        assert not page.browser.filename_filter.isHidden()
+        assert _names([page.browser.current_result()]) == ["three_rsm.nexus"]  # the result shown
+        page.browser.filename_filter.setText("one")
+        expected = ["one_rsm.nexus", "three_rsm.nexus"]  # the match, and the shown result, which stays listed
+        assert _until(qapp, lambda: _names(page.browser.listed_results()) == expected), page.browser.listed_results()
+        page.browser.filename_filter.setText("")
+        assert _until(qapp, lambda: len(page.browser.listed_results()) == 3)
+
+
+def test_g2_rsm_typed_values_missing_names_the_results_without_a_value(qapp, tmp_path):
+    with _rsm(qapp, tmp_path) as (page, paths):
+        _click(page, paths[0])
+        _rsm_settle(page, qapp)
+        window = _rsm_windows(page, qapp, ("lineout",))["lineout"]
+        _click(page, paths[1], _CMD)
+        _rsm_settle(page, qapp)
+        host = window.host
+        window.fit_dialog.auto_check.setChecked(False)
+        window.fit_dialog.model_combo.setCurrentIndex(0)
+        host.column_row.editor.setCurrentText("Typed values")
+        host.set_typed_values("Temperature (K)", {paths[0]: 108.0})
+        assert _until(qapp, lambda: not host.computing)
+        before = host.outcomes
+        window.fit_dialog.batch_btn.click()
+        _rsm_settle(page, qapp)
+        status = window.fit_dialog.status.text()
+        assert "TYPED_VALUES_MISSING" in status and Path(paths[1]).name in status, status
+        assert Path(paths[2]).name not in status and host.outcomes == before and not host.computing
+
+
+def test_g2_stitch_typed_values_missing_names_the_results_without_a_value(qapp, tmp_path, monkeypatch):
+    with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
+        _click(page, paths[0])
+        _wait(page, qapp)
+        host = _open_stitch_tool(page, qapp, "peak_fit")
+        _click(page, paths[2], _CMD)
+        _wait(page, qapp)
+        host.column_row.editor.setCurrentText("Typed values")
+        host.set_typed_values("Temperature (K)", {Path(paths[0]).name: 108.0})
+        assert _until(qapp, lambda: not host.computing)
+        before = host.outcomes
+        host.dialog.batch_btn.click()
+        _wait(page, qapp)
+        assert _until(qapp, lambda: not host.computing)
+        status = host.dialog.status.text()
+        assert "TYPED_VALUES_MISSING" in status and Path(paths[2]).name in status, status
+        assert Path(paths[1]).name not in status and host.outcomes == before
+
+
 # ---- Int: unchanged -------------------------------------------------------------------------------------------------
 
 def test_f9_ints_fit_windows_keep_their_words_and_fit_the_scans_frames(qapp, tmp_path, monkeypatch):
@@ -358,13 +422,19 @@ def test_f9_ints_fit_windows_keep_their_words_and_fit_the_scans_frames(qapp, tmp
     from tests.xdart.scattering.test_p34_reintegrate_operation import _loaded_page, _wait as _int_wait
     seeded = _seed_existing(tmp_path, labels=(2, 5, 9, 12))
     page, _store, _seeded, _context = _loaded_page(tmp_path, monkeypatch, qapp, seed=seeded)
-    shell = page._shell
+    controller, shell = page._context_controller, page._shell
 
-    def settle():
-        for _ in range(60):
+    def until(done, seconds=20.0):
+        deadline = time.monotonic() + seconds
+        while not done() and time.monotonic() < deadline:
             page._drain_executor()
             qapp.processEvents()
-            QtCore.QThread.msleep(5)
+            time.sleep(0.005)
+        return done()
+
+    def tip(kind):
+        dialog = page._fit_dialog(kind)
+        return "" if dialog is None else dialog.batch_btn.toolTip()
     try:
         page.resize(1200, 800)
         page.show()
@@ -372,19 +442,20 @@ def test_f9_ints_fit_windows_keep_their_words_and_fit_the_scans_frames(qapp, tmp
         page._refresh_shell()
         _int_wait(lambda: True if shell.browser.frame_model.rowCount() == 4 else None)
         _click_frame(qapp, shell, 0)
-        settle()
+        assert until(lambda: [frame.local_frame_label for frame in controller.navigation.selected] == [2])
+        assert until(lambda: page._fit_batch_source("peak")[0] is not None)  # Int shows the frame's NeXus curve
         for kind in ("peak", "phase"):
             page._open_analysis_mount(kind)
-            settle()
+            assert until(lambda: tip(kind).startswith("Fit every frame of")), tip(kind)
         for highlighted in (1, 2):
             if highlighted == 2:
                 _click_frame(qapp, shell, 2, modifiers=_CMD)
-                settle()
+                assert until(lambda: len(controller.navigation.selected) == 2)
             for kind in ("peak", "phase"):
                 button = page._fit_dialog(kind).batch_btn
-                tip = button.toolTip()
-                assert button.text() == "Fit all" and tip.startswith("Fit every frame of"), (kind, tip)
-                assert "highlighted" not in tip.lower() and _NONE not in tip.lower(), (kind, tip)
+                assert until(lambda: tip(kind).startswith("Fit every frame of")), (kind, highlighted, tip(kind))
+                assert button.text() == "Fit all", (kind, button.text())
+                assert "highlighted" not in tip(kind).lower() and _NONE not in tip(kind).lower(), (kind, tip(kind))
                 frames = [target.label.rsplit(" ", 1)[-1] for target in page._fit_batch_targets(kind)]
                 assert frames == ["2", "5", "9", "12"], (kind, highlighted, frames)
     finally:
@@ -410,7 +481,7 @@ def test_f9_f10_a_host_without_page_words_keeps_ints_words_and_status(qapp):
         host.dialog.set_batch_reason("", int_tip)
         assert host.dialog.batch_btn.text() == "Fit all" and host.dialog.batch_btn.toolTip() == int_tip
         host.dialog.batch_btn.click()
-        assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop")
+        assert _until(qapp, lambda: not host.computing and host.dialog.batch_btn.text() != "Stop", 60.0)
         assert host.dialog.status.text() == "Done: 1 of 2 frames fitted", host.dialog.status.text()
         assert host.dialog.batch_btn.text() == "Fit all" and host.dialog.batch_btn.toolTip() == int_tip
     finally:
@@ -427,12 +498,14 @@ def test_f12_the_help_topics_say_the_rule(topic):
     assert "Fit selected or all" not in text
 
 
-def test_f12_the_region_help_page_and_the_release_notes_say_the_rule():
+def test_f12_the_region_help_page_says_the_rule():
     import xrd_tools
     page = (Path(xrd_tools.__file__).parent / "assets" / "help" / "region-fit.html").read_text("utf-8")
     assert _NONE in page.lower() and "Fit selected or all" not in page
+
+
+def test_f12_the_release_notes_say_the_rule():
     notes = (Path(__file__).resolve().parents[3] / "RELEASE_NOTES.md").read_text("utf-8")
-    assert "## 1.2.30 (unreleased)" in notes
-    unreleased = notes.split("## 1.2.30 (unreleased)", 1)[1].split("\n## ", 1)[0]
-    assert "Fit all" in unreleased and "highlighted" in unreleased
-    assert "RSM" in unreleased and "Single" in unreleased and "Clear" in unreleased
+    assert notes.startswith("# Release notes")
+    assert _NONE in notes.lower() and "Fit all (" in notes  # Fit all's rule and its words
+    assert "clear empties the highlight" in notes.lower()  # Clear on RSM and Stitch

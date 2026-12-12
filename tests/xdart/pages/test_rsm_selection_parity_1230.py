@@ -14,6 +14,7 @@ highlight.
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtTest
@@ -35,6 +36,19 @@ def _three(qapp, tmp_path, monkeypatch):
 
 def _name(path):
     return Path(path).name.split("_")[0]
+
+
+def _settles(page, qapp, done, seconds=10.0):
+    """``done`` holds within ``seconds`` while the page polls; False otherwise (the row then says what it saw)."""
+    try:
+        _wait(page, qapp, done, seconds)
+    except AssertionError:
+        return False
+    return True
+
+
+def _overlay_names(page):
+    return [[name for name, _y in axis] for axis in _drawn(page)[0]]
 
 
 def test_p1_p3_rsm_single_draws_cmd_clicked_results_as_overlay_and_a_plain_click_replaces_them(
@@ -71,9 +85,15 @@ def test_p2_rsm_single_draws_a_shift_clicked_range_in_list_order(qapp, tmp_path,
         assert set(page.browser.selected_results()) == set(listed)
         others = [_name(path) for path in listed[:2]]
         _assert_overlay(page, values, _name(listed[2]), others)
-        overlays, _own = _drawn(page)
-        for axis in overlays:  # each 1-D panel overlays them in the list's order
-            assert [name for name, _y in axis] == [f"{name}_rsm.nexus" for name in others]
+        assert _overlay_names(page) == [[f"{name}_rsm.nexus" for name in others]] * 3  # in the list's order
+        by_name = {_name(path): path for path in listed}
+        _visit(page, qapp, by_name["two"])
+        _click(page, qapp, by_name["three"], _CMD)
+        _click(page, qapp, by_name["one"], _CMD)  # clicked two, three, one
+        in_list = [Path(path).name for path in listed if _name(path) in ("two", "three")]
+        assert in_list != ["two_rsm.nexus", "three_rsm.nexus"]  # the list's order is not the click order
+        _assert_overlay(page, values, "one", ["two", "three"])
+        assert _overlay_names(page) == [in_list] * 3
     finally:
         _close(page, qapp)
 
@@ -90,6 +110,23 @@ def test_p9_rsm_single_leaves_out_a_result_in_the_other_frame_and_says_so(qapp, 
         _assert_overlay(page, values, "three", ["one"])
         status = page.view.keyed_projection.status
         assert "two_rsm.nexus" in status and "coordinate" in status.lower(), status
+    finally:
+        _close(page, qapp)
+
+
+def test_p10_rsm_single_reads_highlighted_results_no_longer_in_memory(qapp, tmp_path, monkeypatch):
+    names = ("one", "two", "three", "four", "five", "six", "seven")
+    values = {name: _grid_values(float(index + 1)) for index, name in enumerate(names)}
+    page, paths, reads = _overlay_page(qapp, tmp_path, monkeypatch, values)
+    try:
+        assert page._results[paths[0]] is None and page._results[paths[1]] is None  # five kept in memory
+        _visit(page, qapp, paths[6])
+        before = len(reads)
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_A, _CMD)  # Select All, in Single
+        assert _settles(page, qapp, lambda: not page.active() and len(_drawn(page)[0][0]) == 6), _overlay_names(page)
+        assert sorted(reads[before:]) == ["one_rsm.nexus", "two_rsm.nexus"]  # read, one at a time
+        assert page.browser.current_result() == paths[6]
+        _assert_overlay(page, values, "seven", ["one", "two", "three", "four", "five", "six"])
     finally:
         _close(page, qapp)
 
@@ -128,6 +165,37 @@ def test_p5_rsm_clear_empties_the_highlight_and_the_shown_result_stays(qapp, tmp
         _visit(page, qapp, by_name["one"])  # the next visit starts a new overlay
         assert page.browser.selected_results() == (by_name["one"],)
         _assert_overlay(page, values, "one", [])
+    finally:
+        _close(page, qapp)
+
+
+def test_g3_rsm_an_arrow_in_single_shows_and_highlights_the_next_result(qapp, tmp_path, monkeypatch):
+    page, values = _three(qapp, tmp_path, monkeypatch)
+    try:
+        listed = page.browser.listed_results()
+        _visit(page, qapp, listed[0])
+        QtTest.QTest.keyClick(page.browser.scans, QtCore.Qt.Key.Key_Down)
+        assert _settles(page, qapp, lambda: not page.active() and page.browser.current_result() == listed[1])
+        assert page.browser.selected_results() == (listed[1],)
+        _assert_overlay(page, values, _name(listed[1]), [])
+    finally:
+        _close(page, qapp)
+
+
+def test_g4_rsm_an_overlay_visit_with_nothing_highlighted_starts_a_new_overlay(qapp, tmp_path, monkeypatch):
+    page, values = _three(qapp, tmp_path, monkeypatch)
+    try:
+        by_name = {_name(path): path for path in page.browser.listed_results()}
+        _visit(page, qapp, by_name["one"])
+        _click(page, qapp, by_name["one"], _CMD)  # the only highlighted row toggled off; it stays shown
+        assert page.browser.selected_results() == () and page.browser.current_result() == by_name["one"]
+        page.view.plot_mode.setCurrentText("Overlay")
+        _wait(page, qapp, lambda: not page.active())
+        _visit(page, qapp, by_name["two"])
+        assert page.browser.selected_results() == (by_name["two"],)
+        _assert_overlay(page, values, "two", [])
+        _visit(page, qapp, by_name["three"])
+        _assert_overlay(page, values, "three", ["two"])
     finally:
         _close(page, qapp)
 
@@ -187,6 +255,22 @@ def test_p7_stitch_draws_the_shown_results_curve_when_nothing_is_highlighted(qap
         assert page._fit_reason("peak") == ""
 
 
+def test_g4_stitch_an_overlay_click_with_nothing_highlighted_starts_a_new_overlay(qapp, tmp_path, monkeypatch):
+    from tests.xdart.pages.test_stitch_page import _wait as _stitch_wait
+    with _stitch(qapp, tmp_path, monkeypatch) as (page, paths):
+        _click_stitch(page, paths[0])
+        _click_stitch(page, paths[0], _CMD)  # the only highlighted row toggled off; it stays current
+        _stitch_wait(page, qapp)
+        assert page.browser.selected_results() == () and page.browser.current_result() == paths[0]
+        _command(page, qapp, ShellCommandKind.SET_PLOT_MODE, "Overlay")
+        for path in (paths[1], paths[2]):
+            _click_stitch(page, path)
+        _stitch_wait(page, qapp)
+        assert set(page.browser.selected_results()) == {paths[1], paths[2]}
+        assert page.browser.current_result() == paths[2]
+        assert _curves(page) == sorted(Path(path).name for path in paths[1:])
+
+
 def _click_stitch(page, path, modifier=QtCore.Qt.KeyboardModifier.NoModifier):
     from tests.xdart.pages.test_fit_all_selection_1230 import _click as click_row
     click_row(page, path, modifier)
@@ -209,20 +293,24 @@ def test_p8_ints_clear_keeps_its_current_frame_highlighted_and_drawn(qapp, tmp_p
         page._refresh_shell()
         _int_wait(lambda: True if shell.browser.frame_model.rowCount() == 4 else None)
 
-        def settle():
-            for _ in range(60):
+        def until(done, seconds=20.0):
+            deadline = time.monotonic() + seconds
+            while not done() and time.monotonic() < deadline:
                 page._drain_executor()
                 qapp.processEvents()
-                QtCore.QThread.msleep(5)
+                time.sleep(0.005)
+            return done()
+
+        def state():
+            current = controller.navigation.current
+            return (sorted(index.row() for index in shell.browser.frames.selectionModel().selectedRows()),
+                    None if current is None else current.local_frame_label,
+                    [frame.local_frame_label for frame in controller.navigation.selected],
+                    len(shell.scientific.curve.listDataItems()))
         _click_frame(qapp, shell, 0)
         _click_frame(qapp, shell, 2, modifiers=_CMD)
-        settle()
-        assert len(shell.scientific.curve.listDataItems()) == 2
+        assert until(lambda: state() == ([0, 2], 9, [2, 9], 2)), state()
         shell.scientific.clear.click()
-        settle()
-        rows = sorted(index.row() for index in shell.browser.frames.selectionModel().selectedRows())
-        assert rows == [2] and controller.navigation.current.local_frame_label == 9
-        assert [frame.local_frame_label for frame in controller.navigation.selected] == [9]
-        assert len(shell.scientific.curve.listDataItems()) == 1
+        assert until(lambda: state() == ([2], 9, [9], 1)), state()  # the current frame stays, with its curve
     finally:
         _close_int(page, qapp)
